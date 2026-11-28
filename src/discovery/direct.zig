@@ -47,6 +47,8 @@ pub const DiscoveryBus = struct {
     const Entry = struct {
         participant_guid: Guid,
         domain_id: u32,
+        /// Heap-owned copy of the participant's domain tag.
+        domain_tag: []u8 = &.{},
         callbacks: Callbacks,
         /// Heap-owned copy of ParticipantAnnouncement.default_unicast_locators.
         /// Used to populate WriterData/ReaderData.unicast_locators on behalf of
@@ -61,7 +63,14 @@ pub const DiscoveryBus = struct {
         reserved_writers: usize = 0,
         reserved_readers: usize = 0,
 
+        /// Whether `other` is in this entry's domain: same domain ID and
+        /// tag (RTPS 2.5 §8.5.5.1), as for participants discovered over RTPS.
+        fn sameDomainAs(self: *const Entry, other: *const Entry) bool {
+            return disc_iface.sameDomain(self.domain_id, self.domain_tag, other.domain_id, other.domain_tag);
+        }
+
         fn deinit(self: *Entry, alloc: std.mem.Allocator) void {
+            alloc.free(self.domain_tag);
             alloc.free(self.data_locators);
             alloc.free(self.user_data);
             for (self.writers.items) |*w| w.deinit(alloc);
@@ -100,6 +109,8 @@ pub const DiscoveryBus = struct {
         errdefer self.alloc.free(locs_copy);
         const user_data = try self.alloc.dupe(u8, local.user_data);
         errdefer self.alloc.free(user_data);
+        const domain_tag = try self.alloc.dupe(u8, local.domain_tag);
+        errdefer self.alloc.free(domain_tag);
 
         // Snapshot existing entries in the same domain before adding the new one.
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -110,7 +121,7 @@ pub const DiscoveryBus = struct {
             self.mu.lock();
             defer self.mu.unlock();
             for (self.entries.items) |*e| {
-                if (e.domain_id != local.domain_id) continue;
+                if (!disc_iface.sameDomain(e.domain_id, e.domain_tag, local.domain_id, local.domain_tag)) continue;
                 if (snap_count < snapshots.len) {
                     snapshots[snap_count] = try EntrySnapshot.copy(e, arena.allocator(), .{ .writers = true, .readers = true });
                     snap_count += 1;
@@ -119,6 +130,7 @@ pub const DiscoveryBus = struct {
             try self.entries.append(self.alloc, .{
                 .participant_guid = local.guid,
                 .domain_id = local.domain_id,
+                .domain_tag = domain_tag,
                 .callbacks = callbacks.*,
                 .data_locators = locs_copy,
                 .user_data = user_data,
@@ -134,6 +146,8 @@ pub const DiscoveryBus = struct {
             const pd = ParticipantData{
                 .guid = snap.participant_guid,
                 .domain_id = snap.domain_id,
+                // Snapshots are of this domain only: the tag is the local one.
+                .domain_tag = local.domain_tag,
                 .name = "",
                 .user_data = snap.user_data,
                 .metatraffic_unicast_locators = &.{},
@@ -162,6 +176,7 @@ pub const DiscoveryBus = struct {
         const new_pd = ParticipantData{
             .guid = local.guid,
             .domain_id = local.domain_id,
+            .domain_tag = local.domain_tag,
             .name = local.name,
             .user_data = local.user_data,
             .metatraffic_unicast_locators = &.{},
@@ -185,45 +200,25 @@ pub const DiscoveryBus = struct {
         var lost_r_count: usize = 0;
         var other_entries: [64]EntrySnapshot = undefined;
         var other_count: usize = 0;
-        var entry_data_locs: []Locator = &.{};
-        var own_domain_id: u32 = 0;
 
         self.mu.lock();
-        var found_idx: ?usize = null;
-        for (self.entries.items, 0..) |*e, i| {
-            if (e.participant_guid.eql(participant_guid)) {
-                found_idx = i;
-                own_domain_id = e.domain_id;
-                const n_w = @min(e.writers.items.len, lost_writers.len);
-                @memcpy(lost_writers[0..n_w], e.writers.items[0..n_w]);
-                lost_w_count = n_w;
-                const n_r = @min(e.readers.items.len, lost_readers.len);
-                @memcpy(lost_readers[0..n_r], e.readers.items[0..n_r]);
-                lost_r_count = n_r;
-                entry_data_locs = e.data_locators;
-            } else {
-                if (other_count < other_entries.len) {
-                    other_entries[other_count] = EntrySnapshot.identity(e);
-                    other_count += 1;
-                }
-            }
-        }
-        if (found_idx) |idx| {
-            var e = self.entries.swapRemove(idx);
+        for (self.entries.items, 0..) |*e, idx| {
+            if (!e.participant_guid.eql(participant_guid)) continue;
+            const n_w = @min(e.writers.items.len, lost_writers.len);
+            @memcpy(lost_writers[0..n_w], e.writers.items[0..n_w]);
+            lost_w_count = n_w;
+            const n_r = @min(e.readers.items.len, lost_readers.len);
+            @memcpy(lost_readers[0..n_r], e.readers.items[0..n_r]);
+            lost_r_count = n_r;
+            // Same-domain peers, chosen under the lock: an entry's tag is
+            // its own, freed by its stop.
+            other_count = self.sameDomainPeersLocked(e, &other_entries);
+            var removed = self.entries.swapRemove(idx);
             // Only the lost endpoints' GUIDs are used below.
-            e.deinit(self.alloc);
+            removed.deinit(self.alloc);
+            break;
         }
         self.mu.unlock();
-
-        // Filter to same-domain peers.
-        var filtered: usize = 0;
-        for (other_entries[0..other_count]) |snap| {
-            if (snap.domain_id == own_domain_id) {
-                other_entries[filtered] = snap;
-                filtered += 1;
-            }
-        }
-        other_count = filtered;
 
         // Notify all remaining participants about lost endpoints.
         for (other_entries[0..other_count]) |snap| {
@@ -261,6 +256,7 @@ pub const DiscoveryBus = struct {
             pd = .{
                 .guid = participant_guid,
                 .domain_id = e.domain_id,
+                .domain_tag = arena.allocator().dupe(u8, e.domain_tag) catch return,
                 .name = "",
                 .user_data = arena.allocator().dupe(u8, owned) catch return,
                 .metatraffic_unicast_locators = &.{},
@@ -272,7 +268,7 @@ pub const DiscoveryBus = struct {
                 .vendor_id = header_mod.VENDOR_ID,
             };
             for (self.entries.items) |*peer| {
-                if (peer == e or peer.domain_id != e.domain_id) continue;
+                if (peer == e or !e.sameDomainAs(peer)) continue;
                 if (snap_count < snapshots.len) {
                     snapshots[snap_count] = EntrySnapshot.identity(peer);
                     snap_count += 1;
@@ -334,7 +330,7 @@ pub const DiscoveryBus = struct {
             if (first) own_callbacks = e.callbacks;
             // Same-domain peers.
             for (self.entries.items) |*peer| {
-                if (peer == e or peer.domain_id != e.domain_id) continue;
+                if (peer == e or !e.sameDomainAs(peer)) continue;
                 if (snap_count < snapshots.len) {
                     snapshots[snap_count] = EntrySnapshot.copy(peer, arena.allocator(), .{ .writers = false, .readers = true }) catch continue;
                     snap_count += 1;
@@ -365,38 +361,21 @@ pub const DiscoveryBus = struct {
     fn busRetractWriter(self: *DiscoveryBus, participant_guid: Guid, guid: Guid) void {
         var snapshots: [64]EntrySnapshot = undefined;
         var snap_count: usize = 0;
-        var own_domain_id: u32 = 0;
 
         self.mu.lock();
-        for (self.entries.items) |*e| {
-            if (e.participant_guid.eql(participant_guid)) {
-                own_domain_id = e.domain_id;
-                var i = e.writers.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    if (e.writers.items[i].guid.eql(guid)) {
-                        var removed = e.writers.swapRemove(i);
-                        removed.deinit(self.alloc);
-                        break;
-                    }
-                }
-            } else {
-                if (snap_count < snapshots.len) {
-                    snapshots[snap_count] = EntrySnapshot.identity(e);
-                    snap_count += 1;
+        if (self.findLocked(participant_guid)) |e| {
+            var i = e.writers.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (e.writers.items[i].guid.eql(guid)) {
+                    var removed = e.writers.swapRemove(i);
+                    removed.deinit(self.alloc);
+                    break;
                 }
             }
+            snap_count = self.sameDomainPeersLocked(e, &snapshots);
         }
         self.mu.unlock();
-
-        var filtered: usize = 0;
-        for (snapshots[0..snap_count]) |snap| {
-            if (snap.domain_id == own_domain_id) {
-                snapshots[filtered] = snap;
-                filtered += 1;
-            }
-        }
-        snap_count = filtered;
 
         for (snapshots[0..snap_count]) |snap| {
             snap.callbacks.on_writer_lost(snap.callbacks.ctx, guid);
@@ -428,7 +407,7 @@ pub const DiscoveryBus = struct {
             // endpoint again against what it has discovered.
             if (first) own_callbacks = e.callbacks;
             for (self.entries.items) |*peer| {
-                if (peer == e or peer.domain_id != e.domain_id) continue;
+                if (peer == e or !e.sameDomainAs(peer)) continue;
                 if (snap_count < snapshots.len) {
                     snapshots[snap_count] = EntrySnapshot.copy(peer, arena.allocator(), .{ .writers = true, .readers = false }) catch continue;
                     snap_count += 1;
@@ -461,38 +440,21 @@ pub const DiscoveryBus = struct {
     fn busRetractReader(self: *DiscoveryBus, participant_guid: Guid, guid: Guid) void {
         var snapshots: [64]EntrySnapshot = undefined;
         var snap_count: usize = 0;
-        var own_domain_id: u32 = 0;
 
         self.mu.lock();
-        for (self.entries.items) |*e| {
-            if (e.participant_guid.eql(participant_guid)) {
-                own_domain_id = e.domain_id;
-                var i = e.readers.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    if (e.readers.items[i].guid.eql(guid)) {
-                        var removed = e.readers.swapRemove(i);
-                        removed.deinit(self.alloc);
-                        break;
-                    }
-                }
-            } else {
-                if (snap_count < snapshots.len) {
-                    snapshots[snap_count] = EntrySnapshot.identity(e);
-                    snap_count += 1;
+        if (self.findLocked(participant_guid)) |e| {
+            var i = e.readers.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (e.readers.items[i].guid.eql(guid)) {
+                    var removed = e.readers.swapRemove(i);
+                    removed.deinit(self.alloc);
+                    break;
                 }
             }
+            snap_count = self.sameDomainPeersLocked(e, &snapshots);
         }
         self.mu.unlock();
-
-        var filtered: usize = 0;
-        for (snapshots[0..snap_count]) |snap| {
-            if (snap.domain_id == own_domain_id) {
-                snapshots[filtered] = snap;
-                filtered += 1;
-            }
-        }
-        snap_count = filtered;
 
         for (snapshots[0..snap_count]) |snap| {
             snap.callbacks.on_reader_lost(snap.callbacks.ctx, guid);
@@ -527,6 +489,19 @@ pub const DiscoveryBus = struct {
             if (e.participant_guid.eql(participant_guid)) return e;
         }
         return null;
+    }
+
+    /// Identities of the entries other than `e` in `e`'s domain, as many as
+    /// fit in `out`. Returns how many.
+    fn sameDomainPeersLocked(self: *DiscoveryBus, e: *const Entry, out: []EntrySnapshot) usize {
+        var n: usize = 0;
+        for (self.entries.items) |*peer| {
+            if (peer == e or !e.sameDomainAs(peer)) continue;
+            if (n == out.len) break;
+            out[n] = EntrySnapshot.identity(peer);
+            n += 1;
+        }
+        return n;
     }
 
     /// An entry as a bus call uses it after releasing the bus lock, taken
@@ -945,6 +920,11 @@ const TestCallbacks = struct {
     readers_discovered: std.ArrayListUnmanaged(Guid),
     writers_lost: std.ArrayListUnmanaged(Guid),
     readers_lost: std.ArrayListUnmanaged(Guid),
+    participants_discovered: usize = 0,
+    participants_lost: usize = 0,
+    /// The domain tag of the last participant discovered.
+    last_domain_tag: [8]u8 = undefined,
+    last_domain_tag_len: usize = 0,
 
     fn init(alloc: std.mem.Allocator) TestCallbacks {
         return .{
@@ -978,8 +958,16 @@ const TestCallbacks = struct {
 
     fn onWlpAlive(_: *anyopaque, _: disc_iface.GuidPrefix, _: u8) void {}
 
-    fn onPart(_: *anyopaque, _: *const ParticipantData) void {}
-    fn onPartLost(_: *anyopaque, _: Guid) void {}
+    fn onPart(ctx: *anyopaque, data: *const ParticipantData) void {
+        const self: *TestCallbacks = @ptrCast(@alignCast(ctx));
+        self.participants_discovered += 1;
+        self.last_domain_tag_len = @min(data.domain_tag.len, self.last_domain_tag.len);
+        @memcpy(self.last_domain_tag[0..self.last_domain_tag_len], data.domain_tag[0..self.last_domain_tag_len]);
+    }
+    fn onPartLost(ctx: *anyopaque, _: Guid) void {
+        const self: *TestCallbacks = @ptrCast(@alignCast(ctx));
+        self.participants_lost += 1;
+    }
 
     fn onWriterDisc(ctx: *anyopaque, data: *const WriterData) void {
         const self: *TestCallbacks = @ptrCast(@alignCast(ctx));
@@ -1191,6 +1179,108 @@ test "retract writer fires on_writer_lost on peers" {
     disc1.toDiscovery().retractWriter(writer_guid);
     try testing.expectEqual(@as(usize, 1), cb2.writers_lost.items.len);
     try testing.expect(cb2.writers_lost.items[0].eql(writer_guid));
+}
+
+test "participants with different domain tags do not discover each other" {
+    const alloc = testing.allocator;
+    const bus = try DiscoveryBus.init(alloc);
+    defer bus.deinit();
+
+    // a1 and a2 share tag "a"; b is on the same domain ID with tag "b".
+    var discs: [3]*DirectDiscovery = undefined;
+    var cbs: [3]TestCallbacks = undefined;
+    var regs: [3]Callbacks = undefined;
+    const tags = [_][]const u8{ "a", "b", "a" };
+    for (0..3) |i| {
+        discs[i] = try DirectDiscovery.init(alloc, bus);
+        cbs[i] = TestCallbacks.init(alloc);
+    }
+    defer for (0..3) |i| {
+        discs[i].deinit();
+        cbs[i].deinit();
+    };
+    for (0..3) |i| {
+        regs[i] = cbs[i].callbacks();
+        // The tag is the bus's to copy: this one goes before the bus is done.
+        var tag_buf: [1]u8 = undefined;
+        @memcpy(&tag_buf, tags[i]);
+        try discs[i].toDiscovery().start(&.{
+            .guid = makeGuid(@intCast(i + 1)),
+            .domain_id = 0,
+            .domain_tag = &tag_buf,
+            .name = "",
+            .metatraffic_unicast_locators = &.{},
+            .metatraffic_multicast_locators = &.{},
+            .default_unicast_locators = &.{},
+            .default_multicast_locators = &.{},
+            .lease_duration_ms = 30000,
+            .builtin_endpoint_set = 0,
+        }, &regs[i]);
+        tag_buf = .{'z'};
+    }
+    const a1 = &cbs[0];
+    const b = &cbs[1];
+    const a2 = &cbs[2];
+    try testing.expectEqual(@as(usize, 1), a1.participants_discovered);
+    try testing.expectEqual(@as(usize, 1), a2.participants_discovered);
+    try testing.expectEqualStrings("a", a1.last_domain_tag[0..a1.last_domain_tag_len]);
+    try testing.expectEqualStrings("a", a2.last_domain_tag[0..a2.last_domain_tag_len]);
+    try testing.expectEqual(@as(usize, 0), b.participants_discovered);
+
+    const writer_guid = makeWriterGuid(1, 1);
+    try announceWriterNow(discs[0].toDiscovery(), &WriterAnnouncement{
+        .guid = writer_guid,
+        .participant_guid = makeGuid(1),
+        .topic_name = "T",
+        .type_name = "M",
+        .qos = .{},
+        .type_object = &.{},
+        .type_info_cdr = &.{},
+    });
+    try testing.expectEqual(@as(usize, 1), a2.writers_discovered.items.len);
+    try testing.expectEqual(@as(usize, 0), b.writers_discovered.items.len);
+    const b_reader = makeReaderGuid(2, 1);
+    try announceReaderNow(discs[1].toDiscovery(), &ReaderAnnouncement{
+        .guid = b_reader,
+        .participant_guid = makeGuid(2),
+        .topic_name = "T",
+        .type_name = "M",
+        .qos = .{},
+        .type_info_cdr = &.{},
+    });
+    const a2_reader = makeReaderGuid(3, 1);
+    try announceReaderNow(discs[2].toDiscovery(), &ReaderAnnouncement{
+        .guid = a2_reader,
+        .participant_guid = makeGuid(3),
+        .topic_name = "T",
+        .type_name = "M",
+        .qos = .{},
+        .type_info_cdr = &.{},
+    });
+    // a2's reader is told of a1's writer again; b's is told of nothing.
+    for (a2.writers_discovered.items) |g| try testing.expect(g.eql(writer_guid));
+    try testing.expectEqual(@as(usize, 0), b.writers_discovered.items.len);
+    try testing.expectEqual(@as(usize, 1), a1.readers_discovered.items.len);
+    try testing.expect(a1.readers_discovered.items[0].eql(a2_reader));
+
+    try discs[0].toDiscovery().updateUserData("u");
+    try testing.expectEqual(@as(usize, 2), a2.participants_discovered);
+    try testing.expectEqual(@as(usize, 0), b.participants_discovered);
+
+    discs[0].toDiscovery().retractWriter(writer_guid);
+    discs[2].toDiscovery().retractReader(a2_reader);
+    discs[1].toDiscovery().retractReader(b_reader);
+    try testing.expectEqual(@as(usize, 1), a2.writers_lost.items.len);
+    try testing.expectEqual(@as(usize, 1), a1.readers_lost.items.len);
+    try testing.expect(a1.readers_lost.items[0].eql(a2_reader));
+    try testing.expectEqual(@as(usize, 0), b.writers_lost.items.len);
+
+    discs[0].toDiscovery().stop();
+    discs[1].toDiscovery().stop();
+    try testing.expectEqual(@as(usize, 1), a2.participants_lost);
+    try testing.expectEqual(@as(usize, 0), b.participants_lost);
+    try testing.expectEqual(@as(usize, 0), a1.participants_lost);
+    discs[2].toDiscovery().stop();
 }
 
 test "participants on different domains do not discover each other" {
@@ -1420,14 +1510,15 @@ test "a peer's reader retracted from an announcement's callback is still reporte
             self.n += 1;
             if (self.n == 1) self.disc2.toDiscovery().retractReader(self.retract);
         }
+        fn onPart(_: *anyopaque, _: *const ParticipantData) void {}
         fn onWriterDisc(_: *anyopaque, _: *const WriterData) void {}
         fn onLost(_: *anyopaque, _: Guid) void {}
     };
     var probe = Probe{ .disc2 = disc2, .retract = makeReaderGuid(2, 2) };
     var cbs1 = Callbacks{
         .ctx = &probe,
-        .on_participant_discovered = TestCallbacks.onPart,
-        .on_participant_lost = TestCallbacks.onPartLost,
+        .on_participant_discovered = Probe.onPart,
+        .on_participant_lost = Probe.onLost,
         .on_writer_discovered = Probe.onWriterDisc,
         .on_writer_lost = Probe.onLost,
         .on_reader_discovered = Probe.onReaderDisc,

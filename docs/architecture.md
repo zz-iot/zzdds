@@ -219,6 +219,7 @@ design — see `docs/decisions.md` §Configuration).
 ```toml
 [domain]
 id = 0
+tag = ""                    # RTPS domain tag, at most 256 bytes; peers match only on equal id and tag
 
 [participant]
 name = ""                   # empty = auto

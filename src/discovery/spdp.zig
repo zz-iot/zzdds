@@ -131,6 +131,7 @@ pub const KnownParticipant = struct {
     }
 
     pub fn deinit(self: *KnownParticipant) void {
+        self.alloc.free(self.data.domain_tag);
         self.alloc.free(self.data.name);
         self.alloc.free(self.data.user_data);
         self.alloc.free(self.data.metatraffic_unicast_locators);
@@ -152,6 +153,10 @@ pub const SpdpEndpoints = struct {
     alloc: std.mem.Allocator,
     transport: Transport,
     domain_id: u32,
+    /// Guarded by `mu`. The local participant's domain tag, owned, set by
+    /// `start` with `callbacks`: an announcement is taken only when its
+    /// domain ID and tag both match (RTPS 2.5 §8.5.5.1).
+    domain_tag: []u8 = &.{},
 
     // RTPS state machines
     //
@@ -291,6 +296,7 @@ pub const SpdpEndpoints = struct {
         if (w_opt) |w| w.deinit();
         if (self.local_payload) |p| self.alloc.free(p);
         if (self.local) |*l| freeLocal(self.alloc, l);
+        self.alloc.free(self.domain_tag);
         var it = self.known.iterator();
         while (it.next()) |entry| entry.value_ptr.deinit();
         self.known.deinit();
@@ -517,12 +523,16 @@ pub const SpdpEndpoints = struct {
             }
         }
 
+        const domain_tag = try self.alloc.dupe(u8, local.domain_tag);
+
         // The receive path takes nothing until `callbacks` is set (see
         // processSpdpPayload): SEDP listens first, and relays a peer's
         // unicast announcement here before this runs.
         self.mu.lock();
         self.writer = new_writer;
         self.callbacks = callbacks;
+        self.alloc.free(self.domain_tag);
+        self.domain_tag = domain_tag;
         self.mu.unlock();
         writer_published = true;
 
@@ -753,10 +763,17 @@ pub const SpdpEndpoints = struct {
             log.spdp.warn("spdp: decode error: {}", .{err});
             return;
         };
-        // Drop another domain's announcement (PID_DOMAIN_ID) before learning its
-        // locators or refreshing participant state. An absent PID means the
-        // receiver's own domain.
-        if (kp.data.domain_id != self.domain_id) {
+        // Drop another domain's announcement (PID_DOMAIN_ID, PID_DOMAIN_TAG)
+        // before learning its locators or refreshing participant state, as
+        // RTPS 2.5 §8.5.5.1 checks both before any association. An absent
+        // domain ID means the receiver's own domain; an absent tag, "".
+        const same_domain = blk: {
+            self.mu.lock();
+            defer self.mu.unlock();
+            break :blk iface.sameDomain(kp.data.domain_id, kp.data.domain_tag, self.domain_id, self.domain_tag);
+        };
+        if (!same_domain) {
+            log.spdp.debug("spdp: ignoring {x}: domain {d} tag \"{s}\" is not this participant's", .{ guid_prefix.bytes, kp.data.domain_id, kp.data.domain_tag });
             kp.deinit();
             return;
         }
@@ -1209,6 +1226,8 @@ fn locatorsEql(a: []const Locator, b: []const Locator) bool {
 /// A copy of what `encodeSpdpParticipant` encodes of `ann`, its name and
 /// locators owned (free with `freeLocal`).
 fn dupeLocal(alloc: std.mem.Allocator, ann: *const ParticipantAnnouncement) !ParticipantAnnouncement {
+    const domain_tag = try alloc.dupe(u8, ann.domain_tag);
+    errdefer alloc.free(domain_tag);
     const name = try alloc.dupe(u8, ann.name);
     errdefer alloc.free(name);
     const user_data = try alloc.dupe(u8, ann.user_data);
@@ -1223,6 +1242,7 @@ fn dupeLocal(alloc: std.mem.Allocator, ann: *const ParticipantAnnouncement) !Par
     return .{
         .guid = ann.guid,
         .domain_id = ann.domain_id,
+        .domain_tag = domain_tag,
         .name = name,
         .user_data = user_data,
         .metatraffic_unicast_locators = meta_uc,
@@ -1235,6 +1255,7 @@ fn dupeLocal(alloc: std.mem.Allocator, ann: *const ParticipantAnnouncement) !Par
 }
 
 fn freeLocal(alloc: std.mem.Allocator, ann: *ParticipantAnnouncement) void {
+    alloc.free(ann.domain_tag);
     alloc.free(ann.name);
     alloc.free(ann.user_data);
     alloc.free(ann.metatraffic_unicast_locators);
@@ -1260,6 +1281,10 @@ pub fn encodeSpdpParticipant(alloc: std.mem.Allocator, ann: *const ParticipantAn
         .builtinEndpointSet = ann.builtin_endpoint_set,
         .leaseDuration = .{ .seconds = lease.seconds, .fraction = lease.fraction },
     };
+    // An empty tag is the default and stays off the wire, as untagged
+    // implementations send it (RTPS 2.5 Table 9.19).
+    if (ann.domain_tag.len > 0) out.domainTag = @TypeOf(out.domainTag.?).fromSlice(ann.domain_tag) catch
+        return error.DomainTagTooLong;
     if (ann.name.len > 0) out.participantName = ann.name;
     if (ann.user_data.len > 0) out.userData = .{
         ._maximum = @intCast(ann.user_data.len),
@@ -1315,6 +1340,14 @@ pub fn decodeSpdpParticipant(
     var data: Disc.SPDPdiscoveredParticipantData = .{};
     defer data.deinit(alloc);
     try Disc.SPDPdiscoveredParticipantData.deserializeFromPlCdr(&data, &r, alloc, .lenient);
+    // A must-understand parameter this decoder does not know (a future
+    // domain-identity PID, say) could change whether the participant is
+    // ours to associate with: drop the announcement (RTPS 2.5 Table 9.6).
+    if (iface.hasUnknownMustUnderstand(data.unknown_params)) return error.UnknownMustUnderstand;
+    // The lenient decode keeps the last of a repeated parameter, so a
+    // repeated domain ID or tag would leave the domain to whichever came
+    // last. Ambiguous: drop it.
+    if (try domainIdentityRepeated(payload)) return error.DuplicateParameter;
 
     // `guid_prefix` is the RTPS message header's own source prefix -- transport-verified,
     // in the sense that it's what our own receive path extracted from the datagram that
@@ -1342,6 +1375,8 @@ pub fn decodeSpdpParticipant(
         break :blk @intCast(@min(@as(i64, std.math.maxInt(u32)), @divTrunc(ns, std.time.ns_per_ms)));
     } else 10_000;
 
+    const domain_tag: []u8 = if (data.domainTag) |t| try alloc.dupe(u8, t.slice()) else &.{};
+    errdefer alloc.free(domain_tag);
     const name: []u8 = if (data.participantName) |n| try alloc.dupe(u8, n) else &.{};
     errdefer alloc.free(name);
     const user_data: []u8 = try alloc.dupe(u8, iface.discUserData(&data));
@@ -1373,6 +1408,7 @@ pub fn decodeSpdpParticipant(
                 .entity_id = EntityIds.participant,
             },
             .domain_id = data.domainId orelse domain_id,
+            .domain_tag = domain_tag,
             .name = name,
             .user_data = user_data,
             .metatraffic_unicast_locators = meta_uc,
@@ -1384,6 +1420,24 @@ pub fn decodeSpdpParticipant(
             .vendor_id = vendor_id,
         },
     };
+}
+
+/// Whether `payload` (a PL-CDR parameter list) carries PID_DOMAIN_ID or
+/// PID_DOMAIN_TAG more than once.
+fn domainIdentityRepeated(payload: []const u8) !bool {
+    var r = try zidl_cdr.CdrReader.init(payload);
+    var ids: u8 = 0;
+    var tags: u8 = 0;
+    while (try r.readPlParam(.lenient)) |p| {
+        switch (p.pid) {
+            pid_mod.PidTable.DOMAIN_ID => ids += 1,
+            pid_mod.PidTable.DOMAIN_TAG => tags += 1,
+            else => {},
+        }
+        if (ids > 1 or tags > 1) return true;
+        try r.seekTo(p.end_pos);
+    }
+    return false;
 }
 
 /// Parse "a.b.c.d:port" into a UDP4 Locator. Returns null on any parse failure.

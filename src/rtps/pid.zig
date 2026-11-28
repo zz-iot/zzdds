@@ -13,6 +13,9 @@ pub const PidTable = struct {
     pub const SENTINEL: u16 = 0x0001;
 
     // ── Participant / endpoint identity ───────────────────────────────────────
+    pub const DOMAIN_ID: u16 = 0x000F;
+    /// Must-understand (0x4000 set): RTPS 2.5 Table 9.18.
+    pub const DOMAIN_TAG: u16 = 0x4014;
     pub const PARTICIPANT_GUID: u16 = 0x0050;
     pub const GROUP_GUID: u16 = 0x0052;
     pub const BUILTIN_ENDPOINT_SET: u16 = 0x0058;

@@ -22,17 +22,6 @@ Forward-looking only: known gaps, planned features, and open design questions.
 
 ### Discovery / RTPS / transport
 
-- **Standard RTPS domain tags and domain identity admission** — required prerequisite
-  for broker discovery, replacing the proposed broker realm. Add DomainConfig.tag
-  (empty default), PID_DOMAIN_TAG (0x4014, string<256>) and PID_DOMAIN_ID decoding/
-  announcement support. Enforce identity before native peer installation, locator/lease
-  updates and SEDP/WLP matching, including direct discovery. Regenerate config/bindings
-  and test defaults, domain/tag mismatch, malformed inputs and both byte orders. See
-  the [accepted domain identity decision](design/broker/coexistence.md#standard-domain-identity-replaces-broker-realm). Not yet
-  implemented as a complete feature. PID_DOMAIN_ID emission/decoding and SPDP domain
-  mismatch filtering landed separately (#94); domain-tag propagation and the remaining
-  admission checks are still required. Opaque unknown-PID retention is insufficient.
-
 - **Strengthen reception and admission boundaries** — audit the path from input
   validation through RTPS sequence/ACK accounting, DDS processing and history admission.
   The [historical-data wait audit](design/concurrency/operations.md#historical-data-wait-contract) identifies sequence
