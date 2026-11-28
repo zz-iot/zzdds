@@ -302,6 +302,52 @@ test "Topic: set_qos on a Topic with no endpoints to announce refuses immutable 
     try testing.expect(immutableEql(.{}, got));
 }
 
+test "Topic: set_qos whose announcements cannot be prepared keeps the TOPIC_DATA they announce" {
+    const Stub = struct {
+        var prepared: u32 = 0;
+        var announced: u32 = 0;
+        fn participant(_: *anyopaque) DDS.DomainParticipant {
+            return zzdds.dcps.nil_participant;
+        }
+        fn enabled(_: *anyopaque) bool {
+            return true;
+        }
+        /// Fails the first time only: the second prepares them again
+        /// with the TOPIC_DATA restored.
+        fn prepare(_: *anyopaque, _: *TopicImpl) anyerror!void {
+            prepared += 1;
+            if (prepared == 1) return error.OutOfMemory;
+        }
+        fn announce(_: *anyopaque, _: *TopicImpl) void {
+            announced += 1;
+        }
+    };
+    var ctx: u8 = 0;
+    const impl = try TopicImpl.init(testing.allocator, "T", "T", &ctx, Stub.participant, Stub.enabled, .{}, DDS.noop_TopicListener, 0, 1);
+    defer impl.deleted();
+    impl.endpoints = .{ .prepare = Stub.prepare, .announce = Stub.announce };
+    const topic = impl.toDDSTopic();
+
+    var bytes = [_]u8{ 1, 2, 3 };
+    var qos = DDS.TopicQos{};
+    qos.topic_data.value = .{ ._maximum = bytes.len, ._length = bytes.len, ._buffer = &bytes, ._release = false };
+    try testing.expectEqual(DDS.RETCODE_OUT_OF_RESOURCES, topic.set_qos(qos));
+    try testing.expectEqual(@as(u32, 2), Stub.prepared);
+    try testing.expectEqual(@as(u32, 0), Stub.announced);
+    var got: DDS.TopicQos = .{};
+    try testing.expectEqual(DDS.RETCODE_OK, topic.get_qos(&got));
+    try testing.expectEqual(@as(u32, 0), got.topic_data.value._length);
+    got.deinit(testing.allocator);
+
+    // Prepared, it takes effect and is announced.
+    try testing.expectEqual(DDS.RETCODE_OK, topic.set_qos(qos));
+    try testing.expectEqual(@as(u32, 3), Stub.prepared);
+    try testing.expectEqual(@as(u32, 1), Stub.announced);
+    try testing.expectEqual(DDS.RETCODE_OK, topic.get_qos(&got));
+    defer got.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, &bytes, got.topic_data.value._buffer.?[0..got.topic_data.value._length]);
+}
+
 test "Topic: set_listener and get_listener round-trip" {
     const alloc = testing.allocator;
     var fx = try Fixture.init(alloc);
