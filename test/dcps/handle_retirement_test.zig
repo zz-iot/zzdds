@@ -1,6 +1,8 @@
 const std = @import("std");
 const dds = @import("zzdds");
 const DDS = @import("zzdds_generated").DDS;
+/// A source timestamp of now, for publish_loan_raw.
+const now_ts: DDS.Time_t = .{ .sec = DDS.TIME_INVALID_SEC, .nanosec = DDS.TIME_INVALID_NSEC };
 const ZZDDS = dds.ZZDDS;
 const extensions = dds.c_abi.extensions;
 const rt = @import("zidl_bindings");
@@ -274,7 +276,7 @@ test "a writer deleted with loans out keeps its handle until the last loan comes
     // Publishing a loan on a deleted writer consumes it and sends nothing.
     var key_hash_bytes = @as([16]u8, @splat(0));
     const key_hash = DDS.OctetSeq{ ._buffer = &key_hash_bytes, ._length = 16, ._maximum = 16, ._release = false };
-    try testing.expectEqual(DDS.RETCODE_ALREADY_DELETED, writer.vtable.publish_loan_raw(writer.ptr, &published, &key_hash, DDS.HANDLE_NIL, .ALIVE_WRITE_KIND));
+    try testing.expectEqual(DDS.RETCODE_ALREADY_DELETED, writer.vtable.publish_loan_raw(writer.ptr, &published, &key_hash, DDS.HANDLE_NIL, .ALIVE_WRITE_KIND, &now_ts));
     try testing.expect(published._buffer == null);
     try testing.expect(!rt.isEntityBoxRetired(writer_handle));
 

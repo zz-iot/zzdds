@@ -1905,6 +1905,7 @@ pub const DataWriterImpl = struct {
         key_hash: ?*const DDS.OctetSeq,
         handle: DDS.InstanceHandle_t,
         kind: DDS.WriteKind,
+        source_timestamp: *const DDS.Time_t,
     ) DDS.ReturnCode_t {
         {
             const self = cast(ctx);
@@ -1941,7 +1942,7 @@ pub const DataWriterImpl = struct {
         // every path.
         defer self.releaseQuiesce();
         defer self.proto_writer.quiesceRelease();
-        _ = self.publishLoan(change_kind, time_mod.RtpsTimestamp.now(), kh, full_buf, used_len) catch |err| return switch (err) {
+        _ = self.publishLoan(change_kind, rtpsTimestampFromRaw(source_timestamp), kh, full_buf, used_len) catch |err| return switch (err) {
             error.OutOfResources => DDS.RETCODE_OUT_OF_RESOURCES,
             error.Timeout => DDS.RETCODE_TIMEOUT,
             error.AlreadyDeleted => DDS.RETCODE_ALREADY_DELETED,

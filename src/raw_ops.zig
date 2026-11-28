@@ -327,6 +327,11 @@ pub fn loanRaw(writer: DDS.DataWriter, size: usize) WriteLoanError!WriteLoan {
 /// The loan ends whatever this returns: a failed publish, like a failed
 /// `write`, leaves nothing to retry.
 pub fn publishLoanRaw(writer: DDS.DataWriter, loan: *WriteLoan, len: usize, kind: WriteKind, key_hash: [16]u8) WriteLoanError!void {
+    return publishLoanRawWithTimestamp(writer, loan, len, kind, key_hash, .{ .sec = DDS.TIME_INVALID_SEC, .nanosec = DDS.TIME_INVALID_NSEC });
+}
+
+/// `publishLoanRaw` with an explicit source timestamp; TIME_INVALID is now.
+pub fn publishLoanRawWithTimestamp(writer: DDS.DataWriter, loan: *WriteLoan, len: usize, kind: WriteKind, key_hash: [16]u8, ts: DDS.Time_t) WriteLoanError!void {
     if (len > loan.data.len) {
         returnLoanRaw(writer, loan);
         return error.BadParameter;
@@ -339,7 +344,7 @@ pub fn publishLoanRaw(writer: DDS.DataWriter, loan: *WriteLoan, len: usize, kind
         .dispose => .DISPOSE_WRITE_KIND,
         .unregister => .UNREGISTER_WRITE_KIND,
     };
-    const rc = writer.vtable.publish_loan_raw(writer.ptr, &loan._seq, &kh_seq, DDS.HANDLE_NIL, dds_kind);
+    const rc = writer.vtable.publish_loan_raw(writer.ptr, &loan._seq, &kh_seq, DDS.HANDLE_NIL, dds_kind, &ts);
     loan.data = &.{};
     return writeLoanError(rc);
 }

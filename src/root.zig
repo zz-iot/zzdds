@@ -108,6 +108,7 @@ pub const WriteLoan = raw_ops.WriteLoan;
 pub const WriteLoanError = raw_ops.WriteLoanError;
 pub const loanRaw = raw_ops.loanRaw;
 pub const publishLoanRaw = raw_ops.publishLoanRaw;
+pub const publishLoanRawWithTimestamp = raw_ops.publishLoanRawWithTimestamp;
 pub const returnLoanRaw = raw_ops.returnLoanRaw;
 pub const registerInstanceRaw = raw_ops.registerInstanceRaw;
 pub const GetKeyValueError = raw_ops.GetKeyValueError;

@@ -121,8 +121,9 @@ static int publish_loaned(DDS_DataWriter dw, const LoanedPing *value) {
     key_hash._length = 16;
     key_hash._maximum = 16;
     key_hash._release = false;
+    const DDS_Time_t now = { DDS_TIME_INVALID_SEC, DDS_TIME_INVALID_NSEC };
 
-    if (DDS_DataWriter_publish_loan_raw(dw, &cdr_payload, &key_hash, DDS_HANDLE_NIL, DDS_WriteKind_ALIVE_WRITE_KIND) != DDS_RETCODE_OK) return -1;
+    if (DDS_DataWriter_publish_loan_raw(dw, &cdr_payload, &key_hash, DDS_HANDLE_NIL, DDS_WriteKind_ALIVE_WRITE_KIND, &now) != DDS_RETCODE_OK) return -1;
     return 0;
 }
 

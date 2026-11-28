@@ -74,7 +74,7 @@ public class Publisher {
         if (loan == null) return false;
         loan.put(payload);
         byte[] hash = value.computeKeyHash();
-        int rc = writer.publish_loan_raw(loan, toByteList(hash), 0, Dcps.DDS.WriteKind.ALIVE_WRITE_KIND);
+        int rc = writer.publish_loan_raw(loan, toByteList(hash), 0, Dcps.DDS.WriteKind.ALIVE_WRITE_KIND, new Dcps.DDS.Time_t(-1, 0xffffffff));
         return rc == Dcps.DDS.RETCODE_OK.value;
     }
 

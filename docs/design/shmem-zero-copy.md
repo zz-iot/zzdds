@@ -304,9 +304,10 @@ if (SensorFrameDataReader_take_view(&reader, &view, &info, &loan) == DDS_RETCODE
    the alignment its payload was allocated at, so the history frees an
    adopted loan correctly. A loaned instance's key is taken before the hand-off,
    since after it the history may free the payload before the write returns.
-   Copy 1 is then gone for every generated write that loans: all of them
-   once `publish_loan_raw` takes a source timestamp, and zidl's Zig writes
-   and timestamped C and C++ writes use loans (the next zidl release).
+   `publish_loan_raw` takes a source timestamp, so every generated write
+   (C, C++, Zig and Java, timestamped or not, builders included) serializes
+   into a loan: copy 1 is gone for all of them. Only `write_raw`, given the
+   caller's own bytes, still copies.
 4. **The shared-memory inbox transport, with payloads inline.** RTPS over
    shared memory first, proving the inboxes, wake-ups, drops and repair,
    liveness locks and sweeps, with no shared payloads yet. This already

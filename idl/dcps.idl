@@ -1048,8 +1048,8 @@ module DDS {
         // see docs/design/raw-loan-api.md. write_raw/publish_loan_raw both dup
         // (write_raw) or hand off (publish_loan_raw) cdr_payload's bytes into the
         // RTPS history cache immediately -- neither retains a reference to the
-        // caller's buffer past the call returning. source_timestamp ==
-        // {TIME_INVALID_SEC, TIME_INVALID_NSEC} means "use the current time"
+        // caller's buffer past the call returning. For both, source_timestamp
+        // == {TIME_INVALID_SEC, TIME_INVALID_NSEC} means "use the current time"
         // (the raw path to plain write/dispose/unregister_instance); any other
         // value is used as given (the raw path to write_w_timestamp/
         // dispose_w_timestamp/unregister_w_timestamp).
@@ -1077,7 +1077,8 @@ module DDS {
             inout OctetSeq       cdr_payload,
             in    OctetSeq       key_hash,
             in    InstanceHandle_t handle,
-            in    WriteKind      kind);
+            in    WriteKind      kind,
+            in    Time_t         source_timestamp);
 
         // Cancel a previously loan_raw()'d buffer without publishing --
         // cdr_payload must be the exact same value loan_raw() returned.
