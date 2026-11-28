@@ -83,6 +83,20 @@ const reader_immutable = .{
     "data_representation",
 };
 
+/// Policies of a Topic that cannot change once it is enabled (DDS 1.4
+/// §2.2.3). Before `enable` they can: a Topic has no protocol endpoint made
+/// with them.
+const topic_immutable = .{
+    "durability",
+    "durability_service",
+    "liveliness",
+    "reliability",
+    "destination_order",
+    "history",
+    "resource_limits",
+    "ownership",
+};
+
 /// `new` changes one of `old`'s immutable policies.
 pub fn writerImmutableChanged(old: *const DDS.DataWriterQos, new: *const DDS.DataWriterQos) bool {
     return immutableChanged(DDS.DataWriterQos, writer_immutable, old, new);
@@ -91,6 +105,11 @@ pub fn writerImmutableChanged(old: *const DDS.DataWriterQos, new: *const DDS.Dat
 /// `writerImmutableChanged`, for a DataReader.
 pub fn readerImmutableChanged(old: *const DDS.DataReaderQos, new: *const DDS.DataReaderQos) bool {
     return immutableChanged(DDS.DataReaderQos, reader_immutable, old, new);
+}
+
+/// `writerImmutableChanged`, for a Topic.
+pub fn topicImmutableChanged(old: *const DDS.TopicQos, new: *const DDS.TopicQos) bool {
+    return immutableChanged(DDS.TopicQos, topic_immutable, old, new);
 }
 
 /// Swaps `new`'s changeable policies into a DataWriter's `qos`, leaving its

@@ -33,8 +33,16 @@ const Fixture = struct {
         return initOn(alloc, factory_qos, false);
     }
 
+    fn initWithParticipantQos(alloc: std.mem.Allocator, dp_qos: DDS.DomainParticipantQos) !Fixture {
+        return initOnWith(alloc, .{}, dp_qos, false);
+    }
+
     /// With `manual`, on a ManualRuntime installed for the participant to take.
     fn initOn(alloc: std.mem.Allocator, factory_qos: DDS.DomainParticipantFactoryQos, manual: bool) !Fixture {
+        return initOnWith(alloc, factory_qos, .{}, manual);
+    }
+
+    fn initOnWith(alloc: std.mem.Allocator, factory_qos: DDS.DomainParticipantFactoryQos, dp_qos: DDS.DomainParticipantQos, manual: bool) !Fixture {
         var mr: ?*ManualRuntime = null;
         if (manual) {
             const m = try std.heap.page_allocator.create(ManualRuntime);
@@ -54,7 +62,7 @@ const Fixture = struct {
         const factory = try DomainParticipantFactoryImpl.init(alloc, t.transport(), d.toDiscovery(), noop_security, .spec_random, .{});
         errdefer factory.deinit();
         try testing.expectEqual(DDS.RETCODE_OK, factory.toDDSFactory().set_qos(factory_qos));
-        const dp = factory.toDDSFactory().create_participant(test_domain.get(), .{}, null, 0);
+        const dp = factory.toDDSFactory().create_participant(test_domain.get(), dp_qos, null, 0);
         return .{ .alloc = alloc, .mr = mr, .delivery = delivery, .t = t, .d = d, .factory = factory, .dp = dp };
     }
 
@@ -190,6 +198,83 @@ test "Topic: set_qos and get_qos round-trip" {
 
     var got_qos: DDS.TopicQos = undefined;
     try testing.expectEqual(DDS.RETCODE_OK, topic.vtable.get_qos(topic.ptr, &got_qos));
+}
+
+/// A Topic QoS differing from `base` in one immutable policy, `which`.
+fn changeImmutable(base: DDS.TopicQos, which: usize) DDS.TopicQos {
+    var q = base;
+    switch (which) {
+        0 => q.durability.kind = .TRANSIENT_LOCAL_DURABILITY_QOS,
+        1 => q.durability_service.history_depth += 1,
+        2 => q.liveliness.kind = .MANUAL_BY_TOPIC_LIVELINESS_QOS,
+        3 => q.reliability.kind = if (base.reliability.kind == .RELIABLE_RELIABILITY_QOS) .BEST_EFFORT_RELIABILITY_QOS else .RELIABLE_RELIABILITY_QOS,
+        4 => q.destination_order.kind = .BY_SOURCE_TIMESTAMP_DESTINATIONORDER_QOS,
+        5 => q.history.depth += 1,
+        6 => q.resource_limits.max_instances = 10,
+        7 => q.ownership.kind = .EXCLUSIVE_OWNERSHIP_QOS,
+        else => unreachable,
+    }
+    return q;
+}
+const immutable_count = 8;
+
+/// `a` and `b` agree on every immutable policy.
+fn immutableEql(a: DDS.TopicQos, b: DDS.TopicQos) bool {
+    inline for (.{ "durability", "durability_service", "liveliness", "reliability", "destination_order", "history", "resource_limits", "ownership" }) |name| {
+        if (!std.meta.eql(@field(a, name), @field(b, name))) return false;
+    }
+    return true;
+}
+
+test "Topic: set_qos refuses changing an immutable policy once enabled, and keeps the QoS" {
+    const alloc = testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit();
+    const topic = fx.dp.create_topic("ImmutableQosTopic", "T", .{}, null, 0);
+    defer _ = fx.dp.vtable.delete_topic(fx.dp.ptr, topic);
+
+    const base = DDS.TopicQos{};
+    for (0..immutable_count) |which| {
+        try testing.expectEqual(DDS.RETCODE_IMMUTABLE_POLICY, topic.set_qos(changeImmutable(base, which)));
+        var got: DDS.TopicQos = .{};
+        try testing.expectEqual(DDS.RETCODE_OK, topic.get_qos(&got));
+        defer got.deinit(alloc);
+        try testing.expect(immutableEql(base, got));
+    }
+
+    // The changeable policies still change.
+    var changeable = base;
+    changeable.deadline.period = .{ .sec = 1, .nanosec = 0 };
+    changeable.lifespan.duration = .{ .sec = 2, .nanosec = 0 };
+    try testing.expectEqual(DDS.RETCODE_OK, topic.set_qos(changeable));
+    var got: DDS.TopicQos = .{};
+    try testing.expectEqual(DDS.RETCODE_OK, topic.get_qos(&got));
+    defer got.deinit(alloc);
+    try testing.expectEqual(@as(i32, 1), got.deadline.period.sec);
+    try testing.expectEqual(@as(i32, 2), got.lifespan.duration.sec);
+}
+
+test "Topic: set_qos changes an immutable policy before enable" {
+    const alloc = testing.allocator;
+    var dp_qos = DDS.DomainParticipantQos{};
+    dp_qos.entity_factory.autoenable_created_entities = false;
+    var fx = try Fixture.initWithParticipantQos(alloc, dp_qos);
+    defer fx.deinit();
+    const topic = fx.dp.create_topic("PreEnableQosTopic", "T", .{}, null, 0);
+    defer _ = fx.dp.vtable.delete_topic(fx.dp.ptr, topic);
+
+    var qos = DDS.TopicQos{};
+    for (0..immutable_count) |which| qos = changeImmutable(qos, which);
+    try testing.expectEqual(DDS.RETCODE_OK, topic.set_qos(qos));
+    var got: DDS.TopicQos = .{};
+    try testing.expectEqual(DDS.RETCODE_OK, topic.get_qos(&got));
+    defer got.deinit(alloc);
+    try testing.expect(immutableEql(qos, got));
+
+    // Once enabled, the same policies are fixed.
+    try testing.expectEqual(DDS.RETCODE_OK, fx.dp.enable());
+    try testing.expectEqual(DDS.RETCODE_OK, topic.enable());
+    try testing.expectEqual(DDS.RETCODE_IMMUTABLE_POLICY, topic.set_qos(DDS.TopicQos{}));
 }
 
 test "Topic: set_listener and get_listener round-trip" {
