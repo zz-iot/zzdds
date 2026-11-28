@@ -354,41 +354,46 @@ pub const TopicImpl = struct {
         if (!qos_change.consistent(DDS.TopicQos, qos)) return DDS.RETCODE_INCONSISTENT_POLICY;
         var new_qos = qos.clone(self.alloc) catch return DDS.RETCODE_OUT_OF_RESOURCES;
         defer new_qos.deinit(self.alloc);
-        const endpoints = self.endpoints orelse {
-            if (!self.swapQos(&new_qos, .refuse_immutable)) return DDS.RETCODE_IMMUTABLE_POLICY;
-            return DDS.RETCODE_OK;
-        };
         var changed = false;
-        {
+        const endpoints = blk: {
+            // Held across the check and the swap, so no other set_qos
+            // changes the QoS between them.
             self.set_qos_mu.lock();
             defer self.set_qos_mu.unlock();
+            if (self.immutableChange(&new_qos)) return DDS.RETCODE_IMMUTABLE_POLICY;
             changed = !qos_change.eql(DDS.TopicDataQosPolicy, &self.qos.topic_data, &new_qos.topic_data);
-            if (!self.swapQos(&new_qos, .refuse_immutable)) return DDS.RETCODE_IMMUTABLE_POLICY;
+            self.swapQos(&new_qos);
+            const endpoints = self.endpoints orelse return DDS.RETCODE_OK;
             if (changed) endpoints.prepare(self.participant_ptr, self) catch {
                 // Back to the TOPIC_DATA they announce, prepared again for
                 // those prepared with the new one already.
-                _ = self.swapQos(&new_qos, .any);
+                self.swapQos(&new_qos);
                 endpoints.prepare(self.participant_ptr, self) catch {};
                 return DDS.RETCODE_OUT_OF_RESOURCES;
             };
-        }
+            break :blk endpoints;
+        };
         // Commits what is prepared last, so a later set_qos announcing
         // first leaves this one nothing to change.
         if (changed) endpoints.announce(self.participant_ptr, self);
         return DDS.RETCODE_OK;
     }
 
-    /// Exchanges `qos` with this Topic's. With `.refuse_immutable`, an
-    /// enabled Topic keeps its QoS, and this returns false, if `qos` changes
-    /// one of its immutable policies.
-    fn swapQos(self: *Self, qos: *DDS.TopicQos, check: enum { refuse_immutable, any }) bool {
+    /// Exchanges `qos` with this Topic's.
+    fn swapQos(self: *Self, qos: *DDS.TopicQos) void {
         self.qos_mu.lock();
         defer self.qos_mu.unlock();
-        if (check == .refuse_immutable and self.enabled.load(.acquire) and
-            qos_change.topicImmutableChanged(&self.qos, qos)) return false;
         if (!qos_change.eql(DDS.TopicDataQosPolicy, &self.qos.topic_data, &qos.topic_data)) self.topic_data_gen +%= 1;
         std.mem.swap(DDS.TopicQos, &self.qos, qos);
-        return true;
+    }
+
+    /// This Topic is enabled and `qos` changes one of its immutable
+    /// policies (DDS 1.4 §2.2.2.1.1.1).
+    fn immutableChange(self: *Self, qos: *const DDS.TopicQos) bool {
+        if (!self.enabled.load(.acquire)) return false;
+        self.qos_mu.lock();
+        defer self.qos_mu.unlock();
+        return qos_change.topicImmutableChanged(&self.qos, qos);
     }
 
     /// The generation of this Topic's TOPIC_DATA. Takes only `qos_mu`, as

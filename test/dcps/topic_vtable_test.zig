@@ -277,6 +277,31 @@ test "Topic: set_qos changes an immutable policy before enable" {
     try testing.expectEqual(DDS.RETCODE_IMMUTABLE_POLICY, topic.set_qos(DDS.TopicQos{}));
 }
 
+test "Topic: set_qos on a Topic with no endpoints to announce refuses immutable changes too" {
+    const Stub = struct {
+        fn participant(_: *anyopaque) DDS.DomainParticipant {
+            return zzdds.dcps.nil_participant;
+        }
+        fn enabled(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var ctx: u8 = 0;
+    const impl = try TopicImpl.init(testing.allocator, "T", "T", &ctx, Stub.participant, Stub.enabled, .{}, DDS.noop_TopicListener, 0, 1);
+    defer impl.deleted();
+    const topic = impl.toDDSTopic();
+
+    try testing.expectEqual(DDS.RETCODE_IMMUTABLE_POLICY, topic.set_qos(changeImmutable(.{}, 3)));
+    var changeable = DDS.TopicQos{};
+    changeable.deadline.period = .{ .sec = 3, .nanosec = 0 };
+    try testing.expectEqual(DDS.RETCODE_OK, topic.set_qos(changeable));
+    var got: DDS.TopicQos = .{};
+    try testing.expectEqual(DDS.RETCODE_OK, topic.get_qos(&got));
+    defer got.deinit(testing.allocator);
+    try testing.expectEqual(@as(i32, 3), got.deadline.period.sec);
+    try testing.expect(immutableEql(.{}, got));
+}
+
 test "Topic: set_listener and get_listener round-trip" {
     const alloc = testing.allocator;
     var fx = try Fixture.init(alloc);
