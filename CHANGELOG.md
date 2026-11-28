@@ -10,6 +10,11 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-11-28
 
+- `Topic.set_qos` refuses a change to an immutable policy (DURABILITY, DURABILITY_SERVICE,
+  LIVELINESS, RELIABILITY, DESTINATION_ORDER, HISTORY, RESOURCE_LIMITS, OWNERSHIP) once the
+  Topic is enabled, returning `IMMUTABLE_POLICY` and keeping its QoS (DDS 1.4 §2.2.2.1.1.1).
+  Before `enable` they still change.
+
 - A published write loan is the sample's payload in the writer's history: the history
   adopts the buffer instead of copying it (phase 3 of `docs/design/shmem-zero-copy.md`).
   Write loans come from the history (`ProtocolWriter.loanPayload`). Generated C and C++
