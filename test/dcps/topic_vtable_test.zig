@@ -348,6 +348,42 @@ test "Topic: set_qos whose announcements cannot be prepared keeps the TOPIC_DATA
     try testing.expectEqualSlices(u8, &bytes, got.topic_data.value._buffer.?[0..got.topic_data.value._length]);
 }
 
+test "Topic: set_qos that fails after the Topic is enabled meanwhile restores its immutable policies" {
+    const Stub = struct {
+        var prepared: u32 = 0;
+        fn participant(_: *anyopaque) DDS.DomainParticipant {
+            return zzdds.dcps.nil_participant;
+        }
+        fn enabled(_: *anyopaque) bool {
+            return true;
+        }
+        /// The Topic is enabled while its announcements are prepared, and
+        /// preparing them fails the first time.
+        fn prepare(_: *anyopaque, topic: *TopicImpl) anyerror!void {
+            prepared += 1;
+            topic.enabled.store(true, .release);
+            if (prepared == 1) return error.OutOfMemory;
+        }
+        fn announce(_: *anyopaque, _: *TopicImpl) void {}
+    };
+    var ctx: u8 = 0;
+    const impl = try TopicImpl.init(testing.allocator, "T", "T", &ctx, Stub.participant, Stub.enabled, .{}, DDS.noop_TopicListener, 0, 1);
+    defer impl.deleted();
+    impl.endpoints = .{ .prepare = Stub.prepare, .announce = Stub.announce };
+    impl.enabled.store(false, .release);
+    const topic = impl.toDDSTopic();
+
+    var bytes = [_]u8{ 4, 5 };
+    var qos = changeImmutable(.{}, 3);
+    qos.topic_data.value = .{ ._maximum = bytes.len, ._length = bytes.len, ._buffer = &bytes, ._release = false };
+    try testing.expectEqual(DDS.RETCODE_OUT_OF_RESOURCES, topic.set_qos(qos));
+    var got: DDS.TopicQos = .{};
+    try testing.expectEqual(DDS.RETCODE_OK, topic.get_qos(&got));
+    defer got.deinit(testing.allocator);
+    try testing.expect(immutableEql(.{}, got));
+    try testing.expectEqual(@as(u32, 0), got.topic_data.value._length);
+}
+
 test "Topic: set_listener and get_listener round-trip" {
     const alloc = testing.allocator;
     var fx = try Fixture.init(alloc);
