@@ -433,6 +433,58 @@ test "a bootstrap body decodes strictly in place" {
     try testing.expectError(error.TrailingBytes, decodeBootstrap(schema.AdmissionReject, trailing, &extra, alloc));
 }
 
+// docs/design/probes/broker_golden/register_frame.hex and
+// freshness_marker_body.hex.
+const register_frame = hex("000700005a5a4442524b30330100000020000100500100004c010000010000c01000000003030303030303030303030303030303020000c01000000001010101010101010101010101010101030000c01000000002020202020202020202020202020202040000c010000000060000007265616c6d00000007000000050000c0100000000707070707070707070707070707070706000090010000000700009001000000080000900000000009000090010000000a000090010000000b0000c004000000000000000c0000c0300000000010000000080000000001000000000000000100000000002000000004000000002000000000000020000000002000000d0000b000e40b54020000000e000090010000000f0000c04c00000048000000020000000100080808080808080808080808080808080909090909090909090909090909090902000a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+const freshness_marker_body = hex("0800000000000000030303030303030303030303030303031b0000000000000020a10700000000005400000002000000040404040404040404040404040404040505050505050505050505050505050540e201000000000006060606060606060606060606060606070707070707070707070707070707070000000000000000");
+
+test "struct sequences decode into the view without allocating, and a cut-off decode resets it" {
+    // Broker views hold struct sequences in bounded inline arrays, so a
+    // decoder that may not allocate at all still succeeds.
+    const no_alloc = std.mem.Allocator.failing;
+    var buf: [512]u8 = @splat(0);
+
+    var reg: schema.RegisterRequest.View = .{};
+    try decodeBootstrap(schema.RegisterRequest, try preflight(&register_frame, register_frame.len), &reg, no_alloc);
+    const pairs = reg.control_endpoints.slice();
+    try testing.expectEqual(@as(usize, 2), pairs.len);
+    try testing.expectEqual(schema.CHANNEL_CONTROL, pairs[0].channel_class);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(9)), &pairs[0].reader_guid);
+    try testing.expectEqual(schema.CHANNEL_STATE, pairs[1].channel_class);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(0x0a)), &pairs[1].writer_guid);
+    // Cut off inside the second endpoint pair, with the body's and member
+    // 15's lengths shortened to match, so decoding reaches the sequence:
+    // the view is reset.
+    var register_body = register_frame[header_len..].*;
+    const member15 = std.mem.find(u8, &register_body, &.{ 0x0f, 0x00, 0x00, 0xc0 }).?;
+    std.mem.writeInt(u32, register_body[0..4], std.mem.readInt(u32, register_body[0..4], .little) - 16, .little);
+    std.mem.writeInt(u32, register_body[member15 + 4 ..][0..4], 0x4c - 16, .little);
+    const cut = try preflight(try encodeFrame(&buf, .register, register_body[0 .. register_body.len - 16]), buf.len);
+    try testing.expectError(error.EndOfStream, decodeBootstrap(schema.RegisterRequest, cut, &reg, no_alloc));
+    try testing.expectEqual(@as(usize, 0), reg.control_endpoints.len);
+    try testing.expectEqual(@as(usize, 0), reg.scope.domain_tag.len);
+
+    // An established FRESHNESS_MARKER: Envelope (request ID, no required
+    // features, operation body) around the golden marker.
+    var envelope: [24 + freshness_marker_body.len]u8 = @splat(0);
+    envelope[0..16].* = @splat(0x44);
+    std.mem.writeInt(u32, envelope[20..24], freshness_marker_body.len, .little);
+    envelope[24..].* = freshness_marker_body;
+    const env = try decodeEnvelope(try preflight(try encodeFrame(&buf, .freshness_marker, &envelope), buf.len));
+    var marker: schema.FreshnessMarker.View = .{};
+    try env.decodeBody(schema.FreshnessMarker, &marker, no_alloc);
+    try testing.expectEqual(@as(usize, 2), marker.exceptions.len);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(6)), &marker.exceptions.slice()[1].participant_guid);
+    // The operation body cut off inside the second exception, its sequence
+    // length shortened to match.
+    std.mem.writeInt(u32, envelope[20..24], freshness_marker_body.len - 20, .little);
+    std.mem.writeInt(u32, envelope[24 + 40 ..][0..4], 0x54 - 20, .little);
+    const short = try decodeEnvelope(try preflight(try encodeFrame(&buf, .freshness_marker, envelope[0 .. envelope.len - 20]), buf.len));
+    try testing.expectError(error.EndOfStream, short.decodeBody(schema.FreshnessMarker, &marker, no_alloc));
+    try testing.expectEqual(@as(usize, 0), marker.exceptions.len);
+    try testing.expectEqual(@as(u64, 0), marker.view_generation);
+}
+
 test "a blob reader refuses a region outside its frame" {
     const whole = view_sync_frame;
     try testing.expectError(error.InvalidFrame, blobReader(&whole, whole[0..8], false));
