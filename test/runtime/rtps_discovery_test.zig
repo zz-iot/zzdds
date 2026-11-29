@@ -327,6 +327,50 @@ test "on a manual runtime, participants discover each other, match and exchange 
     try testing.expectEqual(@as(u64, 0), p.a.disc.spdp.rx.drops.load(.monotonic) + p.a.disc.sedp.rx.drops.load(.monotonic));
 }
 
+/// Creates `p`'s participants with domain tags `a_tag` and `b_tag`.
+fn createTagged(p: *Pair, a_tag: []const u8, b_tag: []const u8) !void {
+    var a_config = Config{};
+    a_config.domain.tag = a_tag;
+    var b_config = Config{};
+    b_config.domain.tag = b_tag;
+    try p.a.createWith(&p.runtime, a_config);
+    try p.b.createWith(&p.runtime, b_config);
+    p.release();
+}
+
+test "participants sharing a network and domain ID but not a domain tag neither discover nor match each other" {
+    const prev = quietLogs();
+    defer std.testing.log_level = prev;
+    var p: Pair = undefined;
+    try p.init(1_000);
+    defer p.deinit();
+    try createTagged(&p, "blue", "green");
+
+    var ep = Endpoints.init(p.a.dp, p.b.dp);
+    // Five announcement periods, each heard by the other participant.
+    try p.driveTo(p.now() + 5 * SEC);
+    try testing.expectEqual(@as(usize, 0), try discoveredCount(p.a.dp));
+    try testing.expectEqual(@as(usize, 0), try discoveredCount(p.b.dp));
+    try testing.expect(!ep.matched());
+}
+
+test "participants with the same domain tag discover each other and match" {
+    const prev = quietLogs();
+    defer std.testing.log_level = prev;
+    var p: Pair = undefined;
+    try p.init(1_000);
+    defer p.deinit();
+    try createTagged(&p, "blue", "blue");
+
+    try testing.expect(try p.driveUntil(p.now() + 5 * SEC, &p, Pair.bothDiscovered));
+    var ep = Endpoints.init(p.a.dp, p.b.dp);
+    try testing.expect(try p.driveUntil(p.now() + 5 * SEC, &ep, struct {
+        fn f(e: *Endpoints) anyerror!bool {
+            return e.matched();
+        }
+    }.f));
+}
+
 test "SPDP announces once a period on the runtime clock, and every half period while a new participant is announced to" {
     const prev = quietLogs();
     defer std.testing.log_level = prev;

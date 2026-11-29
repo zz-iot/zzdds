@@ -21,6 +21,13 @@ pub const Config = struct {
 pub const DomainConfig = struct {
     /// DDS domain identifier (0–232 per spec).
     id: u32 = 0,
+    /// RTPS domain tag (PID_DOMAIN_TAG): exact, case-sensitive, at most 256
+    /// bytes. Peers associate only when domain ID and tag both match. Empty
+    /// (the default) is untagged.
+    tag: []const u8 = "",
+
+    /// PID_DOMAIN_TAG is a `string<256>` (RTPS 2.5 Table 9.18).
+    pub const max_tag_len = 256;
 };
 
 pub const GuidStrategy = enum {

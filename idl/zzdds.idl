@@ -29,6 +29,11 @@ module zzdds {
 
     struct DomainConfig {
         @default(0) unsigned long id;
+        // RTPS domain tag (DDSI-RTPS 2.5 PID_DOMAIN_TAG): participants
+        // associate only with peers whose domain ID and tag both match. An
+        // exact, case-sensitive string of at most 256 bytes (checked when the
+        // config is applied); empty (the default) is untagged.
+        @default("") string tag;
     };
 
     struct ParticipantConfig {

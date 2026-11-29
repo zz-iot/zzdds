@@ -16,6 +16,16 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   serializes into a write loan, which the writer's history adopts: no copy after
   serializing. Only `write_raw`'s caller-owned bytes are still copied.
 
+- RTPS domain tags (DDSI-RTPS 2.5 `PID_DOMAIN_TAG`, 0x4014), the first broker
+  prerequisite. `DomainConfig.tag` (TOML `[domain] tag`, empty by default, at most 256
+  bytes) is announced in SPDP when nonempty, and participants associate only with peers
+  whose domain ID and tag both match (§8.5.5.1): a foreign domain or tag neither installs
+  nor refreshes a participant, over RTPS discovery and direct discovery alike. The tag is
+  compared exactly; untagged and tagged participants do not match. SPDP also drops an
+  announcement that repeats its domain ID or tag, or carries a must-understand parameter
+  zzdds does not know (Table 9.6). Needs zidl v0.3.48, whose PL_CDR decoder matches 0x4014
+  as itself rather than as 0x0014 (zidl #114).
+
 ## 2026-11-28
 
 - `Topic.set_qos` refuses a change to an immutable policy (DURABILITY, DURABILITY_SERVICE,

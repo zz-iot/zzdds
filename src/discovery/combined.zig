@@ -396,6 +396,7 @@ pub const SpdpSedpDiscovery = struct {
         const self_data = iface.ParticipantData{
             .guid = local.guid,
             .domain_id = local.domain_id,
+            .domain_tag = local.domain_tag,
             .name = local.name,
             .user_data = local.user_data,
             .metatraffic_unicast_locators = local.metatraffic_unicast_locators,

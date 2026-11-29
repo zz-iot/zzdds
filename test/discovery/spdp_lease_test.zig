@@ -895,6 +895,87 @@ test "SPDP: foreign explicit domain neither installs nor refreshes a participant
     try testing.expectEqual(@as(u32, 1), tr.discovered);
 }
 
+/// `payload` with a PID_DOMAIN_TAG of `tag` (at most 7 bytes) after its
+/// encapsulation header.
+fn withDomainTag(alloc: std.mem.Allocator, payload: []const u8, tag: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, payload[0..4]);
+    try out.appendSlice(alloc, &.{ 0x14, 0x40, 12, 0, @intCast(tag.len + 1), 0, 0, 0 });
+    var value: [8]u8 = @splat(0);
+    @memcpy(value[0..tag.len], tag);
+    try out.appendSlice(alloc, &value);
+    try out.appendSlice(alloc, payload[4..]);
+    return out.toOwnedSlice(alloc);
+}
+
+test "SPDP: a different domain tag neither installs nor refreshes a participant" {
+    const alloc = testing.allocator;
+    const net = try MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt = try MockTransport.init(alloc, net, &.{});
+    defer mt.deinit();
+    const spdp = try SpdpEndpoints.init(alloc, mt.transport(), 0, 3000);
+    defer spdp.deinit();
+    var clock = ManualClock.init(0);
+    spdp.setClock(clock.clock());
+    var tr = Tracker{};
+    const c = tr.cbs();
+    spdp.callbacks = &c;
+    spdp.domain_tag = try alloc.dupe(u8, "blue");
+
+    const peer = prefix(0xCD);
+    const untagged = try buildPayload(alloc, peer, 500);
+    defer alloc.free(untagged);
+    const blue = try withDomainTag(alloc, untagged, "blue");
+    defer alloc.free(blue);
+    const blue_upper = try withDomainTag(alloc, untagged, "Blue");
+    defer alloc.free(blue_upper);
+    const red = try withDomainTag(alloc, untagged, "red");
+    defer alloc.free(red);
+
+    // Untagged and differently tagged (case included) peers are not ours.
+    spdp.processSpdpPayload(peer, 1, untagged, .{ .bytes = .{ 0, 0 } });
+    spdp.processSpdpPayload(peer, 1, blue_upper, .{ .bytes = .{ 0, 0 } });
+    spdp.processSpdpPayload(peer, 1, red, .{ .bytes = .{ 0, 0 } });
+    try testing.expectEqual(@as(u32, 0), tr.discovered);
+    try testing.expectEqual(@as(usize, 0), spdp.known.count());
+
+    spdp.processSpdpPayload(peer, 1, blue, .{ .bytes = .{ 0, 0 } });
+    try testing.expectEqual(@as(u32, 1), tr.discovered);
+    try testing.expectEqualStrings("blue", spdp.known.get(peer).?.data.domain_tag);
+    const expiry = spdp.known.get(peer).?.expires_ns;
+
+    // Another tag later does not refresh its lease.
+    clock.advance(100 * std.time.ns_per_ms);
+    spdp.processSpdpPayload(peer, 2, red, .{ .bytes = .{ 0, 0 } });
+    try testing.expectEqual(expiry, spdp.known.get(peer).?.expires_ns);
+    try testing.expectEqual(@as(i64, 1), spdp.known.get(peer).?.last_writer_sn);
+}
+
+test "SPDP: an untagged participant ignores a tagged one" {
+    const alloc = testing.allocator;
+    const net = try MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt = try MockTransport.init(alloc, net, &.{});
+    defer mt.deinit();
+    const spdp = try SpdpEndpoints.init(alloc, mt.transport(), 0, 3000);
+    defer spdp.deinit();
+    var tr = Tracker{};
+    const c = tr.cbs();
+    spdp.callbacks = &c;
+
+    const peer = prefix(0xCE);
+    const untagged = try buildPayload(alloc, peer, 500);
+    defer alloc.free(untagged);
+    const tagged = try withDomainTag(alloc, untagged, "x");
+    defer alloc.free(tagged);
+    spdp.processSpdpPayload(peer, 1, tagged, .{ .bytes = .{ 0, 0 } });
+    try testing.expectEqual(@as(usize, 0), spdp.known.count());
+    spdp.processSpdpPayload(peer, 2, untagged, .{ .bytes = .{ 0, 0 } });
+    try testing.expectEqual(@as(u32, 1), tr.discovered);
+}
+
 test "SPDP: every way of losing a participant reports it to SEDP, then to DCPS, in order" {
     const alloc = testing.allocator;
     const net = try MockNetwork.init(alloc);

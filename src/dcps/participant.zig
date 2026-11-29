@@ -1631,6 +1631,7 @@ pub const DomainParticipantImpl = struct {
         const ann = disc.ParticipantAnnouncement{
             .guid = self.guid,
             .domain_id = self.domain_id,
+            .domain_tag = self.config.domain.tag,
             .name = part_cfg.name,
             .user_data = user_data,
             .metatraffic_unicast_locators = meta_locators.items,

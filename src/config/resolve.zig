@@ -190,6 +190,7 @@ test "resolveParticipantConfigFrom: applies a file over defaults" {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data =
         \\[domain]
         \\id = 5
+        \\tag = "production"
         \\[participant]
         \\lease_duration_ms = 30000
         \\
@@ -199,6 +200,7 @@ test "resolveParticipantConfigFrom: applies a file over defaults" {
     var cfg = try resolveParticipantConfigFrom(arena.allocator(), path);
     defer cfg.deinit(arena.allocator());
     try std.testing.expectEqual(@as(u32, 5), cfg.domain.id);
+    try std.testing.expectEqualStrings("production", cfg.domain.tag);
     try std.testing.expectEqual(@as(u32, 30000), cfg.participant.lease_duration_ms);
     // Fields not mentioned in the file stay at their IDL defaults.
     try std.testing.expectEqual(@as(u16, 7400), cfg.transport.udp.port_base);

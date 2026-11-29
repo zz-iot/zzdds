@@ -18,6 +18,8 @@ pub fn toRuntimeConfig(allocator: std.mem.Allocator, cfg: *const ext.DomainParti
 
     runtime.domain.id = cfg.domain.id;
     // Assign sequentially so that errdefer sees each duped string as it lands.
+    if (cfg.domain.tag.len > schema.DomainConfig.max_tag_len) return error.InvalidValue;
+    runtime.domain.tag = try dupeString(allocator, cfg.domain.tag);
     runtime.participant.name = try dupeString(allocator, cfg.participant.name);
     runtime.participant.lease_duration_ms = cfg.participant.lease_duration_ms;
     runtime.participant.announcement_period_ms = cfg.participant.announcement_period_ms;
@@ -51,6 +53,7 @@ pub fn toRuntimeConfig(allocator: std.mem.Allocator, cfg: *const ext.DomainParti
 }
 
 pub fn deinitRuntimeConfig(allocator: std.mem.Allocator, cfg: *schema.Config) void {
+    if (cfg.domain.tag.len != 0) allocator.free(cfg.domain.tag);
     if (cfg.participant.name.len != 0) allocator.free(cfg.participant.name);
     if (cfg.transport.tcp.bind_address.len != 0) allocator.free(cfg.transport.tcp.bind_address);
     if (cfg.transport.udp.multicast_group_v4.len != 0) allocator.free(cfg.transport.udp.multicast_group_v4);
@@ -63,6 +66,7 @@ pub fn deinitRuntimeConfig(allocator: std.mem.Allocator, cfg: *schema.Config) vo
     // Zero only the heap-owning fields so a second deinit call is safe (len == 0
     // means the guards above skip the free).  Cannot use std.mem.zeroes(schema.Config)
     // because ReliabilityKind has no tag with value 0.
+    cfg.domain.tag = "";
     cfg.participant.name = "";
     cfg.transport.tcp.bind_address = "";
     cfg.transport.udp.multicast_group_v4 = "";
@@ -302,6 +306,7 @@ test "generated DomainParticipantConfig defaults convert to runtime defaults" {
 test "generated DomainParticipantConfig adapter maps overrides" {
     var generated = ext.DomainParticipantConfig.default();
     generated.domain.id = 42;
+    generated.domain.tag = "production";
     generated.participant.guid_strategy = .GUID_HOST_BASED;
     generated.discovery.kind = .DISCOVERY_STATIC;
     generated.qos.reliability_kind = .RELIABLE_RELIABILITY_QOS;
@@ -310,6 +315,7 @@ test "generated DomainParticipantConfig adapter maps overrides" {
     var runtime = try toRuntimeConfig(std.testing.allocator, &generated);
     defer deinitRuntimeConfig(std.testing.allocator, &runtime);
     try std.testing.expectEqual(@as(u32, 42), runtime.domain.id);
+    try std.testing.expectEqualStrings("production", runtime.domain.tag);
     try std.testing.expectEqual(schema.GuidStrategy.host_based, runtime.participant.guid_strategy);
     try std.testing.expectEqual(schema.DiscoveryKind.static, runtime.discovery.kind);
     try std.testing.expectEqual(schema.ReliabilityKind.reliable, runtime.qos.reliability_kind);
@@ -358,6 +364,19 @@ test "generated DomainParticipantConfig adapter rejects a malformed trace filter
         generated.trace.filter_participants = .{ ._maximum = 1, ._length = 1, ._buffer = @ptrCast(&one), ._release = false };
         try std.testing.expectError(error.InvalidValue, toRuntimeConfig(std.testing.allocator, &generated));
     }
+}
+
+test "generated DomainParticipantConfig adapter rejects a domain tag over 256 bytes" {
+    var generated = ext.DomainParticipantConfig.default();
+    const longest: [256]u8 = @splat('t');
+    generated.domain.tag = &longest;
+    var runtime = try toRuntimeConfig(std.testing.allocator, &generated);
+    defer deinitRuntimeConfig(std.testing.allocator, &runtime);
+    try std.testing.expectEqual(@as(usize, 256), runtime.domain.tag.len);
+
+    const too_long: [257]u8 = @splat('t');
+    generated.domain.tag = &too_long;
+    try std.testing.expectError(error.InvalidValue, toRuntimeConfig(std.testing.allocator, &generated));
 }
 
 test "generated DomainParticipantConfig adapter rejects non-positive history_depth" {

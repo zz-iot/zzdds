@@ -363,3 +363,105 @@ test "SPDP explicit domain ID is independent of receiver domain and byte order" 
     defer kp.deinit();
     try testing.expectEqual(@as(u32, 7), kp.data.domain_id);
 }
+
+fn decodeDomain(payload: []const u8) !spdp.KnownParticipant {
+    return spdp.decodeSpdpParticipant(alloc, guid(0x7B, 0).prefix, 7, payload, .{ .bytes = .{ 0, 0 } });
+}
+
+test "SPDP domain tag decodes in both byte orders; an absent tag is empty" {
+    // PID_DOMAIN_TAG (0x4014): CDR string "ab", its length counting the NUL.
+    const little = [_]u8{ 0, 3, 0, 0, 0x14, 0x40, 8, 0, 3, 0, 0, 0, 'a', 'b', 0, 0, 1, 0, 0, 0 };
+    const big = [_]u8{ 0, 2, 0, 0, 0x40, 0x14, 0, 8, 0, 0, 0, 3, 'a', 'b', 0, 0, 0, 1, 0, 0 };
+    for ([_][]const u8{ &little, &big }) |payload| {
+        var kp = try decodeDomain(payload);
+        defer kp.deinit();
+        try testing.expectEqualStrings("ab", kp.data.domain_tag);
+    }
+    const absent = [_]u8{ 0, 3, 0, 0, 1, 0, 0, 0 };
+    var kp = try decodeDomain(&absent);
+    defer kp.deinit();
+    try testing.expectEqualStrings("", kp.data.domain_tag);
+}
+
+test "SPDP domain tag is emitted under PID 0x4014 and round-trips" {
+    const ann_guid = guid(0xE6, 0xc1);
+    const b = try spdp.encodeSpdpParticipant(alloc, &.{
+        .guid = ann_guid,
+        .domain_id = 3,
+        .domain_tag = "production",
+        .name = "",
+        .metatraffic_unicast_locators = &.{},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+    });
+    defer alloc.free(b);
+    // PID 0x4014, length 16 (u32 count 11 + "production\0", padded), little-endian.
+    try testing.expect(std.mem.indexOf(u8, b, &[_]u8{ 0x14, 0x40, 16, 0, 11, 0, 0, 0 }) != null);
+    var kp = try decodeDomain(b);
+    defer kp.deinit();
+    try testing.expectEqual(@as(u32, 3), kp.data.domain_id);
+    try testing.expectEqualStrings("production", kp.data.domain_tag);
+    // An empty tag stays off the wire: EXPECTED_SPDP (above) has no 0x4014.
+}
+
+test "SPDP domain tag longer than 256 bytes is refused on encode and decode" {
+    const long_tag: [257]u8 = @splat('t');
+    try testing.expectError(error.DomainTagTooLong, spdp.encodeSpdpParticipant(alloc, &.{
+        .guid = guid(0xE7, 0xc1),
+        .domain_id = 0,
+        .domain_tag = &long_tag,
+        .name = "",
+        .metatraffic_unicast_locators = &.{},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+    }));
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(alloc);
+    // count 258 (257 + NUL), 4 + 258 = 262, padded to 264.
+    try wire.appendSlice(alloc, &.{ 0, 3, 0, 0, 0x14, 0x40, 0x08, 0x01, 0x02, 0x01, 0, 0 });
+    try wire.appendSlice(alloc, &long_tag);
+    try wire.appendSlice(alloc, &.{ 0, 0, 0, 1, 0, 0, 0 });
+    try testing.expectError(error.StringTooLong, decodeDomain(wire.items));
+}
+
+test "SPDP: an unterminated domain tag is refused" {
+    const unterminated = [_]u8{ 0, 3, 0, 0, 0x14, 0x40, 8, 0, 3, 0, 0, 0, 'a', 'b', 'c', 0, 1, 0, 0, 0 };
+    try testing.expectError(error.InvalidString, decodeDomain(&unterminated));
+}
+
+test "SPDP: an unknown must-understand parameter drops the announcement; a vendor one does not" {
+    const must_understand = [_]u8{ 0, 3, 0, 0, 0x99, 0x40, 4, 0, 0, 0, 0, 0, 1, 0, 0, 0 };
+    try testing.expectError(error.UnknownMustUnderstand, decodeDomain(&must_understand));
+    // 0x0014 is not PID_DOMAIN_TAG: no must-understand bit, so ignored.
+    const ignorable = [_]u8{ 0, 3, 0, 0, 0x14, 0x00, 8, 0, 3, 0, 0, 0, 'a', 'b', 0, 0, 1, 0, 0, 0 };
+    var kp = try decodeDomain(&ignorable);
+    defer kp.deinit();
+    try testing.expectEqualStrings("", kp.data.domain_tag);
+    // Vendor-specific (0x8000) with 0x4000 set: the vendor's own numbering.
+    const vendor = [_]u8{ 0, 3, 0, 0, 0x99, 0xC0, 4, 0, 0, 0, 0, 0, 1, 0, 0, 0 };
+    var kv = try decodeDomain(&vendor);
+    kv.deinit();
+}
+
+test "SPDP: a repeated domain ID or domain tag drops the announcement" {
+    const ids = [_]u8{ 0, 3, 0, 0, 0x0f, 0, 4, 0, 7, 0, 0, 0, 0x0f, 0, 4, 0, 8, 0, 0, 0, 1, 0, 0, 0 };
+    try testing.expectError(error.DuplicateParameter, decodeDomain(&ids));
+    const tags = [_]u8{
+        0,    3,    0, 0,
+        0x14, 0x40, 8, 0,
+        2,    0,    0, 0,
+        'a',  0,    0, 0,
+        0x14, 0x40, 8, 0,
+        2,    0,    0, 0,
+        'b',  0,    0, 0,
+        1,    0,    0, 0,
+    };
+    try testing.expectError(error.DuplicateParameter, decodeDomain(&tags));
+}

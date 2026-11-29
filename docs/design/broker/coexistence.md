@@ -28,8 +28,10 @@ Neither domain IDs/tags nor Partition QoS are authentication or access control.
 <a id="public-configuration"></a>
 ### Public configuration
 
-Add `@default("") string<256> tag;` to zzdds::DomainConfig alongside id, and carry it
-through native configuration, generated bindings and TOML. Illustrative TOML syntax:
+zzdds::DomainConfig has `@default("") string tag;` alongside id, carried through native
+configuration, generated bindings and TOML. It is a plain string because generated TOML
+configuration has no bounded strings; converting the config refuses a tag over 256 bytes.
+Illustrative TOML syntax:
 
 ```toml
 [domain]
@@ -53,13 +55,9 @@ a new DCPS operation solely to expose an RTPS participant property.
 <a id="native-implementation-requirement"></a>
 ### Native implementation requirement
 
-Inspection found no domainTag/domain_tag/PID_DOMAIN_TAG support in src, idl or tests.
-At inspection, the generated SPDP schema lacked both domainTag and domainId, and the
-wrapper assigned its local domain_id argument irrespective of input. The first native
-change now adds optional domainId decoding, unconditional outgoing domainId and rejection
-of explicit foreign domains before SPDP cache/locator updates. Domain-tag support remains
-pending; this partial change does not complete the domain-identity requirement.
-Native support is therefore a broker prerequisite:
+Implemented: domain ID in #94; domain tag and the remaining admission checks on zidl v0.3.48
+(zidl #114), which matches PL_CDR PIDs whole, so 0x4014 is not read as 0x0014.
+The requirements, as met:
 
 1. Add standard optional domainId/domainTag parameters to rtps_discovery.idl and regenerate.
    Always emit our domain ID, including domain zero, regardless of port/address selection.
@@ -110,11 +108,16 @@ string length including its NUL terminator, not the old realm octet sequence. Se
 fixtures include explicit domain ID and domain tag in both byte orders. Native admission
 and interoperability tests remain implementation gates.
 
-Validation of the domain-ID increment: `zig build test-discovery` passes 47/47 tests
-with pinned zidl 0.3.17. Coverage includes unconditional domain-zero wire emission,
-explicit LE/BE remote IDs, missing-ID receiver fallback, and foreign-domain rejection
-without installation or refresh. This does not validate domainTag, full-suite behavior,
-live cross-vendor interoperability or the remaining early-SEDP admission boundary.
+Native validation (`zig build test`): unconditional domain-zero emission; explicit LE/BE
+remote IDs and tags; absent ID and tag defaults; a tag emitted under 0x4014 only when
+nonempty and refused over 256 bytes on encode, decode and config conversion; unterminated
+tags; a repeated domain ID or tag, or an unknown must-understand PID, drops the
+announcement; foreign domain or tag (case-sensitive, tagged versus untagged) neither
+installs nor refreshes a participant; direct discovery keeps differently tagged
+participants apart through announce, update, retract and stop; config and TOML roundtrips.
+SEDP and WLP need no check of their own: their built-in readers take data only from
+writer proxies that SPDP admission created. Live cross-vendor interoperability with
+nonempty tags is not validated.
 
 <a id="multi-domain-broker-service-identities"></a>
 ## Multi-domain broker service identities

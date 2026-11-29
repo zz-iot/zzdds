@@ -88,10 +88,31 @@ pub fn discTopicData(q: anytype) []const u8 {
     return b[0..t._length];
 }
 
+/// Whether two participants are in the same domain: RTPS 2.5 §8.5.5.1 checks
+/// domain ID and domain tag, the tag compared exactly (case-sensitive, no
+/// normalization), before any association.
+pub fn sameDomain(a_id: u32, a_tag: []const u8, b_id: u32, b_tag: []const u8) bool {
+    return a_id == b_id and std.mem.eql(u8, a_tag, b_tag);
+}
+
+/// Whether a decoded parameter list carries a standard parameter its decoder
+/// did not recognize that has the must-understand bit (0x4000) set: RTPS 2.5
+/// Table 9.6 treats one as an error, ignoring the submessage that carries it.
+/// Vendor-specific PIDs (0x8000) are the vendor's own numbering and exempt.
+pub fn hasUnknownMustUnderstand(unknown_params: anytype) bool {
+    for (unknown_params) |p| {
+        if (p.pid & 0xC000 == 0x4000) return true;
+    }
+    return false;
+}
+
 /// Information about the local participant broadcast to remote peers.
 pub const ParticipantAnnouncement = struct {
     guid: Guid,
     domain_id: u32,
+    /// RTPS domain tag (PID_DOMAIN_TAG), at most 256 bytes; empty is
+    /// untagged. Peers associate only when `sameDomain`.
+    domain_tag: []const u8 = "",
     /// Human-readable participant name (may be empty).
     name: []const u8,
     /// The participant's USER_DATA bytes (may be empty).
@@ -317,6 +338,8 @@ pub fn freeUserData(alloc: std.mem.Allocator, value: DDS.UserDataQosPolicy) void
 pub const ParticipantData = struct {
     guid: Guid,
     domain_id: u32,
+    /// The participant's domain tag; empty when it announced none.
+    domain_tag: []const u8 = "",
     name: []const u8,
     /// The participant's USER_DATA bytes; empty when it sent none.
     user_data: []const u8 = &.{},
