@@ -95,7 +95,7 @@ fn publishLoaned(dw: DDS.DataWriter, xcdr2: bool, value: loaned_ping_gen.LoanedP
     var key_hash_bytes = loaned_ping_gen.LoanedPing.computeKeyHash(&value);
     const key_hash = DDS.OctetSeq{ ._buffer = &key_hash_bytes, ._length = 16, ._maximum = 16, ._release = false };
 
-    if (dw.publish_loan_raw(&cdr_payload, &key_hash, DDS.HANDLE_NIL, .ALIVE_WRITE_KIND) != DDS.RETCODE_OK) return error.PublishFailed;
+    if (dw.publish_loan_raw(&cdr_payload, &key_hash, DDS.HANDLE_NIL, .ALIVE_WRITE_KIND, .{ .sec = DDS.TIME_INVALID_SEC, .nanosec = DDS.TIME_INVALID_NSEC }) != DDS.RETCODE_OK) return error.PublishFailed;
 }
 
 /// Loan a buffer, serialize a sample into it, then explicitly cancel the

@@ -13,6 +13,8 @@ const test_domain = @import("test_domain");
 const ManualRuntime = @import("manual_runtime").ManualRuntime;
 const zzdds = @import("zzdds");
 const DDS = @import("zzdds_generated").DDS;
+/// A source timestamp of now, for publish_loan_raw.
+const now_ts: DDS.Time_t = .{ .sec = DDS.TIME_INVALID_SEC, .nanosec = DDS.TIME_INVALID_NSEC };
 
 const dcps = zzdds.dcps;
 const DomainParticipantFactoryImpl = dcps.DomainParticipantFactoryImpl;
@@ -787,12 +789,41 @@ test "loan_raw + publish_loan_raw: round trip through the real vtable lands the 
     const key_hash = DDS.OctetSeq{ ._buffer = &key_hash_bytes, ._length = 16, ._maximum = 16, ._release = false };
 
     const before = dw_impl.proto_writer.cacheLen();
-    const rc = dw.vtable.publish_loan_raw(dw.ptr, &cdr_payload, &key_hash, DDS.HANDLE_NIL, .ALIVE_WRITE_KIND);
+    const rc = dw.vtable.publish_loan_raw(dw.ptr, &cdr_payload, &key_hash, DDS.HANDLE_NIL, .ALIVE_WRITE_KIND, &now_ts);
     try testing.expectEqual(DDS.RETCODE_OK, rc);
     try testing.expectEqual(before + 1, dw_impl.proto_writer.cacheLen());
     try testing.expectEqual(@as(usize, 0), dw_impl.outstanding_loans.load(.monotonic));
     // publish_loan_raw must clear the sequence -- the caller no longer owns it.
     try testing.expect(cdr_payload._buffer == null);
+}
+
+test "publish_loan_raw: the source timestamp is the change's, or now when TIME_INVALID" {
+    var fx = try SingleFixture.init(alloc);
+    defer fx.deinit();
+    var qos = DDS.DataWriterQos{};
+    qos.history.kind = .KEEP_ALL_HISTORY_QOS;
+    const dw = fx.makeWriter(qos, null, 0);
+    defer _ = fx.pub_.vtable.delete_datawriter(fx.pub_.ptr, dw);
+    const dw_impl: *DataWriterImpl = @ptrCast(@alignCast(dw.ptr));
+    const pw: *zzdds.rtps.protocol_adapters.RtpsProtocolWriter = @ptrCast(@alignCast(dw_impl.proto_writer.ctx));
+    var key_hash_bytes = @as([16]u8, @splat(3));
+    const key_hash = DDS.OctetSeq{ ._buffer = &key_hash_bytes, ._length = 16, ._maximum = 16, ._release = false };
+
+    for ([_]DDS.Time_t{ .{ .sec = 1_700_000_000, .nanosec = 0 }, now_ts }) |ts| {
+        var cdr_payload = DDS.OctetSeq{};
+        try testing.expectEqual(DDS.RETCODE_OK, dw.vtable.loan_raw(dw.ptr, 4, &cdr_payload));
+        cdr_payload._buffer.?[0..4].* = .{ 0x00, 0x01, 0x00, 0x00 };
+        try testing.expectEqual(DDS.RETCODE_OK, dw.vtable.publish_loan_raw(dw.ptr, &cdr_payload, &key_hash, DDS.HANDLE_NIL, .ALIVE_WRITE_KIND, &ts));
+        pw.writer.mu.lock();
+        defer pw.writer.mu.unlock();
+        const ch = pw.writer.cache.getChange(dw_impl.last_sn.load(.monotonic)) orelse return error.TestUnexpectedResult;
+        if (ts.sec == DDS.TIME_INVALID_SEC) {
+            // Now: well past the explicit one.
+            try testing.expect(ch.source_timestamp.seconds > 1_700_000_000);
+        } else {
+            try testing.expectEqual(@as(u32, 1_700_000_000), ch.source_timestamp.seconds);
+        }
+    }
 }
 
 test "loan_raw + return_loan_raw: round trip through the real vtable publishes nothing" {
@@ -879,7 +910,7 @@ test "loan_raw: outstanding loan defers real protocol-writer teardown until the 
     // as the writer's deletion would refuse it.
     var key_hash_bytes = @as([16]u8, @splat(3));
     const key_hash = DDS.OctetSeq{ ._buffer = &key_hash_bytes, ._length = 16, ._maximum = 16, ._release = false };
-    const rc = dw.vtable.publish_loan_raw(dw.ptr, &cdr_payload, &key_hash, DDS.HANDLE_NIL, .ALIVE_WRITE_KIND);
+    const rc = dw.vtable.publish_loan_raw(dw.ptr, &cdr_payload, &key_hash, DDS.HANDLE_NIL, .ALIVE_WRITE_KIND, &now_ts);
     try testing.expectEqual(DDS.RETCODE_ALREADY_DELETED, rc);
 }
 
@@ -1029,7 +1060,7 @@ test "delete_publisher: a loan racing the TOCTOU window before the real deinit c
     // but consumes the loan safely and frees the writer.
     var key_hash_bytes = @as([16]u8, @splat(4));
     const key_hash = DDS.OctetSeq{ ._buffer = &key_hash_bytes, ._length = 16, ._maximum = 16, ._release = false };
-    const rc = dw.vtable.publish_loan_raw(dw.ptr, &cdr_payload, &key_hash, DDS.HANDLE_NIL, .ALIVE_WRITE_KIND);
+    const rc = dw.vtable.publish_loan_raw(dw.ptr, &cdr_payload, &key_hash, DDS.HANDLE_NIL, .ALIVE_WRITE_KIND, &now_ts);
     try testing.expectEqual(DDS.RETCODE_ALREADY_DELETED, rc);
     try testing.expect(cdr_payload._buffer == null);
 }
@@ -1159,7 +1190,7 @@ test "publish_loan_raw: an explicit instance_handle that doesn't match the key h
     const key_hash = DDS.OctetSeq{ ._buffer = &key_hash_bytes, ._length = 16, ._maximum = 16, ._release = false };
     const impl: *DataWriterImpl = @ptrCast(@alignCast(dw.ptr));
     const wrong_handle = impl.registerInstance(key_hash_bytes, &.{}) + 1;
-    const rc = dw.vtable.publish_loan_raw(dw.ptr, &cdr_payload, &key_hash, wrong_handle, .ALIVE_WRITE_KIND);
+    const rc = dw.vtable.publish_loan_raw(dw.ptr, &cdr_payload, &key_hash, wrong_handle, .ALIVE_WRITE_KIND, &now_ts);
     try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, rc);
 
     // publish_loan_raw rejected before consuming the loan -- return it

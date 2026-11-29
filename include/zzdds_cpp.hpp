@@ -164,9 +164,10 @@ public:
         return dds_.loan_raw(size, cdr_payload);
     }
     ::DDS::ReturnCode_t publish_loan_raw(
-        DDS_OctetSeq& cdr_payload, ::DDS::OctetSeq key_hash, ::DDS::InstanceHandle_t handle, ::DDS::WriteKind kind
+        DDS_OctetSeq& cdr_payload, ::DDS::OctetSeq key_hash, ::DDS::InstanceHandle_t handle, ::DDS::WriteKind kind,
+        ::DDS::Time_t source_timestamp
     ) override {
-        return dds_.publish_loan_raw(cdr_payload, std::move(key_hash), handle, kind);
+        return dds_.publish_loan_raw(cdr_payload, std::move(key_hash), handle, kind, source_timestamp);
     }
     ::DDS::ReturnCode_t return_loan_raw(DDS_OctetSeq& cdr_payload) override {
         return dds_.return_loan_raw(cdr_payload);

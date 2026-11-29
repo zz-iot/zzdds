@@ -8,6 +8,14 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-11-29
+
+- `publish_loan_raw` takes a `source_timestamp`, as `write_raw` does (`TIME_INVALID` is now);
+  the Zig facade gains `publishLoanRawWithTimestamp`. With zidl v0.3.48, every
+  generated write in C, C++, Zig and Java (timestamped or not, builders included)
+  serializes into a write loan, which the writer's history adopts: no copy after
+  serializing. Only `write_raw`'s caller-owned bytes are still copied.
+
 ## 2026-11-28
 
 - `Topic.set_qos` refuses a change to an immutable policy (DURABILITY, DURABILITY_SERVICE,

@@ -47,6 +47,29 @@ pub fn writerUsesXcdr2(_: DDS.DataWriter) bool {
     return false;
 }
 
+/// Write loans, 8-byte aligned as zzdds gives them. A publish keeps the
+/// bytes as the pending sample, as writeRaw does, and ends the loan.
+pub const WriteLoan = struct { data: []align(8) u8 };
+
+pub fn loanRaw(_: DDS.DataWriter, size: usize) !WriteLoan {
+    return .{ .data = try std.heap.page_allocator.alignedAlloc(u8, .@"8", size) };
+}
+
+pub fn publishLoanRaw(dw: DDS.DataWriter, loan: *WriteLoan, len: usize, kind: WriteKind, key_hash: [16]u8) !void {
+    defer returnLoanRaw(dw, loan);
+    if (len > loan.data.len) return error.BadParameter;
+    try writeRaw(dw, kind, key_hash, loan.data[0..len]);
+}
+
+pub fn publishLoanRawWithTimestamp(dw: DDS.DataWriter, loan: *WriteLoan, len: usize, kind: WriteKind, key_hash: [16]u8, _: DDS.Time_t) !void {
+    return publishLoanRaw(dw, loan, len, kind, key_hash);
+}
+
+pub fn returnLoanRaw(_: DDS.DataWriter, loan: *WriteLoan) void {
+    std.heap.page_allocator.free(loan.data);
+    loan.data = &.{};
+}
+
 pub fn writeRaw(_: DDS.DataWriter, kind: WriteKind, key_hash: [16]u8, payload: []const u8) !void {
     reset();
     const copy = try std.heap.page_allocator.dupe(u8, payload);

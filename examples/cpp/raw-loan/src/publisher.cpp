@@ -97,8 +97,9 @@ int publish_loaned(std::shared_ptr<::DDS::DataWriter> dw, const ::LoanedPing &va
     uint8_t hash_bytes[16];
     LoanedPing_compute_key_hash(&value, hash_bytes);
     ::DDS::OctetSeq key_hash(hash_bytes, hash_bytes + 16);
+    const ::DDS::Time_t now{ ::DDS::TIME_INVALID_SEC, ::DDS::TIME_INVALID_NSEC };
 
-    if (dw->publish_loan_raw(cdr_payload, key_hash, ::DDS::HANDLE_NIL, ::DDS::WriteKind::ALIVE_WRITE_KIND) != ::DDS::RETCODE_OK) return -1;
+    if (dw->publish_loan_raw(cdr_payload, key_hash, ::DDS::HANDLE_NIL, ::DDS::WriteKind::ALIVE_WRITE_KIND, now) != ::DDS::RETCODE_OK) return -1;
     return 0;
 }
 

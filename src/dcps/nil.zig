@@ -642,7 +642,7 @@ var nil_datawriter_vtable = DDS.DataWriter.Vtable{
         }
     }.f,
     .publish_loan_raw = struct {
-        fn f(_: *anyopaque, _: ?*DDS.OctetSeq, _: ?*const DDS.OctetSeq, _: DDS.InstanceHandle_t, _: DDS.WriteKind) DDS.ReturnCode_t {
+        fn f(_: *anyopaque, _: ?*DDS.OctetSeq, _: ?*const DDS.OctetSeq, _: DDS.InstanceHandle_t, _: DDS.WriteKind, _: *const DDS.Time_t) DDS.ReturnCode_t {
             return DDS.RETCODE_ERROR;
         }
     }.f,
