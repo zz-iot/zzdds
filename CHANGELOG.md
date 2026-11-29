@@ -8,6 +8,15 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-11-30
+
+- Broker service introduction: `src/broker/introduction.zig` reads and writes the
+  provisional vendor SPDP parameters that announce the broker service (0x8004) and carry a
+  client's directed request (0x8005) and the broker's offer (0x8006), in either byte order,
+  and checks their values. It computes the client-sample, server-sample, service-path,
+  registration and rejected-request hashes, and selects the protocol version and features.
+  Nothing sends these parameters yet.
+
 ## 2026-11-29
 
 - Broker wire, the start of the broker's first slice. The provisional draft-3 schema moves
