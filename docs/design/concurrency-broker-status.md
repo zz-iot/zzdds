@@ -17,7 +17,7 @@ and MCU footprint. This index defines scope, requirement conventions and the rem
 | Non-OMG concurrency configuration and API declarations | [Extension API](concurrency/extension-api.md) |
 | Broker purpose, deployment scope and implementation sequence | [Broker overview](broker/overview.md) |
 | Bootstrap, admission, transactions, freshness, retirement and operation legality | [Broker protocol](broker/protocol.md) |
-| Encoding, assignments, metadata, versioning and byte ownership | [Broker wire](broker/wire.md) and [experimental schema](schema/broker-control-draft.idl) |
+| Encoding, assignments, metadata, versioning and byte ownership | [Broker wire](broker/wire.md) and [experimental schema](../../idl/broker_wire.idl) |
 | Broker Config, status, readiness, diagnostics and enablement | [Broker API](broker/api.md) |
 | Insecure v1, future secure cached mode, disclosure and continuity | [Security and filtering](broker/security-and-filtering.md) |
 | Native/broker coexistence, domain identity and origin revisions | [Coexistence](broker/coexistence.md) |

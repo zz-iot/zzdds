@@ -1,7 +1,7 @@
-// Draft revision 3 (ZZDBRK03), incompatible with prior drafts.
-// DESIGN ARTIFACT ONLY: provisional member IDs/bounds, not production wire ABI.
-// Operation codes, RTPS entity IDs, magic and encoding IDs require wire review.
-// See ../broker/wire.md. Generated decoding is not admission validation.
+// Broker control wire schema, draft revision 3 (ZZDBRK03), incompatible with prior drafts.
+// Provisional: member IDs, bounds, operation codes, RTPS entity IDs, magic and encoding
+// IDs require wire review before any frozen wire claim. See docs/design/broker/wire.md.
+// Generated decoding is not admission validation; src/broker/wire.zig adds Frame checks.
 module BrokerWireDraft {
     typedef octet Id128[16];
     typedef octet GuidBytes[16];

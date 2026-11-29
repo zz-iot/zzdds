@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 
 root = Path(__file__).resolve().parents[1]
-schema = (root / 'schema/broker-control-draft.idl').read_text()
+schema = (root.parent.parent / 'idl/broker_wire.idl').read_text()
 constants = dict((name, int(value, 0)) for name, value in re.findall(
     r'const\s+(?:unsigned short|unsigned long|octet)\s+(\w+)\s*=\s*(0x[0-9a-fA-F]+|\d+)\s*;', schema))
 ops = {name.removeprefix('OP_'): value for name, value in constants.items() if name.startswith('OP_')}

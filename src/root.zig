@@ -172,6 +172,7 @@ test {
     _ = @import("transport/monitor/polling.zig");
     _ = @import("discovery/interface.zig");
     _ = @import("discovery/builtin_endpoint.zig");
+    _ = @import("broker/wire.zig");
     _ = @import("security/interface.zig");
     _ = @import("security/noop.zig");
     _ = @import("rtps/guid.zig");

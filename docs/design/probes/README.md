@@ -11,9 +11,11 @@ python3 scripts/check_design_specs.py     # registry and vectors only; needs onl
 zig build test-design-models --fork=../zidl   # codec probe against a local zidl checkout
 ```
 
-`test-design-models` generates the draft schema's codec with zzdds's pinned zidl (v0.3.19
-or later writes the XCDR2 collection DHEADERs the vectors require), compiles the probe
-against its zidl-rt runtime, and runs the Python checks. It is not part of `zig build test`.
+`test-design-models` generates the broker schema's codec (`idl/broker_wire.idl`) with
+zzdds's pinned zidl (v0.3.19 or later writes the XCDR2 collection DHEADERs the vectors
+require), compiles the probe against its zidl-rt runtime, and runs the Python checks. It
+is not part of `zig build test`; `src/broker/wire.zig`'s own tests, which are, check its
+Frame handling and borrowed decoding against a subset of the same vectors.
 
 | Artifact | Coverage | Limit |
 | --- | --- | --- |

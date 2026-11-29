@@ -521,6 +521,15 @@ or binding ABI requirement. Do not silently change existing zidl mappings for al
 Small current generated types remain usable where their measured storage and validation
 properties fit. A broker validation layer still enforces phase, scope and state semantics.
 
+**Implemented so far.** The schema is `idl/broker_wire.idl`, generated with zidl's
+`--generate-views`. `src/broker/wire.zig` preflights a received Frame without decoding
+its body (stage 2 below) and decodes bodies into the generated `View` types, which borrow
+octet and primitive sequences from the received bytes. Each blob aligns from its own byte
+zero and must be consumed exactly. Bootstrap bodies decode in zidl's strict mode, which
+refuses duplicate, overlong, missing required and unknown must-understand members. It
+also writes Frames. Nothing uses it yet: phase, scope and session checks come with the
+client and service.
+
 <a id="receive-stages"></a>
 ### Receive stages
 
