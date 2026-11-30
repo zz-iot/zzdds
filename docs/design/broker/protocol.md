@@ -722,6 +722,18 @@ optional members must still fit the configured non-fragmented bootstrap budget. 
 reply improves diagnosis where deliverable; it does not eliminate timeout-based failure
 detection. Local activity remains available under allow-degraded startup.
 
+**Implemented so far.** `src/broker/client_admission.zig` is the client side of
+establishment through ACCEPT, as a state machine that does no I/O and reads no clock.
+Each attempt has a fresh attempt ID, nonce and endpoint identities. On UDP the offer is
+accepted only after a correlated PATH_CHALLENGE; TCP ignores challenges. REGISTER
+bytes are retained for retries, the transcript binding and rejection correlation. Late
+and uncorrelated replies are dropped. A correlated ACCEPT is checked against the
+REGISTER's selections, scope, endpoints and durations, and must require fresh inventory
+and a snapshot. ADMISSION_REJECT stops (UNSUPPORTED, UNAUTHORIZED) or backs off by
+reason, honouring a clamped retry hint. Attempts end at an absolute deadline and retry
+after jittered exponential backoff. The broker side, the SPDP plumbing and the
+established CONTROL/STATE endpoints are not built yet.
+
 <a id="origin-inventory-barrier-and-future-pipelining"></a>
 ## Origin inventory barrier and future pipelining
 

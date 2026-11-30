@@ -168,6 +168,15 @@ pub fn encodeFrame(out: []u8, operation: Operation, payload: []const u8) error{ 
     return finishFrame(out, operation, payload.len);
 }
 
+/// Serializes `value`, the operation's body type, as an `operation` Frame
+/// into `out`. A full `out` is `error.NoSpaceLeft`.
+pub fn writeFrame(out: []u8, operation: Operation, value: anytype) ![]u8 {
+    if (out.len < header_len) return error.NoSpaceLeft;
+    var w = zidl_cdr.RuntimeWriter.initFixed(out[header_len..], .xcdr2, .little);
+    @TypeOf(value).serialize(&w, value) catch |e| return if (e == error.Overflow) error.NoSpaceLeft else e;
+    return finishFrame(out, operation, w.len);
+}
+
 // Decoding adds to the generated decoders' errors `error.WrongOperation`
 // (the Frame's operation has the other body mapping) and
 // `error.TrailingBytes` (a body not consumed exactly).
@@ -483,6 +492,41 @@ test "struct sequences decode into the view without allocating, and a cut-off de
     try testing.expectError(error.EndOfStream, short.decodeBody(schema.FreshnessMarker, &marker, no_alloc));
     try testing.expectEqual(@as(usize, 0), marker.exceptions.len);
     try testing.expectEqual(@as(u64, 0), marker.view_generation);
+}
+
+test "writeFrame serializes a body type into the golden REGISTER Frame" {
+    // The probe's registrationFixture (docs/design/probes/broker_wire_codec.zig).
+    var req: schema.RegisterRequest = .{
+        .introduction_id = @splat(3),
+        .admission_attempt = @splat(1),
+        .client_nonce = @splat(2),
+        .incarnation_id = @splat(7),
+        .service_kind = 1,
+        .selected_major = 1,
+        .selected_encoding = 1,
+        .discovery_profile = 1,
+        .requested_view_mode = 1,
+        .requested_lease_ns = 10_000_000_000,
+        .receive_limits = .{
+            .maximum_frame_bytes = 4096,
+            .maximum_record_bytes = 2048,
+            .maximum_inventory_bytes = 65536,
+            .maximum_view_bytes = 65536,
+            .maximum_records = 32,
+            .maximum_orphan_items = 4,
+            .maximum_orphan_bytes = 8192,
+            .maximum_freshness_exceptions = 32,
+            .maximum_freshness_marker_bytes = 8192,
+        },
+    };
+    req.scope.domain_tag = try @FieldType(schema.ScopeValue, "domain_tag").fromSlice("realm");
+    req.scope.domain_id = 7;
+    req.control_endpoints.appendAssumeCapacity(.{ .channel_class = 1, .writer_guid = @splat(8), .reader_guid = @splat(9) });
+    req.control_endpoints.appendAssumeCapacity(.{ .channel_class = 2, .writer_guid = @splat(10), .reader_guid = @splat(11) });
+    var buf: [512]u8 = undefined;
+    try testing.expectEqualSlices(u8, &register_frame, try writeFrame(&buf, .register, req));
+    try testing.expectError(error.NoSpaceLeft, writeFrame(buf[0..100], .register, req));
+    try testing.expectError(error.NoSpaceLeft, writeFrame(buf[0..10], .register, req));
 }
 
 test "a blob reader refuses a region outside its frame" {
