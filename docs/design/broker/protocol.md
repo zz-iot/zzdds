@@ -731,8 +731,21 @@ and uncorrelated replies are dropped. A correlated ACCEPT is checked against the
 REGISTER's selections, scope, endpoints and durations, and must require fresh inventory
 and a snapshot. ADMISSION_REJECT stops (UNSUPPORTED, UNAUTHORIZED) or backs off by
 reason, honouring a clamped retry hint. Attempts end at an absolute deadline and retry
-after jittered exponential backoff. The broker side, the SPDP plumbing and the
-established CONTROL/STATE endpoints are not built yet.
+after jittered exponential backoff.
+
+`src/broker/server_admission.zig` is the broker side for one scope, also without I/O
+or a clock. Its tables are fixed at start: pending UDP challenges (a random 32-byte
+cookie, an absolute expiry, and at most as many reply bytes, RTPS wrapping included, as
+the requests brought in), introductions, and registrations. A duplicate request gets the same challenge, a
+duplicate response the same offer, and an identical REGISTER the same retained outcome;
+none extends a deadline. Lookups never create state, and REGISTER consumes its
+introduction whatever the outcome: an unsupported selection is rejected UNSUPPORTED, a
+live registration of the same GUID (any incarnation) OWNER_CONFLICT, a full table or an
+ACCEPT larger than the client receives LIMIT, and an invalid request gets silence.
+Unconfirmed registrations retire at the establishment deadline; withdrawal takes the
+registration's token, so a stale callback cannot remove a newer one. Not built yet: rate
+limits beyond the table bounds and per-challenge byte credit, retry hints, origin
+leases, the SPDP plumbing and the established CONTROL/STATE endpoints.
 
 <a id="origin-inventory-barrier-and-future-pipelining"></a>
 ## Origin inventory barrier and future pipelining

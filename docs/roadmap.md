@@ -49,7 +49,8 @@ Forward-looking only: known gaps, planned features, and open design questions.
   far: domain tags, the broker wire's Frame handling and borrowed body decoding
   (`src/broker/wire.zig`), and the service-introduction parameters, correlation hashes
   and version/feature selection (`src/broker/introduction.zig`), and the client's
-  admission state machine through ACCEPT (`src/broker/client_admission.zig`).
+  admission state machine through ACCEPT (`src/broker/client_admission.zig`), and the
+  broker's side of it (`src/broker/server_admission.zig`).
 - **MTU-aware fragment sizing** — `rtps.fragment_size` is a static config value. Add an
   interface-MTU / path-MTU aware default (accounting for IP / UDP / RTPS / future security
   overhead) while keeping the explicit override for deterministic tests.

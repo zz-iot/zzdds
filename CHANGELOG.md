@@ -10,6 +10,14 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-11-30
 
+- Broker server admission: `src/broker/server_admission.zig` is the broker's side of
+  admission for one scope, as a state machine its owner drives with the time and
+  received messages. It challenges UDP requests with a random cookie within the bytes
+  they brought in, offers an introduction once the path is validated (directly on TCP),
+  and answers REGISTER with ACCEPT or ADMISSION_REJECT, replaying the retained outcome to
+  identical retries. One registration per participant GUID; unconfirmed ones retire at
+  the establishment deadline. Nothing drives it yet.
+
 - Broker client admission: `src/broker/client_admission.zig` takes a client from its
   directed SPDP request through UDP path validation, the broker's offer and REGISTER to a
   validated ACCEPT, as a state machine its owner drives with the time and received
