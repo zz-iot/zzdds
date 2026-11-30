@@ -735,8 +735,8 @@ after jittered exponential backoff.
 
 `src/broker/server_admission.zig` is the broker side for one scope, also without I/O
 or a clock. Its tables are fixed at start: pending UDP challenges (a random 32-byte
-cookie, an absolute expiry, and at most as many reply bytes as the requests brought in),
-introductions, and registrations. A duplicate request gets the same challenge, a
+cookie, an absolute expiry, and at most as many reply bytes, RTPS wrapping included, as
+the requests brought in), introductions, and registrations. A duplicate request gets the same challenge, a
 duplicate response the same offer, and an identical REGISTER the same retained outcome;
 none extends a deadline. Lookups never create state, and REGISTER consumes its
 introduction whatever the outcome: an unsupported selection is rejected UNSUPPORTED, a

@@ -64,6 +64,10 @@ pub const Config = struct {
     /// The largest bootstrap Frame this broker sends, after the owner's RTPS
     /// and transport overhead. ACCEPT must fit it.
     max_reply_frame_bytes: usize,
+    /// What the owner adds around each bootstrap Frame it sends (RTPS
+    /// header, submessages, encapsulation). A challenge's charge against
+    /// its credit includes it, so the 1:1 limit holds for whole messages.
+    reply_overhead_bytes: usize,
     /// Larger client SPDP payloads are dropped before parsing.
     max_client_sample_bytes: usize = 4096,
     max_pending: u32,
@@ -189,7 +193,8 @@ pub const Server = struct {
     pub fn init(allocator: std.mem.Allocator, config: Config, random: std.Random) InitError!Server {
         if (config.min_lease_ns < 3 or config.min_lease_ns > config.max_lease_ns or config.establishment_timeout_ns == 0 or
             config.admission_retry_window_ns > config.establishment_timeout_ns or config.cookie_lifetime_ns == 0 or
-            config.introduction_lifetime_ns == 0 or config.view_modes.len == 0) return error.InvalidConfig;
+            config.introduction_lifetime_ns == 0 or config.view_modes.len == 0 or
+            config.receive_limits.maximum_frame_bytes <= wire.header_len) return error.InvalidConfig;
         for (config.view_modes) |m| if (m < schema.VIEW_ALL or m > schema.VIEW_TOPIC_PARTITION_CANDIDATES) return error.InvalidConfig;
         const server = intro.parseParticipant(config.server_sample, config.domain_id, config.domain_tag, schema.ROLE_SERVER) catch
             return error.InvalidServerSample;
@@ -479,7 +484,7 @@ pub const Server = struct {
 
         const version: intro.Version = .{ .major = view.selected_major, .minor = view.selected_minor };
         if (!inRanges(self.descriptor.versions.slice(), version) or !inRanges(i.client.descriptor.versions.slice(), version) or
-            version.major != wire.major_version) return error.Unsupported;
+            version.major != wire.major_version or version.minor > wire.baseline_minor) return error.Unsupported;
         if (view.selected_encoding != wire.body_encoding or
             std.mem.findScalar(u16, i.client.descriptor.encodings.slice(), wire.body_encoding) == null) return error.Unsupported;
         if (view.discovery_profile != schema.PROFILE_CACHED) return error.Unsupported;
@@ -560,8 +565,9 @@ pub const Server = struct {
     fn sendChallenge(self: *Server, p: *Pending) Reply {
         const frame = encodeChallenge(&self.scratch, p) catch return .none;
         // Before validation, no more bytes out than the requests brought in.
-        if (frame.len > p.credit or frame.len > self.config.max_reply_frame_bytes) return .none;
-        p.credit -= frame.len;
+        const charge = frame.len +| self.config.reply_overhead_bytes;
+        if (charge > p.credit or frame.len > self.config.max_reply_frame_bytes) return .none;
+        p.credit -= charge;
         return .{ .send_frame = frame };
     }
 
@@ -763,6 +769,7 @@ fn serverConfig() Config {
         .cookie_lifetime_ns = 1 * sec,
         .introduction_lifetime_ns = 3 * sec,
         .max_reply_frame_bytes = 1200,
+        .reply_overhead_bytes = 64,
         .max_pending = 4,
         .max_introductions = 4,
         .max_registrations = 4,
@@ -855,7 +862,7 @@ fn toRegister(server: *Server, client: *Client, w: *Wire, now: u64, path: Path, 
         const response = client.onFrame(now, try frameOf(r));
         r = server.onFrame(now, path, try frameOf(response));
     }
-    const register = client.onOffer(now, &golden_server, try w.offer(r));
+    const register = client.onOffer(now, server.config.server_sample, try w.offer(r));
     const frame = try frameOf(register);
     const copy = out[0..frame.bytes.len];
     @memcpy(copy, frame.bytes);
@@ -1037,6 +1044,17 @@ test "duplicates replay the same reply and extend nothing" {
 }
 
 test "a challenge never sends more than the requests brought in" {
+    const length = blk: {
+        var f: Fixture = .{};
+        try f.init(serverConfig());
+        defer f.server.deinit();
+        var client = f.client(.udp, &golden_client);
+        var w: Wire = .{};
+        const r = try w.request(&f.server, 0, udp(1), &golden_client, client.start(0));
+        break :blk r.send_frame.len;
+    };
+    // The charge is the whole message: the Frame and the owner's wrapping.
+    const charge = length + serverConfig().reply_overhead_bytes;
     var f: Fixture = .{};
     try f.init(serverConfig());
     defer f.server.deinit();
@@ -1046,14 +1064,13 @@ test "a challenge never sends more than the requests brought in" {
     const p = try intro.writeParameter(&qos, .little, intro.pid_request, start.send_request);
     qos[p.len..][0..4].* = .{ 1, 0, 0, 0 };
     const list = qos[0 .. p.len + 4];
-    try testing.expectEqual(Reply.none, f.server.onRequest(0, udp(1), &golden_client, list, .little, 100));
+    try testing.expectEqual(Reply.none, f.server.onRequest(0, udp(1), &golden_client, list, .little, charge - 1));
     // The retransmission adds its bytes; together they cover the challenge.
-    const r = f.server.onRequest(1, udp(1), &golden_client, list, .little, 100);
+    const r = f.server.onRequest(1, udp(1), &golden_client, list, .little, 1);
     try testing.expect(r == .send_frame);
-    try testing.expect(r.send_frame.len <= 200);
-    // What is left does not cover another.
-    try testing.expectEqual(Reply.none, f.server.onRequest(2, udp(1), &golden_client, list, .little, 10));
-    try testing.expect(r.send_frame.len > 110);
+    try testing.expectEqual(length, r.send_frame.len);
+    // Nothing is left over for another.
+    try testing.expectEqual(Reply.none, f.server.onRequest(2, udp(1), &golden_client, list, .little, charge - 1));
 }
 
 test "path responses that do not match a live challenge get silence" {
@@ -1302,6 +1319,30 @@ test "a REGISTER selection the broker or client does not support is rejected UNS
     try testing.expectEqual(client_admission.Failure.incompatible, client.failure);
 }
 
+// Both advertise 1.0-1.1, but this build speaks only 1.0.
+const minor_1_server = patched(&golden_server, &hex("0100000001000000000000000100"), &hex("0100000001000000010000000100"));
+const minor_1_client = patched(&golden_client, &hex("0100000001000000000000000100"), &hex("0100000001000000010000000100"));
+
+test "a version both sides advertise but this build cannot speak is UNSUPPORTED" {
+    var config = serverConfig();
+    config.server_sample = &minor_1_server;
+    var f: Fixture = .{};
+    try f.init(config);
+    defer f.server.deinit();
+    var client_config = clientConfig(.tcp, &minor_1_client);
+    client_config.versions = &.{.{ .major_version = 1, .minimum_minor = 0, .maximum_minor = 1 }};
+    var client: Client = .init(client_config, f.client_prng.random());
+    var w: Wire = .{};
+    var buf: [1024]u8 = undefined;
+    const register = try toRegister(&f.server, &client, &w, 0, tcp(1), client.start(0), &buf);
+    var view: schema.RegisterRequest.View = .{};
+    try wire.decodeBootstrap(schema.RegisterRequest, try wire.preflight(register, register.len), &view, std.mem.Allocator.failing);
+    try testing.expectEqual(@as(u16, 1), view.selected_minor);
+    const r = f.server.onFrame(0, tcp(1), try wire.preflight(register, register.len));
+    try testing.expectEqual(schema.ERROR_UNSUPPORTED, try rejectReason(r));
+    for (f.server.slots) |*sl| try testing.expect(!sl.used);
+}
+
 test "the incarnation must match the sample's origin version" {
     // The client sample with an origin version before its sentinel.
     const base = golden_client[0 .. golden_client.len - 4];
@@ -1529,6 +1570,11 @@ test "init refuses an inconsistent configuration or sample" {
         .{ .err = error.InvalidServerSample, .edit = struct {
             fn f(c: *Config) void {
                 c.server_sample = &version_2_server;
+            }
+        }.f },
+        .{ .err = error.InvalidConfig, .edit = struct {
+            fn f(c: *Config) void {
+                c.receive_limits.maximum_frame_bytes = wire.header_len;
             }
         }.f },
         .{ .err = error.AcceptTooLarge, .edit = struct {
