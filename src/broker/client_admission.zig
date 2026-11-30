@@ -112,9 +112,6 @@ pub const Action = union(enum) {
 
 const register_capacity = 1024;
 const challenge_capacity = 256;
-/// The bootstrap entity key is reserved; allocated keys start after it.
-const first_entity_key: u32 = 1;
-const max_entity_key: u32 = (1 << 24) - 1;
 
 pub const Client = struct {
     config: Config,
@@ -130,7 +127,7 @@ pub const Client = struct {
     next_send: u64 = 0,
     retry_at: u64 = 0,
     failures_in_row: u32 = 0,
-    next_entity_key: u32 = first_entity_key,
+    next_entity_key: u32 = intro.first_entity_key,
     endpoints: [2]schema.ControlEndpointPair = undefined,
 
     /// PATH_RESPONSE Frame, once challenged (UDP).
@@ -169,7 +166,7 @@ pub const Client = struct {
     pub fn poll(self: *Client, now: u64) Action {
         switch (self.phase) {
             .introducing, .registering => {
-                if (now >= self.attempt_deadline) return self.backOff(now, .timeout, 0);
+                if (self.expired(now)) return self.backOff(now, .timeout, 0);
                 if (now < self.next_send) return .none;
                 self.next_send = now +| self.config.retransmit_ns;
                 return self.currentMessage();
@@ -177,6 +174,12 @@ pub const Client = struct {
             .backoff => return if (now >= self.retry_at) self.newAttempt(now) else .none,
             .idle, .established, .failed => return .none,
         }
+    }
+
+    /// The current attempt has reached its deadline: no reply may complete
+    /// it, whether or not `poll` has run.
+    fn expired(self: *const Client, now: u64) bool {
+        return (self.phase == .introducing or self.phase == .registering) and now >= self.attempt_deadline;
     }
 
     /// When `poll` next has work.
@@ -191,6 +194,7 @@ pub const Client = struct {
     /// A bootstrap Frame from the broker's introduction endpoint, already
     /// through `wire.preflight`.
     pub fn onFrame(self: *Client, now: u64, frame: wire.Frame) Action {
+        if (self.expired(now)) return self.backOff(now, .timeout, 0);
         return switch (frame.operation) {
             .path_challenge => self.onChallenge(now, frame),
             .accept => self.onAccept(now, frame),
@@ -202,6 +206,7 @@ pub const Client = struct {
     /// A directed SPDP reply: the broker's canonical payload and the offer
     /// parameter from its inline QoS.
     pub fn onOffer(self: *Client, now: u64, server_sample: []const u8, offer_param: intro.Parameter) Action {
+        if (self.expired(now)) return self.backOff(now, .timeout, 0);
         if (self.phase != .introducing) return .none;
         if (self.config.transport == .udp and self.challenge_len == 0) return .none;
         var offer: schema.ServiceOfferContext = .{};
@@ -301,6 +306,8 @@ pub const Client = struct {
         if (!view.origin_inventory_required or view.downstream_outcome != schema.DOWNSTREAM_SNAPSHOT_REQUIRED or
             view.resumed_cursor != null) return error.Invalid;
         if (view.continuity_credential) |cred| if (cred.count() != 0) return error.Invalid;
+        // The broker must be able to receive at least a header and a body.
+        if (view.receive_limits.maximum_frame_bytes <= wire.header_len) return error.Invalid;
         try checkEndpoints(view.control_endpoints.slice(), self.broker_prefix, &self.endpoints);
     }
 
@@ -330,9 +337,7 @@ pub const Client = struct {
     }
 
     fn newAttempt(self: *Client, now: u64) Action {
-        if (max_entity_key - self.next_entity_key < 1) return self.fail(.local_resource_failure);
-        const control_key = self.next_entity_key;
-        self.next_entity_key += 2;
+        const control_key = intro.allocateEntityKeys(&self.next_entity_key) orelse return self.fail(.local_resource_failure);
         self.endpoints = .{
             self.pair(schema.CHANNEL_CONTROL, control_key),
             self.pair(schema.CHANNEL_STATE, control_key + 1),
@@ -462,14 +467,16 @@ fn parseServer(payload: []const u8, config: Config) error{ Invalid, Incompatible
 }
 
 /// The broker's pairs: CONTROL then STATE, owned by the broker participant,
-/// vendor writer and reader kinds, and no GUID repeated across both sides.
+/// vendor writer and reader kinds, not the bootstrap key, and no GUID
+/// repeated across both sides.
 fn checkEndpoints(pairs: []const schema.ControlEndpointPair, prefix: [12]u8, ours: *const [2]schema.ControlEndpointPair) error{Invalid}!void {
     if (pairs.len != 2 or pairs[0].channel_class != schema.CHANNEL_CONTROL or pairs[1].channel_class != schema.CHANNEL_STATE)
         return error.Invalid;
     var guids: [8]*const [16]u8 = undefined;
     for (pairs, 0..) |*p, i| {
         inline for (.{ &p.writer_guid, &p.reader_guid }, .{ schema.BROKER_WRITER_KIND, schema.BROKER_READER_KIND }) |guid, kind| {
-            if (!std.mem.eql(u8, guid[0..12], &prefix) or guid[15] != kind) return error.Invalid;
+            if (!std.mem.eql(u8, guid[0..12], &prefix) or guid[15] != kind or
+                intro.entityKey(guid) == schema.BOOTSTRAP_ENTITY_KEY) return error.Invalid;
         }
         guids[2 * i] = &p.writer_guid;
         guids[2 * i + 1] = &p.reader_guid;
@@ -694,6 +701,39 @@ test "UDP admission: request, path challenge, offer, REGISTER and ACCEPT" {
     try testing.expectEqual(Action.none, client.onFrame(4, try broker.accept(register[0..sent.send_frame.len], null)));
 }
 
+test "a reply at or after the attempt deadline cannot complete it, even before poll" {
+    var buf: [1024]u8 = undefined;
+    {
+        var prng = std.Random.DefaultPrng.init(60);
+        var client = Client.init(testConfig(.tcp), prng.random());
+        var broker: FakeBroker = .{};
+        const reg = try toRegister(&client, &broker, &buf);
+        const accept = try broker.accept(reg, null);
+        try testing.expectEqual(Action.none, client.onFrame(client.attempt_deadline, accept));
+        try testing.expectEqual(Phase.backoff, client.phase);
+        try testing.expectEqual(Failure.timeout, client.failure);
+    }
+    {
+        var prng = std.Random.DefaultPrng.init(61);
+        var client = Client.init(testConfig(.tcp), prng.random());
+        var broker: FakeBroker = .{};
+        try broker.takeRequest(client.start(0));
+        try testing.expectEqual(Action.none, client.onOffer(client.attempt_deadline, &golden_server, try broker.offer()));
+        try testing.expectEqual(Phase.backoff, client.phase);
+        try testing.expectEqual(Failure.timeout, client.failure);
+    }
+}
+
+test "local endpoint identities skip the bootstrap key" {
+    var prng = std.Random.DefaultPrng.init(62);
+    var client = Client.init(testConfig(.tcp), prng.random());
+    client.next_entity_key = schema.BOOTSTRAP_ENTITY_KEY - 1;
+    _ = client.start(0);
+    for (client.endpoints) |p| for ([_]*const [16]u8{ &p.writer_guid, &p.reader_guid }) |g|
+        try testing.expect(intro.entityKey(g) != schema.BOOTSTRAP_ENTITY_KEY);
+    try testing.expectEqual(schema.BOOTSTRAP_ENTITY_KEY + 1, intro.entityKey(&client.endpoints[0].writer_guid));
+}
+
 test "TCP admission needs no path challenge, and refuses one" {
     var prng = std.Random.DefaultPrng.init(2);
     var client = Client.init(testConfig(.tcp), prng.random());
@@ -886,6 +926,17 @@ test "a correlated ACCEPT that breaks the protocol fails the attempt" {
                 a.owner_generation = 0;
             }
         }.f,
+        struct {
+            fn f(a: *schema.AcceptReply) void {
+                a.receive_limits.maximum_frame_bytes = wire.header_len;
+            }
+        }.f,
+        struct {
+            fn f(a: *schema.AcceptReply) void {
+                const key = schema.BOOTSTRAP_ENTITY_KEY;
+                a.control_endpoints.sliceMut()[1].reader_guid[12..15].* = .{ @truncate(key >> 16), @truncate(key >> 8), @truncate(key) };
+            }
+        }.f,
     };
     var buf: [1024]u8 = undefined;
     for (edits, 0..) |edit, i| {
@@ -982,7 +1033,7 @@ test "running out of fresh endpoint identities fails admission" {
     var prng = std.Random.DefaultPrng.init(50);
     var client = Client.init(testConfig(.tcp), prng.random());
     _ = client.start(0);
-    client.next_entity_key = max_entity_key;
+    client.next_entity_key = intro.max_entity_key;
     _ = client.poll(client.attempt_deadline);
     try testing.expectEqual(Action.none, client.poll(client.retry_at));
     try testing.expectEqual(Phase.failed, client.phase);
