@@ -273,6 +273,14 @@ encapsulation. AdmissionReject retains its rejected-request hash algorithm with 
 and exact REGISTER bytes. Fresh generations of these exchanges require new identifiers;
 retired/unknown introduction IDs never reconstruct server state from REGISTER.
 
+**Implemented so far.** `src/broker/introduction.zig` finds, decodes and writes the three
+service parameters in either byte order, checks their values (descriptor version, role
+bits, unique service kinds, version ranges, ascending feature IDs, introduction endpoint
+kinds, nonzero attempt, nonce, introduction ID and epoch), and computes the five hashes
+above, all against the independent fixtures. It also selects the version and features
+below. Admission state, and the SPDP plumbing that sends and receives these parameters,
+come with the client and service.
+
 <a id="domain-identity-encoding"></a>
 ### Domain identity encoding
 

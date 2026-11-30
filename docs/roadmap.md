@@ -46,8 +46,9 @@ Forward-looking only: known gaps, planned features, and open design questions.
   client support, or remove the advertised config surface, before v1. The broker
   client/service is specified in [the broker contracts](design/concurrency-broker-status.md);
   its implementation sequence and acceptance criteria are listed there. Implemented so
-  far: domain tags, and the broker wire's Frame handling and borrowed body decoding
-  (`src/broker/wire.zig`).
+  far: domain tags, the broker wire's Frame handling and borrowed body decoding
+  (`src/broker/wire.zig`), and the service-introduction parameters, correlation hashes
+  and version/feature selection (`src/broker/introduction.zig`).
 - **MTU-aware fragment sizing** — `rtps.fragment_size` is a static config value. Add an
   interface-MTU / path-MTU aware default (accounting for IP / UDP / RTPS / future security
   overhead) while keeping the explicit override for deterministic tests.
