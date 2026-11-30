@@ -130,7 +130,9 @@ pub const ProgressBackend = struct {
 /// fire through an ordinary `drive` without wall-clock time passing.
 pub const ScriptedBackend = struct {
     clock_state: ManualClock,
-    seq: u32 = 0,
+    /// Bumped by each wake. Atomic because, as on a real backend, a wake may
+    /// come from any thread, while one thread drives.
+    seq: std.atomic.Value(u32) = .init(0),
     /// Waits that reached their deadline by advancing the clock.
     timed_waits: u32 = 0,
     /// Waits with no deadline and no pending wake. A real backend would block
@@ -161,14 +163,14 @@ pub const ScriptedBackend = struct {
         return @ptrCast(@alignCast(ctx));
     }
     fn vtWake(ctx: *anyopaque) void {
-        of(ctx).seq +%= 1;
+        _ = of(ctx).seq.fetchAdd(1, .release);
     }
     fn vtPrepareWait(ctx: *anyopaque) u32 {
-        return of(ctx).seq;
+        return of(ctx).seq.load(.acquire);
     }
     fn vtWait(ctx: *anyopaque, deadline_ns: ?i64, token: u32) void {
         const self = of(ctx);
-        if (self.seq != token) return;
+        if (self.seq.load(.acquire) != token) return;
         const deadline = deadline_ns orelse {
             self.unbounded_waits += 1;
             return;
