@@ -340,6 +340,78 @@ pub fn checkSelection(selected: []const u32, offered: []const u32, required: []c
         return error.InvalidServiceValue;
 }
 
+/// The features a view mode needs selected.
+pub fn viewModeFeatures(view_mode: u16) []const u32 {
+    return switch (view_mode) {
+        schema.VIEW_TOPIC_CANDIDATES => &.{feature_topic_candidates},
+        schema.VIEW_TOPIC_PARTITION_CANDIDATES => &.{ feature_topic_candidates, feature_topic_partition_candidates },
+        else => &.{},
+    };
+}
+
+// ── Participants ─────────────────────────────────────────────────────────
+
+pub const Transport = enum {
+    /// Plain UDP: path validation (PATH_CHALLENGE/RESPONSE) precedes the offer.
+    udp,
+    /// TCP: the connection is the return path, so the offer follows directly.
+    tcp,
+};
+
+const pid_participant_guid: u16 = 0x0050;
+const pid_domain_id: u16 = 0x000f;
+const pid_domain_tag: u16 = 0x4014;
+
+/// What admission needs from a canonical SPDP payload.
+pub const Participant = struct {
+    guid: [16]u8,
+    capabilities: schema.ServiceCapabilities,
+    service_index: usize,
+    /// From the origin-version parameter, when the sample has one.
+    incarnation_id: ?schema.Id128,
+
+    /// The broker discovery descriptor.
+    pub fn service(self: *const Participant) *const schema.ServiceDescriptor {
+        return &self.capabilities.services.slice()[self.service_index];
+    }
+};
+
+/// Parses a canonical SPDP payload for broker admission: its GUID, its scope
+/// (which must be `domain_id` and `domain_tag`; an absent tag is ""), and a
+/// broker discovery descriptor with `role`. A malformed or other-scope
+/// sample is `Invalid`; one without the service or role, or with another
+/// descriptor version, is `Incompatible`.
+pub fn parseParticipant(payload: []const u8, domain_id: u32, domain_tag: []const u8, role: u16) error{ Invalid, Incompatible }!Participant {
+    const guid = (findPayloadParameter(payload, pid_participant_guid) catch return error.Invalid) orelse return error.Invalid;
+    if (guid.value.len != 16) return error.Invalid;
+    const domain = (findPayloadParameter(payload, pid_domain_id) catch return error.Invalid) orelse return error.Invalid;
+    if (domain.value.len != 4 or std.mem.readInt(u32, domain.value[0..4], domain.endian) != domain_id) return error.Invalid;
+    const tag: []const u8 = if (findPayloadParameter(payload, pid_domain_tag) catch return error.Invalid) |t| blk: {
+        if (t.value.len < 4) return error.Invalid;
+        const n = std.mem.readInt(u32, t.value[0..4], t.endian);
+        if (n == 0 or n > t.value.len - 4 or t.value[4 + n - 1] != 0) return error.Invalid;
+        break :blk t.value[4..][0 .. n - 1];
+    } else "";
+    if (!std.mem.eql(u8, tag, domain_tag)) return error.Invalid;
+
+    var out: Participant = .{ .guid = guid.value[0..16].*, .capabilities = .{}, .service_index = 0, .incarnation_id = null };
+    // OriginVersion: the incarnation, then the revision aligned to eight.
+    if (findPayloadParameter(payload, schema.PID_ZZDDS_ORIGIN_VERSION) catch return error.Invalid) |v| {
+        if (v.value.len < 24) return error.Invalid;
+        out.incarnation_id = v.value[0..16].*;
+    }
+    const caps = (findPayloadParameter(payload, pid_capabilities) catch return error.Invalid) orelse return error.Incompatible;
+    caps.decode(schema.ServiceCapabilities, &out.capabilities) catch |e| return switch (e) {
+        error.UnsupportedDescriptorVersion => error.Incompatible,
+        else => error.Invalid,
+    };
+    validateCapabilities(&out.capabilities) catch return error.Invalid;
+    const descriptor = findService(&out.capabilities, broker_discovery) orelse return error.Incompatible;
+    if (descriptor.roles & role == 0) return error.Incompatible;
+    out.service_index = (@intFromPtr(descriptor) - @intFromPtr(out.capabilities.services.slice().ptr)) / @sizeOf(schema.ServiceDescriptor);
+    return out;
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────
 
 const testing = std.testing;

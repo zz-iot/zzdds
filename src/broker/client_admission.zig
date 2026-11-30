@@ -20,12 +20,7 @@ const wire = @import("wire.zig");
 const intro = @import("introduction.zig");
 const schema = wire.schema;
 
-pub const Transport = enum {
-    /// Plain UDP: path validation (PATH_CHALLENGE/RESPONSE) precedes the offer.
-    udp,
-    /// TCP: the connection is the return path, so the offer follows directly.
-    tcp,
-};
+pub const Transport = intro.Transport;
 
 pub const Config = struct {
     transport: Transport,
@@ -216,18 +211,18 @@ pub const Client = struct {
         if (!intro.offerAnswers(&offer, &self.request, &self.client_digest, &server_digest)) return .none;
 
         // Correlated: from here a bad offer fails the attempt.
-        const server = parseServer(server_sample, self.config) catch |e| return switch (e) {
+        const server = intro.parseParticipant(server_sample, self.config.domain_id, self.config.domain_tag, schema.ROLE_SERVER) catch |e| return switch (e) {
             error.Incompatible => self.fail(.incompatible),
             else => self.backOff(now, .protocol_failure, 0),
         };
-        const descriptor = &server.capabilities.services.slice()[server.service_index];
+        const descriptor = server.service();
         self.version = intro.selectVersion(self.config.versions, descriptor.versions.slice()) orelse return self.fail(.incompatible);
         if (std.mem.findScalar(u16, descriptor.encodings.slice(), wire.body_encoding) == null) return self.fail(.incompatible);
-        intro.selectFeatures(&self.features, descriptor.supported_features.slice(), requiredFeatures(self.config.view_mode), self.config.wanted_features) catch
+        intro.selectFeatures(&self.features, descriptor.supported_features.slice(), intro.viewModeFeatures(self.config.view_mode), self.config.wanted_features) catch
             return self.fail(.incompatible);
 
         self.introduction_id = offer.introduction_id;
-        self.broker_prefix = server.prefix;
+        self.broker_prefix = server.guid[0..12].*;
         self.register_len = (self.encodeRegister() catch return self.fail(.message_too_large)).len;
         self.phase = .registering;
         self.next_send = now +| self.config.retransmit_ns;
@@ -422,49 +417,6 @@ pub const Client = struct {
         return .none;
     }
 };
-
-fn requiredFeatures(view_mode: u16) []const u32 {
-    return switch (view_mode) {
-        schema.VIEW_TOPIC_CANDIDATES => &.{intro.feature_topic_candidates},
-        schema.VIEW_TOPIC_PARTITION_CANDIDATES => &.{ intro.feature_topic_candidates, intro.feature_topic_partition_candidates },
-        else => &.{},
-    };
-}
-
-const Server = struct {
-    prefix: [12]u8,
-    capabilities: schema.ServiceCapabilities,
-    service_index: usize,
-};
-
-/// What the client needs from the broker's canonical SPDP payload: its
-/// participant prefix, its broker service descriptor (server role), and the
-/// client's own scope.
-fn parseServer(payload: []const u8, config: Config) error{ Invalid, Incompatible }!Server {
-    const guid = (intro.findPayloadParameter(payload, 0x0050) catch return error.Invalid) orelse return error.Invalid;
-    if (guid.value.len != 16) return error.Invalid;
-    const domain = (intro.findPayloadParameter(payload, 0x000f) catch return error.Invalid) orelse return error.Invalid;
-    if (domain.value.len != 4 or std.mem.readInt(u32, domain.value[0..4], domain.endian) != config.domain_id) return error.Invalid;
-    const tag: []const u8 = if (intro.findPayloadParameter(payload, 0x4014) catch return error.Invalid) |t| blk: {
-        if (t.value.len < 4) return error.Invalid;
-        const n = std.mem.readInt(u32, t.value[0..4], t.endian);
-        if (n == 0 or n > t.value.len - 4 or t.value[4 + n - 1] != 0) return error.Invalid;
-        break :blk t.value[4..][0 .. n - 1];
-    } else "";
-    if (!std.mem.eql(u8, tag, config.domain_tag)) return error.Invalid;
-
-    var server: Server = .{ .prefix = guid.value[0..12].*, .capabilities = .{}, .service_index = 0 };
-    const caps = (intro.findPayloadParameter(payload, intro.pid_capabilities) catch return error.Invalid) orelse return error.Incompatible;
-    caps.decode(schema.ServiceCapabilities, &server.capabilities) catch |e| return switch (e) {
-        error.UnsupportedDescriptorVersion => error.Incompatible,
-        else => error.Invalid,
-    };
-    intro.validateCapabilities(&server.capabilities) catch return error.Invalid;
-    const descriptor = intro.findService(&server.capabilities, intro.broker_discovery) orelse return error.Incompatible;
-    if (descriptor.roles & schema.ROLE_SERVER == 0) return error.Incompatible;
-    server.service_index = (@intFromPtr(descriptor) - @intFromPtr(server.capabilities.services.slice().ptr)) / @sizeOf(schema.ServiceDescriptor);
-    return server;
-}
 
 /// The broker's pairs: CONTROL then STATE, owned by the broker participant,
 /// vendor writer and reader kinds, not the bootstrap key, and no GUID
