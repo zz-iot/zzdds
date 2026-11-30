@@ -82,12 +82,14 @@ What the code gives a transport today, and what that decides:
   same token exactly when they share the directory. That means the same host,
   the same user, and on Linux the same `/dev/shm`. A token from another host
   or user never matches, so a participant never tries to reach it. Containers
-  that share the directory share the token too, so the inbox also records its
-  network namespace (see Sending).
+  that share the directory share the token too, and can reach each other:
+  everything the transport uses, the doorbell included, lives in the
+  directory, whatever their network namespaces.
 - **Participant key.** A random nonzero 64-bit value per participant. It names
-  everything the participant owns: `<key>.lock`, and its inbox (and in phase 5
-  its segment). It is also the value a producer writes when it claims a lane
-  (below), so one compare-and-swap both claims the lane and says who holds it.
+  everything the participant owns: `<key>.lock`, its doorbell socket
+  `<key>.sock`, and its inbox (and in phase 5 its segment). It is also the
+  value a producer writes when it claims a lane (below), so one
+  compare-and-swap both claims the lane and says who holds it.
 
 ### Locator
 
@@ -113,11 +115,10 @@ One per participant: a shared object it creates and owns, named from its key
 (`/dev/shm/zzdds-<uid>/<key>.inbox`, macOS `/zz<key>i`, Windows
 `Local\zzdds-<key>-inbox`). Its layout:
 
-- **Header:** magic, layout version, lane count, lane size, the doorbell port,
-  the owner's network-namespace id (see Sending), and the `sleeping` flag (see
-  Receiving).
-- **Lane table:** one entry per lane. Each entry holds a `holder` (0 when the
-  lane is free, otherwise the producer's participant key) and a `departing` flag.
+- **Header:** magic, layout version, lane count, lane size, and the
+  `sleeping` flag (see Receiving).
+- **Lane table:** one entry per lane, holding a `holder`: 0 when the lane is
+  free, otherwise the producer's participant key.
 - **Lanes:** each one a single-producer, single-consumer byte ring, with its
   own `head` (the consumer's) and `tail` (the producer's) on separate cache
   lines.
@@ -152,20 +153,19 @@ participants. Past that, `can_reach` says no and those peers use UDP.
 - **`can_reach`** of a `shmem` locator:
   1. The host token must match.
   2. The inbox must open and map, with the right magic and version.
-  3. The inbox's network-namespace id must equal the producer's. On Linux it
-     is the device and inode of `/proc/self/ns/net`. Two containers can share
-     `/dev/shm` without sharing a network namespace, and then the doorbell,
-     sent to `127.0.0.1`, would reach the producer's own loopback and wake
-     nobody. Elsewhere the id is 0: macOS has no network namespaces, and a
-     Windows container's kernel objects are apart from the host's, so the
-     open in step 2 already fails.
+  3. The producer connects to the owner's `<key>.sock` and sends a hello: its
+     own participant key (see Doorbell).
   4. A lane must be claimed: compare-and-swap the producer's key into a free
      `holder`, or find one it already holds.
 
-  The mapping and lane are cached by participant key. Any failure means no,
-  and selection picks the peer's UDP locator instead. The check is made when
-  discovery filters a peer's locators, so it happens once per peer, not per
-  send.
+  The hello comes before the claim, so the owner knows a connection's key
+  before that key can hold a lane. When the connection closes, the owner
+  frees whatever lane that key holds (see Liveness).
+
+  The mapping, connection and lane are cached by participant key. Any failure
+  means no, and selection picks the peer's UDP locator instead. The check is
+  made when discovery filters a peer's locators, so it happens once per peer,
+  not per send.
 - **`send_gather`** copies the gather list into the lane as one record and
   publishes it by storing `tail`. Threads in one process that send to the
   same inbox serialize on an in-process mutex per lane. That lock is never in
@@ -181,16 +181,23 @@ participants. Past that, `can_reach` says no and those peers use UDP.
   so a composite with UDP or TCP couldn't route it to the shared-memory side.
   The writer would hold the reader, the network transport would find no
   socket blocked and fire at once, and the writer would retry the same full
-  lane in a loop. (A reverse doorbell, with waiters keyed by locator, could
-  later let the writer hold a reader on a full lane. It isn't needed now.)
+  lane in a loop. (The doorbell connection runs both ways, so the owner could
+  later tell a producer when its full lane drains. With waiters keyed by
+  locator, that would let the writer hold a reader on a full lane. It isn't
+  needed now.)
 - **After publishing,** a producer rings the doorbell if the consumer is
   asleep (below).
 
 ### Receiving
 
-The inbox is one `Source` on the participant's progress backend. Its handle is
-the doorbell socket.
+The inbox is a `Source` on the participant's progress backend. Its handle is
+the doorbell's listening socket. Each producer's connection is a `Source` of
+its own.
 
+- **Connections.** The inbox source accepts new connections and reads each
+  one's hello. A connection's source drains the ring bytes that arrive and
+  kicks the inbox source (`resume_input`). On hang-up it does the same, then
+  frees the producer's lane (see Liveness).
 - **`service`** reads lanes round-robin, one record per call. It hands each
   record to the handler where it lies, then advances that lane's `head`.
 - **Ingress backpressure.** The handler is the participant's `try_receive`.
@@ -201,52 +208,75 @@ the doorbell socket.
   lost there, which is the inbox-full rule.
 - **Coalesced wake-ups.** A producer rings the doorbell only when the consumer
   has said it is about to sleep:
-  - The consumer, finding every lane empty, drains the doorbell. It then sets
-    `sleeping` and checks the lanes again. If one has a record, it clears
-    `sleeping` and carries on.
+  - The consumer, finding every lane empty, sets `sleeping` and checks the
+    lanes again. If one has a record, it clears `sleeping` and carries on.
   - A producer publishes `tail`, then loads `sleeping`. If it is 1, the
-    producer rings.
+    producer rings: it writes one byte to its connection.
   - Only the consumer clears `sleeping`, when it wakes and starts reading.
 
   Both pairs of operations are sequentially consistent. So either the
   consumer's recheck sees the new record, or the producer sees `sleeping` and
   rings: a record is never stranded. Under load the consumer rarely sleeps,
   and producers rarely make a syscall. While a wake-up is in flight, several
-  producers may ring; the drain absorbs the extra datagrams.
+  producers may ring. Each connection's source drains its bytes, and a byte
+  left over only makes a spurious wake-up.
 
   Producers don't clear the flag themselves (by swapping it to 0) because a
-  producer can die, or its `sendto` can fail, between clearing it and ringing.
-  Every later producer would then see 0 and skip the doorbell, and one crash
-  would stall every lane. With the flag left set, the next send from any
-  producer rings.
-- **A missed ring is bounded.** If the record whose ring was missed is the last
-  one sent, nobody rings again. So on each liveness-timer tick the owner checks
-  the lanes, and kicks the source if any holds a record. A crashed producer's
-  last records, or a ring lost to a failed `sendto`, wait at most one tick.
+  producer can die between clearing it and ringing. Every later producer
+  would then see 0 and skip the doorbell, and one crash would stall every
+  lane. With the flag left set, the next send from any producer rings.
+- **A missed ring can't strand a record.** A producer that dies between
+  publishing and ringing closes its connection as it dies, and the hang-up
+  wakes the consumer. A ring whose write would block isn't needed: bytes are
+  already waiting on that connection, so the consumer will wake anyway. Any
+  other write error means the consumer is gone.
 - **While records remain,** the source stays kicked: it calls `resume_input`
   on itself when its budget runs out. Otherwise a consumer that stopped early
-  with no doorbell datagram pending would not be serviced again.
+  with no ring byte pending would not be serviced again.
 
 ### Doorbell
 
-A **loopback UDP socket** on every platform. The consumer binds
-`127.0.0.1:0` and writes the port into the inbox header. Producers send a
-1-byte datagram to it from one unconnected socket per process.
+An **AF_UNIX stream connection per producer participant**, on every
+platform. The owner listens on `<dir>/<key>.sock`. Each producer that
+reaches the inbox connects once, says hello with its key, and keeps the
+connection for as long as it holds its lane.
 
-- It is the only wake primitive that `WSAPoll` waits on and that the external
-  loop can watch. An eventfd can't be opened by another process by name, and a
-  Windows named event isn't a socket.
-- It is the same mechanism as the Windows wake already in `PollBackend`,
-  proven there on CI.
-- It costs one `sendto` per wake-up, and only when the consumer is asleep.
-- Any local process can send to the port. That causes a spurious wake-up and
-  nothing else: the consumer only ever trusts the lanes. That is no more
-  exposure than today's UDP data ports.
-
-An AF_UNIX datagram socket in the per-user directory would keep other users
-out on Linux and macOS. It fits behind the same small interface if wanted
-later. Windows has no AF_UNIX datagram sockets, so it can't be the only
-mechanism.
+- **Why a socket.** It is the only kind of handle that `WSAPoll` waits on
+  and that the external loop can watch on every platform. An eventfd can't
+  be opened by another process, and an external loop on Windows (libuv's,
+  for one) generally can't watch a named event.
+- **Why AF_UNIX, not loopback UDP:**
+  - The socket is a file in the per-user directory, so other users can't
+    connect. Any local process can send to a UDP port.
+  - It works wherever the directory is shared, across network namespaces
+    too. A loopback UDP doorbell would reach the sender's own namespace and
+    wake nobody.
+  - A connection tells each side when the other dies, at once. That replaces
+    probing for dead producers and dead consumers, and the timer that bounded
+    a missed ring (see Liveness).
+  - It runs both ways, which a later "lane has room" signal can use.
+- **Windows** has AF_UNIX stream sockets since Windows 10 1803, and no
+  datagram ones, so stream it is everywhere. Checked on Windows 11 with
+  `WSAPoll`:
+  - a pending connection makes the listener readable;
+  - a ring byte makes the connection readable, and draining it clears that;
+  - a peer that closes shows as a hang-up.
+- **Connecting doesn't wait for the owner.** A connect completes against the
+  listener's backlog, without the owner running. So `can_reach` can connect
+  even to a participant served by the same thread.
+  - On POSIX a nonblocking connect succeeds or fails at once. A full backlog
+    fails, and `can_reach` says no.
+  - On Windows it reports would-block, then completes within a moment.
+    `can_reach` waits a few milliseconds at most for the socket to become
+    writable. Eight connects to a listener with a backlog of 4 and no
+    `accept` all completed by the first wait.
+- **Cost.** One write per wake-up, only when the consumer is asleep: the same
+  as a datagram. The owner waits on one socket per producer (at most `lanes`)
+  plus the listener, and a producer on one per inbox it reaches.
+- **Path length.** Socket paths are limited to 108 bytes (104 on macOS). The
+  default directories leave room. A `transport.shmem.directory` too long for
+  `<key>.sock` fails at start, and the participant runs without the
+  transport.
 
 ### Shared objects per platform
 
@@ -258,6 +288,10 @@ mechanism.
 
 macOS POSIX shared memory can be sized only once. The inbox's size is fixed,
 and phase 5's segment grows by adding extents, so that's enough.
+
+The doorbell socket `<key>.sock` is a file on every platform, and stays after
+its owner dies, on Windows too. Its owner removes it on a clean close, and
+the reaper after a crash.
 
 ### Liveness
 
@@ -274,26 +308,31 @@ reaper), made concrete:
     while the owner lives. When the owner's process exits, crash included, the
     kernel closes the handle and the file disappears. This is simpler than
     `LockFileEx`: no separate lock step, and no file is left behind.
-- **Probing.** A participant is dead if its lock file is gone, or (POSIX) its
-  lock can be taken. A lock file is in place before a participant creates its
-  inbox or announces its locator, so a participant that anyone has met has
-  one. A missing file therefore means a sweep or the kernel already removed it.
-  Any other failure, such as a permission error, counts as alive, possibly
-  stalled.
-- **A dead producer.** The inbox owner, on a timer (`attach_runtime`), probes
-  the holder of each claimed lane. It frees a dead one's lane, discarding what
-  it holds.
-- **A producer leaving cleanly** sets `departing` on its lanes. The owner
-  frees a departing lane once it is empty. Only the owner frees lanes.
-- **A dead consumer.** On the same timer, a producer probes the owner of each
-  inbox it has mapped, and unmaps and forgets a dead one. Sends to it had
-  already stopped mattering: discovery removes the peer when its lease
-  expires.
-- **Sweeps.** At start, and on the timer, a participant tries to lock every
-  `*.lock` in the directory. A lock it takes is a dead participant's. It
-  removes that participant's inbox (POSIX) and lock file, then releases the
-  lock. On Windows the kernel has already done this, and a sweep has nothing
-  to do.
+  - **Order:** the lock file is in place before its participant creates its
+    doorbell socket or inbox, or announces its locator.
+- **A producer that leaves or dies** closes its connection. For a process
+  that dies, the kernel closes it. The owner's connection source sees the
+  hang-up. It reads what the lane still holds, since a published record is
+  whole, and then frees the lane. A clean leave and a crash take the same
+  path, and nothing has to be probed. Only the owner frees lanes.
+- **A consumer that leaves or dies** closes the other end, in the same way.
+  The producer's connection source sees the hang-up, and the producer unmaps
+  and forgets that inbox. Sends to it had already stopped mattering:
+  discovery removes the peer when its lease expires.
+- **Sweeps** remove what a crashed participant leaves behind: its doorbell
+  socket, and on POSIX its inbox. They run at start and on a slow timer
+  (`attach_runtime`).
+  - **POSIX:** a participant tries to lock every `*.lock` in the directory. A
+    lock it takes is a dead participant's, and taking it makes this
+    participant the only reaper. It removes the inbox, the socket and the lock
+    file, then releases the lock.
+  - **Windows:** the kernel has already removed the lock file and the inbox.
+    A `<key>.sock` with no `<key>.lock` beside it is a dead participant's,
+    and is deleted. Two sweepers deleting it at once is harmless.
+
+Only sweeps probe lock files. Connections, lock files and mappings are
+close-on-exec. A child forked without exec still holds its parent's, so the
+parent's death shows only once the child exits too, as with `flock` alone.
 
 ### Configuration
 
@@ -339,7 +378,7 @@ as they are touched. Windows commits the whole mapping against the pagefile.
     `can_reach`. Without it, discovery filters through UDP and discards every
     `shmem` locator.
 - `attach_backend` registers the inbox source; `attach_runtime` arms the
-  liveness timer.
+  sweep timer.
 - Metatraffic stays on the discovery transport (UDP).
 - RTPS message protection (security) works unchanged, since a message is a
   message. Payload protection only matters once payloads go by reference, in
@@ -363,18 +402,22 @@ with it copies 4 to 6.
 - **Unit tests,** single-process. Two mappings of one object behave as two
   processes would.
   - The lane ring: wrap-around, full, and exactly full.
-  - Lane claiming, departing and freeing.
+  - Lane claiming and freeing.
   - The sleeping-flag handshake, raced from threads with the runtime's
     deterministic test seams.
-  - A producer that publishes but never rings (standing in for a crash or a
-    failed `sendto`): another producer's send still wakes the consumer, and
-    with no other sender the timer tick does.
+  - A producer that publishes, then closes its connection without ringing
+    (standing in for a crash): the hang-up wakes the consumer, which delivers
+    what was published and frees the lane.
 - **Platform tests** on Linux, macOS and Windows CI:
   - creating, opening and removing the shared objects;
-  - the lock-file life cycle, including the create-then-rename on POSIX, and
-    probing a participant whose lock file a sweep has removed;
-  - `can_reach` refusing an inbox from another network namespace (Linux, a
-    peer under `unshare --net`);
+  - the lock-file life cycle, including the create-then-rename on POSIX;
+  - the doorbell socket:
+    - a nonblocking connect with the owner not running, from the owner's own
+      thread;
+    - a full backlog;
+    - hang-up seen on both sides;
+    - the path-length check;
+  - sweeps removing a dead participant's socket (and on POSIX its inbox);
   - the host token race;
   - the directory checks.
 - **Multi-process tests** (`integration-tests`): a writer and reader process
@@ -384,6 +427,8 @@ with it copies 4 to 6.
   - A producer killed mid-stream (its lane freed), and a consumer killed (its
     inbox swept by the next run).
   - More producers than lanes falling back to UDP.
+  - On Linux, two processes in different network namespaces (`unshare
+    --net`) sharing the directory, still reaching each other.
 - **Interop:** the dds-rtps suite with the transport enabled. Other vendors on
   the same host must ignore the `shmem` locator and keep talking UDP.
 
@@ -392,19 +437,21 @@ with it copies 4 to 6.
 1. **Platform layer:**
    - the per-user directory and host token;
    - shared-object create, open, map and remove;
-   - lock files and probing.
+   - lock files and probing;
+   - AF_UNIX stream listen and nonblocking connect.
 
    Tested on all three CI platforms.
 2. **The inbox:**
-   - the layout, lane rings, claiming, `departing` and freeing;
+   - the layout, lane rings, claiming and freeing;
    - the sleeping-flag handshake.
 
    Pure shared-memory code, with unit tests.
 3. **`ShmemTransport`:**
    - the locator layout and silent filtering;
-   - `can_reach`, `send_gather`, the doorbell, and the inbox `Source` with
-     ingress backpressure;
-   - the liveness timer and sweeps.
+   - `can_reach` and `send_gather`;
+   - the doorbell connections, and the inbox `Source` with ingress
+     backpressure;
+   - hang-ups, and sweeps on their timer.
 4. **Participant integration:**
    - the composite transport and `transport.shmem` configuration;
    - advertising the shared-memory locator and giving discovery
@@ -413,14 +460,17 @@ with it copies 4 to 6.
    - a CI leg running the integration and interop suites with the transport
      enabled.
 
-## Decisions to confirm
+## Decisions
 
 1. **Lanes** (one SPSC ring per producer participant) instead of a single
-   MPSC ring, for the reasons above.
-2. **A loopback UDP doorbell** on every platform, with AF_UNIX possible later
-   on POSIX.
+   MPSC ring, for the reasons above. Confirmed in review of #226.
+2. **An AF_UNIX connection per producer as the doorbell**, on every platform.
+   It replaces the loopback UDP doorbell first proposed in #226:
+   - UDP let any local user ring;
+   - it failed across network namespaces;
+   - it said nothing about liveness, which then needed probing and a timer.
 3. **Opt-in** (`enabled = false`) until it has run in CI and the interop suite
-   for a while.
+   for a while. Confirmed in review of #226.
 
 ## Open questions
 

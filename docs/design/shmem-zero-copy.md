@@ -71,7 +71,9 @@ it.
 - **Wake-up:** the consumer sleeps on a per-inbox doorbell and producers
   ring it, only when the consumer has said it is about to sleep. The doorbell
   must be a readiness source of the runtime's progress backends, which wait
-  only on sockets on Windows, so it is a loopback UDP socket on every platform
+  only on sockets on Windows. So it is a socket on every platform: each
+  producer participant holds an AF_UNIX stream connection to the inbox's
+  owner, which also tells each side when the other dies
   (`shmem-inbox-transport.md`).
 - **A full inbox drops the message.** BEST_EFFORT loses it. RELIABLE repairs
   it through RTPS: the reader sees a gap, NACKs it, and the writer resends,
