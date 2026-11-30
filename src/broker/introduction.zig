@@ -235,11 +235,14 @@ fn isZero(bytes: []const u8) bool {
 
 // ── Version and feature selection ────────────────────────────────────────
 
-/// Each range has minimum ≤ maximum and its own major.
+/// Each range has minimum ≤ maximum and overlaps no other range of its
+/// major; gaps between ranges of one major are allowed.
 pub fn validateVersionRanges(ranges: []const schema.VersionRange) ValueError!void {
     for (ranges, 0..) |r, i| {
         if (r.minimum_minor > r.maximum_minor) return error.InvalidServiceValue;
-        for (ranges[0..i]) |earlier| if (earlier.major_version == r.major_version) return error.InvalidServiceValue;
+        for (ranges[0..i]) |e| {
+            if (e.major_version == r.major_version and e.minimum_minor <= r.maximum_minor and r.minimum_minor <= e.maximum_minor) return error.InvalidServiceValue;
+        }
     }
 }
 
@@ -259,7 +262,8 @@ pub fn selectVersion(local: []const schema.VersionRange, remote: []const schema.
         const low = @max(l.minimum_minor, r.minimum_minor);
         const high = @min(l.maximum_minor, r.maximum_minor);
         if (low > high) continue;
-        if (best == null or l.major_version > best.?.major) best = .{ .major = l.major_version, .minor = high };
+        if (best == null or l.major_version > best.?.major or (l.major_version == best.?.major and high > best.?.minor))
+            best = .{ .major = l.major_version, .minor = high };
     };
     return best;
 }
@@ -535,6 +539,20 @@ test "version selection takes the highest common major, then minor" {
     try testing.expectEqual(null, selectVersion(&local, &.{.{ .major_version = 1, .minimum_minor = 4, .maximum_minor = 6 }}));
     try validateVersionRanges(&local);
     try testing.expectError(error.InvalidServiceValue, validateVersionRanges(&.{ local[0], local[0] }));
+}
+
+test "version ranges may leave gaps within a major" {
+    const R = schema.VersionRange;
+    const gapped = [_]R{ .{ .major_version = 1, .minimum_minor = 0, .maximum_minor = 1 }, .{ .major_version = 1, .minimum_minor = 3, .maximum_minor = 4 } };
+    try validateVersionRanges(&gapped);
+    try testing.expectError(error.InvalidServiceValue, validateVersionRanges(&.{ gapped[1], .{ .major_version = 1, .minimum_minor = 4, .maximum_minor = 6 } }));
+    try testing.expectError(error.InvalidServiceValue, validateVersionRanges(&.{ gapped[1], .{ .major_version = 1, .minimum_minor = 0, .maximum_minor = 3 } }));
+    try testing.expectError(error.InvalidServiceValue, validateVersionRanges(&.{.{ .major_version = 1, .minimum_minor = 2, .maximum_minor = 1 }}));
+    const wide = [_]R{.{ .major_version = 1, .minimum_minor = 0, .maximum_minor = 9 }};
+    try testing.expectEqual(Version{ .major = 1, .minor = 4 }, selectVersion(&gapped, &wide).?);
+    try testing.expectEqual(Version{ .major = 1, .minor = 4 }, selectVersion(&wide, &gapped).?);
+    try testing.expectEqual(Version{ .major = 1, .minor = 1 }, selectVersion(&gapped, &.{.{ .major_version = 1, .minimum_minor = 0, .maximum_minor = 2 }}).?);
+    try testing.expectEqual(null, selectVersion(&gapped, &.{.{ .major_version = 1, .minimum_minor = 2, .maximum_minor = 2 }}));
 }
 
 test "feature selection keeps requirements, offers and dependencies" {
