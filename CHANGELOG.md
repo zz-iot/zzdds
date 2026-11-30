@@ -10,6 +10,13 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-11-30
 
+- Broker client admission: `src/broker/client_admission.zig` takes a client from its
+  directed SPDP request through UDP path validation, the broker's offer and REGISTER to a
+  validated ACCEPT, as a state machine its owner drives with the time and received
+  messages. It resends the current message until the attempt's deadline, backs off and
+  retries with fresh identities, and stops or backs off on ADMISSION_REJECT by reason.
+  `wire.writeFrame` serializes a body type into a Frame. Nothing drives it yet.
+
 - Broker service introduction: `src/broker/introduction.zig` reads and writes the
   provisional vendor SPDP parameters that announce the broker service (0x8004) and carry a
   client's directed request (0x8005) and the broker's offer (0x8006), in either byte order,

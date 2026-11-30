@@ -175,6 +175,26 @@ fn entityId(kind: u8) schema.EntityIdBytes {
     return .{ @truncate(key >> 16), @truncate(key >> 8), @truncate(key), kind };
 }
 
+/// Local established endpoints take entity keys in CONTROL/STATE pairs
+/// from a 24-bit space that excludes the bootstrap key.
+pub const first_entity_key: u32 = 1;
+pub const max_entity_key: u32 = (1 << 24) - 1;
+
+/// Takes the next pair of entity keys from `next.*`, skipping the bootstrap
+/// key; null once the space is spent.
+pub fn allocateEntityKeys(next: *u32) ?u32 {
+    var key = next.*;
+    if (key <= schema.BOOTSTRAP_ENTITY_KEY and schema.BOOTSTRAP_ENTITY_KEY - key <= 1) key = schema.BOOTSTRAP_ENTITY_KEY + 1;
+    if (key == 0 or key >= max_entity_key) return null;
+    next.* = key + 2;
+    return key;
+}
+
+/// The entity key of an endpoint GUID.
+pub fn entityKey(guid: *const [16]u8) u32 {
+    return std.mem.readInt(u24, guid[12..15], .big);
+}
+
 pub const ValueError = error{InvalidServiceValue};
 
 /// Checks a decoded capabilities parameter: known role bits only, one
@@ -528,6 +548,26 @@ test "service values are checked semantically" {
     try testing.expect(!offerAnswers(&offer, &request, &digests[0], &digests[1]));
     offer.introduction_id = @splat(0);
     try testing.expectError(error.InvalidServiceValue, validateOffer(&offer));
+}
+
+test "entity keys are allocated in pairs around the bootstrap key" {
+    const b = schema.BOOTSTRAP_ENTITY_KEY;
+    var next: u32 = first_entity_key;
+    try testing.expectEqual(@as(?u32, 1), allocateEntityKeys(&next));
+    try testing.expectEqual(@as(u32, 3), next);
+    for ([_]u32{ b - 1, b }) |start| {
+        next = start;
+        try testing.expectEqual(@as(?u32, b + 1), allocateEntityKeys(&next));
+        try testing.expectEqual(b + 3, next);
+    }
+    next = b - 2;
+    try testing.expectEqual(@as(?u32, b - 2), allocateEntityKeys(&next));
+    next = max_entity_key - 1;
+    try testing.expectEqual(@as(?u32, max_entity_key - 1), allocateEntityKeys(&next));
+    try testing.expectEqual(@as(?u32, null), allocateEntityKeys(&next));
+    var guid: [16]u8 = @splat(0);
+    guid[12..16].* = introduction_writer;
+    try testing.expectEqual(b, entityKey(&guid));
 }
 
 test "version selection takes the highest common major, then minor" {
