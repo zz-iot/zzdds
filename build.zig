@@ -425,6 +425,26 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // ── Code generation: idl/broker_wire.idl → broker_wire.zig ──────────────
+    //
+    // The provisional broker control schema. --generate-views adds the borrowed
+    // View types src/broker/wire.zig decodes into, so no decode reserves the
+    // schema's sequence ceilings (docs/design/broker/wire.md).
+    const gen_broker = b.addRunArtifact(zidl_exe);
+    gen_broker.addArgs(&.{ "-b", "zig", "--no-typeobject-support", "--generate-views", "-o" });
+    const gen_broker_dir = gen_broker.addOutputDirectoryArg("zzdds-generated-broker");
+    gen_broker.addFileArg(b.path("idl/broker_wire.idl"));
+    const broker_gen_path = gen_broker_dir.path(b, "broker_wire.zig");
+    const generated_broker_mod = b.createModule(.{
+        .root_source_file = broker_gen_path,
+        .target = target,
+        .sanitize_thread = sanitize_thread,
+        .imports = &.{
+            .{ .name = "zidl_cdr", .module = runtime.codec },
+            .{ .name = "zidl_bindings", .module = runtime.bindings },
+        },
+    });
+
     // ── Build-time feature flags ──────────────────────────────────────────────
 
     const ipv4 = b.option(bool, "ipv4", "Include IPv4 UDP transport (default: true)") orelse true;
@@ -500,6 +520,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zzdds_generated", .module = generated_dcps_mod },
             .{ .name = "zzdds_ext_generated", .module = generated_zzdds_mod },
             .{ .name = "zzdds_disc_generated", .module = generated_rtps_disc_mod },
+            .{ .name = "zzdds_broker_generated", .module = generated_broker_mod },
         },
     });
     zzdds_mod.addOptions("build_options", build_options);
@@ -734,6 +755,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "zzdds_generated", .module = generated_dcps_mod_lib },
                     .{ .name = "zzdds_ext_generated", .module = generated_zzdds_mod_lib },
                     .{ .name = "zzdds_disc_generated", .module = generated_rtps_disc_mod },
+                    .{ .name = "zzdds_broker_generated", .module = generated_broker_mod },
                 },
             }),
             // See zidl_cdr_lib's matching comment: -Dsanitize-thread=true
@@ -1779,10 +1801,6 @@ pub fn build(b: *std.Build) void {
     const design_step = b.step("test-design-models", "Check the broker schema registry, wire vectors and generated codec");
     const design_run = b.addSystemCommand(&.{ "python3", "scripts/check_design_specs.py" });
     design_step.dependOn(&design_run.step);
-    const gen_broker = b.addRunArtifact(zidl_exe);
-    gen_broker.addArgs(&.{ "-b", "zig", "--no-typeobject-support", "-o" });
-    const gen_broker_dir = gen_broker.addOutputDirectoryArg("zzdds-generated-broker-draft");
-    gen_broker.addFileArg(b.path("docs/design/schema/broker-control-draft.idl"));
     const broker_codec_test = b.addTest(.{
         .name = "broker_wire_codec",
         .root_module = b.createModule(.{
@@ -1791,7 +1809,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "wire", .module = b.createModule(.{
-                    .root_source_file = gen_broker_dir.path(b, "broker-control-draft.zig"),
+                    .root_source_file = broker_gen_path,
                     .target = target,
                     .optimize = optimize,
                     .imports = &.{ .{ .name = "zidl_cdr", .module = runtime.codec }, .{ .name = "zidl_bindings", .module = runtime.bindings } },
@@ -2290,6 +2308,14 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zzdds_generated", .module = generated_dcps_mod_llvm_safe },
             .{ .name = "zzdds_ext_generated", .module = generated_zzdds_mod_llvm_safe },
             .{ .name = "zzdds_disc_generated", .module = generated_rtps_disc_mod_llvm_safe },
+            .{ .name = "zzdds_broker_generated", .module = b.createModule(.{
+                .root_source_file = broker_gen_path,
+                .target = target_llvm_safe,
+                .imports = &.{
+                    .{ .name = "zidl_cdr", .module = runtime_llvm_safe.codec },
+                    .{ .name = "zidl_bindings", .module = runtime_llvm_safe.bindings },
+                },
+            }) },
         },
     });
     zzdds_mod_llvm_safe.addOptions("build_options", build_options);
@@ -2569,6 +2595,15 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zzdds_generated", .module = generated_dcps_mod_tsan },
             .{ .name = "zzdds_ext_generated", .module = generated_zzdds_mod_tsan },
             .{ .name = "zzdds_disc_generated", .module = generated_rtps_disc_mod_tsan },
+            .{ .name = "zzdds_broker_generated", .module = b.createModule(.{
+                .root_source_file = broker_gen_path,
+                .target = target,
+                .sanitize_thread = true,
+                .imports = &.{
+                    .{ .name = "zidl_cdr", .module = runtime_tsan.codec },
+                    .{ .name = "zidl_bindings", .module = runtime_tsan.bindings },
+                },
+            }) },
         },
     });
     zzdds_mod_tsan.addOptions("build_options", build_options);

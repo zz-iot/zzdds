@@ -10,6 +10,14 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-11-29
 
+- Broker wire, the start of the broker's first slice. The provisional draft-3 schema moves
+  to `idl/broker_wire.idl` and is generated with borrowed `View` types.
+  `src/broker/wire.zig` checks a received Frame's length, encapsulation, magic, version,
+  operation, encoding and padding without decoding its body. It decodes bodies in place
+  rather than into storage sized for the schema's 1 MiB ceilings, and writes Frames.
+  Bootstrap bodies decode strictly, and every body must be consumed exactly. Nothing uses
+  it yet.
+
 - `publish_loan_raw` takes a `source_timestamp`, as `write_raw` does (`TIME_INVALID` is now);
   the Zig facade gains `publishLoanRawWithTimestamp`. With zidl v0.3.48, every
   generated write in C, C++, Zig and Java (timestamped or not, builders included)
