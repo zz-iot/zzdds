@@ -163,9 +163,13 @@ participants. Past that, `can_reach` says no and those peers use UDP.
   frees whatever lane that key holds (see Liveness).
 
   The mapping, connection and lane are cached by participant key. Any failure
-  means no, and selection picks the peer's UDP locator instead. The check is
-  made when discovery filters a peer's locators, so it happens once per peer,
-  not per send.
+  means no, and selection picks the peer's UDP locator instead. A no is
+  remembered by key too, so a peer's answer never changes while it lives (see
+  Alongside other transports). Each sweep also probes the keys remembered
+  with a no, and forgets those that are dead: their lock file is gone, or on
+  POSIX its lock can be taken. Another participant's sweep may already have
+  removed a dead peer's files, so this check can't rely on finding them. The check is made when discovery filters a peer's locators, so
+  it does real work once per peer, not per send.
 - **`send_gather`** copies the gather list into the lane as one record and
   publishes it by storing `tail`. Threads in one process that send to the
   same inbox serialize on an in-process mutex per lane. That lock is never in
@@ -384,6 +388,55 @@ as they are touched. Windows commits the whole mapping against the pagefile.
   message. Payload protection only matters once payloads go by reference, in
   phase 5.
 
+## Alongside other transports
+
+How a participant with shared memory enabled behaves next to UDP, TCP and
+other DDS implementations.
+
+- **Which path a peer gets.** A participant chooses a path for each peer it
+  sends to, from the locators that peer announces. Shared memory is used
+  whenever `can_reach` says yes. The network transport carries everything
+  else:
+  - a peer on another host, under another user, or in a container that
+    doesn't share the per-user directory: its host token differs;
+  - a peer whose inbox has another layout version (another zzdds release):
+    the locator's `port` says so;
+  - a peer whose inbox has no free lane;
+  - a peer with the transport disabled: it announces no `shmem` locator.
+
+  Each direction is chosen by its sender. A may reach B's inbox while B,
+  finding A's lanes full, sends to A over UDP. Both directions still work.
+- **One path per peer, for the peer's life.** `can_reach` remembers its
+  answer for a peer, yes or no (see Sending). Reader and writer proxies take
+  the peer's locators again on every lease refresh, and a fresh answer could
+  move the peer between shared memory and the network. Messages sent just
+  before and after such a move could then arrive out of order. With the answer
+  fixed, a peer never switches paths while it lives. The cost: a peer refused
+  for lack of lanes stays on the network even after a lane frees, until it
+  leaves and is discovered again.
+- **Discovery is unchanged.** SPDP, SEDP and all other metatraffic stay on
+  UDP. A participant finds same-host peers exactly as now, and learns from
+  their locators that it can use shared memory. User data and its HEARTBEATs,
+  ACKNACKs and GAPs go over the lanes.
+- **TCP.** With TCP enabled, the composite wraps TCP instead of UDP. Shared
+  memory comes first either way. Remote peers use TCP as now, reconnects and
+  replay included (see the composite's table).
+- **Fan-out.** A writer sends to each matched reader separately, over the
+  path chosen for that reader's participant. zzdds announces no multicast
+  locators for user data, so over UDP this is already one datagram per
+  reader. Over shared memory it becomes one copy into a lane per reader,
+  with no syscall. Phase 5 shrinks each of those copies to a reference.
+- **Other implementations.** Their shared-memory transports are their own
+  (see Non-goals). On one host, zzdds and another vendor talk UDP as now.
+  zzdds never takes another vendor's locator for its own, since the host
+  token wouldn't match. The other vendor has to ignore zzdds's `shmem`
+  locator: see Open questions.
+- **Security.** The per-user directory is the trust boundary. Other users
+  can't open an inbox, connect to a doorbell or touch the lock files. The same
+  user's processes are trusted, as they are with the rest of the user's
+  files. RTPS message protection applies over a lane as over UDP, and access control
+  decides matching as before.
+
 ## What changes for a sample
 
 For a large sample between two processes on one host, phase 4 changes the
@@ -426,7 +479,8 @@ with it copies 4 to 6.
   - A full lane counted as a drop and repaired, with no retry loop.
   - A producer killed mid-stream (its lane freed), and a consumer killed (its
     inbox swept by the next run).
-  - More producers than lanes falling back to UDP.
+  - More producers than lanes falling back to UDP, and staying there when a
+    lane frees.
   - On Linux, two processes in different network namespaces (`unshare
     --net`) sharing the directory, still reaching each other.
 - **Interop:** the dds-rtps suite with the transport enabled. Other vendors on
@@ -448,7 +502,7 @@ with it copies 4 to 6.
    Pure shared-memory code, with unit tests.
 3. **`ShmemTransport`:**
    - the locator layout and silent filtering;
-   - `can_reach` and `send_gather`;
+   - `can_reach` with its remembered answers, and `send_gather`;
    - the doorbell connections, and the inbox `Source` with ingress
      backpressure;
    - hang-ups, and sweeps on their timer.
