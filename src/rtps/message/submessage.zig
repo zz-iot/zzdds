@@ -228,6 +228,9 @@ pub const InlineQosParam = struct {
 /// Backed by a caller-supplied buffer to avoid allocation.
 pub const InlineQos = struct {
     params: []InlineQosParam,
+    /// The ParameterList exactly as received, through its PID_SENTINEL, in
+    /// the submessage's byte order.
+    raw: []const u8 = &.{},
 
     /// Look up a parameter by PID. Returns the first match or null.
     pub fn get(self: InlineQos, pid: ParameterId) ?[]const u8 {

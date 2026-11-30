@@ -121,6 +121,7 @@ fn parseInlineQos(
     param_buf: []sub.InlineQosParam,
 ) ParseError!sub.InlineQos {
     var count: usize = 0;
+    const start = r.pos;
     while (true) {
         const pid_raw = try r.readU16();
         const pid: sub.ParameterId = @fromBackingInt(@intCast(pid_raw));
@@ -134,7 +135,7 @@ fn parseInlineQos(
         // Align to 4 bytes after each parameter.
         r.align4();
     }
-    return .{ .params = param_buf[0..count] };
+    return .{ .params = param_buf[0..count], .raw = r.buf[start..r.pos] };
 }
 
 // ── SequenceNumberSet parser ──────────────────────────────────────────────────

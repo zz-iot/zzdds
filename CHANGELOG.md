@@ -10,6 +10,12 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-11-30
 
+- Broker bootstrap messages: `src/broker/bootstrap_rtps.zig` builds and recognises the
+  RTPS messages for broker bootstrap: directed SPDP carrying the service request or offer
+  in inline QoS, and Frames on the predefined introduction endpoints. The RTPS message
+  builder takes extra encoded inline-QoS parameters, and the parser keeps the received
+  inline-QoS list's exact bytes. Nothing sends or receives these messages yet.
+
 - Broker server admission: `src/broker/server_admission.zig` is the broker's side of
   admission for one scope, as a state machine its owner drives with the time and
   received messages. It challenges UDP requests with a random cookie within the bytes
