@@ -63,15 +63,16 @@ multi-producer, single-consumer ring of RTPS messages in shared memory. Its
 it.
 
 - **Sending** to a same-host locator appends the RTPS message to that
-  participant's inbox. Producers reserve a slot atomically, write it, then
-  publish it.
+  participant's inbox. Each producer participant claims a lane of its own
+  in the inbox, a single-producer ring, writes the message there, then
+  publishes it (`shmem-inbox-transport.md`).
 - **Fan-out** is one small message per reader participant. A slow or
   disconnected reader can only fill its own inbox.
-- **Wake-up:** the consumer sleeps on a per-inbox primitive and producers
-  signal it. The primitive must fit the runtime's progress backends as a
-  readiness source: `eventfd` on Linux, and a named event on Windows, where the
-  poll backend needs a way to wait on it. On macOS it is to be decided. This
-  is the main per-platform work.
+- **Wake-up:** the consumer sleeps on a per-inbox doorbell and producers
+  ring it, only when the consumer has said it is about to sleep. The doorbell
+  must be a readiness source of the runtime's progress backends, which wait
+  only on sockets on Windows, so it is a loopback UDP socket on every platform
+  (`shmem-inbox-transport.md`).
 - **A full inbox drops the message.** BEST_EFFORT loses it. RELIABLE repairs
   it through RTPS: the reader sees a gap, NACKs it, and the writer resends,
   still by reference, since its history holds the chunk. Writers never block
@@ -210,7 +211,8 @@ Three rules decide who cleans up after whom, without races:
    reader giving back its own counts is a release, not a reclamation.
 2. **The OS decides who is dead.** Each participant holds an exclusive lock on
    a per-participant **lock file** for its whole life: `flock` on POSIX, and
-   `LockFileEx` on Windows. Both are held by the process's open file, not by a
+   on Windows the file opened with no sharing and deleted on close
+   (`shmem-inbox-transport.md`). Both are held by the process's open file, not by a
    thread, so a thread exiting changes nothing. The kernel releases the lock
    only when the process exits, crash included, and there is no process-id
    reuse to get wrong. (A Windows named mutex would not do: it belongs to a
@@ -311,7 +313,7 @@ if (SensorFrameDataReader_take_view(&reader, &view, &info, &loan) == DDS_RETCODE
 4. **The shared-memory inbox transport, with payloads inline.** RTPS over
    shared memory first, proving the inboxes, wake-ups, drops and repair,
    liveness locks and sweeps, with no shared payloads yet. This already
-   removes the kernel copies.
+   removes the kernel copies. Designed in `shmem-inbox-transport.md`.
 5. **Payload segments and references:** chunks, generations, the reader
    table and per-reader counts, the retired list, sender-side byte quotas with
    inline fallback, the inline threshold, and growth with a cap.
