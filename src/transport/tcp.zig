@@ -1285,11 +1285,14 @@ pub const TcpTransport = struct {
         const conn = try dialConnection(self.alloc, key, self.config);
         conn.owner = self;
         conn.dedicated = true;
-        conn.channel = self.channels.insert(self.alloc, conn) catch |err| {
+        // Returned from this copy: once conn_mu is released below, the
+        // backend may close and free the connection.
+        const channel = self.channels.insert(self.alloc, conn) catch |err| {
             socketClose(conn.fd);
             self.alloc.destroy(conn);
             return err;
         };
+        conn.channel = channel;
         self.conn_mu.lock();
         if (self.stopping.load(.acquire) or !self.sourceLocked(conn)) {
             const err: anyerror = if (self.stopping.load(.acquire)) error.TransportClosed else error.OutOfMemory;
@@ -1300,7 +1303,7 @@ pub const TcpTransport = struct {
         // The dial completes, or fails, on output readiness.
         if (conn.connecting) self.backend.?.armOutput(&conn.source);
         self.conn_mu.unlock();
-        return conn.channel;
+        return channel;
     }
 
     /// Closes a connection from vtOpenChannel; other and stale channels
