@@ -115,7 +115,6 @@ pub const Reader = struct {
     vendor: header_mod.VendorId,
     addressed: bool = true,
     credited: usize = 0,
-    params: [32]sub.InlineQosParam = undefined,
 
     pub fn init(message: []const u8, local: GuidPrefix) error{Invalid}!Reader {
         const it = parser.MessageIterator.init(message) catch return error.Invalid;
@@ -124,7 +123,8 @@ pub const Reader = struct {
 
     pub fn next(self: *Reader) ?Received {
         while (true) {
-            const sm = (self.it.next(&self.params) catch return null) orelse return null;
+            // Only the raw inline QoS is read, so no per-parameter slots.
+            const sm = (self.it.next(&.{}) catch return null) orelse return null;
             switch (sm) {
                 .info_dst => |d| self.addressed = d.guid_prefix.eql(GuidPrefix.unknown) or d.guid_prefix.eql(self.local),
                 .info_src => |s| {
@@ -138,7 +138,9 @@ pub const Reader = struct {
     }
 
     fn recognise(self: *Reader, d: sub.DataSubmessage) ?Received {
-        if (!self.addressed or !self.vendor.eql(header_mod.VENDOR_ID) or self.sender.eql(self.local)) return null;
+        if (!self.addressed or !self.vendor.eql(header_mod.VENDOR_ID)) return null;
+        // Replies go back by INFO_DST to the sender, so it must be someone.
+        if (self.sender.eql(self.local) or self.sender.eql(GuidPrefix.unknown)) return null;
         if (!d.hasData() or d.isKey()) return null;
         if (d.writer_entity_id.eql(EntityIds.spdp_builtin_participant_writer) and
             (d.reader_entity_id.eql(EntityIds.spdp_builtin_participant_reader) or d.reader_entity_id.eql(EntityIds.unknown)))
@@ -295,6 +297,120 @@ test "several bootstrap samples in one message share it as credit" {
     try testing.expectEqual(msg.len, first.credit);
     try testing.expectEqual(data.len, second.credit);
     try testing.expectEqual(@as(?Received, null), r.next());
+}
+
+/// `msg` with an INFO_SRC from `vendor` and `prefix` inserted after its header.
+fn withInfoSrc(out: []u8, msg: []const u8, vendor: [2]u8, prefix: GuidPrefix) []u8 {
+    const info_src = [_]u8{ 0x0c, 0x01, 20, 0, 0, 0, 0, 0, 2, 5 } ++ vendor ++ prefix.bytes;
+    @memcpy(out[0..rtps_header_len], msg[0..rtps_header_len]);
+    @memcpy(out[rtps_header_len..][0..info_src.len], &info_src);
+    const rest = msg[rtps_header_len..];
+    @memcpy(out[rtps_header_len + info_src.len ..][0..rest.len], rest);
+    return out[0 .. msg.len + info_src.len];
+}
+
+test "INFO_SRC sets the sender and vendor that recognition checks" {
+    const frame: [8]u8 = @splat(0);
+    var buf: [256]u8 = undefined;
+    const msg = try writeIntroduction(&buf, broker_prefix, client_prefix, 1, &frame);
+    const zz = header_mod.VENDOR_ID.bytes;
+    const foreign = [2]u8{ zz[0] ^ 0xff, zz[1] };
+    var out: [300]u8 = undefined;
+
+    // A zzdds INFO_SRC after a foreign header: recognised, from INFO_SRC's sender.
+    var third: GuidPrefix = broker_prefix;
+    third.bytes[0] = 0xee;
+    msg[7] ^= 0xff;
+    var relayed = try Reader.init(withInfoSrc(&out, msg, zz, third), client_prefix);
+    try testing.expect(relayed.next().?.introduction.sender.eql(third));
+    msg[7] ^= 0xff;
+    // A foreign INFO_SRC after a zzdds header, INFO_SRC naming ourselves,
+    // or naming no one: not recognised.
+    for ([_]struct { [2]u8, GuidPrefix }{
+        .{ foreign, third },
+        .{ zz, client_prefix },
+        .{ zz, GuidPrefix.unknown },
+    }) |c| {
+        var r = try Reader.init(withInfoSrc(&out, msg, c[0], c[1]), client_prefix);
+        try testing.expectEqual(@as(?Received, null), r.next());
+    }
+    // Nor a header naming no one.
+    const unknown = try writeIntroduction(&buf, GuidPrefix.unknown, client_prefix, 1, &frame);
+    var anonymous = try Reader.init(unknown, client_prefix);
+    try testing.expectEqual(@as(?Received, null), anonymous.next());
+}
+
+test "a big-endian directed SPDP request is recognised in its byte order" {
+    const value: schema.ServiceRequestContext = .{
+        .descriptor_version = intro.descriptor_version,
+        .service_kind = intro.broker_discovery,
+        .admission_attempt = @splat(1),
+        .client_nonce = @splat(2),
+    };
+    var param: [64]u8 = undefined;
+    const p = try intro.writeParameter(&param, .big, intro.pid_request, value);
+    const sample = [_]u8{ 0, 2, 0, 0, 0, 1, 0, 0 };
+    var buf: [256]u8 = undefined;
+    const msg = try writeDirectedSpdp(&buf, client_prefix, GuidPrefix.unknown, 3, p, &sample);
+    // Turn the little-endian submessages big-endian: E flags, lengths,
+    // octetsToInlineQos, the sequence number and the sentinel.
+    const dst = rtps_header_len;
+    const data = dst + info_dst_len;
+    for ([_]usize{ dst, data }) |at| {
+        msg[at + 1] &= ~sub.FLAG_ENDIANNESS;
+        std.mem.writeInt(u16, msg[at + 2 ..][0..2], std.mem.readInt(u16, msg[at + 2 ..][0..2], .little), .big);
+    }
+    std.mem.writeInt(u16, msg[data + 6 ..][0..2], 16, .big);
+    std.mem.writeInt(u32, msg[data + 20 ..][0..4], 3, .big);
+    const sentinel = data + data_fixed_len + p.len;
+    std.mem.writeInt(u16, msg[sentinel..][0..2], 1, .big);
+
+    var r = try Reader.init(msg, broker_prefix);
+    const got = r.next().?.spdp;
+    try testing.expectEqual(std.builtin.Endian.big, got.endian);
+    try testing.expectEqual(.request, got.kind);
+    var decoded: schema.ServiceRequestContext = undefined;
+    try got.parameter.decode(schema.ServiceRequestContext, &decoded);
+    try testing.expectEqual(value.admission_attempt, decoded.admission_attempt);
+    try testing.expectEqualSlices(u8, &sample, got.sample);
+}
+
+test "DATA_FRAG, DATA without data, key-only DATA and a repeated request are not bootstrap samples" {
+    var param: [64]u8 = undefined;
+    const p = try requestParam(&param);
+    const sample = [_]u8{ 0, 3, 0, 0 };
+    var buf: [256]u8 = undefined;
+    const msg = try writeDirectedSpdp(&buf, client_prefix, broker_prefix, 1, p, &sample);
+    const flags = rtps_header_len + info_dst_len + 1;
+    for ([_]u8{ 0, sub.DataFlags.key_flag }) |payload_flag| {
+        msg[flags] = (msg[flags] & ~(sub.DataFlags.data_present | sub.DataFlags.key_flag)) | payload_flag;
+        var r = try Reader.init(msg, broker_prefix);
+        try testing.expectEqual(@as(?Received, null), r.next());
+    }
+
+    var twice: [128]u8 = undefined;
+    @memcpy(twice[0..p.len], p);
+    @memcpy(twice[p.len..][0..p.len], p);
+    var r = try Reader.init(try writeDirectedSpdp(&buf, client_prefix, broker_prefix, 1, twice[0 .. 2 * p.len], &sample), broker_prefix);
+    try testing.expectEqual(@as(?Received, null), r.next());
+
+    const frame: [8]u8 = @splat(0);
+    var frag: [256]u8 = undefined;
+    var b = builder_mod.MessageBuilder.init(&frag, client_prefix);
+    b.addInfoDst(broker_prefix);
+    b.addDataFrag(.{
+        .reader_entity_id = introduction_reader,
+        .writer_entity_id = introduction_writer,
+        .writer_sn = 1,
+        .fragment_starting_num = 1,
+        .fragments_in_submessage = 1,
+        .fragment_size = frame.len,
+        .data_size = frame.len,
+    }, &frame);
+    const head = b.totalLen() - frame.len;
+    @memcpy(frag[head..][0..frame.len], &frame);
+    var fragmented = try Reader.init(frag[0 .. head + frame.len], broker_prefix);
+    try testing.expectEqual(@as(?Received, null), fragmented.next());
 }
 
 test "writing refuses unaligned parts and a buffer too small" {

@@ -112,10 +112,9 @@ pub const SubMessageHeader = extern struct {
         return (self.flags & FLAG_ENDIANNESS) != 0;
     }
 
-    /// octets_to_next_header in host byte order.
+    /// octets_to_next_header, already decoded to host byte order.
     pub fn contentLen(self: SubMessageHeader) u16 {
-        // The field itself is always LE according to RTPS §9.4.2 Table 9.6.
-        return std.mem.littleToNative(u16, self.octets_to_next_header);
+        return self.octets_to_next_header;
     }
 };
 

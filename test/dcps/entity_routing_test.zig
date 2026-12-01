@@ -120,8 +120,8 @@ const Msg = struct {
         const flags: u8 = le_flag | 0x02 | 0x04; // inline_qos | data_present
         const content_len: u16 = 20 + 28 + @as(u16, @intCast(payload.len));
         var smh = [_]u8{ 0x15, flags, 0, 0 };
-        // octets_to_next_header in the submessage header is always LE (RTPS §9.4.2).
-        std.mem.writeInt(u16, smh[2..4], content_len, .little);
+        // octets_to_next_header follows the submessage's E flag (RTPS §9.4.5.1.3).
+        std.mem.writeInt(u16, smh[2..4], content_len, endian);
         try self.buf.appendSlice(alloc, &smh);
         // extraFlags and octetsToInlineQos follow the submessage's endianness.
         var hdr4: [4]u8 = undefined;

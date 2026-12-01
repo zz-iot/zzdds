@@ -296,6 +296,7 @@ pub const MessageBuilder = struct {
         if (params.group_coherent_sn != null) fixed_len += 12; // PID_GROUP_COHERENT_SET
         if (params.writer_group_info != null) fixed_len += 8; // PID_WRITER_GROUP_INFO
         if (params.lifespan != null) fixed_len += 12; // PID_LIFESPAN
+        std.debug.assert(params.inline_qos_params.len % 4 == 0);
         fixed_len += params.inline_qos_params.len;
         if (has_iqos) fixed_len += 4; // PID_SENTINEL
 
