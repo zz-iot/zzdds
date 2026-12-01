@@ -3431,8 +3431,10 @@ test "openChannel finds IPv6 sockets, and refuses what does not route or is not 
     defer tt.unlisten(&local4, capture.handler());
 
     try std.testing.expectError(error.UnsupportedLocatorKind, tt.openChannel(&Locator.tcp4(.{ 0, 0, 0, 0 }, port), &Locator.udp4(.{ 127, 0, 0, 1 }, 7400)));
-    // Broadcast does not route without SO_BROADCAST.
-    try std.testing.expectError(error.NoRoute, tt.openChannel(&local4, &Locator.udp4(.{ 255, 255, 255, 255 }, 7400)));
+    // What does not route is up to the OS. On Linux, broadcast without
+    // SO_BROADCAST does not (macOS lets it connect).
+    if (builtin.os.tag == .linux)
+        try std.testing.expectError(error.NoRoute, tt.openChannel(&local4, &Locator.udp4(.{ 255, 255, 255, 255 }, 7400)));
 
     {
         const probe = createUnicastSocket(LocatorKind.udp_v6, std.mem.zeroes([16]u8), 0, .{}) catch return;
@@ -3442,12 +3444,14 @@ test "openChannel finds IPv6 sockets, and refuses what does not route or is not 
     const local6 = Locator.udp6(std.mem.zeroes([16]u8), port);
     const ch = try tt.openChannel(&local6, &Locator.udp6(loopback6, 7400));
     try std.testing.expect(!ch.isNone());
-    // A link-local address without a scope does not route.
-    var link_local: [16]u8 = @splat(0);
-    link_local[0] = 0xfe;
-    link_local[1] = 0x80;
-    link_local[15] = 1;
-    try std.testing.expectError(error.NoRoute, tt.openChannel(&local6, &Locator.udp6(link_local, 7400)));
+    // On Linux, neither does a link-local address without a scope.
+    if (builtin.os.tag == .linux) {
+        var link_local: [16]u8 = @splat(0);
+        link_local[0] = 0xfe;
+        link_local[1] = 0x80;
+        link_local[15] = 1;
+        try std.testing.expectError(error.NoRoute, tt.openChannel(&local6, &Locator.udp6(link_local, 7400)));
+    }
 }
 
 test "sendOnChannel replies from the exact socket a datagram arrived on (IPv6)" {
