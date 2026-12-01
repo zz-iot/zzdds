@@ -105,9 +105,11 @@ const Reader = struct {
     }
 
     // Align position to a 4-byte boundary (RTPS §9.4.2.11).
-    fn align4(self: *Reader) void {
+    fn align4(self: *Reader) ParseError!void {
         const rem = self.pos % 4;
-        if (rem != 0) self.pos += 4 - rem;
+        if (rem == 0) return;
+        try self.ensureAvailable(4 - rem);
+        self.pos += 4 - rem;
     }
 };
 
@@ -121,6 +123,7 @@ fn parseInlineQos(
     param_buf: []sub.InlineQosParam,
 ) ParseError!sub.InlineQos {
     var count: usize = 0;
+    const start = r.pos;
     while (true) {
         const pid_raw = try r.readU16();
         const pid: sub.ParameterId = @fromBackingInt(@intCast(pid_raw));
@@ -132,9 +135,9 @@ fn parseInlineQos(
             count += 1;
         }
         // Align to 4 bytes after each parameter.
-        r.align4();
+        try r.align4();
     }
-    return .{ .params = param_buf[0..count] };
+    return .{ .params = param_buf[0..count], .raw = r.buf[start..r.pos] };
 }
 
 // ── SequenceNumberSet parser ──────────────────────────────────────────────────
@@ -380,12 +383,17 @@ pub const MessageIterator = struct {
         if (self.pos >= self.buf.len) return null;
         if (self.buf.len - self.pos < 4) return error.BadSubmessageLength;
 
-        // Read the 4-byte submessage header.
-        // octetsToNextHeader is always little-endian per RTPS §9.4.2 note.
+        // Read the 4-byte submessage header. octetsToNextHeader is in the
+        // submessage's own byte order, given by its E flag (RTPS §9.4.5.1.3).
+        const flags = self.buf[self.pos + 1];
         const smh = SubMessageHeader{
             .submessage_id = self.buf[self.pos],
-            .flags = self.buf[self.pos + 1],
-            .octets_to_next_header = std.mem.readInt(u16, self.buf[self.pos + 2 ..][0..2], .little),
+            .flags = flags,
+            .octets_to_next_header = std.mem.readInt(
+                u16,
+                self.buf[self.pos + 2 ..][0..2],
+                if (flags & sub.FLAG_ENDIANNESS != 0) .little else .big,
+            ),
         };
         self.pos += 4;
 
@@ -485,6 +493,56 @@ test "MessageIterator parses INFO_TS submessage" {
         },
         else => return error.WrongSubmessageType,
     }
+}
+
+fn testHeader(buf: []u8) void {
+    @memcpy(buf[0..4], "RTPS");
+    buf[4] = 2;
+    buf[5] = 5;
+    buf[6] = 0x01;
+    buf[7] = 0x1B;
+    @memset(buf[8..20], 0);
+}
+
+test "MessageIterator rejects inline QoS whose padding runs past the submessage" {
+    // DATA (E|Q|D, extends to the end) whose one parameter, of length 1,
+    // ends the message without the padding to four bytes.
+    var buf: [49]u8 = @splat(0);
+    testHeader(&buf);
+    buf[20] = 0x15;
+    buf[21] = 0x01 | sub.DataFlags.inline_qos | sub.DataFlags.data_present;
+    std.mem.writeInt(u16, buf[26..28], 16, .little); // octetsToInlineQos
+    std.mem.writeInt(u16, buf[44..46], 0x8005, .little);
+    std.mem.writeInt(u16, buf[46..48], 1, .little);
+    buf[48] = 0xaa;
+    var it = try MessageIterator.init(&buf);
+    var params: [4]sub.InlineQosParam = undefined;
+    try std.testing.expectError(error.TooShort, it.next(&params));
+}
+
+test "MessageIterator reads a big-endian submessage's length in its own byte order" {
+    // Big-endian INFO_DST then big-endian DATA, both with explicit lengths.
+    var buf: [20 + 16 + 4 + 20 + 8 + 4]u8 = @splat(0);
+    testHeader(&buf);
+    buf[20] = 0x0e; // INFO_DST
+    std.mem.writeInt(u16, buf[22..24], 12, .big);
+    @memset(buf[24..36], 7);
+    buf[36] = 0x15; // DATA, D
+    buf[37] = sub.DataFlags.data_present;
+    std.mem.writeInt(u16, buf[38..40], 20 + 8, .big);
+    std.mem.writeInt(u16, buf[42..44], 16, .big); // octetsToInlineQos
+    std.mem.writeInt(u32, buf[56..60], 5, .big); // writerSN low
+    @memcpy(buf[60..68], &[_]u8{ 0, 1, 0, 0, 1, 2, 3, 4 });
+    // A big-endian PAD after the DATA.
+    buf[68] = 0x01;
+    var it = try MessageIterator.init(&buf);
+    var params: [4]sub.InlineQosParam = undefined;
+    const dst = (try it.next(&params)).?.info_dst;
+    try std.testing.expectEqual(@as(u8, 7), dst.guid_prefix.bytes[11]);
+    const data = (try it.next(&params)).?.data;
+    try std.testing.expectEqual(@as(i64, 5), data.writer_sn);
+    try std.testing.expectEqualSlices(u8, buf[60..68], data.serialized_payload);
+    try std.testing.expectEqual(@as(?SubMessage, null), try it.next(&params));
 }
 
 test "MessageIterator parses HEARTBEAT submessage" {

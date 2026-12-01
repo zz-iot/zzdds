@@ -747,6 +747,15 @@ registration's token, so a stale callback cannot remove a newer one. Not built y
 limits beyond the table bounds and per-challenge byte credit, retry hints, origin
 leases, the SPDP plumbing and the established CONTROL/STATE endpoints.
 
+`src/broker/bootstrap_rtps.zig` builds and recognises the RTPS messages that carry
+bootstrap: directed SPDP with the request or offer parameter in inline QoS, and Frames on
+the predefined introduction endpoints, each after INFO_DST. Only zzdds-vendor messages
+addressed to the local participant (or to no one in particular) are recognised. Each
+recognised sample is credited with its share of the message, so several requests in one
+datagram cannot each claim all of it. A minimal client sample's request can fall short of
+its challenge plus wrapping; the retransmission then supplies the credit. Nothing sends
+or receives these messages yet.
+
 <a id="origin-inventory-barrier-and-future-pipelining"></a>
 ## Origin inventory barrier and future pipelining
 

@@ -8,7 +8,20 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-01
+
+- RTPS parser: a submessage's length is read in that submessage's byte order, so
+  big-endian submessages with an explicit length are no longer dropped. An inline-QoS
+  parameter whose padding would run past the end of its submessage is now a parse error
+  instead of a panic (or, in ReleaseFast, a read past the buffer).
+
 ## 2026-11-30
+
+- Broker bootstrap messages: `src/broker/bootstrap_rtps.zig` builds and recognises the
+  RTPS messages for broker bootstrap: directed SPDP carrying the service request or offer
+  in inline QoS, and Frames on the predefined introduction endpoints. The RTPS message
+  builder takes extra encoded inline-QoS parameters, and the parser keeps the received
+  inline-QoS list's exact bytes. Nothing sends or receives these messages yet.
 
 - Broker server admission: `src/broker/server_admission.zig` is the broker's side of
   admission for one scope, as a state machine its owner drives with the time and
