@@ -679,13 +679,16 @@ pub const SpdpEndpoints = struct {
         // Parse the RTPS message.
         var it = parser_mod.MessageIterator.init(data) catch return;
         var param_buf: [32]@import("../rtps/message/submessage.zig").InlineQosParam = undefined;
+        // The vendor INFO_SRC names, as the broker exchange reads it.
+        var vendor = it.header.vendor_id;
 
         while (it.next(&param_buf) catch return) |sm| {
             switch (sm) {
+                .info_src => |s| vendor = .{ .bytes = s.vendor_id },
                 .data => |d| {
                     if (!d.writer_entity_id.eql(EntityIds.spdp_builtin_participant_writer))
                         continue;
-                    if (bootstrap_rtps.isServiceIntroduction(it.header.vendor_id, d)) continue;
+                    if (bootstrap_rtps.isServiceIntroduction(vendor, d)) continue;
                     const src_prefix = it.header.guid_prefix;
                     // BYE detection: STATUS_INFO with DISPOSED (0x1) or UNREGISTERED (0x2).
                     // Per RTPS §9.4.5.11 the status bytes are always big-endian.
@@ -1520,6 +1523,10 @@ test "a broker service introduction is not discovered as an ordinary participant
     var buf: [256]u8 = undefined;
     SpdpEndpoints.onReceive(self, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 1, request, &payload), .invalid, .none);
     try std.testing.expectEqual(@as(u32, 0), seen.n);
-    SpdpEndpoints.onReceive(self, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 2, &.{}, &payload), .invalid, .none);
+    // Nor one whose zzdds vendor comes from INFO_SRC after a foreign header.
+    var relayed: [300]u8 = undefined;
+    SpdpEndpoints.onReceive(self, try bootstrap_rtps.testWithInfoSrc(&relayed, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 2, request, &payload), peer), .invalid, .none);
+    try std.testing.expectEqual(@as(u32, 0), seen.n);
+    SpdpEndpoints.onReceive(self, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 3, &.{}, &payload), .invalid, .none);
     try std.testing.expectEqual(@as(u32, 1), seen.n);
 }

@@ -372,6 +372,15 @@ fn withInfoSrc(out: []u8, msg: []const u8, vendor: [2]u8, prefix: GuidPrefix) []
     return out[0 .. msg.len + info_src.len];
 }
 
+/// For tests elsewhere: `msg` from a foreign vendor in its header, then a
+/// zzdds INFO_SRC naming `prefix`, so only INFO_SRC makes it zzdds's.
+pub fn testWithInfoSrc(out: []u8, msg: []u8, prefix: GuidPrefix) error{NoSpaceLeft}![]u8 {
+    if (!@import("builtin").is_test) @compileError("tests only");
+    if (out.len < msg.len + 24) return error.NoSpaceLeft;
+    msg[7] ^= 0xff;
+    return withInfoSrc(out, msg, header_mod.VENDOR_ID.bytes, prefix);
+}
+
 test "INFO_SRC sets the sender and vendor that recognition checks" {
     const frame: [8]u8 = @splat(0);
     var buf: [256]u8 = undefined;

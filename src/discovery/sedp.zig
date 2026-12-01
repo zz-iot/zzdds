@@ -991,10 +991,13 @@ pub const SedpEndpoints = struct {
         var sub_pair = self.subPair();
         var it = parser_mod.MessageIterator.init(data) catch return;
         var param_buf: [32]@import("../rtps/message/submessage.zig").InlineQosParam = undefined;
+        // The vendor INFO_SRC names, as the broker exchange reads it.
+        var vendor = it.header.vendor_id;
 
         while (it.next(&param_buf) catch return) |sm| {
             const src_prefix = it.header.guid_prefix;
             switch (sm) {
+                .info_src => |s| vendor = .{ .bytes = s.vendor_id },
                 .data => |d| {
                     const wid = d.writer_entity_id;
 
@@ -1051,7 +1054,7 @@ pub const SedpEndpoints = struct {
 
                     if (wid.eql(EntityIds.spdp_builtin_participant_writer)) {
                         // The broker exchange owns service introductions.
-                        if (bootstrap_rtps.isServiceIntroduction(it.header.vendor_id, d)) continue;
+                        if (bootstrap_rtps.isServiceIntroduction(vendor, d)) continue;
                         if (self.spdp_relay_fn) |relay|
                             relay(self.spdp_relay_ctx.?, src_prefix, d.writer_sn, payload, it.header.vendor_id);
                         continue;
@@ -1393,7 +1396,10 @@ test "a broker service introduction on the unicast port is not relayed to SPDP" 
     var buf: [256]u8 = undefined;
     SedpEndpoints.onReceive(self, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 1, request, &payload), .invalid, .none);
     try std.testing.expectEqual(@as(u32, 0), relayed.n);
-    SedpEndpoints.onReceive(self, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 2, &.{}, &payload), .invalid, .none);
+    var with_src: [300]u8 = undefined;
+    SedpEndpoints.onReceive(self, try bootstrap_rtps.testWithInfoSrc(&with_src, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 2, request, &payload), peer), .invalid, .none);
+    try std.testing.expectEqual(@as(u32, 0), relayed.n);
+    SedpEndpoints.onReceive(self, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 3, &.{}, &payload), .invalid, .none);
     try std.testing.expectEqual(@as(u32, 1), relayed.n);
 }
 
