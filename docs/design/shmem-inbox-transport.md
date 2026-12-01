@@ -131,18 +131,29 @@ One per participant: a shared object it creates and owns, named from its key
 (`/dev/shm/zzdds-<uid>/<key>.inbox`, macOS `/zz<key>i`, Windows
 `Local\zzdds-<key>-inbox`). Its layout:
 
-- **Header:** magic, layout version, lane count, lane size, and the
-  `sleeping` flag (see Receiving).
+- **Header:** magic, layout version, lane count and lane size, then the
+  `sleeping` flag (see Receiving) on a line of its own.
 - **Lane table:** one entry per lane, holding a `holder`: 0 when the lane is
   free, otherwise the producer's participant key.
 - **Lanes:** each one a single-producer, single-consumer byte ring, with its
-  own `head` (the consumer's) and `tail` (the producer's) on separate cache
-  lines.
+  own `head` (the consumer's) and `tail` (the producer's) on separate lines.
+  They count the bytes ever taken and published, so `tail - head` is what
+  the ring holds.
 
-Records in a lane are a `u32` length, then the RTPS message, padded to 8
-bytes. A record that wouldn't fit before the end of the ring is preceded by a
-wrap marker. The largest message is `Transport.max_flattened_send` (64 KiB),
-and a lane holds at least four of them.
+Fields that different parties write are on separate 128-byte lines, the
+larger of the common cache line sizes, so the layout is the same on every
+target. The rings and the lane table need lock-free 64-bit atomics, so the
+transport is for 64-bit targets only.
+
+Records in a lane are a `u32` length padded to 8 bytes, then the RTPS
+message, padded to 8 bytes too. A record that wouldn't fit before the end of
+the ring is preceded by a wrap marker. The largest message is
+`Transport.max_flattened_send` (64 KiB), and a lane is at least four times
+that.
+
+The consumer checks each record against its lane's bounds before reading it.
+A lane whose `tail` or record lengths make no sense is discarded, and its
+producer hung up on, so a broken producer spoils only its own lane.
 
 **Why one lane per producer.** `shmem-zero-copy.md` sketched one shared ring
 that producers reserve slots in atomically. That has a failure mode the lanes
@@ -371,8 +382,8 @@ parent's death shows only once the child exits too, as with `flock` alone.
 ```toml
 [transport.shmem]
 enabled = false          # opt-in at first
-lanes = 32               # most same-host producer participants per inbox
-lane_bytes = 262144      # per lane; at least 4 × 64 KiB
+lanes = 32               # most same-host producer participants per inbox, 1 to 1024
+lane_bytes = 262144      # per lane, 256 KiB to 64 MiB, a multiple of 8
 directory = ""           # "" = the platform default above
 ```
 
