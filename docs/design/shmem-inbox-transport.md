@@ -376,8 +376,15 @@ lane_bytes = 262144      # per lane; at least 4 × 64 KiB
 directory = ""           # "" = the platform default above
 ```
 
-That's 8 MiB of inbox per participant by default. Linux and macOS commit pages
-as they are touched. Windows commits the whole mapping against the pagefile.
+That's 8 MiB of inbox per participant by default.
+
+- **Linux** allocates all of it when the inbox is created (`fallocate`). A
+  sparse file on a `/dev/shm` that later filled up would crash a producer
+  with SIGBUS on its next write into a new page. This way creating the inbox
+  fails instead, and the participant runs without the transport.
+- **Windows** commits the whole mapping against the pagefile.
+- **macOS** commits pages as they are touched, from virtual memory rather
+  than a file system that can fill.
 
 ### Participant integration
 
@@ -525,7 +532,8 @@ with it copies 4 to 6.
    Tested on all three CI platforms.
 2. **The inbox:**
    - the layout, lane rings, claiming and freeing;
-   - the sleeping-flag handshake.
+   - the sleeping-flag handshake;
+   - allocating the inbox in full on Linux.
 
    Pure shared-memory code, with unit tests.
 3. **`ShmemTransport`:**
