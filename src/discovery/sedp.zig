@@ -38,6 +38,7 @@ const mutex_mod = @import("../util/mutex.zig");
 const time_mod = @import("../util/time.zig");
 const build_opts = @import("build_options");
 const header_mod = @import("../rtps/message/header.zig");
+const bootstrap_rtps = @import("../broker/bootstrap_rtps.zig");
 const runtime_mod = @import("../runtime/core.zig");
 const QueuedReceive = @import("../transport/queued_receive.zig").QueuedReceive;
 const IngressBudget = @import("../transport/ingress_budget.zig").IngressBudget;
@@ -990,10 +991,13 @@ pub const SedpEndpoints = struct {
         var sub_pair = self.subPair();
         var it = parser_mod.MessageIterator.init(data) catch return;
         var param_buf: [32]@import("../rtps/message/submessage.zig").InlineQosParam = undefined;
+        // The vendor INFO_SRC names, as the broker exchange reads it.
+        var vendor = it.header.vendor_id;
 
         while (it.next(&param_buf) catch return) |sm| {
             const src_prefix = it.header.guid_prefix;
             switch (sm) {
+                .info_src => |s| vendor = .{ .bytes = s.vendor_id },
                 .data => |d| {
                     const wid = d.writer_entity_id;
 
@@ -1049,6 +1053,8 @@ pub const SedpEndpoints = struct {
                     if (payload.len == 0) continue;
 
                     if (wid.eql(EntityIds.spdp_builtin_participant_writer)) {
+                        // The broker exchange owns service introductions.
+                        if (bootstrap_rtps.isServiceIntroduction(vendor, d)) continue;
                         if (self.spdp_relay_fn) |relay|
                             relay(self.spdp_relay_ctx.?, src_prefix, d.writer_sn, payload, it.header.vendor_id);
                         continue;
@@ -1355,6 +1361,46 @@ fn emitStringSeqValue(alloc: std.mem.Allocator, names: []const []const u8, le: b
         while (buf.items.len % 4 != 0) try buf.append(alloc, 0);
     }
     return buf.toOwnedSlice(alloc);
+}
+
+test "a broker service introduction on the unicast port is not relayed to SPDP" {
+    const alloc = std.testing.allocator;
+    const mock = @import("../transport/mock.zig");
+    const intro = @import("../broker/introduction.zig");
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt = try mock.MockTransport.init(alloc, net, &.{});
+    defer mt.deinit();
+    const self = try SedpEndpoints.init(alloc, mt.transport());
+    defer self.deinit();
+    const Relayed = struct {
+        n: u32 = 0,
+        fn relay(ctx: *anyopaque, _: GuidPrefix, _: history_mod.SequenceNumber, _: []const u8, _: header_mod.VendorId) void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.n += 1;
+        }
+    };
+    var relayed: Relayed = .{};
+    self.setSpdpRelay(&relayed, Relayed.relay);
+
+    const peer: GuidPrefix = .{ .bytes = @splat(0x42) };
+    const payload = [_]u8{ 0x00, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 };
+    const context: @import("../broker/wire.zig").schema.ServiceRequestContext = .{
+        .descriptor_version = intro.descriptor_version,
+        .service_kind = intro.broker_discovery,
+        .admission_attempt = @splat(1),
+        .client_nonce = @splat(2),
+    };
+    var param_buf: [64]u8 = undefined;
+    const request = try intro.writeParameter(&param_buf, .little, intro.pid_request, context);
+    var buf: [256]u8 = undefined;
+    SedpEndpoints.onReceive(self, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 1, request, &payload), .invalid, .none);
+    try std.testing.expectEqual(@as(u32, 0), relayed.n);
+    var with_src: [300]u8 = undefined;
+    SedpEndpoints.onReceive(self, try bootstrap_rtps.testWithInfoSrc(&with_src, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 2, request, &payload), peer), .invalid, .none);
+    try std.testing.expectEqual(@as(u32, 0), relayed.n);
+    SedpEndpoints.onReceive(self, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 3, &.{}, &payload), .invalid, .none);
+    try std.testing.expectEqual(@as(u32, 1), relayed.n);
 }
 
 test "legacyPartitionSeq: round-trips >32 names, both endiannesses, no truncation" {

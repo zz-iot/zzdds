@@ -78,6 +78,26 @@ fn write(out: []u8, sender: GuidPrefix, destination: GuidPrefix, params: builder
     return out[0 .. head + payload.len];
 }
 
+/// Whether a DATA from the SPDP writer, in a message from `vendor`, is a
+/// broker service introduction (a directed request or offer). Ordinary SPDP
+/// must not install one as a discovered participant: the broker exchange
+/// owns it (protocol.md "Common structure").
+pub fn isServiceIntroduction(vendor: header_mod.VendorId, d: sub.DataSubmessage) bool {
+    if (!vendor.eql(header_mod.VENDOR_ID)) return false;
+    const qos = d.inline_qos orelse return false;
+    // The raw list, not `qos.params`: that stops at the caller's slots.
+    const endian: std.builtin.Endian = if (d.isLittleEndian()) .little else .big;
+    var at: usize = 0;
+    while (qos.raw.len - at >= 4) {
+        const id = std.mem.readInt(u16, qos.raw[at..][0..2], endian);
+        if (id == intro.pid_request or id == intro.pid_offer) return true;
+        const len = std.mem.readInt(u16, qos.raw[at + 2 ..][0..2], endian);
+        at += 4 + std.mem.alignForward(usize, len, 4);
+        if (at > qos.raw.len) break;
+    }
+    return false;
+}
+
 pub const Spdp = struct {
     sender: GuidPrefix,
     /// The inline QoS ParameterList through its sentinel, and its order.
@@ -280,6 +300,49 @@ test "SPDP without exactly one service parameter, or with a bad list, is not a b
     }
 }
 
+test "a service introduction is told apart from an ordinary SPDP sample" {
+    var param: [64]u8 = undefined;
+    const p = try requestParam(&param);
+    const status = [_]u8{ 0x71, 0x00, 0x04, 0x00, 0, 0, 0, 0 };
+    const sample = [_]u8{ 0, 3, 0, 0 };
+    const cases = [_]struct { params: []const u8, vendor: header_mod.VendorId, expected: bool }{
+        .{ .params = p, .vendor = header_mod.VENDOR_ID, .expected = true },
+        .{ .params = p, .vendor = header_mod.VENDOR_ID_ECLIPSE_CYCLONE, .expected = false },
+        .{ .params = &status, .vendor = header_mod.VENDOR_ID, .expected = false },
+        .{ .params = &.{}, .vendor = header_mod.VENDOR_ID, .expected = false },
+    };
+    for (cases) |case| {
+        var buf: [256]u8 = undefined;
+        const msg = try writeDirectedSpdp(&buf, client_prefix, broker_prefix, 1, case.params, &sample);
+        var it = try parser.MessageIterator.init(msg);
+        var params: [32]sub.InlineQosParam = undefined;
+        _ = try it.next(&params); // INFO_DST
+        const d = (try it.next(&params)).?.data;
+        try testing.expectEqual(case.expected, isServiceIntroduction(case.vendor, d));
+    }
+    // Past as many other parameters as the parser has slots for.
+    var many: [33 * 8 + 64]u8 = undefined;
+    for (0..33) |i| @memcpy(many[i * 8 ..][0..8], &status);
+    @memcpy(many[33 * 8 ..][0..p.len], p);
+    {
+        var buf: [512]u8 = undefined;
+        const msg = try writeDirectedSpdp(&buf, client_prefix, broker_prefix, 1, many[0 .. 33 * 8 + p.len], &sample);
+        var it = try parser.MessageIterator.init(msg);
+        var params: [32]sub.InlineQosParam = undefined;
+        _ = try it.next(&params); // INFO_DST
+        try testing.expect(isServiceIntroduction(header_mod.VENDOR_ID, (try it.next(&params)).?.data));
+    }
+    // An offer counts too.
+    var offer: [64]u8 = undefined;
+    @memcpy(offer[0..p.len], p);
+    std.mem.writeInt(u16, offer[0..2], intro.pid_offer, .little);
+    var buf: [256]u8 = undefined;
+    var it = try parser.MessageIterator.init(try writeDirectedSpdp(&buf, broker_prefix, client_prefix, 1, offer[0..p.len], &sample));
+    var params: [32]sub.InlineQosParam = undefined;
+    _ = try it.next(&params);
+    try testing.expect(isServiceIntroduction(header_mod.VENDOR_ID, (try it.next(&params)).?.data));
+}
+
 test "several bootstrap samples in one message share it as credit" {
     var param: [64]u8 = undefined;
     const p = try requestParam(&param);
@@ -307,6 +370,15 @@ fn withInfoSrc(out: []u8, msg: []const u8, vendor: [2]u8, prefix: GuidPrefix) []
     const rest = msg[rtps_header_len..];
     @memcpy(out[rtps_header_len + info_src.len ..][0..rest.len], rest);
     return out[0 .. msg.len + info_src.len];
+}
+
+/// For tests elsewhere: `msg` from a foreign vendor in its header, then a
+/// zzdds INFO_SRC naming `prefix`, so only INFO_SRC makes it zzdds's.
+pub fn testWithInfoSrc(out: []u8, msg: []u8, prefix: GuidPrefix) error{NoSpaceLeft}![]u8 {
+    if (!@import("builtin").is_test) @compileError("tests only");
+    if (out.len < msg.len + 24) return error.NoSpaceLeft;
+    msg[7] ^= 0xff;
+    return withInfoSrc(out, msg, header_mod.VENDOR_ID.bytes, prefix);
 }
 
 test "INFO_SRC sets the sender and vendor that recognition checks" {

@@ -753,8 +753,10 @@ the predefined introduction endpoints, each after INFO_DST. Only zzdds-vendor me
 addressed to the local participant (or to no one in particular) are recognised. Each
 recognised sample is credited with its share of the message, so several requests in one
 datagram cannot each claim all of it. A minimal client sample's request can fall short of
-its challenge plus wrapping; the retransmission then supplies the credit. Nothing sends
-or receives these messages yet.
+its challenge plus wrapping; the retransmission then supplies the credit. Ordinary SPDP
+skips zzdds directed SPDP carrying a service request or offer, on the SPDP port and when
+relayed from the metatraffic unicast port, so an introduction never installs an
+ordinary participant. Nothing sends or receives these messages yet.
 
 <a id="origin-inventory-barrier-and-future-pipelining"></a>
 ## Origin inventory barrier and future pipelining
