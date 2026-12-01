@@ -140,7 +140,9 @@ pub const Reader = struct {
     fn recognise(self: *Reader, d: sub.DataSubmessage) ?Received {
         if (!self.addressed or !self.vendor.eql(header_mod.VENDOR_ID) or self.sender.eql(self.local)) return null;
         if (!d.hasData() or d.isKey()) return null;
-        if (d.writer_entity_id.eql(EntityIds.spdp_builtin_participant_writer)) {
+        if (d.writer_entity_id.eql(EntityIds.spdp_builtin_participant_writer) and
+            (d.reader_entity_id.eql(EntityIds.spdp_builtin_participant_reader) or d.reader_entity_id.eql(EntityIds.unknown)))
+        {
             const qos = d.inline_qos orelse return null;
             const endian: std.builtin.Endian = if (d.isLittleEndian()) .little else .big;
             const request = intro.findParameter(qos.raw, endian, intro.pid_request) catch return null;
@@ -234,6 +236,22 @@ test "messages for another participant, from another vendor or from ourselves ar
     third.bytes[0] = 0xff;
     var elsewhere = try Reader.init(msg, third); // INFO_DST names someone else
     try testing.expectEqual(@as(?Received, null), elsewhere.next());
+    // Each writer only to its own reader, or to an unknown one.
+    var param: [64]u8 = undefined;
+    var crossed: [256]u8 = undefined;
+    const spdp = try writeDirectedSpdp(&crossed, client_prefix, broker_prefix, 1, try requestParam(&param), &.{ 0, 3, 0, 0 });
+    const spdp_reader = std.mem.find(u8, spdp, &EntityIds.spdp_builtin_participant_reader.entity_key).?;
+    @memcpy(spdp[spdp_reader..][0..4], &intro.introduction_reader);
+    var to_introduction = try Reader.init(spdp, broker_prefix);
+    try testing.expectEqual(@as(?Received, null), to_introduction.next());
+    @memset(spdp[spdp_reader..][0..4], 0);
+    var to_unknown = try Reader.init(spdp, broker_prefix);
+    try testing.expect(to_unknown.next().? == .spdp);
+    const intro_reader = std.mem.find(u8, msg, &intro.introduction_reader).?;
+    msg[intro_reader + 3] = EntityIds.spdp_builtin_participant_reader.entity_kind;
+    var to_spdp = try Reader.init(msg, client_prefix);
+    try testing.expectEqual(@as(?Received, null), to_spdp.next());
+    msg[intro_reader + 3] = intro.introduction_reader[3];
     msg[7] ^= 0xff; // vendor ID
     var vendor = try Reader.init(msg, client_prefix);
     try testing.expectEqual(@as(?Received, null), vendor.next());
