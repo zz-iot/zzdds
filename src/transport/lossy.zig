@@ -178,6 +178,16 @@ pub const LossyTransport = struct {
         return self.inner.sendOnChannel(channel, loc, data);
     }
 
+    fn vtOpenChannel(ctx: *anyopaque, local: *const Locator, remote: *const Locator) anyerror!iface.Channel {
+        const self: *LossyTransport = @ptrCast(@alignCast(ctx));
+        return self.inner.openChannel(local, remote);
+    }
+
+    fn vtCloseChannel(ctx: *anyopaque, channel: iface.Channel) void {
+        const self: *LossyTransport = @ptrCast(@alignCast(ctx));
+        self.inner.closeChannel(channel);
+    }
+
     fn vtListen(ctx: *anyopaque, loc: *const Locator, h: ReceiveHandler) anyerror!void {
         const self: *LossyTransport = @ptrCast(@alignCast(ctx));
         return self.inner.vtable.listen(self.inner.ctx, loc, h);
@@ -223,6 +233,8 @@ const lossy_vtable = Transport.Vtable{
     .can_reach = LossyTransport.vtCanReach,
     .send = LossyTransport.vtSend,
     .send_on_channel = LossyTransport.vtSendOnChannel,
+    .open_channel = LossyTransport.vtOpenChannel,
+    .close_channel = LossyTransport.vtCloseChannel,
     .listen = LossyTransport.vtListen,
     .join_multicast = LossyTransport.vtJoinMulticast,
     .leave_multicast = LossyTransport.vtLeaveMulticast,
@@ -361,4 +373,50 @@ test "LossyTransport: pass-through methods delegate to inner" {
     try t.unicastLocators(&locs, testing.allocator);
     t.setLocatorChangeHandler(null);
     t.close();
+}
+
+const ChannelCtx = struct {
+    opened: ?Locator = null,
+    closed: ?iface.Channel = null,
+
+    fn vtOpenChannel(ctx: *anyopaque, _: *const Locator, remote: *const Locator) anyerror!iface.Channel {
+        const self: *ChannelCtx = @ptrCast(@alignCast(ctx));
+        self.opened = remote.*;
+        return .{ .token = 3, .generation = 9 };
+    }
+    fn vtCloseChannel(ctx: *anyopaque, channel: iface.Channel) void {
+        const self: *ChannelCtx = @ptrCast(@alignCast(ctx));
+        self.closed = channel;
+    }
+
+    const vtable = blk: {
+        var v = RecordingCtx.vtable;
+        v.open_channel = vtOpenChannel;
+        v.close_channel = vtCloseChannel;
+        break :blk v;
+    };
+
+    fn transport(self: *ChannelCtx) Transport {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+};
+
+test "LossyTransport: opening and closing channels go to the inner transport" {
+    var inner = ChannelCtx{};
+    var policy = DropNone{};
+    const lossy = try LossyTransport.init(testing.allocator, inner.transport(), policy.packetPolicy());
+    defer lossy.deinit(testing.allocator);
+    const t = lossy.transport();
+    const channel = try t.openChannel(&dummy_locator, &dummy_locator);
+    try testing.expectEqual(iface.Channel{ .token = 3, .generation = 9 }, channel);
+    try testing.expect(inner.opened.?.eql(dummy_locator));
+    t.closeChannel(channel);
+    try testing.expectEqual(channel, inner.closed.?);
+
+    // An inner transport without channels still says so through the wrapper.
+    var rec = RecordingCtx{};
+    const plain = try LossyTransport.init(testing.allocator, rec.transport(), policy.packetPolicy());
+    defer plain.deinit(testing.allocator);
+    try testing.expectError(error.ChannelUnsupported, plain.transport().openChannel(&dummy_locator, &dummy_locator));
+    plain.transport().closeChannel(channel);
 }

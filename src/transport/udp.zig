@@ -159,6 +159,36 @@ fn socketRecvFromFlags(fd: posix.socket_t, buf: []u8, src: *posix.sockaddr, src_
     return @intCast(n);
 }
 
+/// The local address (Locator layout) the OS picks to reach `remote`:
+/// a UDP socket connected there, which sends nothing, reports it.
+fn routeSource(remote: *const Locator) ![16]u8 {
+    var out = std.mem.zeroes([16]u8);
+    switch (remote.*) {
+        .udp_v4 => |u| {
+            const fd = try socketCreate(posix.AF.INET, posix.SOCK.DGRAM);
+            defer socketClose(fd);
+            const dest = posix.sockaddr.in{ .family = posix.AF.INET, .port = std.mem.nativeToBig(u16, u.port), .addr = @bitCast(u.addr) };
+            if (c.connect(fd, @ptrCast(&dest), @sizeOf(posix.sockaddr.in)) != 0) return error.NoRoute;
+            var got: posix.sockaddr.in = undefined;
+            var len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+            if (c.getsockname(fd, @ptrCast(&got), &len) != 0) return error.NoRoute;
+            out[12..16].* = @bitCast(got.addr);
+        },
+        .udp_v6 => |u| {
+            const fd = try socketCreate(posix.AF.INET6, posix.SOCK.DGRAM);
+            defer socketClose(fd);
+            const dest = posix.sockaddr.in6{ .family = posix.AF.INET6, .port = std.mem.nativeToBig(u16, u.port), .flowinfo = 0, .addr = u.addr, .scope_id = 0 };
+            if (c.connect(fd, @ptrCast(&dest), @sizeOf(posix.sockaddr.in6)) != 0) return error.NoRoute;
+            var got: posix.sockaddr.in6 = undefined;
+            var len: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
+            if (c.getsockname(fd, @ptrCast(&got), &len) != 0) return error.NoRoute;
+            out = got.addr;
+        },
+        else => return error.UnsupportedLocatorKind,
+    }
+    return out;
+}
+
 fn socketClose(fd: posix.socket_t) void {
     sock.close(fd);
 }
@@ -1556,6 +1586,34 @@ pub const UdpTransport = struct {
         }
     }
 
+    /// The unicast socket on `local`'s port the OS would use to reach
+    /// `remote`: the one bound to the address routing there, or else a
+    /// wildcard socket of that family.
+    fn vtOpenChannel(ctx: *anyopaque, local: *const Locator, remote: *const Locator) anyerror!Channel {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        const port: u32 = switch (local.*) {
+            .udp_v4 => |u| u.port,
+            .udp_v6 => |u| u.port,
+            else => return error.UnsupportedLocatorKind,
+        };
+        const kind: i32 = switch (remote.*) {
+            .udp_v4 => LocatorKind.udp_v4,
+            .udp_v6 => LocatorKind.udp_v6,
+            else => return error.UnsupportedLocatorKind,
+        };
+        const source = try routeSource(remote);
+        const any = std.mem.zeroes([16]u8);
+        self.mu.lock();
+        defer self.mu.unlock();
+        var wildcard: ?Channel = null;
+        for (self.sockets.items) |s| {
+            if (s.kind != .unicast or s.port != port or s.addr_kind != kind) continue;
+            if (std.mem.eql(u8, &s.bound_ip, &source)) return s.channel;
+            if (std.mem.eql(u8, &s.bound_ip, &any)) wildcard = s.channel;
+        }
+        return wildcard orelse error.NoRoute;
+    }
+
     fn vtListen(ctx: *anyopaque, locator: *const Locator, handler: ReceiveHandler) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         self.mu.lock();
@@ -2051,6 +2109,7 @@ const udp_vtable = Transport.Vtable{
     .notify_writable = UdpTransport.vtNotifyWritable,
     .cancel_writable = UdpTransport.vtCancelWritable,
     .send_on_channel = UdpTransport.vtSendOnChannel,
+    .open_channel = UdpTransport.vtOpenChannel,
     .listen = UdpTransport.vtListen,
     .join_multicast = UdpTransport.vtJoinMulticast,
     .leave_multicast = UdpTransport.vtLeaveMulticast,
@@ -3295,6 +3354,104 @@ test "sendOnChannel replies from the exact socket a datagram arrived on" {
     try st.sendOnChannel(server_capture.channel(), &server_capture.src, "pong");
     sleepMs(100);
     try std.testing.expect(client_capture.isSet());
+}
+
+test "openChannel sends from the listening socket that routes to the peer, so its reply arrives there" {
+    const alloc = std.testing.allocator;
+    var mp_server: rt_testing.ManualPoll = undefined;
+    try mp_server.init(alloc);
+    defer mp_server.deinit();
+    const server = try UdpTransport.init(alloc, .{ .participant_id = 184, .ipv6_enabled = false }, 0, null);
+    defer server.deinit();
+    try server.transport().attachBackend(mp_server.backend());
+    const st = server.transport();
+    var mp_client: rt_testing.ManualPoll = undefined;
+    try mp_client.init(alloc);
+    defer mp_client.deinit();
+    const client = try UdpTransport.init(alloc, .{ .participant_id = 183, .ipv6_enabled = false }, 0, null);
+    defer client.deinit();
+    try client.transport().attachBackend(mp_client.backend());
+    const ct = client.transport();
+
+    const server_port: u16 = 7400 + 2 * 184 + 10;
+    const client_port: u16 = 7400 + 2 * 183 + 10;
+    var server_capture = ChannelCapture{};
+    try st.listen(&Locator.udp4(.{ 0, 0, 0, 0 }, server_port), server_capture.handler());
+    defer st.unlisten(&Locator.udp4(.{ 0, 0, 0, 0 }, server_port), server_capture.handler());
+    var client_capture = ChannelCapture{};
+    const local = Locator.udp4(.{ 0, 0, 0, 0 }, client_port);
+    try ct.listen(&local, client_capture.handler());
+    defer ct.unlisten(&local, client_capture.handler());
+    // Another listening port, whose sockets are not the channel's.
+    var other_capture = ChannelCapture{};
+    const other = Locator.udp4(.{ 0, 0, 0, 0 }, client_port + 1);
+    try ct.listen(&other, other_capture.handler());
+    defer ct.unlisten(&other, other_capture.handler());
+
+    const remote = Locator.udp4(.{ 127, 0, 0, 1 }, server_port);
+    const ch = try ct.openChannel(&local, &remote);
+    try ct.sendOnChannel(ch, &remote, "ping");
+    for (0..50) |_| {
+        if (server_capture.isSet()) break;
+        try mp_server.drive(100 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(server_capture.isSet());
+    // From the listening socket, not an ephemeral one.
+    try std.testing.expectEqual(client_port, server_capture.src.udp_v4.port);
+
+    try st.sendOnChannel(server_capture.channel(), &server_capture.src, "pong");
+    for (0..50) |_| {
+        if (client_capture.isSet()) break;
+        try mp_client.drive(100 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(client_capture.isSet());
+    try std.testing.expectEqual(ch, client_capture.channel());
+
+    // Only a listening port, and only UDP.
+    try std.testing.expectError(error.NoRoute, ct.openChannel(&Locator.udp4(.{ 0, 0, 0, 0 }, client_port + 3), &remote));
+    try std.testing.expectError(error.UnsupportedLocatorKind, ct.openChannel(&local, &Locator.tcp4(.{ 127, 0, 0, 1 }, server_port)));
+    // Nothing to close: the socket stays the transport's.
+    ct.closeChannel(ch);
+    try ct.sendOnChannel(ch, &remote, "again");
+}
+
+test "openChannel finds IPv6 sockets, and refuses what does not route or is not UDP" {
+    const alloc = std.testing.allocator;
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const t = try UdpTransport.init(alloc, .{ .participant_id = 186, .bind_wildcard = true }, 0, null);
+    defer t.deinit();
+    try t.transport().attachBackend(mp.backend());
+    const tt = t.transport();
+    const port: u16 = 7400 + 2 * 186 + 10;
+    var capture = ChannelCapture{};
+    const local4 = Locator.udp4(.{ 0, 0, 0, 0 }, port);
+    try tt.listen(&local4, capture.handler());
+    defer tt.unlisten(&local4, capture.handler());
+
+    try std.testing.expectError(error.UnsupportedLocatorKind, tt.openChannel(&Locator.tcp4(.{ 0, 0, 0, 0 }, port), &Locator.udp4(.{ 127, 0, 0, 1 }, 7400)));
+    // What does not route is up to the OS. On Linux, broadcast without
+    // SO_BROADCAST does not (macOS lets it connect).
+    if (builtin.os.tag == .linux)
+        try std.testing.expectError(error.NoRoute, tt.openChannel(&local4, &Locator.udp4(.{ 255, 255, 255, 255 }, 7400)));
+
+    {
+        const probe = createUnicastSocket(LocatorKind.udp_v6, std.mem.zeroes([16]u8), 0, .{}) catch return;
+        socketClose(probe);
+    }
+    const loopback6: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const local6 = Locator.udp6(std.mem.zeroes([16]u8), port);
+    const ch = try tt.openChannel(&local6, &Locator.udp6(loopback6, 7400));
+    try std.testing.expect(!ch.isNone());
+    // On Linux, neither does a link-local address without a scope.
+    if (builtin.os.tag == .linux) {
+        var link_local: [16]u8 = @splat(0);
+        link_local[0] = 0xfe;
+        link_local[1] = 0x80;
+        link_local[15] = 1;
+        try std.testing.expectError(error.NoRoute, tt.openChannel(&local6, &Locator.udp6(link_local, 7400)));
+    }
 }
 
 test "sendOnChannel replies from the exact socket a datagram arrived on (IPv6)" {

@@ -290,6 +290,12 @@ touch the source again).
 UDP port entries are freed by their last reference (unlisten, or a closure not yet
 delivered), and the multicast send-interface list is replaced under the lock its senders
 hold, so neither is retained either.
+`openChannel` gives a sender a channel before anything has arrived, so replies come back
+where the transport receives (the broker's directed requests need this). UDP returns the
+listening socket on the given port bound to the address that routes to the peer, or a
+wildcard socket; the socket stays the transport's. TCP dials a connection of the caller's
+own: it is kept out of the connection map, so ordinary sends and reuse by host never use
+it, and `closeChannel` closes it.
 
 <a id="in-process-and-mcu-adapters"></a>
 ### In-process and MCU adapters

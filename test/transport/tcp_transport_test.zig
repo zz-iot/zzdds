@@ -1157,6 +1157,96 @@ test "tcp transport: sendOnChannel replies on the exact accepted connection" {
     try testing.expect(!reply_capture.channel.isNone());
 }
 
+test "tcp transport: openChannel dials a connection of the caller's own, which ordinary sends never use" {
+    var hp: HostedPoll = undefined;
+    try hp.init(testing.allocator);
+    defer hp.deinit();
+    const alloc = testing.allocator;
+
+    const server = try TcpTransport.init(alloc, .{ .bind_address = "127.0.0.1" });
+    defer server.deinit();
+    try server.transport().attachBackend(hp.backend());
+    const st = server.transport();
+    var capture = ChannelCapture{};
+    const port = try listenAndGetPort(st, capture.handler(), alloc);
+    defer st.unlisten(&Locator.tcp4(.{ 127, 0, 0, 1 }, port), capture.handler());
+
+    const client = try TcpTransport.init(alloc, .{ .bind_address = "127.0.0.1", .reuse_connection_by_host = true });
+    defer client.deinit();
+    try client.transport().attachBackend(hp.backend());
+    const ct = client.transport();
+    var reply = ChannelCapture{};
+    const client_port = try listenAndGetPort(ct, reply.handler(), alloc);
+    defer ct.unlisten(&Locator.tcp4(.{ 127, 0, 0, 1 }, client_port), reply.handler());
+
+    const dest = Locator.tcp4(.{ 127, 0, 0, 1 }, port);
+    try ct.send(&dest, "ordinary");
+    capture.latch.waitFor(1);
+    const ordinary = capture.channel;
+    const ordinary_src = capture.src;
+
+    // A second connection to the same server, even with reuse by host.
+    const ch = try ct.openChannel(&dest, &dest);
+    try ct.sendOnChannel(ch, &dest, "dedicated");
+    capture.latch.waitFor(2);
+    const dedicated = capture.channel;
+    const dedicated_src = capture.src;
+    try testing.expect(!std.meta.eql(ordinary, dedicated));
+    {
+        client.conn_mu.lock();
+        defer client.conn_mu.unlock();
+        try testing.expectEqual(@as(usize, 1), client.connections.count());
+    }
+    try ct.send(&dest, "ordinary again");
+    capture.latch.waitFor(3);
+    try testing.expectEqual(ordinary, capture.channel);
+
+    // The reply on it reaches the client's handlers, on the channel opened.
+    try st.sendOnChannel(dedicated, &dedicated_src, "pong");
+    reply.latch.waitFor(1);
+    try testing.expectEqual(ch, reply.channel);
+
+    // Closing leaves ordinary connections alone, and the opened one fails.
+    try st.sendOnChannel(ordinary, &ordinary_src, "pong");
+    reply.latch.waitFor(2);
+    const client_ordinary = reply.channel;
+    ct.closeChannel(client_ordinary);
+    try ct.sendOnChannel(client_ordinary, &dest, "still open");
+    capture.latch.waitFor(4);
+    ct.closeChannel(ch);
+    try testing.expectError(error.ChannelClosed, ct.sendOnChannel(ch, &dest, "closed"));
+    ct.closeChannel(ch); // stale: ignored
+
+    try testing.expectError(error.UnsupportedLocator, ct.openChannel(&dest, &Locator.udp4(.{ 127, 0, 0, 1 }, port)));
+    const unattached = try TcpTransport.init(alloc, .{});
+    defer unattached.deinit();
+    try testing.expectError(error.NoProgressBackend, unattached.transport().openChannel(&dest, &dest));
+}
+
+test "tcp transport: openChannel that runs out of memory leaves nothing behind" {
+    var hp: HostedPoll = undefined;
+    try hp.init(testing.allocator);
+    defer hp.deinit();
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const t = try TcpTransport.init(failing.allocator(), .{ .bind_address = "127.0.0.1" });
+    defer t.deinit();
+    try t.transport().attachBackend(hp.backend());
+    // Whether the dial is refused does not matter: it completes later.
+    const dest = Locator.tcp4(.{ 127, 0, 0, 1 }, 9);
+    var fails: usize = 0;
+    while (true) : (fails += 1) {
+        failing.fail_index = failing.alloc_index + fails;
+        const ch = t.transport().openChannel(&dest, &dest) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        t.transport().closeChannel(ch);
+        break;
+    }
+    // The connection, its channel slot and its place among the sources.
+    try testing.expect(fails >= 3);
+}
+
 test "tcp transport: sendOnChannel returns ChannelClosed for Channel.none" {
     var hp: HostedPoll = undefined;
     try hp.init(testing.allocator);
