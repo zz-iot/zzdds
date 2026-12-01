@@ -10,6 +10,11 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-01
 
+- SPDP announces broker service capabilities: `ParticipantAnnouncement.service_parameters`
+  adds zzdds vendor parameters (the 0x8004 capabilities) to the participant's canonical
+  SPDP sample, and `SpdpEndpoints.copyLocalSample` copies the exact announced bytes for
+  binding to a broker introduction. Nothing sets them yet.
+
 - Ordinary SPDP ignores broker service introductions: zzdds directed SPDP carrying the
   broker service request or offer is no longer installed as a discovered participant,
   whether it arrives on the SPDP port or is relayed from the metatraffic unicast port

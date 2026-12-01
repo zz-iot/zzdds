@@ -560,6 +560,16 @@ pub const SpdpEndpoints = struct {
         }
     }
 
+    /// A copy of the SPDP payload this participant announces now, exactly
+    /// (encapsulation included), for binding to a broker introduction; null
+    /// before `start`.
+    pub fn copyLocalSample(self: *Self, alloc: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+        self.announce_mu.lock();
+        defer self.announce_mu.unlock();
+        const payload = self.local_payload orelse return null;
+        return try alloc.dupe(u8, payload);
+    }
+
     /// Re-announce with a fresh sequence number, then transmit. Called once per
     /// periodic announcement cycle (never per-interface — the transport layer
     /// fans a single logical send out to every joined interface using the same
@@ -1244,6 +1254,8 @@ fn dupeLocal(alloc: std.mem.Allocator, ann: *const ParticipantAnnouncement) !Par
     const def_uc = try alloc.dupe(Locator, ann.default_unicast_locators);
     errdefer alloc.free(def_uc);
     const def_mc = try alloc.dupe(Locator, ann.default_multicast_locators);
+    errdefer alloc.free(def_mc);
+    const service_parameters = try alloc.dupe(u8, ann.service_parameters);
     return .{
         .guid = ann.guid,
         .domain_id = ann.domain_id,
@@ -1256,6 +1268,7 @@ fn dupeLocal(alloc: std.mem.Allocator, ann: *const ParticipantAnnouncement) !Par
         .default_multicast_locators = def_mc,
         .lease_duration_ms = ann.lease_duration_ms,
         .builtin_endpoint_set = ann.builtin_endpoint_set,
+        .service_parameters = service_parameters,
     };
 }
 
@@ -1267,6 +1280,7 @@ fn freeLocal(alloc: std.mem.Allocator, ann: *ParticipantAnnouncement) void {
     alloc.free(ann.metatraffic_multicast_locators);
     alloc.free(ann.default_unicast_locators);
     alloc.free(ann.default_multicast_locators);
+    alloc.free(ann.service_parameters);
 }
 
 pub fn encodeSpdpParticipant(alloc: std.mem.Allocator, ann: *const ParticipantAnnouncement) ![]u8 {
@@ -1324,7 +1338,16 @@ pub fn encodeSpdpParticipant(alloc: std.mem.Allocator, ann: *const ParticipantAn
         def_mc,
     );
 
-    return wire_codec.emitPlCdr(Disc.SPDPdiscoveredParticipantData, alloc, out);
+    const payload = try wire_codec.emitPlCdr(Disc.SPDPdiscoveredParticipantData, alloc, out);
+    if (ann.service_parameters.len == 0) return payload;
+    // The service parameters go before the sentinel of the little-endian
+    // ParameterList.
+    defer alloc.free(payload);
+    if (ann.service_parameters.len % 4 != 0) return error.InvalidServiceParameters;
+    const sentinel = [_]u8{ 0x01, 0x00, 0x00, 0x00 };
+    std.debug.assert(payload[1] == 0x03 and std.mem.endsWith(u8, payload, &sentinel));
+    const head = payload[0 .. payload.len - sentinel.len];
+    return std.mem.concat(alloc, u8, &.{ head, ann.service_parameters, &sentinel });
 }
 
 // ── PL-CDR deserialization ────────────────────────────────────────────────────
@@ -1529,4 +1552,88 @@ test "a broker service introduction is not discovered as an ordinary participant
     try std.testing.expectEqual(@as(u32, 0), seen.n);
     SpdpEndpoints.onReceive(self, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 3, &.{}, &payload), .invalid, .none);
     try std.testing.expectEqual(@as(u32, 1), seen.n);
+}
+
+test "the announcement carries the broker service capabilities in its canonical sample" {
+    const alloc = std.testing.allocator;
+    const intro = @import("../broker/introduction.zig");
+    const schema = @import("../broker/wire.zig").schema;
+    var caps: schema.ServiceCapabilities = .{ .descriptor_version = intro.descriptor_version };
+    var broker: schema.ServiceDescriptor = .{
+        .service_kind = intro.broker_discovery,
+        .roles = schema.ROLE_SERVER,
+        .introduction_writer = intro.introduction_writer,
+        .introduction_reader = intro.introduction_reader,
+    };
+    broker.versions.appendAssumeCapacity(.{ .major_version = 1, .minimum_minor = 0, .maximum_minor = 0 });
+    broker.encodings.appendAssumeCapacity(1);
+    caps.services.appendAssumeCapacity(broker);
+    var param_buf: [128]u8 = undefined;
+    const param = try intro.writeParameter(&param_buf, .little, intro.pid_capabilities, caps);
+
+    const prefix: GuidPrefix = .{ .bytes = @splat(0x24) };
+    var ann: ParticipantAnnouncement = .{
+        .guid = .{ .prefix = prefix, .entity_id = EntityIds.participant },
+        .domain_id = 7,
+        .domain_tag = "prod",
+        .name = "broker",
+        .metatraffic_unicast_locators = &.{},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+        .service_parameters = param,
+    };
+    const payload = try encodeSpdpParticipant(alloc, &ann);
+    defer alloc.free(payload);
+    const participant = try intro.parseParticipant(payload, 7, "prod", schema.ROLE_SERVER);
+    try std.testing.expectEqualSlices(u8, &prefix.bytes, participant.guid[0..12]);
+    try std.testing.expectEqual(schema.ROLE_SERVER, participant.service().roles);
+    // Ordinary peers decode it as before.
+    var known = try decodeSpdpParticipant(alloc, prefix, 7, payload, header_mod.VENDOR_ID);
+    defer known.deinit();
+    try std.testing.expectEqualStrings("broker", known.data.name);
+
+    // Without parameters, nothing is added; misaligned ones are refused.
+    ann.service_parameters = &.{};
+    const plain = try encodeSpdpParticipant(alloc, &ann);
+    defer alloc.free(plain);
+    try std.testing.expectEqual(payload.len - param.len, plain.len);
+    try std.testing.expectEqual(null, try intro.findPayloadParameter(plain, intro.pid_capabilities));
+    ann.service_parameters = param[0 .. param.len - 2];
+    try std.testing.expectError(error.InvalidServiceParameters, encodeSpdpParticipant(alloc, &ann));
+}
+
+test "the local sample is a copy of what the participant announces" {
+    const alloc = std.testing.allocator;
+    const mock = @import("../transport/mock.zig");
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt = try mock.MockTransport.init(alloc, net, &.{});
+    defer mt.deinit();
+    const self = try SpdpEndpoints.init(alloc, mt.transport(), 0, 3000);
+    defer self.deinit();
+    try std.testing.expectEqual(null, try self.copyLocalSample(alloc));
+    var seen: TestDiscovered = .{};
+    const cbs = seen.callbacks();
+    const ann: ParticipantAnnouncement = .{
+        .guid = .{ .prefix = .{ .bytes = @splat(0x25) }, .entity_id = EntityIds.participant },
+        .domain_id = 0,
+        .name = "client",
+        .metatraffic_unicast_locators = &.{},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+        .service_parameters = &.{ 0x04, 0x80, 0x04, 0x00, 1, 2, 3, 4 },
+    };
+    try self.start(&ann, &cbs);
+    defer self.stop();
+    const sample = (try self.copyLocalSample(alloc)).?;
+    defer alloc.free(sample);
+    const expected = try encodeSpdpParticipant(alloc, &ann);
+    defer alloc.free(expected);
+    try std.testing.expectEqualSlices(u8, expected, sample);
 }
