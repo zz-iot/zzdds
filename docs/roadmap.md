@@ -1097,6 +1097,22 @@ for outside threads to wake it (until then an Evented backend would wake through
 Revisit when Evented builds and supports that, or when measurements show the readiness
 adapter is the bottleneck.
 
+### External-loop API v2
+
+Not scheduled. The [external-loop platform ABI](design/concurrency/runtime.md#external-loop-platform-abi)
+hands the application's loop each socket zzdds waits on, through `watch`. That covers
+every source zzdds has, the shared-memory inbox's doorbell included, since it is an
+AF_UNIX socket ([shared-memory inbox](design/shmem-inbox-transport.md#doorbell)).
+Possible additions:
+- an aggregate descriptor on POSIX: one epoll or kqueue fd for the loop to wait on,
+  instead of a `watch` call per socket, for loops that prefer a single source;
+- an optional Windows `HANDLE` hook, for loops built on `WaitForMultipleObjects` or IOCP
+  rather than on sockets;
+- the size or version field the descriptor takes at 1.0
+  ([bootstrap validation](design/concurrency/runtime.md#bootstrap-validation-and-publication)).
+
+Revisit when an application needs one, or before 1.0 fixes the descriptor's layout.
+
 ### CDR-layer allocator scoping vs. the entity layer
 
 There is a real seam between two allocator layers that Tier 2/3 sit on top of:
@@ -1461,6 +1477,10 @@ release notes).
   (`src/transport/interface.zig`, `src/rtps/pid.zig`, `src/protocol/interface.zig`).
   Accepted design (RTPS over shared-memory inboxes with payloads by reference, plus
   zidl-generated loaned view types): [`design/shmem-zero-copy.md`](design/shmem-zero-copy.md).
+  Its phase 4, the inbox transport with payloads still copied, is designed in
+  [`design/shmem-inbox-transport.md`](design/shmem-inbox-transport.md). The first of its
+  four pull requests, the platform layer, is in `src/transport/shmem/platform.zig`, and
+  nothing uses it yet.
 - **Reliability traffic on reliable transports (SHMEM, TCP)** — the RTPS state machines
   don't know their transport: over TCP and the planned SHMEM inboxes they still send
   periodic HEARTBEATs and ACKNACKs and still fragment at the writer's `frag_size` (16 KB
