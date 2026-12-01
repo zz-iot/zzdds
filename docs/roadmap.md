@@ -1096,6 +1096,22 @@ for outside threads to wake it (until then an Evented backend would wake through
 Revisit when Evented builds and supports that, or when measurements show the readiness
 adapter is the bottleneck.
 
+### External-loop API v2
+
+Not scheduled. The [external-loop platform ABI](design/concurrency/runtime.md#external-loop-platform-abi)
+hands the application's loop each socket zzdds waits on, through `watch`. That covers
+every source zzdds has, the shared-memory inbox's doorbell included, since it is an
+AF_UNIX socket ([shared-memory inbox](design/shmem-inbox-transport.md#doorbell)).
+Possible additions:
+- an aggregate descriptor on POSIX: one epoll or kqueue fd for the loop to wait on,
+  instead of a `watch` call per socket, for loops that prefer a single source;
+- an optional Windows `HANDLE` hook, for loops built on `WaitForMultipleObjects` or IOCP
+  rather than on sockets;
+- the size or version field the descriptor takes at 1.0
+  ([bootstrap validation](design/concurrency/runtime.md#bootstrap-validation-and-publication)).
+
+Revisit when an application needs one, or before 1.0 fixes the descriptor's layout.
+
 ### CDR-layer allocator scoping vs. the entity layer
 
 There is a real seam between two allocator layers that Tier 2/3 sit on top of:
