@@ -85,9 +85,15 @@ fn write(out: []u8, sender: GuidPrefix, destination: GuidPrefix, params: builder
 pub fn isServiceIntroduction(vendor: header_mod.VendorId, d: sub.DataSubmessage) bool {
     if (!vendor.eql(header_mod.VENDOR_ID)) return false;
     const qos = d.inline_qos orelse return false;
-    for (qos.params) |p| {
-        const id: u16 = @backingInt(p.pid);
+    // The raw list, not `qos.params`: that stops at the caller's slots.
+    const endian: std.builtin.Endian = if (d.isLittleEndian()) .little else .big;
+    var at: usize = 0;
+    while (qos.raw.len - at >= 4) {
+        const id = std.mem.readInt(u16, qos.raw[at..][0..2], endian);
         if (id == intro.pid_request or id == intro.pid_offer) return true;
+        const len = std.mem.readInt(u16, qos.raw[at + 2 ..][0..2], endian);
+        at += 4 + std.mem.alignForward(usize, len, 4);
+        if (at > qos.raw.len) break;
     }
     return false;
 }
@@ -313,6 +319,18 @@ test "a service introduction is told apart from an ordinary SPDP sample" {
         _ = try it.next(&params); // INFO_DST
         const d = (try it.next(&params)).?.data;
         try testing.expectEqual(case.expected, isServiceIntroduction(case.vendor, d));
+    }
+    // Past as many other parameters as the parser has slots for.
+    var many: [33 * 8 + 64]u8 = undefined;
+    for (0..33) |i| @memcpy(many[i * 8 ..][0..8], &status);
+    @memcpy(many[33 * 8 ..][0..p.len], p);
+    {
+        var buf: [512]u8 = undefined;
+        const msg = try writeDirectedSpdp(&buf, client_prefix, broker_prefix, 1, many[0 .. 33 * 8 + p.len], &sample);
+        var it = try parser.MessageIterator.init(msg);
+        var params: [32]sub.InlineQosParam = undefined;
+        _ = try it.next(&params); // INFO_DST
+        try testing.expect(isServiceIntroduction(header_mod.VENDOR_ID, (try it.next(&params)).?.data));
     }
     // An offer counts too.
     var offer: [64]u8 = undefined;
