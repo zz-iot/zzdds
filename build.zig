@@ -556,6 +556,7 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .windows) {
         zzdds_mod.linkSystemLibrary("ws2_32", .{});
         zzdds_mod.linkSystemLibrary("bcryptprimitives", .{});
+        zzdds_mod.linkSystemLibrary("advapi32", .{});
     }
 
     // ── gen-only step (debug code generation output) ──────────────────────────
@@ -784,6 +785,7 @@ pub fn build(b: *std.Build) void {
         if (target.result.os.tag == .windows) {
             zzdds_lib.root_module.linkSystemLibrary("ws2_32", .{});
             zzdds_lib.root_module.linkSystemLibrary("bcryptprimitives", .{});
+            zzdds_lib.root_module.linkSystemLibrary("advapi32", .{});
         }
 
         // Compile in the plain-struct CDR functions (serialize/deserialize/
@@ -2333,6 +2335,7 @@ pub fn build(b: *std.Build) void {
     if (target_llvm_safe.result.os.tag == .windows) {
         zzdds_mod_llvm_safe.linkSystemLibrary("ws2_32", .{});
         zzdds_mod_llvm_safe.linkSystemLibrary("bcryptprimitives", .{});
+        zzdds_mod_llvm_safe.linkSystemLibrary("advapi32", .{});
     }
 
     const emit_tests_llvm_step = b.step("emit-tests-llvm", "Build test binaries (LLVM backend, baseline CPU) for Valgrind and kcov");

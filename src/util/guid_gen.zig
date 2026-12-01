@@ -52,7 +52,7 @@ fn generateFullyRandom() GuidPrefix {
 
 /// Fill `buf` with OS-provided entropy.
 /// Falls back to a PRNG seeded from the system clock on unsupported platforms.
-fn fillOsRandom(buf: []u8) void {
+pub fn fillOsRandom(buf: []u8) void {
     if (tryOsEntropy(buf)) {
         return;
     }

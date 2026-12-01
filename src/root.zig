@@ -170,6 +170,7 @@ test {
     _ = @import("transport/queued_receive.zig");
     _ = @import("transport/ingress_budget.zig");
     _ = @import("transport/monitor/polling.zig");
+    _ = @import("transport/shmem/platform.zig");
     _ = @import("discovery/interface.zig");
     _ = @import("discovery/builtin_endpoint.zig");
     _ = @import("broker/wire.zig");

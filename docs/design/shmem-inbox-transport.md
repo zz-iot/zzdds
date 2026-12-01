@@ -69,13 +69,27 @@ What the code gives a transport today, and what that decides:
 ### Naming: the per-user directory, host token and participant key
 
 - **Directory.** Each user has one directory for lock files and the host token,
-  created mode 0700 and checked to be owned by the user and not a symlink.
+  created mode 0700. On POSIX it is checked to be the user's own, not a
+  symlink, and closed to other users (no group or other permission bits).
   - Linux: `/dev/shm/zzdds-<uid>`. It's tmpfs, and it's where shared objects
     live too, so a container that shares one shares the other.
-  - macOS: `$TMPDIR/zzdds`. `$TMPDIR` is already per user.
-  - Windows: `%LOCALAPPDATA%\zzdds`.
+  - macOS: `$TMPDIR/zzdds`. `$TMPDIR` is already per user. Without one,
+    `/tmp/zzdds-<uid>`.
+  - Windows: `%LOCALAPPDATA%\zzdds`. It is created with an access control
+    list, not inherited, that admits only the user, SYSTEM and
+    Administrators. It is checked to be a plain directory, not a link, owned
+    by one of them, with no access control entry for anyone else.
 
-  `transport.shmem.directory` overrides it.
+  `transport.shmem.directory` overrides it, with an absolute path.
+
+  The directory is checked once, then used by its path, so no other user may
+  be able to replace it. On POSIX its path is resolved through any links
+  before anything is checked, and only the resolved path is used. Each
+  directory above it must belong to root or the user and be writable only by
+  them, unless it is sticky as `/dev/shm` and `/tmp` are. On Windows each
+  directory above it must not be a link, must have a trusted owner, and must
+  give no one else the right to delete, rename or replace what it holds, or
+  to change its access control.
 - **Host token.** A random 64-bit value in `<dir>/host`. The first participant
   creates it atomically: it writes a temporary file and links it into place,
   and whoever loses that race reads the winner's token. Two processes see the
@@ -84,7 +98,9 @@ What the code gives a transport today, and what that decides:
   or user never matches, so a participant never tries to reach it. Containers
   that share the directory share the token too, and can reach each other:
   everything the transport uses, the doorbell included, lives in the
-  directory, whatever their network namespaces.
+  directory, whatever their network namespaces. A token file that another
+  user owns, or can change, is refused, in case it was written while the
+  directory was open to them.
 - **Participant key.** A random nonzero 64-bit value per participant. It names
   everything the participant owns: `<key>.lock`, its doorbell socket
   `<key>.sock`, and its inbox (and in phase 5 its segment). It is also the
@@ -277,10 +293,12 @@ connection for as long as it holds its lane.
 - **Cost.** One write per wake-up, only when the consumer is asleep: the same
   as a datagram. The owner waits on one socket per producer (at most `lanes`)
   plus the listener, and a producer on one per inbox it reaches.
-- **Path length.** Socket paths are limited to 108 bytes (104 on macOS). The
-  default directories leave room. A `transport.shmem.directory` too long for
-  `<key>.sock` fails at start, and the participant runs without the
-  transport.
+- **Path length.** Socket paths are limited to 108 bytes (104 on macOS), so
+  the directory to 85 bytes (81 on macOS), leaving room for `/<key>.sock`.
+  The default directories fit. One that doesn't fails at start, and the
+  participant runs without the transport. On Windows the directory must also
+  be ASCII, the only AF_UNIX paths tested there, so a user name that isn't
+  needs `transport.shmem.directory`.
 
 ### Shared objects per platform
 
@@ -292,6 +310,10 @@ connection for as long as it holds its lane.
 
 macOS POSIX shared memory can be sized only once. The inbox's size is fixed,
 and phase 5's segment grows by adding extents, so that's enough.
+
+A Windows mapping keeps its name only while a handle to it is open: a view
+alone keeps the memory but not the name. So every participant that maps an
+inbox, its owner above all, keeps the mapping's handle until it unmaps.
 
 The doorbell socket `<key>.sock` is a file on every platform, and stays after
 its owner dies, on Windows too. Its owner removes it on a clean close, and
@@ -333,6 +355,12 @@ reaper), made concrete:
   - **Windows:** the kernel has already removed the lock file and the inbox.
     A `<key>.sock` with no `<key>.lock` beside it is a dead participant's,
     and is deleted. Two sweepers deleting it at once is harmless.
+  - **Temporary files.** The host token and, on POSIX, a lock file are
+    written as `<random>.tmp` before they are linked or renamed into place.
+    One whose writer died is removed: on POSIX when its lock can be taken,
+    since its writer locks it; on Windows when it can be deleted, since its
+    writer keeps it open. A writer whose file is swept before it is in place
+    tries again.
 
 Only sweeps probe lock files. Connections, lock files and mappings are
 close-on-exec. A child forked without exec still holds its parent's, so the
