@@ -3415,6 +3415,41 @@ test "openChannel sends from the listening socket that routes to the peer, so it
     try ct.sendOnChannel(ch, &remote, "again");
 }
 
+test "openChannel finds IPv6 sockets, and refuses what does not route or is not UDP" {
+    const alloc = std.testing.allocator;
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const t = try UdpTransport.init(alloc, .{ .participant_id = 186, .bind_wildcard = true }, 0, null);
+    defer t.deinit();
+    try t.transport().attachBackend(mp.backend());
+    const tt = t.transport();
+    const port: u16 = 7400 + 2 * 186 + 10;
+    var capture = ChannelCapture{};
+    const local4 = Locator.udp4(.{ 0, 0, 0, 0 }, port);
+    try tt.listen(&local4, capture.handler());
+    defer tt.unlisten(&local4, capture.handler());
+
+    try std.testing.expectError(error.UnsupportedLocatorKind, tt.openChannel(&Locator.tcp4(.{ 0, 0, 0, 0 }, port), &Locator.udp4(.{ 127, 0, 0, 1 }, 7400)));
+    // Broadcast does not route without SO_BROADCAST.
+    try std.testing.expectError(error.NoRoute, tt.openChannel(&local4, &Locator.udp4(.{ 255, 255, 255, 255 }, 7400)));
+
+    {
+        const probe = createUnicastSocket(LocatorKind.udp_v6, std.mem.zeroes([16]u8), 0, .{}) catch return;
+        socketClose(probe);
+    }
+    const loopback6: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const local6 = Locator.udp6(std.mem.zeroes([16]u8), port);
+    const ch = try tt.openChannel(&local6, &Locator.udp6(loopback6, 7400));
+    try std.testing.expect(!ch.isNone());
+    // A link-local address without a scope does not route.
+    var link_local: [16]u8 = @splat(0);
+    link_local[0] = 0xfe;
+    link_local[1] = 0x80;
+    link_local[15] = 1;
+    try std.testing.expectError(error.NoRoute, tt.openChannel(&local6, &Locator.udp6(link_local, 7400)));
+}
+
 test "sendOnChannel replies from the exact socket a datagram arrived on (IPv6)" {
     // Regression coverage (kcov cross-reference, PR #84): vtSendOnChannel's
     // udp_v6 branch was never exercised — every other sendOnChannel test

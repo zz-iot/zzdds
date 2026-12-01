@@ -1223,6 +1223,30 @@ test "tcp transport: openChannel dials a connection of the caller's own, which o
     try testing.expectError(error.NoProgressBackend, unattached.transport().openChannel(&dest, &dest));
 }
 
+test "tcp transport: openChannel that runs out of memory leaves nothing behind" {
+    var hp: HostedPoll = undefined;
+    try hp.init(testing.allocator);
+    defer hp.deinit();
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const t = try TcpTransport.init(failing.allocator(), .{ .bind_address = "127.0.0.1" });
+    defer t.deinit();
+    try t.transport().attachBackend(hp.backend());
+    // Whether the dial is refused does not matter: it completes later.
+    const dest = Locator.tcp4(.{ 127, 0, 0, 1 }, 9);
+    var fails: usize = 0;
+    while (true) : (fails += 1) {
+        failing.fail_index = failing.alloc_index + fails;
+        const ch = t.transport().openChannel(&dest, &dest) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        t.transport().closeChannel(ch);
+        break;
+    }
+    // The connection, its channel slot and its place among the sources.
+    try testing.expect(fails >= 3);
+}
+
 test "tcp transport: sendOnChannel returns ChannelClosed for Channel.none" {
     var hp: HostedPoll = undefined;
     try hp.init(testing.allocator);
