@@ -263,6 +263,9 @@ pub const TcpConnection = struct {
     /// Set under conn_mu by whoever creates the connection once it is in
     /// live_connections; until then the creator closes and frees it itself.
     registered: bool = false,
+    /// Opened for a caller (vtOpenChannel): never in the connection map, so
+    /// ordinary sends do not use it, and closed by vtCloseChannel.
+    dedicated: bool = false,
 
     /// The connection as a source of the backend, registered along with
     /// `registered` until the connection closes.
@@ -667,7 +670,7 @@ pub const TcpTransport = struct {
     fn registerLocked(self: *Self, conn: *TcpConnection) void {
         conn.registered = true;
         self.live_connections.appendAssumeCapacity(conn);
-        self.connections.putAssumeCapacity(conn.remote, conn);
+        if (!conn.dedicated) self.connections.putAssumeCapacity(conn.remote, conn);
     }
 
     /// Room for registerLocked. Under conn_mu.
@@ -1266,6 +1269,49 @@ pub const TcpTransport = struct {
         }
     }
 
+    /// A new connection to `remote` of the caller's own, dialed even when
+    /// one exists: replies on it reach the listening handlers, ordinary
+    /// sends never use it, and vtCloseChannel closes it.
+    fn vtOpenChannel(ctx: *anyopaque, local: *const Locator, remote: *const Locator) anyerror!Channel {
+        _ = local;
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        const key = locatorToRemoteKey(remote) orelse return error.UnsupportedLocator;
+        {
+            self.conn_mu.lock();
+            defer self.conn_mu.unlock();
+            if (self.stopping.load(.acquire)) return error.TransportClosed;
+            if (self.backend == null) return error.NoProgressBackend;
+        }
+        const conn = try dialConnection(self.alloc, key, self.config);
+        conn.owner = self;
+        conn.dedicated = true;
+        conn.channel = self.channels.insert(self.alloc, conn) catch |err| {
+            socketClose(conn.fd);
+            self.alloc.destroy(conn);
+            return err;
+        };
+        self.conn_mu.lock();
+        if (self.stopping.load(.acquire) or !self.sourceLocked(conn)) {
+            const err: anyerror = if (self.stopping.load(.acquire)) error.TransportClosed else error.OutOfMemory;
+            self.conn_mu.unlock();
+            self.discardUnsourced(conn);
+            return err;
+        }
+        // The dial completes, or fails, on output readiness.
+        if (conn.connecting) self.backend.?.armOutput(&conn.source);
+        self.conn_mu.unlock();
+        return conn.channel;
+    }
+
+    /// Closes a connection from vtOpenChannel; other and stale channels
+    /// are left alone.
+    fn vtCloseChannel(ctx: *anyopaque, channel: Channel) void {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        const conn = self.channels.acquire(channel) orelse return;
+        defer self.releaseConn(conn);
+        if (conn.dedicated) self.closeOnBackend(conn);
+    }
+
     fn vtListen(ctx: *anyopaque, locator: *const Locator, handler: ReceiveHandler) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         const family: AddrFamily = switch (locator.*) {
@@ -1433,6 +1479,8 @@ const tcp_vtable = Transport.Vtable{
     .notify_writable = TcpTransport.vtNotifyWritable,
     .cancel_writable = TcpTransport.vtCancelWritable,
     .send_on_channel = TcpTransport.vtSendOnChannel,
+    .open_channel = TcpTransport.vtOpenChannel,
+    .close_channel = TcpTransport.vtCloseChannel,
     .listen = TcpTransport.vtListen,
     .join_multicast = TcpTransport.vtJoinMulticast,
     .leave_multicast = TcpTransport.vtLeaveMulticast,

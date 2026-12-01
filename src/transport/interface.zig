@@ -588,6 +588,23 @@ pub const Transport = struct {
         /// mock, lossy).
         send_on_channel: ?*const fn (ctx: *anyopaque, channel: Channel, locator: *const Locator, data: []const u8) anyerror!void = null,
 
+        /// A channel for sending to `remote` before anything has arrived,
+        /// so that replies come back where this transport receives.
+        ///   UDP: the unicast socket listening on `local`'s port that the
+        ///   OS would use to reach `remote` (bound to the interface that
+        ///   routes there, or a wildcard socket). It stays the transport's.
+        ///   TCP: a newly dialed connection to `remote`, never shared with
+        ///   ordinary sends; `local` is not consulted. Its replies reach
+        ///   the handlers listening on the transport, and the caller closes
+        ///   it with `close_channel`.
+        /// Null: this transport cannot (error.ChannelUnsupported).
+        open_channel: ?*const fn (ctx: *anyopaque, local: *const Locator, remote: *const Locator) anyerror!Channel = null,
+
+        /// Closes a channel from `open_channel` that the caller owns (a
+        /// dedicated TCP connection). Stale channels are ignored. Null: the
+        /// transport's opened channels need no closing.
+        close_channel: ?*const fn (ctx: *anyopaque, channel: Channel) void = null,
+
         /// Bind a receive callback to the port given by `locator`.
         /// Creates one socket per active interface address. The same handler is
         /// reused if interfaces change. Calling with the same port twice is an error.
@@ -684,6 +701,15 @@ pub const Transport = struct {
     pub fn sendOnChannel(self: Transport, channel: Channel, locator: *const Locator, data: []const u8) anyerror!void {
         if (self.vtable.send_on_channel) |f| return f(self.ctx, channel, locator, data);
         return error.ChannelUnsupported;
+    }
+    /// See `Vtable.open_channel`.
+    pub fn openChannel(self: Transport, local: *const Locator, remote: *const Locator) anyerror!Channel {
+        if (self.vtable.open_channel) |f| return f(self.ctx, local, remote);
+        return error.ChannelUnsupported;
+    }
+    /// See `Vtable.close_channel`.
+    pub fn closeChannel(self: Transport, channel: Channel) void {
+        if (self.vtable.close_channel) |f| f(self.ctx, channel);
     }
     pub fn listen(self: Transport, locator: *const Locator, handler: ReceiveHandler) anyerror!void {
         return self.vtable.listen(self.ctx, locator, handler);
