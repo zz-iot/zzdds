@@ -33,6 +33,7 @@ const mutex_mod = @import("../util/mutex.zig");
 const time_mod = @import("../util/time.zig");
 const sn_mod = @import("../rtps/sequence_number.zig");
 const header_mod = @import("../rtps/message/header.zig");
+const bootstrap_rtps = @import("../broker/bootstrap_rtps.zig");
 const runtime_mod = @import("../runtime/core.zig");
 const QueuedReceive = @import("../transport/queued_receive.zig").QueuedReceive;
 const IngressBudget = @import("../transport/ingress_budget.zig").IngressBudget;
@@ -684,6 +685,7 @@ pub const SpdpEndpoints = struct {
                 .data => |d| {
                     if (!d.writer_entity_id.eql(EntityIds.spdp_builtin_participant_writer))
                         continue;
+                    if (bootstrap_rtps.isServiceIntroduction(it.header.vendor_id, d)) continue;
                     const src_prefix = it.header.guid_prefix;
                     // BYE detection: STATUS_INFO with DISPOSED (0x1) or UNREGISTERED (0x2).
                     // Per RTPS §9.4.5.11 the status bytes are always big-endian.
@@ -1454,4 +1456,70 @@ fn parseLocatorStr(s: []const u8) ?Locator {
     }
     if (i != 4) return null;
     return Locator.udp4(addr, port);
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+/// A minimal little-endian SPDP payload: the participant GUID and a sentinel.
+fn testPayload(prefix: GuidPrefix) [28]u8 {
+    var p: [28]u8 = undefined;
+    p[0..8].* = .{ 0x00, 0x03, 0x00, 0x00, 0x50, 0x00, 0x10, 0x00 };
+    p[8..20].* = prefix.bytes;
+    p[20..28].* = .{ 0x00, 0x00, 0x01, 0xc1, 0x01, 0x00, 0x00, 0x00 };
+    return p;
+}
+
+const TestDiscovered = struct {
+    n: u32 = 0,
+    fn onDiscovered(ctx: *anyopaque, _: *const ParticipantData) void {
+        const self: *TestDiscovered = @ptrCast(@alignCast(ctx));
+        self.n += 1;
+    }
+    fn ignoreGuid(_: *anyopaque, _: Guid) void {}
+    fn ignoreWriter(_: *anyopaque, _: *const iface.WriterData) void {}
+    fn ignoreReader(_: *anyopaque, _: *const iface.ReaderData) void {}
+    fn ignoreWlp(_: *anyopaque, _: GuidPrefix, _: u8) void {}
+    fn callbacks(self: *TestDiscovered) Callbacks {
+        return .{
+            .ctx = self,
+            .on_participant_discovered = onDiscovered,
+            .on_participant_lost = ignoreGuid,
+            .on_writer_discovered = ignoreWriter,
+            .on_writer_lost = ignoreGuid,
+            .on_reader_discovered = ignoreReader,
+            .on_reader_lost = ignoreGuid,
+            .on_wlp_alive = ignoreWlp,
+        };
+    }
+};
+
+test "a broker service introduction is not discovered as an ordinary participant" {
+    const alloc = std.testing.allocator;
+    const mock = @import("../transport/mock.zig");
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt = try mock.MockTransport.init(alloc, net, &.{});
+    defer mt.deinit();
+    const self = try SpdpEndpoints.init(alloc, mt.transport(), 0, 3000);
+    defer self.deinit();
+    var seen: TestDiscovered = .{};
+    const cbs = seen.callbacks();
+    self.callbacks = &cbs;
+
+    const peer: GuidPrefix = .{ .bytes = @splat(0x42) };
+    const payload = testPayload(peer);
+    var param_buf: [64]u8 = undefined;
+    const intro = @import("../broker/introduction.zig");
+    const context: @import("../broker/wire.zig").schema.ServiceRequestContext = .{
+        .descriptor_version = intro.descriptor_version,
+        .service_kind = intro.broker_discovery,
+        .admission_attempt = @splat(1),
+        .client_nonce = @splat(2),
+    };
+    const request = try intro.writeParameter(&param_buf, .little, intro.pid_request, context);
+    var buf: [256]u8 = undefined;
+    SpdpEndpoints.onReceive(self, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 1, request, &payload), .invalid, .none);
+    try std.testing.expectEqual(@as(u32, 0), seen.n);
+    SpdpEndpoints.onReceive(self, try bootstrap_rtps.writeDirectedSpdp(&buf, peer, GuidPrefix.unknown, 2, &.{}, &payload), .invalid, .none);
+    try std.testing.expectEqual(@as(u32, 1), seen.n);
 }

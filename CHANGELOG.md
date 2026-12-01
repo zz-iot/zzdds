@@ -10,6 +10,11 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-01
 
+- Ordinary SPDP ignores broker service introductions: zzdds directed SPDP carrying the
+  broker service request or offer is no longer installed as a discovered participant,
+  whether it arrives on the SPDP port or is relayed from the metatraffic unicast port
+  (`bootstrap_rtps.isServiceIntroduction`).
+
 - Transport `openChannel`/`closeChannel`: a channel for sending before anything has
   arrived, so replies return where the transport receives. UDP picks the listening
   socket on the given port that routes to the peer; TCP dials a dedicated connection that
