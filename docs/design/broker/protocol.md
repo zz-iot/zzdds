@@ -758,8 +758,11 @@ skips zzdds directed SPDP carrying a service request or offer, on the SPDP port 
 relayed from the metatraffic unicast port, so an introduction never installs an
 ordinary participant. A participant's announcement can carry the 0x8004 capabilities
 (`ParticipantAnnouncement.service_parameters`), and `SpdpEndpoints.copyLocalSample`
-gives the exact announced bytes an attempt binds. Nothing sends or receives these
-messages yet.
+gives the exact announced bytes an attempt binds. `src/broker/bootstrap_driver.zig` runs
+both sides on a transport and a runtime, each in one context of its own: the client sends
+from a listening channel and takes replies only from the broker on that path, and the
+broker replies on the channel each request arrived on. Participants do not create
+drivers yet, and admission stops at ACCEPT.
 
 <a id="origin-inventory-barrier-and-future-pipelining"></a>
 ## Origin inventory barrier and future pipelining
