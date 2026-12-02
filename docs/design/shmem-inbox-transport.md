@@ -153,7 +153,9 @@ that.
 
 The consumer checks each record against its lane's bounds before reading it.
 A lane whose `tail` or record lengths make no sense is discarded, and its
-producer hung up on, so a broken producer spoils only its own lane.
+producer hung up on, so a broken producer spoils only its own lane. That lane
+stays held rather than freed: freed, it could go to another producer while
+the broken one still writes into it.
 
 **Why one lane per producer.** `shmem-zero-copy.md` sketched one shared ring
 that producers reserve slots in atomically. That has a failure mode the lanes
@@ -195,8 +197,10 @@ participants. Past that, `can_reach` says no and those peers use UDP.
   Alongside other transports). Each sweep also probes the keys remembered
   with a no, and forgets those that are dead: their lock file is gone, or on
   POSIX its lock can be taken. Another participant's sweep may already have
-  removed a dead peer's files, so this check can't rely on finding them. The check is made when discovery filters a peer's locators, so
-  it does real work once per peer, not per send.
+  removed a dead peer's files, so this check can't rely on finding them. The
+  check is made when discovery filters a peer's locators, so it does real
+  work once per peer, not per send. A participant doesn't reach its own
+  inbox: whatever it sends to itself goes the way it does today.
 - **`send_gather`** copies the gather list into the lane as one record and
   publishes it by storing `tail`. Threads in one process that send to the
   same inbox serialize on an in-process mutex per lane. That lock is never in
@@ -229,8 +233,11 @@ its own.
   one's hello. A connection's source drains the ring bytes that arrive and
   kicks the inbox source (`resume_input`). On hang-up it does the same, then
   frees the producer's lane (see Liveness).
-- **`service`** reads lanes round-robin, one record per call. It hands each
-  record to the handler where it lies, then advances that lane's `head`.
+- **`service`** reads lanes round-robin, one record from each in turn. It
+  hands each record to the handler where it lies, then advances that lane's
+  `head`. One unit of its budget is a batch of up to 32 records (see below).
+- **One handler.** A participant has one inbox, so the transport takes one
+  `listen`, whatever its locator, and a second fails until `unlisten`.
 - **Ingress backpressure.** The handler is the participant's `try_receive`.
   When ingress has no room, the inbox holds the record and pauses its source
   (`pause_input`), and `notify_room` resumes it, as the TCP transport does for
@@ -263,7 +270,9 @@ its own.
   other write error means the consumer is gone.
 - **While records remain,** the source stays kicked: it calls `resume_input`
   on itself when its budget runs out. Otherwise a consumer that stopped early
-  with no ring byte pending would not be serviced again.
+  with no ring byte pending would not be serviced again. A kick wakes the
+  backend, which costs a syscall, so a unit of budget is a batch of records
+  rather than one: a busy consumer kicks itself once per batch.
 
 ### Doorbell
 
@@ -352,6 +361,10 @@ reaper), made concrete:
   hang-up. It reads what the lane still holds, since a published record is
   whole, and then frees the lane. A clean leave and a crash take the same
   path, and nothing has to be probed. Only the owner frees lanes.
+- **A lane with no connection** is one whose producer the owner never heard
+  from: accepting its connection failed, and was closed before its hello was
+  read. Each sweep probes the holders of such lanes, and a lane whose holder
+  is dead is freed like a departed producer's, once drained.
 - **A consumer that leaves or dies** closes the other end, in the same way.
   The producer's connection source sees the hang-up, and the producer unmaps
   and forgets that inbox. Sends to it had already stopped mattering:
