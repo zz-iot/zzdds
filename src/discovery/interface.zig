@@ -624,7 +624,9 @@ pub const Discovery = struct {
 // ── Shared discovery utilities ────────────────────────────────────────────────
 
 /// Filter a locator slice to those reachable by tr, allocating a new slice.
-/// Silently drops opaque custom locators that no transport claims.
+/// Silently drops opaque custom locators that no transport claims, and
+/// shared-memory locators: a peer on another host, or under another user,
+/// announces one that no transport here can reach, as expected.
 /// Logs a once-per-kind warning for known-but-unreachable kinds via warn_self,
 /// which must implement warnUnsupportedLocatorOnce(self, Locator, []const u8).
 pub fn filterReachableLocators(
@@ -647,7 +649,7 @@ pub fn filterReachableLocators(
         // Unknown custom locators are opaque extension/vendor locators.
         // If no configured transport claims them, ignore them without
         // promoting them into participant or endpoint locator lists.
-        if (loc.isOpaqueCustom()) continue;
+        if (loc.isOpaqueCustom() or loc == .shmem) continue;
         warn_self.warnUnsupportedLocatorOnce(loc, context);
     }
     return out.toOwnedSlice(alloc) catch {
@@ -681,4 +683,30 @@ pub fn filterReachableLocatorsForData(
         out.deinit(alloc);
         return &.{};
     };
+}
+
+test "filterReachableLocators drops unreachable shared-memory and custom locators without a warning" {
+    const mock = @import("../transport/mock.zig");
+    const alloc = std.testing.allocator;
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+    const tr = try mock.MockTransport.init(alloc, net, &.{});
+    defer tr.deinit();
+    const Warnings = struct {
+        n: usize = 0,
+        pub fn warnUnsupportedLocatorOnce(self: *@This(), _: Locator, _: []const u8) void {
+            self.n += 1;
+        }
+    };
+    var warnings: Warnings = .{};
+    const udp = Locator.udp4(.{ 127, 0, 0, 1 }, 7411);
+    const in = [_]Locator{
+        .{ .shmem = .{ .host = 1, .key = 2, .version = 1 } },
+        .{ .custom = .{ .kind = 0x7f00_0000, .port = 0, .address = @splat(0) } },
+        udp,
+    };
+    const out = filterReachableLocators(alloc, &in, tr.transport(), "test", &warnings);
+    defer alloc.free(out);
+    try std.testing.expectEqualSlices(Locator, &.{udp}, out);
+    try std.testing.expectEqual(@as(usize, 0), warnings.n);
 }

@@ -2897,7 +2897,7 @@ test "vtListen returns UnsupportedLocatorKind for non-UDP locator" {
     defer udp.deinit();
     try udp.transport().attachBackend(hp_udp.backend());
     const t = udp.transport();
-    const loc = Locator{ .shmem = .{ .host_id = 0, .channel_id = 99 } };
+    const loc = Locator{ .shmem = .{ .host = 0, .key = 0, .version = 99 } };
     var sentinel: u8 = 0;
     const h = ReceiveHandler{
         .ctx = &sentinel,
@@ -2919,7 +2919,7 @@ test "vtJoinMulticast error paths: UnsupportedLocatorKind and NoHandlerForPort" 
     try udp.transport().attachBackend(hp_udp.backend());
     const t = udp.transport();
 
-    const shmem_loc = Locator{ .shmem = .{ .host_id = 0, .channel_id = 99 } };
+    const shmem_loc = Locator{ .shmem = .{ .host = 0, .key = 0, .version = 99 } };
     try std.testing.expectError(error.UnsupportedLocatorKind, t.joinMulticast(&shmem_loc));
 
     // Valid multicast locator but no listen registered for that port.

@@ -21,8 +21,8 @@ pub const LocatorKind = struct {
     pub const reserved: i32 = 0;
     pub const udp_v4: i32 = 1;
     pub const udp_v6: i32 = 2;
+    /// A participant's shared-memory inbox (transport/shmem/transport.zig).
     pub const shmem: i32 = 0x01000000;
-    pub const shmem_zc: i32 = 0x01000001;
     /// Vendor-specific TCP/IPv4 locator kind (not yet IANA/OMG assigned).
     pub const tcp_v4: i32 = 0x00000010;
     /// Vendor-specific TCP/IPv6 locator kind (not yet IANA/OMG assigned).
@@ -48,8 +48,8 @@ pub const LocatorTier = enum(u2) {
 ///
 /// kind=udp_v4:   address[12..16] = IPv4 address, bytes 0-11 zero.
 /// kind=udp_v6:   address = full 128-bit IPv6 address.
-/// kind=shmem:    address[0..8] = host_id (little-endian u64); port = channel_id.
-/// kind=shmem_zc: address[0..8] = host_id; address[8..12] = writer EntityId.
+/// kind=shmem:    address[0..8] = host token, address[8..16] = participant
+///                key (both little-endian u64); port = inbox layout version.
 pub const LocatorWire = extern struct {
     kind: i32,
     port: u32,
@@ -74,12 +74,9 @@ pub const LocatorWire = extern struct {
                 .port = @as(u16, @truncate(self.port)),
             } },
             LocatorKind.shmem => .{ .shmem = .{
-                .host_id = std.mem.readInt(u64, self.address[0..8], .little),
-                .channel_id = self.port,
-            } },
-            LocatorKind.shmem_zc => .{ .shmem_zc = .{
-                .host_id = std.mem.readInt(u64, self.address[0..8], .little),
-                .writer_entity = self.address[8..12].*,
+                .host = std.mem.readInt(u64, self.address[0..8], .little),
+                .key = std.mem.readInt(u64, self.address[8..16], .little),
+                .version = self.port,
             } },
             LocatorKind.tcp_v4 => .{ .tcp_v4 = .{
                 .addr = self.address[12..16].*,
@@ -111,15 +108,23 @@ pub const Locator = union(enum) {
     udp_v4: Udp4,
     udp_v6: Udp6,
     shmem: Shmem,
-    shmem_zc: ShmemZc,
     tcp_v4: Tcp4,
     tcp_v6: Tcp6,
     custom: Custom,
 
     pub const Udp4 = struct { addr: [4]u8, port: u16 };
     pub const Udp6 = struct { addr: [16]u8, port: u16 };
-    pub const Shmem = struct { host_id: u64, channel_id: u32 };
-    pub const ShmemZc = struct { host_id: u64, writer_entity: [4]u8 };
+    /// A participant's shared-memory inbox
+    /// (docs/design/shmem-inbox-transport.md#locator).
+    pub const Shmem = struct {
+        /// The host token: equal exactly when two participants share the
+        /// per-user directory.
+        host: u64,
+        /// The participant key, which names the inbox.
+        key: u64,
+        /// The inbox's layout version.
+        version: u32,
+    };
     pub const Tcp4 = struct { addr: [4]u8, port: u16 };
     pub const Tcp6 = struct { addr: [16]u8, port: u16 };
     pub const Custom = struct { kind: i32, port: u32, address: [16]u8 };
@@ -166,7 +171,7 @@ pub const Locator = union(enum) {
             .tcp_v4 => |t| tierV4(t.addr),
             .tcp_v6 => |t| tierV6(t.addr),
             // Shared memory is inherently same-host: best possible tier.
-            .shmem, .shmem_zc => .loopback,
+            .shmem => .loopback,
             .custom => .public,
         };
     }
@@ -205,7 +210,6 @@ pub const Locator = union(enum) {
             .udp_v4 => LocatorKind.udp_v4,
             .udp_v6 => LocatorKind.udp_v6,
             .shmem => LocatorKind.shmem,
-            .shmem_zc => LocatorKind.shmem_zc,
             .tcp_v4 => LocatorKind.tcp_v4,
             .tcp_v6 => LocatorKind.tcp_v6,
             .custom => |c| c.kind,
@@ -254,23 +258,11 @@ pub const Locator = union(enum) {
             .shmem => |s| blk: {
                 var w = LocatorWire{
                     .kind = LocatorKind.shmem,
-                    .port = s.channel_id,
-                    .address = std.mem.zeroes([16]u8),
+                    .port = s.version,
+                    .address = undefined,
                 };
-                std.mem.writeInt(u64, w.address[0..8], s.host_id, .little);
-                break :blk w;
-            },
-            .shmem_zc => |s| blk: {
-                var w = LocatorWire{
-                    .kind = LocatorKind.shmem_zc,
-                    .port = 0,
-                    .address = std.mem.zeroes([16]u8),
-                };
-                std.mem.writeInt(u64, w.address[0..8], s.host_id, .little);
-                w.address[8] = s.writer_entity[0];
-                w.address[9] = s.writer_entity[1];
-                w.address[10] = s.writer_entity[2];
-                w.address[11] = s.writer_entity[3];
+                std.mem.writeInt(u64, w.address[0..8], s.host, .little);
+                std.mem.writeInt(u64, w.address[8..16], s.key, .little);
                 break :blk w;
             },
             .tcp_v4 => |t| blk: {

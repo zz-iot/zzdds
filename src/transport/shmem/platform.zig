@@ -1236,11 +1236,12 @@ pub const closeSocket = sock.close;
 
 const testing = std.testing;
 
-/// A fresh directory beside the platform default, removed with all it holds.
-const TestDir = struct {
+/// For tests: a fresh directory beside the platform default, removed with
+/// all it holds.
+pub const TestDir = struct {
     dir: Dir,
 
-    fn init() !TestDir {
+    pub fn init() !TestDir {
         var base: Dir = .{};
         try base.setDefault();
         var buf: [path_cap]u8 = undefined;
@@ -1248,7 +1249,7 @@ const TestDir = struct {
         return .{ .dir = try Dir.open(p) };
     }
 
-    fn deinit(self: *TestDir) void {
+    pub fn deinit(self: *TestDir) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         std.Io.Dir.cwd().deleteTree(io, self.dir.path()) catch {};
     }

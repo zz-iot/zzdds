@@ -617,6 +617,42 @@ test "resumed sources past the service's budget keep their wakeup for the next s
     try testing.expectEqual(@as(u32, 0), b.backend().service(1).serviced);
 }
 
+test "a wait ends at once while a source resumed before it is unserviced, though its socket has no input" {
+    if (!rt.poll_backend.supported) return error.SkipZigTest;
+    var b: Backend = undefined;
+    try b.init();
+    defer b.deinit();
+    var s: Sock = undefined;
+    try s.init();
+    defer s.deinit();
+    try b.backend().register(&s.source);
+    defer b.backend().unregister(&s.source);
+
+    // As a service resuming itself does, before its runtime's next wait.
+    b.backend().resumeInput(&s.source);
+    const token = b.backend().prepareWait();
+    const start = b.now();
+    b.backend().wait(start + 10 * SEC, token);
+    try testing.expect(b.now() - start < 5 * SEC);
+
+    // Once serviced, waits are for input again.
+    _ = b.backend().service(16);
+    const token2 = b.backend().prepareWait();
+    const start2 = b.now();
+    b.backend().wait(start2 + 50 * std.time.ns_per_ms, token2);
+    try testing.expect(b.now() - start2 >= 40 * std.time.ns_per_ms);
+
+    // Resumed, then paused before it was serviced (a resume from another
+    // thread while its service ran, which then paused it): not serviced, so
+    // a wait doesn't end for it.
+    b.backend().resumeInput(&s.source);
+    b.backend().pauseInput(&s.source);
+    const token3 = b.backend().prepareWait();
+    const start3 = b.now();
+    b.backend().wait(start3 + 50 * std.time.ns_per_ms, token3);
+    try testing.expect(b.now() - start3 >= 40 * std.time.ns_per_ms);
+}
+
 // ── UDP on the runtime ────────────────────────────────────────────────────────
 
 /// Threads in this process, where the platform reports it.

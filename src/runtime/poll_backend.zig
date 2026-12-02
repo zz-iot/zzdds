@@ -258,11 +258,16 @@ pub const PollBackend = struct {
     }
 
     /// Whether a resumed source waits to be serviced as if it had input: it
-    /// may hold input already read, with nothing left on its socket.
+    /// may hold input already read, with nothing left on its socket. One
+    /// paused since, which a service skips, doesn't: resumed from another
+    /// thread while its service ran, then paused by that service, it would
+    /// otherwise end every wait until resumed again.
     pub fn hasKicked(self: *PollBackend) bool {
         self.mu.lock();
         defer self.mu.unlock();
-        for (self.sources.items) |src| if (src.kicked.load(.seq_cst)) return true;
+        for (self.sources.items) |src| {
+            if (src.kicked.load(.seq_cst) and !src.input_paused) return true;
+        }
         return false;
     }
 
@@ -352,6 +357,10 @@ pub const PollBackend = struct {
     fn vtWait(ctx: *anyopaque, deadline_ns: ?i64, token: u32) void {
         const self = of(ctx);
         if (self.seq.load(.acquire) != token) return;
+        // A source resumed before the token was taken, for instance by its
+        // own service on this thread, may have nothing on its socket: the
+        // wait would not end for it.
+        if (self.hasKicked()) return;
         _ = self.waiters.fetchAdd(1, .seq_cst);
         defer _ = self.waiters.fetchSub(1, .seq_cst);
         if (self.polling.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) {

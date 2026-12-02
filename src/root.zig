@@ -172,6 +172,7 @@ test {
     _ = @import("transport/monitor/polling.zig");
     _ = @import("transport/shmem/platform.zig");
     _ = @import("transport/shmem/inbox.zig");
+    _ = @import("transport/shmem/transport.zig");
     _ = @import("discovery/interface.zig");
     _ = @import("discovery/builtin_endpoint.zig");
     _ = @import("broker/wire.zig");

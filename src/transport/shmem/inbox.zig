@@ -318,6 +318,16 @@ pub const Consumer = struct {
         self.cursor = (r.lane + 1) % self.inbox.lanes;
     }
 
+    /// Lane `i`'s holder: the producer's key, or 0 when the lane is free.
+    pub fn holderOf(self: *const Consumer, i: u32) u64 {
+        return self.inbox.holder(i).load(.acquire);
+    }
+
+    /// Whether lane `i` holds anything not yet taken.
+    pub fn pending(self: *const Consumer, i: u32) bool {
+        return self.inbox.tail(i).load(.acquire) != self.inbox.head(i).load(.monotonic);
+    }
+
     /// The lane `key` holds, if any.
     pub fn laneOf(self: *const Consumer, key: u64) ?u32 {
         std.debug.assert(key != 0);

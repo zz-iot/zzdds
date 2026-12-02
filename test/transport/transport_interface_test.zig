@@ -40,30 +40,19 @@ test "LocatorWire.toLocator: udp_v6" {
 }
 
 test "LocatorWire.toLocator: shmem" {
-    var addr = @as([16]u8, @splat(0));
+    var addr: [16]u8 = undefined;
     std.mem.writeInt(u64, addr[0..8], 0xDEAD_BEEF_1234_5678, .little);
+    std.mem.writeInt(u64, addr[8..16], 0x0102_0304_0506_0708, .little);
     const w = LocatorWire{ .kind = LocatorKind.shmem, .port = 42, .address = addr };
     try testing.expectEqual(
-        Locator{ .shmem = .{ .host_id = 0xDEAD_BEEF_1234_5678, .channel_id = 42 } },
+        Locator{ .shmem = .{ .host = 0xDEAD_BEEF_1234_5678, .key = 0x0102_0304_0506_0708, .version = 42 } },
         w.toLocator(),
     );
 }
 
-test "LocatorWire.toLocator: shmem_zc" {
-    var addr = @as([16]u8, @splat(0));
-    std.mem.writeInt(u64, addr[0..8], 0x1122_3344_5566_7788, .little);
-    addr[8] = 0xAA;
-    addr[9] = 0xBB;
-    addr[10] = 0xCC;
-    addr[11] = 0xDD;
-    const w = LocatorWire{ .kind = LocatorKind.shmem_zc, .port = 0, .address = addr };
-    try testing.expectEqual(
-        Locator{ .shmem_zc = .{
-            .host_id = 0x1122_3344_5566_7788,
-            .writer_entity = .{ 0xAA, 0xBB, 0xCC, 0xDD },
-        } },
-        w.toLocator(),
-    );
+test "LocatorWire.toLocator: the retired shmem_zc kind is an opaque custom locator" {
+    const w = LocatorWire{ .kind = 0x01000001, .port = 0, .address = @splat(0) };
+    try testing.expect(w.toLocator().isOpaqueCustom());
 }
 
 test "LocatorWire.toLocator: custom (unknown kind)" {
@@ -85,14 +74,9 @@ test "Locator.toRtpsWire: invalid maps to LocatorWire.invalid" {
 }
 
 test "Locator.toRtpsWire round-trip: shmem" {
-    const orig = Locator{ .shmem = .{ .host_id = 0xCAFE_F00D_0000_0001, .channel_id = 100 } };
+    const orig = Locator{ .shmem = .{ .host = 0xCAFE_F00D_0000_0001, .key = 0xABCD_EF01_0203_0405, .version = 100 } };
     const wire = orig.toRtpsWire();
     try testing.expectEqual(orig, wire.toLocator());
-}
-
-test "Locator.toRtpsWire round-trip: shmem_zc" {
-    const orig = Locator{ .shmem_zc = .{ .host_id = 0xABCD_EF01_0203_0405, .writer_entity = .{ 1, 2, 3, 4 } } };
-    try testing.expectEqual(orig, orig.toRtpsWire().toLocator());
 }
 
 // ── Locator.isMulticast ───────────────────────────────────────────────────────
@@ -160,11 +144,9 @@ test "Locator.tier: udp_v6 public" {
     try testing.expectEqual(LocatorTier.public, Locator.udp6(addr, 7400).tier());
 }
 
-test "Locator.tier: shmem and shmem_zc are loopback" {
-    const s = Locator{ .shmem = .{ .host_id = 1, .channel_id = 1 } };
-    const sz = Locator{ .shmem_zc = .{ .host_id = 1, .writer_entity = .{ 0, 0, 0, 0 } } };
+test "Locator.tier: shmem is loopback" {
+    const s = Locator{ .shmem = .{ .host = 1, .key = 1, .version = 1 } };
     try testing.expectEqual(LocatorTier.loopback, s.tier());
-    try testing.expectEqual(LocatorTier.loopback, sz.tier());
 }
 
 test "Locator.tier: custom and invalid are public" {
@@ -193,8 +175,7 @@ test "Locator.wireKind: all variants" {
     try testing.expectEqual(LocatorKind.invalid, inv.wireKind());
     try testing.expectEqual(LocatorKind.udp_v4, (Locator{ .udp_v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 1 } }).wireKind());
     try testing.expectEqual(LocatorKind.udp_v6, (Locator{ .udp_v6 = .{ .addr = @as([16]u8, @splat(0)), .port = 1 } }).wireKind());
-    try testing.expectEqual(LocatorKind.shmem, (Locator{ .shmem = .{ .host_id = 0, .channel_id = 0 } }).wireKind());
-    try testing.expectEqual(LocatorKind.shmem_zc, (Locator{ .shmem_zc = .{ .host_id = 0, .writer_entity = @splat(0) } }).wireKind());
+    try testing.expectEqual(LocatorKind.shmem, (Locator{ .shmem = .{ .host = 0, .key = 0, .version = 0 } }).wireKind());
     try testing.expectEqual(@as(i32, 77), (Locator{ .custom = .{ .kind = 77, .port = 0, .address = @as([16]u8, @splat(0)) } }).wireKind());
 }
 
