@@ -116,10 +116,56 @@ module zzdds {
         @default(268435456) unsigned long reassembly_max_bytes;
     };
 
+    enum BrokerStartupPolicy {
+        BROKER_ALLOW_DEGRADED,
+        BROKER_REQUIRE_READY
+    };
+
+    enum BrokerViewPolicy {
+        BROKER_VIEW_ALL,
+        BROKER_VIEW_TOPIC_CANDIDATES,
+        BROKER_VIEW_TOPIC_PARTITION_CANDIDATES
+    };
+
+    // Broker bootstrap limits and timing. An unset field takes its
+    // implementation default; zero is invalid (checked when the config is
+    // applied).
+    struct BrokerBootstrapConfig {
+        @optional unsigned long udp_payload_limit_bytes;
+        @optional unsigned long tcp_sample_limit_bytes;
+        @optional unsigned long attempt_timeout_ms;
+        @optional unsigned long startup_timeout_ms;
+        @optional unsigned long retry_min_delay_ms;
+        @optional unsigned long retry_max_delay_ms;
+    };
+
+    // One broker authority. Filling addresses alone does not enable it: the
+    // DISCOVERY_BROKER preset or `enabled` does.
+    struct BrokerDiscoveryConfig {
+        @optional boolean enabled;
+        // Ordered alternative addresses of the one authority, each
+        // "udp://ADDRESS:PORT" or "tcp://ADDRESS:PORT" with an IPv6 address
+        // in brackets. At most 16, of at most 1024 bytes each (checked when
+        // the config is applied).
+                                       StringSeq           addresses;
+        @default(BROKER_VIEW_ALL)       BrokerViewPolicy    view;
+        @default(BROKER_ALLOW_DEGRADED) BrokerStartupPolicy startup;
+        // No independent broker security or credential selector: broker
+        // security follows the participant's DDS Security configuration.
+                                       BrokerBootstrapConfig bootstrap;
+    };
+
+    // `kind` is a preset; the optional fields override it. Unset, SPDP
+    // enables peer discovery and multicast, BROKER enables only the broker,
+    // and STATIC enables neither, nor accepts the overrides.
     struct DiscoveryConfig {
         @default(DISCOVERY_SPDP) DiscoveryKind kind;
                               StringSeq     initial_peers;
         @default("")             string        static_config_file;
+        @optional                boolean       peer_discovery_enabled;
+        // Requires peer discovery. Multicast discovery only, not user data.
+        @optional                boolean       multicast_enabled;
+                                 BrokerDiscoveryConfig broker;
     };
 
     struct QosDefaults {

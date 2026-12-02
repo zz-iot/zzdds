@@ -16,6 +16,47 @@ pub const Config = struct {
     discovery: DiscoveryConfig = .{},
     qos: QosDefaults = .{},
     trace: TraceConfig = .{},
+
+    /// The discovery preset with its overrides applied and checked
+    /// (DiscoveryConfig). What a participant can run is its own check.
+    pub fn resolveDiscovery(self: *const Config) error{InvalidValue}!ResolvedDiscovery {
+        const d = &self.discovery;
+        const seeded = d.initial_peers.len != 0 or self.transport.udp.initial_peers.len != 0;
+        _ = try d.broker.bootstrap.resolve();
+        if (d.broker.addresses.len > BrokerConfig.max_addresses) return error.InvalidValue;
+        const preset: ResolvedDiscovery = switch (d.kind) {
+            .spdp => .{ .peer_discovery = true, .multicast = true, .broker = false },
+            .broker => .{ .peer_discovery = false, .multicast = false, .broker = true },
+            // Coexistence with a static source is not defined yet.
+            .static => {
+                if (d.peer_discovery_enabled != null or d.multicast_enabled != null or d.broker.enabled != null or seeded)
+                    return error.InvalidValue;
+                return .{ .peer_discovery = false, .multicast = false, .broker = false, .static = true };
+            },
+        };
+        const r: ResolvedDiscovery = .{
+            .peer_discovery = d.peer_discovery_enabled orelse preset.peer_discovery,
+            .multicast = d.multicast_enabled orelse preset.multicast,
+            .broker = d.broker.enabled orelse preset.broker,
+        };
+        if (r.multicast and !r.peer_discovery) return error.InvalidValue;
+        // Seeds are not contacted silently with peer discovery off.
+        if (!r.peer_discovery and seeded) return error.InvalidValue;
+        if (r.broker and d.broker.addresses.len == 0) return error.InvalidValue;
+        return r;
+    }
+};
+
+/// What discovery a participant runs.
+pub const ResolvedDiscovery = struct {
+    /// Ordinary SPDP/SEDP with peers: unicast seeds and introductions.
+    peer_discovery: bool,
+    /// Multicast SPDP, which needs peer discovery.
+    multicast: bool,
+    /// The configured broker service.
+    broker: bool,
+    /// The STATIC preset, which takes no overrides.
+    static: bool = false,
 };
 
 pub const DomainConfig = struct {
@@ -233,19 +274,122 @@ pub const DiscoveryKind = enum {
     spdp,
     /// Read endpoints from a static config file; no network discovery traffic.
     static,
-    /// Connect to a centralized discovery broker (future).
+    /// The configured broker service only.
     broker,
 };
 
+/// `kind` is a preset; a set override wins over it (Config.resolveDiscovery).
 pub const DiscoveryConfig = struct {
     kind: DiscoveryKind = .spdp,
 
-    /// Additional unicast peers to contact directly (for networks without multicast).
-    /// Format: "host:port" strings, e.g. "192.168.1.100:7400".
+    /// Ordinary peer seeds, with UdpConfig.initial_peers: unicast SPDP
+    /// destinations, "a.b.c.d:port", e.g. "192.168.1.100:7400". Never
+    /// broker addresses.
     initial_peers: []const []const u8 = &.{},
 
     /// Path to static peer config file. Only used when kind = .static.
     static_config_file: []const u8 = "",
+
+    /// Ordinary SPDP/SEDP with peers. Null: the preset's.
+    peer_discovery_enabled: ?bool = null,
+    /// Multicast discovery traffic, not multicast user data; needs peer
+    /// discovery. Null: the preset's.
+    multicast_enabled: ?bool = null,
+
+    broker: BrokerConfig = .{},
+};
+
+pub const BrokerTransport = enum { udp, tcp };
+
+/// A broker service address: "udp://ADDRESS:PORT" or "tcp://ADDRESS:PORT",
+/// an IPv6 address in brackets. The address and port must be concrete.
+pub const BrokerAddress = struct {
+    transport: BrokerTransport,
+    ip: std.Io.net.IpAddress,
+
+    pub fn parse(text: []const u8) error{InvalidValue}!BrokerAddress {
+        if (text.len > BrokerConfig.max_address_len) return error.InvalidValue;
+        const transport: BrokerTransport = if (std.mem.startsWith(u8, text, "udp://"))
+            .udp
+        else if (std.mem.startsWith(u8, text, "tcp://"))
+            .tcp
+        else
+            return error.InvalidValue;
+        const ip = std.Io.net.IpAddress.parseLiteral(text["udp://".len..]) catch return error.InvalidValue;
+        if (ip.getPort() == 0) return error.InvalidValue;
+        const unspecified = switch (ip) {
+            .ip4 => |a| std.mem.allEqual(u8, &a.bytes, 0),
+            .ip6 => |a| std.mem.allEqual(u8, &a.bytes, 0),
+        };
+        if (unspecified) return error.InvalidValue;
+        return .{ .transport = transport, .ip = ip };
+    }
+};
+
+pub const BrokerViewPolicy = enum { all, topic_candidates, topic_partition_candidates };
+
+pub const BrokerStartupPolicy = enum { allow_degraded, require_ready };
+
+/// Unset fields take the defaults below; zero is never valid.
+pub const BrokerBootstrapConfig = struct {
+    udp_payload_limit_bytes: ?u32 = null,
+    tcp_sample_limit_bytes: ?u32 = null,
+    attempt_timeout_ms: ?u32 = null,
+    startup_timeout_ms: ?u32 = null,
+    retry_min_delay_ms: ?u32 = null,
+    retry_max_delay_ms: ?u32 = null,
+
+    /// Whole bootstrap messages are unfragmented. The UDP default fits the
+    /// IPv6 minimum MTU (1280) less IPv6 and UDP headers; a TCP bootstrap
+    /// message is one DATA.
+    pub const min_message_bytes = 512;
+    pub const default_udp_payload_limit_bytes = 1232;
+    pub const max_udp_payload_limit_bytes = 65507;
+    pub const default_tcp_sample_limit_bytes = 65535;
+    pub const max_tcp_sample_limit_bytes = 65535;
+    pub const default_attempt_timeout_ms = 2_000;
+    pub const default_startup_timeout_ms = 10_000;
+    pub const default_retry_min_delay_ms = 250;
+    pub const default_retry_max_delay_ms = 30_000;
+
+    pub const Resolved = struct {
+        udp_payload_limit_bytes: u32,
+        tcp_sample_limit_bytes: u32,
+        attempt_timeout_ms: u32,
+        startup_timeout_ms: u32,
+        retry_min_delay_ms: u32,
+        retry_max_delay_ms: u32,
+    };
+
+    pub fn resolve(self: *const BrokerBootstrapConfig) error{InvalidValue}!Resolved {
+        const r: Resolved = .{
+            .udp_payload_limit_bytes = self.udp_payload_limit_bytes orelse default_udp_payload_limit_bytes,
+            .tcp_sample_limit_bytes = self.tcp_sample_limit_bytes orelse default_tcp_sample_limit_bytes,
+            .attempt_timeout_ms = self.attempt_timeout_ms orelse default_attempt_timeout_ms,
+            .startup_timeout_ms = self.startup_timeout_ms orelse default_startup_timeout_ms,
+            .retry_min_delay_ms = self.retry_min_delay_ms orelse default_retry_min_delay_ms,
+            .retry_max_delay_ms = self.retry_max_delay_ms orelse default_retry_max_delay_ms,
+        };
+        if (r.udp_payload_limit_bytes < min_message_bytes or r.udp_payload_limit_bytes > max_udp_payload_limit_bytes or
+            r.tcp_sample_limit_bytes < min_message_bytes or r.tcp_sample_limit_bytes > max_tcp_sample_limit_bytes or
+            r.attempt_timeout_ms == 0 or r.startup_timeout_ms == 0 or r.retry_min_delay_ms == 0 or
+            r.retry_min_delay_ms > r.retry_max_delay_ms) return error.InvalidValue;
+        return r;
+    }
+};
+
+/// One broker authority, at one or more alternative addresses.
+pub const BrokerConfig = struct {
+    /// Null: the preset's. Addresses alone do not enable the broker.
+    enabled: ?bool = null,
+    /// In order of preference.
+    addresses: []const BrokerAddress = &.{},
+    view: BrokerViewPolicy = .all,
+    startup: BrokerStartupPolicy = .allow_degraded,
+    bootstrap: BrokerBootstrapConfig = .{},
+
+    pub const max_addresses = 16;
+    pub const max_address_len = 1024;
 };
 
 /// Default QoS values for newly-created entities.
@@ -371,4 +515,140 @@ test "single-port collapse: all four overrides equal" {
     try std.testing.expectEqual(@as(u16, 7400), metatrafficUnicastPort(&udp, 0, 0));
     try std.testing.expectEqual(@as(u16, 7400), defaultMulticastPort(&udp, 0));
     try std.testing.expectEqual(@as(u16, 7400), defaultUnicastPort(&udp, 0, 0));
+}
+
+test "discovery presets resolve, and an override wins over its preset" {
+    var cfg = Config{};
+    try std.testing.expectEqual(ResolvedDiscovery{ .peer_discovery = true, .multicast = true, .broker = false }, try cfg.resolveDiscovery());
+
+    cfg.discovery.multicast_enabled = false;
+    try std.testing.expectEqual(ResolvedDiscovery{ .peer_discovery = true, .multicast = false, .broker = false }, try cfg.resolveDiscovery());
+
+    const addresses = [_]BrokerAddress{try BrokerAddress.parse("udp://192.0.2.1:7400")};
+    cfg = .{};
+    cfg.discovery.kind = .broker;
+    cfg.discovery.broker.addresses = &addresses;
+    try std.testing.expectEqual(ResolvedDiscovery{ .peer_discovery = false, .multicast = false, .broker = true }, try cfg.resolveDiscovery());
+    // Coexistence: the BROKER preset with peer discovery, or SPDP with the broker.
+    cfg.discovery.peer_discovery_enabled = true;
+    try std.testing.expectEqual(ResolvedDiscovery{ .peer_discovery = true, .multicast = false, .broker = true }, try cfg.resolveDiscovery());
+    cfg.discovery.kind = .spdp;
+    cfg.discovery.peer_discovery_enabled = null;
+    try std.testing.expect(!(try cfg.resolveDiscovery()).broker);
+    cfg.discovery.broker.enabled = true;
+    try std.testing.expectEqual(ResolvedDiscovery{ .peer_discovery = true, .multicast = true, .broker = true }, try cfg.resolveDiscovery());
+
+    // All remote discovery off is valid.
+    cfg = .{};
+    cfg.discovery.peer_discovery_enabled = false;
+    cfg.discovery.multicast_enabled = false;
+    try std.testing.expectEqual(ResolvedDiscovery{ .peer_discovery = false, .multicast = false, .broker = false }, try cfg.resolveDiscovery());
+
+    cfg = .{};
+    cfg.discovery.kind = .static;
+    try std.testing.expectEqual(ResolvedDiscovery{ .peer_discovery = false, .multicast = false, .broker = false, .static = true }, try cfg.resolveDiscovery());
+}
+
+test "discovery combinations that cannot be honored are invalid" {
+    const addresses = [_]BrokerAddress{try BrokerAddress.parse("tcp://192.0.2.1:7400")};
+    const seeds = [_][]const u8{"192.0.2.2:7410"};
+    const Case = struct { cfg: Config };
+    var cases: [9]Case = @splat(.{ .cfg = .{} });
+    // Multicast without peer discovery.
+    cases[0].cfg.discovery.peer_discovery_enabled = false;
+    // The BROKER preset without an address.
+    cases[1].cfg.discovery.kind = .broker;
+    // The broker enabled without an address.
+    cases[2].cfg.discovery.broker.enabled = true;
+    // Seeds with peer discovery off, from either list.
+    cases[3].cfg.discovery.kind = .broker;
+    cases[3].cfg.discovery.broker.addresses = &addresses;
+    cases[3].cfg.discovery.initial_peers = &seeds;
+    cases[4].cfg.discovery.kind = .broker;
+    cases[4].cfg.discovery.broker.addresses = &addresses;
+    cases[4].cfg.transport.udp.initial_peers = &seeds;
+    // STATIC with any dynamic control.
+    cases[5].cfg.discovery.kind = .static;
+    cases[5].cfg.discovery.broker.enabled = false;
+    // A bootstrap value out of range.
+    cases[6].cfg.discovery.broker.bootstrap.attempt_timeout_ms = 0;
+    // STATIC runs no peer discovery either: seeds from either list.
+    cases[7].cfg.discovery.kind = .static;
+    cases[7].cfg.discovery.initial_peers = &seeds;
+    cases[8].cfg.discovery.kind = .static;
+    cases[8].cfg.transport.udp.initial_peers = &seeds;
+    for (&cases, 0..) |*c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try std.testing.expectError(error.InvalidValue, c.cfg.resolveDiscovery());
+    }
+
+    var too_many: [BrokerConfig.max_addresses + 1]BrokerAddress = @splat(addresses[0]);
+    var cfg = Config{};
+    cfg.discovery.broker.addresses = &too_many;
+    try std.testing.expectError(error.InvalidValue, cfg.resolveDiscovery());
+    cfg.discovery.broker.addresses = too_many[0..BrokerConfig.max_addresses];
+    _ = try cfg.resolveDiscovery();
+    cfg.discovery.kind = .static;
+    cfg.discovery.broker.bootstrap.retry_min_delay_ms = 0;
+    try std.testing.expectError(error.InvalidValue, cfg.resolveDiscovery());
+}
+
+test "a broker address names its transport and a concrete address and port" {
+    const v4 = try BrokerAddress.parse("udp://192.0.2.1:7400");
+    try std.testing.expectEqual(BrokerTransport.udp, v4.transport);
+    try std.testing.expectEqualSlices(u8, &.{ 192, 0, 2, 1 }, &v4.ip.ip4.bytes);
+    try std.testing.expectEqual(@as(u16, 7400), v4.ip.getPort());
+    const v6 = try BrokerAddress.parse("tcp://[2001:db8::1]:7500");
+    try std.testing.expectEqual(BrokerTransport.tcp, v6.transport);
+    try std.testing.expectEqual(@as(u8, 0x20), v6.ip.ip6.bytes[0]);
+    try std.testing.expectEqual(@as(u16, 7500), v6.ip.getPort());
+
+    for ([_][]const u8{
+        "192.0.2.1:7400", // no transport
+        "shm://192.0.2.1:7400",
+        "udp://192.0.2.1", // no port
+        "udp://192.0.2.1:0",
+        "udp://192.0.2.1:70000",
+        "udp://0.0.0.0:7400", // unspecified
+        "tcp://[::]:7400",
+        "tcp://2001:db8::1:7400", // IPv6 without brackets
+        "udp://broker.example:7400", // names are not resolved
+        "udp://",
+    }) |text| {
+        errdefer std.debug.print("accepted {s}\n", .{text});
+        try std.testing.expectError(error.InvalidValue, BrokerAddress.parse(text));
+    }
+    var long: [BrokerConfig.max_address_len + 1]u8 = @splat('1');
+    @memcpy(long[0.."udp://".len], "udp://");
+    try std.testing.expectError(error.InvalidValue, BrokerAddress.parse(&long));
+}
+
+test "broker bootstrap values default, and refuse zero, out-of-range limits and inverted retry delays" {
+    const defaults = try (BrokerBootstrapConfig{}).resolve();
+    try std.testing.expectEqual(@as(u32, 1232), defaults.udp_payload_limit_bytes);
+    try std.testing.expectEqual(@as(u32, 65535), defaults.tcp_sample_limit_bytes);
+    try std.testing.expectEqual(@as(u32, 2000), defaults.attempt_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 10000), defaults.startup_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 250), defaults.retry_min_delay_ms);
+    try std.testing.expectEqual(@as(u32, 30000), defaults.retry_max_delay_ms);
+
+    const set = try (BrokerBootstrapConfig{ .udp_payload_limit_bytes = 512, .tcp_sample_limit_bytes = 65535, .retry_min_delay_ms = 5, .retry_max_delay_ms = 5 }).resolve();
+    try std.testing.expectEqual(@as(u32, 512), set.udp_payload_limit_bytes);
+    try std.testing.expectEqual(@as(u32, 5), set.retry_max_delay_ms);
+
+    for ([_]BrokerBootstrapConfig{
+        .{ .udp_payload_limit_bytes = 0 },
+        .{ .udp_payload_limit_bytes = 511 },
+        .{ .udp_payload_limit_bytes = 65508 },
+        .{ .tcp_sample_limit_bytes = 511 },
+        .{ .tcp_sample_limit_bytes = 65536 },
+        .{ .attempt_timeout_ms = 0 },
+        .{ .startup_timeout_ms = 0 },
+        .{ .retry_min_delay_ms = 0 },
+        .{ .retry_max_delay_ms = 0 },
+        .{ .retry_min_delay_ms = 31_000 },
+    }, 0..) |b, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try std.testing.expectError(error.InvalidValue, b.resolve());
+    }
 }

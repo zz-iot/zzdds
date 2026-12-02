@@ -279,9 +279,27 @@ directory = ""                # "" = the platform's per-user default
 sweep_interval_ms = 10000     # sweeps up after crashed participants; 0 = only at creation
 
 [discovery]
-kind = "DISCOVERY_SPDP"  # "DISCOVERY_SPDP" (implemented) | "DISCOVERY_STATIC" | "DISCOVERY_BROKER" (planned) | custom
-initial_peers = []       # e.g. ["192.168.1.100:7400"]
+kind = "DISCOVERY_SPDP"  # a preset: "DISCOVERY_SPDP" | "DISCOVERY_STATIC" | "DISCOVERY_BROKER"
+initial_peers = []       # ordinary SPDP seeds, with transport.udp.initial_peers; e.g. ["192.168.1.100:7400"]
 static_config_file = ""
+# peer_discovery_enabled = true   # overrides the preset; unset takes the preset's
+# multicast_enabled = true        # needs peer discovery
+# Only SPDP with peer discovery and multicast runs yet: a participant whose resolved
+# discovery is anything else (STATIC, the broker, either override false) is not created.
+
+[discovery.broker]       # one broker authority; filling addresses alone enables nothing
+# enabled = false        # unset takes the preset's: on for DISCOVERY_BROKER
+addresses = []           # e.g. ["tcp://192.0.2.10:7400", "udp://[2001:db8::10]:7400"]; at most 16
+view = "BROKER_VIEW_ALL" # or "BROKER_VIEW_TOPIC_CANDIDATES" | "BROKER_VIEW_TOPIC_PARTITION_CANDIDATES"
+startup = "BROKER_ALLOW_DEGRADED"  # or "BROKER_REQUIRE_READY"
+
+[discovery.broker.bootstrap]  # each optional; zero is invalid
+# udp_payload_limit_bytes = 1232
+# tcp_sample_limit_bytes = 65535
+# attempt_timeout_ms = 2000
+# startup_timeout_ms = 10000
+# retry_min_delay_ms = 250
+# retry_max_delay_ms = 30000
 
 [qos]
 reliability_kind = "BEST_EFFORT_RELIABILITY_QOS"  # or "RELIABLE_RELIABILITY_QOS"

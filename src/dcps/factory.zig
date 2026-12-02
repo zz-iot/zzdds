@@ -270,6 +270,22 @@ pub const DomainParticipantFactoryImpl = struct {
         return p.toDDSParticipant();
     }
 
+    /// A participant runs ordinary SPDP with peer discovery and multicast,
+    /// and nothing else yet: any other resolved discovery fails creation
+    /// rather than silently running SPDP.
+    fn discoverySupported(config: *const config_mod.Config) bool {
+        const plan = config.resolveDiscovery() catch {
+            log_mod.dcps.warn("create_participant: the discovery configuration is invalid", .{});
+            return false;
+        };
+        if (plan.peer_discovery and plan.multicast and !plan.broker and !plan.static) return true;
+        log_mod.dcps.warn(
+            "create_participant: unsupported discovery (peer discovery {}, multicast {}, broker {}, static {}): only SPDP with peer discovery and multicast is implemented",
+            .{ plan.peer_discovery, plan.multicast, plan.broker, plan.static },
+        );
+        return false;
+    }
+
     pub fn createParticipantWithConfigOwned(
         self: *Self,
         domain_id: DDS.DomainId_t,
@@ -285,6 +301,7 @@ pub const DomainParticipantFactoryImpl = struct {
         defer if (listener_given) listener_box_mod.releaseGivenPtr(a_listener);
         if (!self.lifetime.acquire()) return null;
         defer self.lifetime.release(self, destroy);
+        if (!discoverySupported(&config)) return null;
 
         // Generate a GUID prefix.
         const prefix = guid_gen.generate(self.guid_strategy);
