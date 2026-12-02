@@ -1,0 +1,918 @@
+//! Runs broker bootstrap on a transport and a runtime: `ClientDriver` takes a
+//! client from its directed SPDP request to ACCEPT, and `ServerDriver`
+//! answers on the broker's side (protocol.md "SPDP-based broker service
+//! establishment"). Each owns one runtime context, in which its received
+//! messages and its timer run one at a time, so its state machine needs no
+//! lock. Neither installs established CONTROL/STATE endpoints yet.
+
+const std = @import("std");
+const wire = @import("wire.zig");
+const intro = @import("introduction.zig");
+const client_admission = @import("client_admission.zig");
+const server_admission = @import("server_admission.zig");
+const bootstrap = @import("bootstrap_rtps.zig");
+const tr = @import("../transport/interface.zig");
+const QueuedReceive = @import("../transport/queued_receive.zig").QueuedReceive;
+const IngressBudget = @import("../transport/ingress_budget.zig").IngressBudget;
+const runtime_mod = @import("../runtime/core.zig");
+const CloseLatch = @import("../runtime/close_latch.zig").CloseLatch;
+const guid_gen = @import("../util/guid_gen.zig");
+const GuidPrefix = @import("../rtps/guid.zig").GuidPrefix;
+const Mutex = @import("../util/mutex.zig").Mutex;
+
+const Transport = tr.Transport;
+const Locator = tr.Locator;
+const Channel = tr.Channel;
+const ReceiveHandler = tr.ReceiveHandler;
+const Runtime = runtime_mod.Runtime;
+const Context = runtime_mod.Context;
+const Timer = runtime_mod.Timer;
+
+pub const Seed = [std.Random.DefaultCsprng.secret_seed_length]u8;
+
+const pending_limit: u32 = 64;
+const request_parameter_capacity = 64;
+
+/// The context, timer and receive queue a driver runs on.
+const Pump = struct {
+    runtime: *Runtime,
+    context: Context = undefined,
+    latch: CloseLatch = .{},
+    budget: IngressBudget = undefined,
+    rx: QueuedReceive = undefined,
+    timer: Timer = undefined,
+    /// Once set, no turn arms the timer again: `close` cancels it last.
+    mu: Mutex = .{},
+    stopping: bool = false,
+
+    fn init(self: *Pump, alloc: std.mem.Allocator, handler: ReceiveHandler, on_timer: *const fn (*Timer, *runtime_mod.Turn) void) void {
+        self.context = Context.init(self.runtime, pending_limit);
+        self.context.on_closed = self.latch.hook();
+        self.budget = QueuedReceive.budgetFor(&self.context);
+        self.rx = QueuedReceive.init(alloc, &self.context, &self.budget, handler);
+        self.timer = Timer.init(&self.context, on_timer);
+    }
+
+    fn now(self: *const Pump) u64 {
+        return @intCast(@max(self.runtime.clock.nowNs(), 0));
+    }
+
+    fn arm(self: *Pump, deadline: ?u64) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.stopping) return;
+        if (deadline) |d| {
+            _ = self.runtime.armTimer(&self.timer, @intCast(@min(d, std.math.maxInt(i64))));
+        } else self.runtime.cancelTimer(&self.timer);
+    }
+
+    /// After the transport stops delivering: no turn runs once it returns.
+    /// Not from inside one of the context's turns.
+    fn close(self: *Pump) void {
+        // A turn still running elsewhere may be about to arm: it finds
+        // `stopping` set, or arms before the cancel below.
+        self.mu.lock();
+        self.stopping = true;
+        self.mu.unlock();
+        self.runtime.cancelTimer(&self.timer);
+        std.debug.assert(self.latch.close(&self.context, discardQueued));
+        self.context.deinit();
+        self.mu.deinit();
+    }
+
+    fn discardQueued(req: *runtime_mod.Request) void {
+        // A queued timer fire is the timer's own request, with nothing to
+        // free; a queued datagram or closure frees itself when done.
+        if (req.on_done != null) QueuedReceive.discard(req);
+    }
+};
+
+fn seeded(seed: ?Seed) std.Random.DefaultCsprng {
+    var s: Seed = undefined;
+    if (seed) |given| s = given else guid_gen.fillOsRandom(&s);
+    return .init(s);
+}
+
+// ── Client ───────────────────────────────────────────────────────────────
+
+pub const ClientDriver = struct {
+    pub const Config = struct {
+        /// `client_sample` is copied; the attempt binds that copy.
+        /// `inline_endian` must be little: the directed SPDP is.
+        admission: client_admission.Config,
+        /// The listening locator the request leaves from, so the broker's
+        /// replies return to it.
+        local: Locator,
+        broker: Locator,
+        /// The largest bootstrap Frame accepted.
+        max_frame_bytes: usize = 4096,
+        /// Called in the driver's context once ACCEPT is validated.
+        on_established: ?Callback = null,
+        seed: ?Seed = null,
+    };
+
+    pub const Callback = struct {
+        ctx: *anyopaque,
+        run: *const fn (ctx: *anyopaque, session: *const client_admission.Session) void,
+    };
+
+    alloc: std.mem.Allocator,
+    transport: Transport,
+    config: Config,
+    prng: std.Random.DefaultCsprng,
+    client: client_admission.Client = undefined,
+    sample: []u8,
+    pump: Pump,
+    /// The path the current attempt uses; none once it closed.
+    channel: Channel = Channel.none,
+    /// Opened by `start`, for the first attempt.
+    channel_fresh: bool = false,
+    local_prefix: GuidPrefix,
+    /// Learned from the broker's first correlated message.
+    broker_prefix: GuidPrefix = GuidPrefix.unknown,
+    spdp_sn: i64 = 0,
+    introduction_sn: i64 = 0,
+    /// Fits the largest message the client sends.
+    out: []u8,
+    listening: bool = false,
+
+    pub const CreateError = bootstrap.WriteError || error{ UnsupportedEndian, OutOfMemory };
+
+    /// Fails when the sample does not fit a directed SPDP message.
+    pub fn create(alloc: std.mem.Allocator, transport: Transport, rt: *Runtime, config: Config) CreateError!*ClientDriver {
+        if (config.admission.inline_endian != .little) return error.UnsupportedEndian;
+        const self = try alloc.create(ClientDriver);
+        errdefer alloc.destroy(self);
+        const sample = try alloc.dupe(u8, config.admission.client_sample);
+        errdefer alloc.free(sample);
+        var param_buf: [request_parameter_capacity]u8 = undefined;
+        const param = intro.writeParameter(&param_buf, .little, intro.pid_request, wire.schema.ServiceRequestContext{}) catch unreachable;
+        // Every request parameter has this length.
+        const out = try alloc.alloc(u8, @max(
+            try bootstrap.messageLen(param.len, sample.len),
+            try bootstrap.messageLen(0, client_admission.max_send_frame_bytes),
+        ));
+        errdefer alloc.free(out);
+        self.* = .{
+            .alloc = alloc,
+            .transport = transport,
+            .config = config,
+            .prng = seeded(config.seed),
+            .sample = sample,
+            .pump = .{ .runtime = rt },
+            .local_prefix = .{ .bytes = config.admission.guid_prefix },
+            .out = out,
+        };
+        self.config.admission.client_sample = sample;
+        self.client = .init(self.config.admission, self.prng.random());
+        self.pump.init(alloc, .{ .ctx = self, .on_receive = onReceive, .on_channel_closed = onChannelClosed }, onTimer);
+        return self;
+    }
+
+    /// Listens for the broker's replies, opens the channel the request
+    /// leaves from, and starts the first attempt in the driver's context.
+    pub fn start(self: *ClientDriver) !void {
+        try self.transport.listen(&self.config.local, self.pump.rx.handler());
+        self.listening = true;
+        errdefer self.unlisten();
+        self.channel = try self.transport.openChannel(&self.config.local, &self.config.broker);
+        self.channel_fresh = true;
+        // The first attempt starts on the timer, in the context.
+        self.pump.arm(self.pump.now());
+    }
+
+    /// Stops receiving and running; then `destroy`. Not from the driver's
+    /// own context.
+    pub fn stop(self: *ClientDriver) void {
+        self.unlisten();
+        self.pump.close();
+        self.dropChannel();
+    }
+
+    pub fn destroy(self: *ClientDriver) void {
+        self.alloc.free(self.out);
+        self.alloc.free(self.sample);
+        self.alloc.destroy(self);
+    }
+
+    fn unlisten(self: *ClientDriver) void {
+        if (!self.listening) return;
+        self.transport.unlisten(&self.config.local, self.pump.rx.handler());
+        self.listening = false;
+    }
+
+    fn onTimer(t: *Timer, turn: *runtime_mod.Turn) void {
+        const pump: *Pump = @fieldParentPtr("timer", t);
+        const self: *ClientDriver = @fieldParentPtr("pump", pump);
+        const now: u64 = @intCast(@max(turn.now_ns, 0));
+        const fresh = self.client.phase == .idle or self.client.phase == .backoff;
+        var action = if (self.client.phase == .idle) self.client.start(now) else self.client.poll(now);
+        if (fresh and action == .send_request) {
+            // A new attempt may reach another broker identity, on a path of
+            // its own.
+            self.broker_prefix = GuidPrefix.unknown;
+            if (!self.openPath()) action = self.client.pathClosed(now);
+        }
+        self.act(action);
+    }
+
+    /// The first attempt uses the channel `start` opened; each later one
+    /// opens another, so that a TCP connection that closed, or never
+    /// completed, is not reused.
+    fn openPath(self: *ClientDriver) bool {
+        if (self.channel_fresh) {
+            self.channel_fresh = false;
+            return true;
+        }
+        self.dropChannel();
+        self.channel = self.transport.openChannel(&self.config.local, &self.config.broker) catch Channel.none;
+        return !self.channel.isNone();
+    }
+
+    fn dropChannel(self: *ClientDriver) void {
+        if (!self.channel.isNone()) self.transport.closeChannel(self.channel);
+        self.channel = Channel.none;
+        self.channel_fresh = false;
+    }
+
+    /// The current attempt's path closed: it ends, and the next opens
+    /// another after backoff.
+    fn pathLost(self: *ClientDriver) void {
+        self.dropChannel();
+        _ = self.client.pathClosed(self.pump.now());
+    }
+
+    fn onChannelClosed(ctx: *anyopaque, channel: Channel) void {
+        const self: *ClientDriver = @ptrCast(@alignCast(ctx));
+        if (channel.isNone() or !std.meta.eql(channel, self.channel)) return;
+        if (self.client.phase == .idle) {
+            // Before the first attempt: it opens another channel when its
+            // timer, still armed, fires.
+            self.dropChannel();
+            return;
+        }
+        self.pathLost();
+        self.pump.arm(self.client.nextDeadline());
+    }
+
+    fn onReceive(ctx: *anyopaque, data: []const u8, from: Locator, channel: Channel) void {
+        const self: *ClientDriver = @ptrCast(@alignCast(ctx));
+        if (!self.fromBroker(from, channel)) return;
+        var reader = bootstrap.Reader.init(data, self.local_prefix) catch return;
+        while (reader.next()) |item| {
+            const now = self.pump.now();
+            switch (item) {
+                .introduction => |m| {
+                    const frame = wire.preflight(m.frame, self.config.max_frame_bytes) catch continue;
+                    const action = self.client.onFrame(now, frame);
+                    if (action != .none) self.broker_prefix = m.sender;
+                    self.act(action);
+                },
+                .spdp => |m| {
+                    if (m.kind != .offer) continue;
+                    const action = self.client.onOffer(now, m.sample, m.parameter);
+                    if (action != .none) self.broker_prefix = m.sender;
+                    self.act(action);
+                },
+            }
+        }
+    }
+
+    /// Only the broker's replies, on the path the request took.
+    fn fromBroker(self: *const ClientDriver, from: Locator, channel: Channel) bool {
+        return std.meta.eql(channel, self.channel) and std.meta.eql(from, self.config.broker);
+    }
+
+    fn act(self: *ClientDriver, action: client_admission.Action) void {
+        switch (action) {
+            .none => {},
+            .send_request => |request| {
+                var param_buf: [request_parameter_capacity]u8 = undefined;
+                const param = intro.writeParameter(&param_buf, .little, intro.pid_request, request) catch unreachable;
+                self.spdp_sn += 1;
+                // `create` sized `out` for it, and checked the sample.
+                self.send(bootstrap.writeDirectedSpdp(self.out, self.local_prefix, self.broker_prefix, self.spdp_sn, param, self.sample) catch unreachable);
+            },
+            .send_frame => |frame| {
+                self.introduction_sn += 1;
+                // Frames are padded, and within `max_send_frame_bytes`.
+                self.send(bootstrap.writeIntroduction(self.out, self.local_prefix, self.broker_prefix, self.introduction_sn, frame) catch unreachable);
+            },
+            .established => if (self.config.on_established) |cb| cb.run(cb.ctx, self.client.session()),
+        }
+        self.pump.arm(self.client.nextDeadline());
+    }
+
+    /// A lost send is a lost datagram: the attempt's own resends cover it.
+    /// A closed channel ends the attempt.
+    fn send(self: *ClientDriver, msg: []const u8) void {
+        if (self.channel.isNone()) return;
+        self.transport.sendOnChannel(self.channel, &self.config.broker, msg) catch |err| {
+            if (err == error.ChannelClosed) self.pathLost();
+        };
+    }
+};
+
+// ── Server ───────────────────────────────────────────────────────────────
+
+pub const ServerDriver = struct {
+    pub const Config = struct {
+        /// `server_sample` is copied. `reply_overhead_bytes` is set to
+        /// what an introduction message adds.
+        admission: server_admission.Config,
+        /// Where the broker service listens.
+        local: Locator,
+        transport_kind: server_admission.Transport,
+        on_admitted: ?Callback = null,
+        seed: ?Seed = null,
+    };
+
+    pub const Callback = struct {
+        ctx: *anyopaque,
+        run: *const fn (ctx: *anyopaque, token: server_admission.Token) void,
+    };
+
+    alloc: std.mem.Allocator,
+    transport: Transport,
+    config: Config,
+    prng: std.Random.DefaultCsprng,
+    server: server_admission.Server = undefined,
+    sample: []u8,
+    pump: Pump,
+    local_prefix: GuidPrefix,
+    spdp_sn: i64 = 0,
+    introduction_sn: i64 = 0,
+    /// Fits the largest message the broker sends.
+    out: []u8,
+    listening: bool = false,
+
+    pub const CreateError = server_admission.InitError || bootstrap.WriteError;
+
+    /// Fails when the sample, with the largest offer, or the largest reply
+    /// Frame does not fit one DATA message.
+    pub fn create(alloc: std.mem.Allocator, transport: Transport, rt: *Runtime, config: Config) CreateError!*ServerDriver {
+        const self = try alloc.create(ServerDriver);
+        errdefer alloc.destroy(self);
+        const sample = try alloc.dupe(u8, config.admission.server_sample);
+        errdefer alloc.free(sample);
+        // The largest offer, and the largest Frame: Frames are padded.
+        const max_frame = std.mem.alignBackward(usize, config.admission.max_reply_frame_bytes, 4);
+        const out = try alloc.alloc(u8, @max(
+            try bootstrap.messageLen(server_admission.max_offer_parameter_bytes, sample.len),
+            try bootstrap.messageLen(0, max_frame),
+        ));
+        errdefer alloc.free(out);
+        self.* = .{
+            .alloc = alloc,
+            .transport = transport,
+            .config = config,
+            .prng = seeded(config.seed),
+            .sample = sample,
+            .pump = .{ .runtime = rt },
+            .local_prefix = undefined,
+            .out = out,
+        };
+        self.config.admission.server_sample = sample;
+        self.config.admission.reply_overhead_bytes = bootstrap.introduction_overhead;
+        self.server = try .init(alloc, self.config.admission, self.prng.random());
+        errdefer self.server.deinit();
+        const participant = intro.parseParticipant(sample, config.admission.domain_id, config.admission.domain_tag, wire.schema.ROLE_SERVER) catch unreachable;
+        self.local_prefix = .{ .bytes = participant.guid[0..12].* };
+        self.pump.init(alloc, .{ .ctx = self, .on_receive = onReceive, .on_channel_closed = onChannelClosed }, onTimer);
+        return self;
+    }
+
+    pub fn start(self: *ServerDriver) !void {
+        try self.transport.listen(&self.config.local, self.pump.rx.handler());
+        self.listening = true;
+    }
+
+    /// Stops receiving and running; then `destroy`. Not from the driver's
+    /// own context.
+    pub fn stop(self: *ServerDriver) void {
+        if (self.listening) self.transport.unlisten(&self.config.local, self.pump.rx.handler());
+        self.listening = false;
+        self.pump.close();
+    }
+
+    pub fn destroy(self: *ServerDriver) void {
+        self.server.deinit();
+        self.alloc.free(self.out);
+        self.alloc.free(self.sample);
+        self.alloc.destroy(self);
+    }
+
+    fn onTimer(t: *Timer, turn: *runtime_mod.Turn) void {
+        const pump: *Pump = @fieldParentPtr("timer", t);
+        const self: *ServerDriver = @fieldParentPtr("pump", pump);
+        self.server.poll(@intCast(@max(turn.now_ns, 0)));
+        self.pump.arm(self.server.nextDeadline());
+    }
+
+    /// One path per remote tuple on one local socket or connection.
+    fn pathOf(self: *const ServerDriver, from: Locator, channel: Channel) server_admission.Path {
+        var path: server_admission.Path = .{ .transport = self.config.transport_kind, .generation = pathGeneration(channel) };
+        const w = from.toRtpsWire();
+        std.mem.writeInt(i32, path.remote[0..4], w.kind, .little);
+        std.mem.writeInt(u32, path.remote[4..8], w.port, .little);
+        path.remote[8..24].* = w.address;
+        return path;
+    }
+
+    /// A channel's slot and that slot's generation: a generation alone
+    /// repeats across slots.
+    fn pathGeneration(channel: Channel) u64 {
+        return (channel.token << 32) | channel.generation;
+    }
+
+    /// What was bound to the closed socket or connection goes with it, so
+    /// a reconnect does not meet its own unconfirmed registration.
+    fn onChannelClosed(ctx: *anyopaque, channel: Channel) void {
+        const self: *ServerDriver = @ptrCast(@alignCast(ctx));
+        self.server.pathClosed(self.config.transport_kind, pathGeneration(channel));
+        self.pump.arm(self.server.nextDeadline());
+    }
+
+    fn onReceive(ctx: *anyopaque, data: []const u8, from: Locator, channel: Channel) void {
+        const self: *ServerDriver = @ptrCast(@alignCast(ctx));
+        const path = self.pathOf(from, channel);
+        var reader = bootstrap.Reader.init(data, self.local_prefix) catch return;
+        while (reader.next()) |item| {
+            const now = self.pump.now();
+            switch (item) {
+                .spdp => |m| {
+                    if (m.kind != .request) continue;
+                    const r = self.server.onRequest(now, path, m.sample, m.inline_qos, m.endian, m.credit);
+                    self.reply(r, m.sender, from, channel);
+                },
+                .introduction => |m| {
+                    const frame = wire.preflight(m.frame, self.config.admission.max_reply_frame_bytes) catch continue;
+                    self.reply(self.server.onFrame(now, path, frame), m.sender, from, channel);
+                },
+            }
+        }
+        self.pump.arm(self.server.nextDeadline());
+    }
+
+    fn reply(self: *ServerDriver, r: server_admission.Reply, to: GuidPrefix, from: Locator, channel: Channel) void {
+        const msg = switch (r) {
+            .none => return,
+            // `create` sized `out` for these, and checked the sample; Frames
+            // are padded, and within `max_reply_frame_bytes`.
+            .send_offer => |params| blk: {
+                self.spdp_sn += 1;
+                break :blk bootstrap.writeDirectedSpdp(self.out, self.local_prefix, to, self.spdp_sn, params, self.sample) catch unreachable;
+            },
+            .send_frame => |frame| blk: {
+                self.introduction_sn += 1;
+                break :blk bootstrap.writeIntroduction(self.out, self.local_prefix, to, self.introduction_sn, frame) catch unreachable;
+            },
+            .admitted => |a| blk: {
+                self.introduction_sn += 1;
+                if (self.config.on_admitted) |cb| cb.run(cb.ctx, a.token);
+                break :blk bootstrap.writeIntroduction(self.out, self.local_prefix, to, self.introduction_sn, a.frame) catch unreachable;
+            },
+        };
+        // Reply on the socket or connection the request arrived on.
+        self.transport.sendOnChannel(channel, &from, msg) catch {};
+    }
+};
+
+// ── Tests ────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+const rt_testing = @import("../runtime/testing.zig");
+const UdpTransport = @import("../transport/udp.zig").UdpTransport;
+const TcpTransport = @import("../transport/tcp.zig").TcpTransport;
+
+fn hex(comptime text: []const u8) [text.len / 2]u8 {
+    @setEvalBranchQuota(20000);
+    var out: [text.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, text) catch unreachable;
+    return out;
+}
+
+// docs/design/probes/broker_golden/service_{client,server}_spdp_le.hex.
+const golden_client = hex("0003000050001000000102030405060708090a0b0c0d0e0f0f0004000700000014400c000500000070726f64000000000480340001000000010000000100030001000000010000000000000001000000010000000200000007000000090000007a0001437a00014401000000");
+const golden_server = hex("0003000050001000101112131415161718191a1b1c1d1e1f0f0004000700000014400c000500000070726f64000000000480340001000000010000000100030001000000010000000000000001000000010000000200000007000000090000007a0001437a00014401000000");
+
+const sec = std.time.ns_per_s;
+const ms = std.time.ns_per_ms;
+
+fn serverAdmission() server_admission.Config {
+    return .{
+        .domain_id = 7,
+        .domain_tag = "prod",
+        .server_sample = &golden_server,
+        .receive_limits = .{ .maximum_frame_bytes = 8192 },
+        .min_lease_ns = 1 * sec,
+        .max_lease_ns = 30 * sec,
+        .establishment_timeout_ns = 5 * sec,
+        .admission_retry_window_ns = 2 * sec,
+        .cookie_lifetime_ns = 1 * sec,
+        .introduction_lifetime_ns = 3 * sec,
+        .max_reply_frame_bytes = 1200,
+        .reply_overhead_bytes = 0,
+        .max_pending = 4,
+        .max_introductions = 4,
+        .max_registrations = 4,
+    };
+}
+
+fn clientAdmission(transport: client_admission.Transport) client_admission.Config {
+    return .{
+        .transport = transport,
+        .domain_id = 7,
+        .domain_tag = "prod",
+        .guid_prefix = golden_client[8..20].*,
+        .incarnation_id = @splat(0x77),
+        .client_sample = &golden_client,
+        .receive_limits = .{ .maximum_frame_bytes = 4096 },
+        .requested_lease_ns = 10 * sec,
+        .retransmit_ns = 50 * ms,
+        .attempt_timeout_ns = 2 * sec,
+        .retry_min_ns = 100 * ms,
+        .retry_max_ns = 1 * sec,
+    };
+}
+
+const Outcome = struct {
+    session: ?client_admission.Session = null,
+    token: ?server_admission.Token = null,
+
+    fn established(ctx: *anyopaque, s: *const client_admission.Session) void {
+        const self: *Outcome = @ptrCast(@alignCast(ctx));
+        self.session = s.*;
+    }
+    fn admitted(ctx: *anyopaque, t: server_admission.Token) void {
+        const self: *Outcome = @ptrCast(@alignCast(ctx));
+        self.token = t;
+    }
+};
+
+/// `sample` with a PID_PAD of `extra` bytes before its sentinel.
+fn padded(alloc: std.mem.Allocator, sample: []const u8, extra: u16) ![]u8 {
+    const out = try alloc.alloc(u8, sample.len + 4 + extra);
+    @memset(out, 0);
+    const body = sample.len - 4;
+    @memcpy(out[0..body], sample[0..body]);
+    std.mem.writeInt(u16, out[body + 2 ..][0..2], extra, .little);
+    @memcpy(out[out.len - 4 ..], sample[body..]);
+    return out;
+}
+
+/// Admits a client over UDP loopback, with the samples given.
+fn admitOverUdp(client_sample: []const u8, server_sample: []const u8, participant_id: u16) !void {
+    const alloc = testing.allocator;
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = participant_id, .ipv6_enabled = false }, 0, null);
+    defer udp.deinit();
+    const t = udp.transport();
+    try t.attachBackend(mp.backend());
+
+    const server_port: u16 = 7400 + 2 * participant_id + 10;
+    const client_port: u16 = 7400 + 2 * (participant_id + 1) + 10;
+    var outcome: Outcome = .{};
+    var server_config = serverAdmission();
+    server_config.server_sample = server_sample;
+    const server = try ServerDriver.create(alloc, t, &mp.runtime, .{
+        .admission = server_config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, server_port),
+        .transport_kind = .udp,
+        .on_admitted = .{ .ctx = &outcome, .run = Outcome.admitted },
+        .seed = @splat(1),
+    });
+    defer server.destroy();
+    var client_config = clientAdmission(.udp);
+    client_config.client_sample = client_sample;
+    const client = try ClientDriver.create(alloc, t, &mp.runtime, .{
+        .admission = client_config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, client_port),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
+        .on_established = .{ .ctx = &outcome, .run = Outcome.established },
+        .seed = @splat(2),
+    });
+    defer client.destroy();
+    try server.start();
+    defer server.stop();
+    try client.start();
+    defer client.stop();
+
+    for (0..100) |_| {
+        if (outcome.session != null) break;
+        try mp.drive(100 * ms);
+    }
+    const session = outcome.session orelse return error.NotEstablished;
+    const token = outcome.token.?;
+    try testing.expectEqualSlices(u8, &token.session_id, &session.session_id);
+    try testing.expectEqual(token.owner_generation, session.owner_generation);
+    try testing.expectEqualSlices(u8, server_sample[8..20], session.broker_endpoints[0].writer_guid[0..12]);
+    try testing.expect(server.server.registration(token) != null);
+}
+
+test "a client driver is admitted by a server driver over UDP loopback" {
+    try admitOverUdp(&golden_client, &golden_server, 185);
+}
+
+test "samples larger than a typical datagram are still admitted: the drivers size their buffers from them" {
+    const client_sample = try padded(testing.allocator, &golden_client, 3000);
+    defer testing.allocator.free(client_sample);
+    const server_sample = try padded(testing.allocator, &golden_server, 3000);
+    defer testing.allocator.free(server_sample);
+    try admitOverUdp(client_sample, server_sample, 191);
+}
+
+test "a broker whose largest offer or reply Frame cannot be one DATA message is refused at create" {
+    const alloc = testing.allocator;
+    // Fits a DATA alone, but not with the largest offer parameter.
+    const sample = try padded(alloc, &golden_server, 65000);
+    defer alloc.free(sample);
+    try testing.expect(try bootstrap.messageLen(0, sample.len) > 0);
+    var config = serverAdmission();
+    config.server_sample = sample;
+    try testing.expectError(error.NoSpaceLeft, ServerDriver.create(alloc, undefined, undefined, .{
+        .admission = config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7001),
+        .transport_kind = .udp,
+    }));
+    config = serverAdmission();
+    config.max_reply_frame_bytes = 70000;
+    try testing.expectError(error.NoSpaceLeft, ServerDriver.create(alloc, undefined, undefined, .{
+        .admission = config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7001),
+        .transport_kind = .udp,
+    }));
+}
+
+test "a channel that closes before the first attempt leaves that attempt to start, on a channel of its own" {
+    const alloc = testing.allocator;
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 197, .ipv6_enabled = false }, 0, null);
+    defer udp.deinit();
+    try udp.transport().attachBackend(mp.backend());
+    const client = try ClientDriver.create(alloc, udp.transport(), &mp.runtime, .{
+        .admission = clientAdmission(.udp),
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7400 + 2 * 197 + 10),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, 7400 + 2 * 198 + 10),
+        .seed = @splat(10),
+    });
+    defer client.destroy();
+    try client.start();
+    defer client.stop();
+
+    // As the context would run it, ahead of the startup timer's fire.
+    ClientDriver.onChannelClosed(client, client.channel);
+    try testing.expect(client.channel.isNone());
+    try testing.expect(client.pump.timer.armed);
+    for (0..10) |_| {
+        if (client.client.phase != .idle) break;
+        try mp.drive(10 * ms);
+    }
+    try testing.expectEqual(client_admission.Phase.introducing, client.client.phase);
+    try testing.expect(!client.channel.isNone());
+}
+
+test "a sample that cannot be a DATA payload is refused at create, not on the first send" {
+    const alloc = testing.allocator;
+    var client_config = clientAdmission(.udp);
+    client_config.client_sample = golden_client[0 .. golden_client.len - 1];
+    try testing.expectError(error.Unaligned, ClientDriver.create(alloc, undefined, undefined, .{
+        .admission = client_config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7000),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, 7001),
+    }));
+    var server_config = serverAdmission();
+    server_config.server_sample = golden_server[0 .. golden_server.len - 2];
+    try testing.expectError(error.Unaligned, ServerDriver.create(alloc, undefined, undefined, .{
+        .admission = server_config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7001),
+        .transport_kind = .udp,
+    }));
+}
+
+test "a client driver refuses big-endian requests, which its little-endian directed SPDP cannot carry" {
+    var config = clientAdmission(.udp);
+    config.inline_endian = .big;
+    try testing.expectError(error.UnsupportedEndian, ClientDriver.create(testing.allocator, undefined, undefined, .{
+        .admission = config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7000),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, 7001),
+    }));
+}
+
+test "a client driver is admitted by a server driver over TCP, on a connection of its own, which the broker forgets once it closes" {
+    const alloc = testing.allocator;
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const server_tcp = try TcpTransport.init(alloc, .{ .bind_address = "127.0.0.1" });
+    defer server_tcp.deinit();
+    try server_tcp.transport().attachBackend(mp.backend());
+    const client_tcp = try TcpTransport.init(alloc, .{ .bind_address = "127.0.0.1" });
+    defer client_tcp.deinit();
+    try client_tcp.transport().attachBackend(mp.backend());
+
+    const server_port: u16 = 7400 + 2 * 187 + 10;
+    const client_port: u16 = 7400 + 2 * 188 + 10;
+    var outcome: Outcome = .{};
+    const server = try ServerDriver.create(alloc, server_tcp.transport(), &mp.runtime, .{
+        .admission = serverAdmission(),
+        .local = Locator.tcp4(.{ 127, 0, 0, 1 }, server_port),
+        .transport_kind = .tcp,
+        .on_admitted = .{ .ctx = &outcome, .run = Outcome.admitted },
+        .seed = @splat(3),
+    });
+    defer server.destroy();
+    const client = try ClientDriver.create(alloc, client_tcp.transport(), &mp.runtime, .{
+        .admission = clientAdmission(.tcp),
+        .local = Locator.tcp4(.{ 127, 0, 0, 1 }, client_port),
+        .broker = Locator.tcp4(.{ 127, 0, 0, 1 }, server_port),
+        .on_established = .{ .ctx = &outcome, .run = Outcome.established },
+        .seed = @splat(4),
+    });
+    defer client.destroy();
+    try server.start();
+    defer server.stop();
+    try client.start();
+    var client_running = true;
+    defer if (client_running) client.stop();
+
+    for (0..100) |_| {
+        if (outcome.session != null) break;
+        try mp.drive(100 * ms);
+    }
+    const session = outcome.session orelse return error.NotEstablished;
+    const token = outcome.token.?;
+    try testing.expectEqualSlices(u8, &token.session_id, &session.session_id);
+    {
+        // Ordinary sends never used the client's connection.
+        client_tcp.conn_mu.lock();
+        defer client_tcp.conn_mu.unlock();
+        try testing.expectEqual(@as(usize, 0), client_tcp.connections.count());
+    }
+
+    // The unconfirmed registration goes with its connection, well before
+    // its establishment deadline.
+    try testing.expect(server.server.registration(token) != null);
+    client.stop();
+    client_running = false;
+    for (0..20) |_| {
+        if (server.server.registration(token) == null) break;
+        try mp.drive(100 * ms);
+    }
+    try testing.expect(server.server.registration(token) == null);
+}
+
+test "a TCP client opens a connection for each attempt, so it reaches a broker that starts late" {
+    const alloc = testing.allocator;
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const server_tcp = try TcpTransport.init(alloc, .{ .bind_address = "127.0.0.1" });
+    defer server_tcp.deinit();
+    try server_tcp.transport().attachBackend(mp.backend());
+    const client_tcp = try TcpTransport.init(alloc, .{ .bind_address = "127.0.0.1" });
+    defer client_tcp.deinit();
+    try client_tcp.transport().attachBackend(mp.backend());
+
+    const server_port: u16 = 7400 + 2 * 193 + 10;
+    const client_port: u16 = 7400 + 2 * 194 + 10;
+    var outcome: Outcome = .{};
+    const server = try ServerDriver.create(alloc, server_tcp.transport(), &mp.runtime, .{
+        .admission = serverAdmission(),
+        .local = Locator.tcp4(.{ 127, 0, 0, 1 }, server_port),
+        .transport_kind = .tcp,
+        .on_admitted = .{ .ctx = &outcome, .run = Outcome.admitted },
+        .seed = @splat(6),
+    });
+    defer server.destroy();
+    const client = try ClientDriver.create(alloc, client_tcp.transport(), &mp.runtime, .{
+        .admission = clientAdmission(.tcp),
+        .local = Locator.tcp4(.{ 127, 0, 0, 1 }, client_port),
+        .broker = Locator.tcp4(.{ 127, 0, 0, 1 }, server_port),
+        .on_established = .{ .ctx = &outcome, .run = Outcome.established },
+        .seed = @splat(7),
+    });
+    defer client.destroy();
+    // Nothing listens yet: the first connection is refused.
+    try client.start();
+    defer client.stop();
+    for (0..100) |_| {
+        if (client.client.failures_in_row != 0) break;
+        try mp.drive(100 * ms);
+    }
+    try testing.expect(client.client.failures_in_row != 0);
+
+    try server.start();
+    defer server.stop();
+    for (0..100) |_| {
+        if (outcome.session != null) break;
+        try mp.drive(100 * ms);
+    }
+    try testing.expect(outcome.session != null);
+}
+
+test "stopping a driver while one of its turns runs elsewhere leaves its timer unarmed" {
+    const alloc = testing.allocator;
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 195, .ipv6_enabled = false }, 0, null);
+    defer udp.deinit();
+    const t = udp.transport();
+    try t.attachBackend(mp.backend());
+
+    // The broker's admission turn waits in `on_admitted` until `stop` has
+    // cancelled the timer; the turn then arms it for the registration's
+    // establishment deadline, unless stopping.
+    const Blocking = struct {
+        server: *ServerDriver = undefined,
+        in_turn: std.atomic.Value(bool) = .init(false),
+        fn admitted(ctx: *anyopaque, _: server_admission.Token) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.in_turn.store(true, .release);
+            while (self.server.pump.context.getLifecycle() == .open) std.Thread.yield() catch {};
+        }
+    };
+    var blocking: Blocking = .{};
+    const server_port: u16 = 7400 + 2 * 195 + 10;
+    const client_port: u16 = 7400 + 2 * 196 + 10;
+    const server = try ServerDriver.create(alloc, t, &mp.runtime, .{
+        .admission = serverAdmission(),
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, server_port),
+        .transport_kind = .udp,
+        .on_admitted = .{ .ctx = &blocking, .run = Blocking.admitted },
+        .seed = @splat(8),
+    });
+    defer server.destroy();
+    blocking.server = server;
+    const client = try ClientDriver.create(alloc, t, &mp.runtime, .{
+        .admission = clientAdmission(.udp),
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, client_port),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
+        .seed = @splat(9),
+    });
+    defer client.destroy();
+    try server.start();
+    var server_running = true;
+    defer if (server_running) server.stop();
+    try client.start();
+    defer client.stop();
+
+    const Drive = struct {
+        stop: std.atomic.Value(bool) = .init(false),
+        gave_up: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This(), p: *rt_testing.ManualPoll) void {
+            for (0..500) |_| {
+                if (self.stop.load(.acquire)) return;
+                p.drive(10 * ms) catch break;
+            }
+            self.gave_up.store(true, .release);
+        }
+    };
+    var drive: Drive = .{};
+    const thread = try std.Thread.spawn(.{}, Drive.run, .{ &drive, &mp });
+    while (!blocking.in_turn.load(.acquire) and !drive.gave_up.load(.acquire)) std.Thread.yield() catch {};
+    const admitted = blocking.in_turn.load(.acquire);
+    if (admitted) {
+        server.stop();
+        server_running = false;
+    }
+    drive.stop.store(true, .release);
+    thread.join();
+    try testing.expect(admitted);
+    try testing.expect(!server.pump.timer.armed);
+}
+
+test "the client takes replies only from the broker, on the path its request took" {
+    const alloc = testing.allocator;
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const client = try ClientDriver.create(alloc, undefined, &mp.runtime, .{
+        .admission = clientAdmission(.udp),
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7000),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, 7001),
+        .seed = @splat(5),
+    });
+    defer {
+        client.pump.context.deinit();
+        client.destroy();
+    }
+    client.channel = .{ .token = 3, .generation = 1 };
+    try testing.expect(client.fromBroker(Locator.udp4(.{ 127, 0, 0, 1 }, 7001), .{ .token = 3, .generation = 1 }));
+    try testing.expect(!client.fromBroker(Locator.udp4(.{ 127, 0, 0, 1 }, 7002), .{ .token = 3, .generation = 1 }));
+    try testing.expect(!client.fromBroker(Locator.udp4(.{ 127, 0, 0, 2 }, 7001), .{ .token = 3, .generation = 1 }));
+    try testing.expect(!client.fromBroker(Locator.udp4(.{ 127, 0, 0, 1 }, 7001), .{ .token = 4, .generation = 1 }));
+    try testing.expect(!client.fromBroker(Locator.udp4(.{ 127, 0, 0, 1 }, 7001), .{ .token = 3, .generation = 2 }));
+}
+
+test "the broker keys a path by its channel's slot as well as the slot's generation" {
+    const a = ServerDriver.pathGeneration(.{ .token = 1, .generation = 1 });
+    try testing.expect(a != ServerDriver.pathGeneration(.{ .token = 2, .generation = 1 }));
+    try testing.expect(a != ServerDriver.pathGeneration(.{ .token = 1, .generation = 2 }));
+}

@@ -124,6 +124,8 @@ pub const InitError = error{ InvalidServerSample, InvalidConfig, AcceptTooLarge,
 const cookie_len = 32;
 const reply_capacity = 1024;
 const scratch_capacity = 512;
+/// The largest offer parameter a server sends (`Reply.send_offer`).
+pub const max_offer_parameter_bytes = scratch_capacity;
 
 /// The client as its validated SPDP introduced it.
 const Introduced = struct {

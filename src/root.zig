@@ -179,6 +179,7 @@ test {
     _ = @import("broker/client_admission.zig");
     _ = @import("broker/server_admission.zig");
     _ = @import("broker/bootstrap_rtps.zig");
+    _ = @import("broker/bootstrap_driver.zig");
     _ = @import("security/interface.zig");
     _ = @import("security/noop.zig");
     _ = @import("rtps/guid.zig");

@@ -37,6 +37,16 @@ pub const introduction_overhead = rtps_header_len + info_dst_len + data_fixed_le
 
 pub const WriteError = error{ NoSpaceLeft, Unaligned };
 
+/// The length of a bootstrap message with `params_len` bytes of inline QoS
+/// parameters and a `payload_len`-byte payload, or why there is none: a
+/// payload or parameters not 4-aligned, or more than one DATA carries.
+pub fn messageLen(params_len: usize, payload_len: usize) WriteError!usize {
+    if (payload_len % 4 != 0 or params_len % 4 != 0) return error.Unaligned;
+    const content = data_fixed_len - 4 + (if (params_len != 0) params_len + sentinel_len else 0) +| payload_len;
+    if (content > std.math.maxInt(u16)) return error.NoSpaceLeft;
+    return rtps_header_len + info_dst_len + 4 + content;
+}
+
 /// The RTPS message for a directed SPDP sample: INFO_DST to `destination`
 /// (unknown while the broker's prefix is not known), then DATA from the
 /// SPDP participant writer whose inline QoS is `params` and whose
@@ -64,12 +74,9 @@ pub fn writeIntroduction(out: []u8, sender: GuidPrefix, destination: GuidPrefix,
 }
 
 fn write(out: []u8, sender: GuidPrefix, destination: GuidPrefix, params: builder_mod.MessageBuilder.DataParams, payload: []const u8) WriteError![]u8 {
-    const qos = params.inline_qos_params.len;
-    if (payload.len % 4 != 0 or qos % 4 != 0) return error.Unaligned;
-    const content = data_fixed_len - 4 + (if (qos != 0) qos + sentinel_len else 0) +| payload.len;
-    if (content > std.math.maxInt(u16)) return error.NoSpaceLeft;
-    const head = rtps_header_len + info_dst_len + 4 + content - payload.len;
-    if (out.len < head + payload.len) return error.NoSpaceLeft;
+    const len = try messageLen(params.inline_qos_params.len, payload.len);
+    if (out.len < len) return error.NoSpaceLeft;
+    const head = len - payload.len;
     var b = builder_mod.MessageBuilder.init(out[0..head], sender);
     b.addInfoDst(destination);
     b.addData(params, payload);

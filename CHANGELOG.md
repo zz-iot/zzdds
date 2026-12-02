@@ -8,6 +8,19 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-02
+
+- Broker bootstrap drivers: `src/broker/bootstrap_driver.zig` runs client and broker
+  admission on a transport and a runtime. `ClientDriver` sends its directed request from
+  a listening channel (`openChannel`) and accepts replies only from the broker on that
+  path; `ServerDriver` replies on the channel each request arrived on. Each runs its
+  received messages, channel closures and timer in one runtime context. Each attempt
+  after the first opens its own channel, and a closed channel ends the attempt; the
+  broker drops what was bound to a closed connection. Buffers are sized from the
+  samples at create. A client reaches ACCEPT against a server over UDP and TCP
+  loopback. Nothing creates them yet. `QueuedReceive` queues channel closures for a
+  target that handles them.
+
 ## 2026-12-01
 
 - SPDP announces broker service capabilities: `ParticipantAnnouncement.service_parameters`
