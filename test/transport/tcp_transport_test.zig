@@ -165,7 +165,7 @@ test "TcpTransport.vtCanReach returns true for tcp, false for udp" {
     try testing.expect(t.canReach(&Locator.tcp4(.{ 127, 0, 0, 1 }, 0)));
     try testing.expect(t.canReach(&Locator.tcp6(std.mem.zeroes([16]u8), 0)));
     try testing.expect(!t.canReach(&Locator.udp4(.{ 127, 0, 0, 1 }, 7400)));
-    try testing.expect(!t.canReach(&Locator{ .shmem = .{ .host_id = 0, .channel_id = 0 } }));
+    try testing.expect(!t.canReach(&Locator{ .shmem = .{ .host = 0, .key = 0, .version = 0 } }));
 }
 
 // ── RTPS-TCP framing: send + receive a message ────────────────────────────────
