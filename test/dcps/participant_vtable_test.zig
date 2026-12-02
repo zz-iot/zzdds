@@ -1252,13 +1252,13 @@ test "createParticipantWithConfig: discovery a participant does not run yet fail
     defer factory.deinit();
 
     const addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse("udp://192.0.2.1:7400")};
-    const tcp_addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse("tcp://192.0.2.1:7400")};
+    const two_addresses = [_]config_mod.BrokerAddress{ addresses[0], try config_mod.BrokerAddress.parse("tcp://192.0.2.1:7400") };
     var configs: [8]config_mod.Config = @splat(.{});
     configs[0].discovery.kind = .broker;
     configs[0].discovery.broker.addresses = &addresses;
-    // A broker beside SPDP, but over TCP, which does not run yet.
+    // A broker beside SPDP at two addresses: failover does not run yet.
     configs[1].discovery.broker.enabled = true;
-    configs[1].discovery.broker.addresses = &tcp_addresses;
+    configs[1].discovery.broker.addresses = &two_addresses;
     // Supported, but this discovery announces no participant sample for
     // the broker request to carry.
     configs[6].discovery.broker.enabled = true;

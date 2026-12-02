@@ -15,19 +15,17 @@ const tr = @import("../transport/interface.zig");
 const runtime_mod = @import("../runtime/core.zig");
 const guid_gen = @import("../util/guid_gen.zig");
 const log_mod = @import("../log.zig");
+const TcpTransport = @import("../transport/tcp.zig").TcpTransport;
 
 const schema = wire.schema;
 const Locator = tr.Locator;
 const ClientDriver = driver_mod.ClientDriver;
 
 /// Why a broker configuration cannot run yet, or null when it can: one
-/// IPv4 UDP address, the whole view, and no startup wait, since readiness
-/// needs synchronization, which comes later.
+/// address, UDP or TCP, IPv4 or IPv6; the whole view; and no startup wait,
+/// since readiness needs synchronization, which comes later.
 pub fn unsupported(broker: *const config_mod.BrokerConfig) ?[]const u8 {
     if (broker.addresses.len != 1) return "only one broker address is implemented";
-    const address = broker.addresses[0];
-    if (address.transport != .udp) return "only UDP broker addresses are implemented";
-    if (address.ip != .ip4) return "only IPv4 broker addresses are implemented";
     if (broker.view != .all) return "only the whole broker view is implemented";
     if (broker.startup != .allow_degraded) return "a broker startup wait needs readiness, which is not implemented";
     return null;
@@ -54,6 +52,8 @@ pub fn capabilityParameter(buf: *[capability_parameter_capacity]u8) []const u8 {
 pub const Client = struct {
     alloc: std.mem.Allocator,
     driver: *ClientDriver,
+    /// For a TCP broker: the client's own transport, apart from user data.
+    tcp: ?*TcpTransport = null,
     /// Set once the broker's ACCEPT is validated.
     established: std.atomic.Value(bool) = .init(false),
 
@@ -63,33 +63,74 @@ pub const Client = struct {
         guid_prefix: [12]u8,
         /// The participant's announced SPDP payload; copied.
         sample: []const u8,
-        /// The participant's metatraffic unicast port: the request leaves
-        /// from it, so the broker's replies return to it.
-        metatraffic_port: u16,
+        /// The participant's discovery transport, for a UDP broker.
+        udp: tr.Transport,
+        /// The participant's metatraffic unicast locators: a UDP request
+        /// leaves from the port of the broker's address family, so the
+        /// broker's replies return to it.
+        metatraffic: []const Locator,
+        /// Socket options for a TCP broker's connections.
+        tcp: config_mod.TcpConfig = .{},
         lease_duration_ms: u32,
         seed: ?driver_mod.Seed = null,
     };
 
     /// Fails for a broker configuration `unsupported` refuses, or one whose
-    /// bootstrap limits are invalid, and with `error.MessageTooLarge` when
-    /// the directed request, `params.sample` included, cannot fit the UDP
-    /// payload budget.
-    pub fn create(alloc: std.mem.Allocator, transport: tr.Transport, rt: *runtime_mod.Runtime, broker: *const config_mod.BrokerConfig, params: Params) !*Client {
+    /// bootstrap limits are invalid; with `error.MessageTooLarge` when the
+    /// directed request, `params.sample` included, cannot fit the UDP
+    /// payload budget, or the sample the TCP sample limit; and with
+    /// `error.NoMetatrafficPort` when the participant has no metatraffic
+    /// port of a UDP broker's address family.
+    pub fn create(alloc: std.mem.Allocator, rt: *runtime_mod.Runtime, broker: *const config_mod.BrokerConfig, params: Params) !*Client {
         if (unsupported(broker) != null) return error.UnsupportedBrokerConfig;
         const limits = try broker.bootstrap.resolve();
+        const address = broker.addresses[0];
         const ms = std.time.ns_per_ms;
         const attempt_ns = @as(u64, limits.attempt_timeout_ms) * ms;
-        // The largest Frame a reply can carry in one datagram.
-        const max_frame: u32 = limits.udp_payload_limit_bytes - @as(u32, bootstrap.introduction_overhead);
+        // UDP: the largest Frame a reply can carry in one datagram. TCP:
+        // the sample limit bounds the Frames as well.
+        const max_frame: u32 = switch (address.transport) {
+            .udp => limits.udp_payload_limit_bytes - @as(u32, bootstrap.introduction_overhead),
+            .tcp => limits.tcp_sample_limit_bytes,
+        };
+        if (address.transport == .tcp and params.sample.len > limits.tcp_sample_limit_bytes) return error.MessageTooLarge;
+        const local: Locator = switch (address.transport) {
+            .udp => try metatrafficLocal(params.metatraffic, address),
+            // Its listen socket only registers the driver for its
+            // connection's frames: nothing is announced or dialled to it.
+            .tcp => switch (address.ip) {
+                .ip4 => Locator.tcp4(.{ 127, 0, 0, 1 }, 0),
+                .ip6 => Locator.tcp6(loopback6, 0),
+            },
+        };
         var incarnation: schema.Id128 = undefined;
         guid_gen.fillOsRandom(&incarnation);
 
         const self = try alloc.create(Client);
         errdefer alloc.destroy(self);
         self.* = .{ .alloc = alloc, .driver = undefined };
+        const transport: tr.Transport = switch (address.transport) {
+            .udp => params.udp,
+            .tcp => blk: {
+                var tcp_config = params.tcp;
+                tcp_config.bind_address = if (address.ip == .ip4) "127.0.0.1" else "::1";
+                // A broker connection is its own session: never reused by
+                // host (protocol.md "Transport and channel requirements").
+                tcp_config.reuse_connection_by_host = false;
+                const tcp = try TcpTransport.init(alloc, tcp_config);
+                errdefer tcp.deinit();
+                try tcp.transport().attachBackend(rt.backend);
+                self.tcp = tcp;
+                break :blk tcp.transport();
+            },
+        };
+        errdefer if (self.tcp) |t| t.deinit();
         self.driver = try ClientDriver.create(alloc, transport, rt, .{
             .admission = .{
-                .transport = .udp,
+                .transport = switch (address.transport) {
+                    .udp => .udp,
+                    .tcp => .tcp,
+                },
                 .domain_id = params.domain_id,
                 .domain_tag = params.domain_tag,
                 .guid_prefix = params.guid_prefix,
@@ -104,26 +145,30 @@ pub const Client = struct {
                 .retry_min_ns = @as(u64, limits.retry_min_delay_ms) * ms,
                 .retry_max_ns = @as(u64, limits.retry_max_delay_ms) * ms,
             },
-            .local = Locator.udp4(.{ 0, 0, 0, 0 }, params.metatraffic_port),
-            .broker = brokerLocator(broker.addresses[0]),
+            .local = local,
+            .broker = brokerLocator(address),
             .max_frame_bytes = max_frame,
-            // Bootstrap is unfragmented: every message sent fits one datagram.
-            .max_message_bytes = limits.udp_payload_limit_bytes,
+            // UDP bootstrap is unfragmented: every message sent fits one
+            // datagram.
+            .max_message_bytes = if (address.transport == .udp) limits.udp_payload_limit_bytes else null,
             .on_established = .{ .ctx = self, .run = onEstablished },
             .seed = params.seed,
         });
         return self;
     }
 
-    /// Starts the first attempt. Discovery must already listen on the
-    /// metatraffic port.
+    /// Starts the first attempt. For a UDP broker, discovery must already
+    /// listen on the metatraffic port.
     pub fn start(self: *Client) !void {
         try self.driver.start();
     }
 
-    /// Not from the driver's own context.
+    /// Not from the driver's own context. A TCP client's transport closes
+    /// here too, so that nothing it receives reaches the driver after.
     pub fn stop(self: *Client) void {
         self.driver.stop();
+        if (self.tcp) |t| t.deinit();
+        self.tcp = null;
     }
 
     pub fn destroy(self: *Client) void {
@@ -139,34 +184,70 @@ pub const Client = struct {
     }
 };
 
+const loopback6: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+
 fn brokerLocator(address: config_mod.BrokerAddress) Locator {
-    const ip4 = address.ip.ip4;
-    return Locator.udp4(ip4.bytes, ip4.port);
+    return switch (address.transport) {
+        .udp => switch (address.ip) {
+            .ip4 => |a| Locator.udp4(a.bytes, a.port),
+            .ip6 => |a| Locator.udp6(a.bytes, a.port),
+        },
+        .tcp => switch (address.ip) {
+            .ip4 => |a| Locator.tcp4(a.bytes, a.port),
+            .ip6 => |a| Locator.tcp6(a.bytes, a.port),
+        },
+    };
+}
+
+/// The wildcard on the metatraffic port of the UDP broker address's family.
+fn metatrafficLocal(metatraffic: []const Locator, address: config_mod.BrokerAddress) error{NoMetatrafficPort}!Locator {
+    for (metatraffic) |loc| switch (loc) {
+        .udp_v4 => |u| if (address.ip == .ip4) return Locator.udp4(.{ 0, 0, 0, 0 }, u.port),
+        .udp_v6 => |u| if (address.ip == .ip6) return Locator.udp6(@splat(0), u.port),
+        else => {},
+    };
+    return error.NoMetatrafficPort;
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
 
-test "only one IPv4 UDP address, the whole view and no startup wait run yet" {
+test "one address of either transport and family, the whole view and no startup wait run yet" {
     const udp = try config_mod.BrokerAddress.parse("udp://192.0.2.1:7400");
     const tcp = try config_mod.BrokerAddress.parse("tcp://192.0.2.1:7400");
     const v6 = try config_mod.BrokerAddress.parse("udp://[2001:db8::1]:7400");
-    var broker: config_mod.BrokerConfig = .{ .enabled = true, .addresses = &.{udp} };
-    try testing.expectEqual(null, unsupported(&broker));
+    for ([_]config_mod.BrokerAddress{ udp, tcp, v6 }) |a| {
+        const broker: config_mod.BrokerConfig = .{ .enabled = true, .addresses = &.{a} };
+        try testing.expectEqual(null, unsupported(&broker));
+    }
 
     const cases = [_]config_mod.BrokerConfig{
         .{ .enabled = true },
-        .{ .enabled = true, .addresses = &.{ udp, udp } },
-        .{ .enabled = true, .addresses = &.{tcp} },
-        .{ .enabled = true, .addresses = &.{v6} },
+        .{ .enabled = true, .addresses = &.{ udp, tcp } },
         .{ .enabled = true, .addresses = &.{udp}, .view = .topic_candidates },
         .{ .enabled = true, .addresses = &.{udp}, .view = .topic_partition_candidates },
         .{ .enabled = true, .addresses = &.{udp}, .startup = .require_ready },
     };
     for (&cases) |*c| try testing.expect(unsupported(c) != null);
-    broker.addresses = &.{udp};
-    try testing.expectEqual(Locator.udp4(.{ 192, 0, 2, 1 }, 7400), brokerLocator(broker.addresses[0]));
+}
+
+test "a broker address names its transport and family; a UDP request leaves from the metatraffic port of its family" {
+    const udp4 = try config_mod.BrokerAddress.parse("udp://192.0.2.1:7400");
+    const udp6 = try config_mod.BrokerAddress.parse("udp://[2001:db8::1]:7401");
+    const tcp4 = try config_mod.BrokerAddress.parse("tcp://192.0.2.1:7402");
+    const tcp6 = try config_mod.BrokerAddress.parse("tcp://[2001:db8::1]:7403");
+    const db8: [16]u8 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    try testing.expectEqual(Locator.udp4(.{ 192, 0, 2, 1 }, 7400), brokerLocator(udp4));
+    try testing.expectEqual(Locator.udp6(db8, 7401), brokerLocator(udp6));
+    try testing.expectEqual(Locator.tcp4(.{ 192, 0, 2, 1 }, 7402), brokerLocator(tcp4));
+    try testing.expectEqual(Locator.tcp6(db8, 7403), brokerLocator(tcp6));
+
+    const meta = [_]Locator{ Locator.udp4(.{ 10, 0, 0, 1 }, 7410), Locator.udp6(db8, 7412) };
+    try testing.expectEqual(Locator.udp4(.{ 0, 0, 0, 0 }, 7410), try metatrafficLocal(&meta, udp4));
+    try testing.expectEqual(Locator.udp6(@splat(0), 7412), try metatrafficLocal(&meta, udp6));
+    try testing.expectError(error.NoMetatrafficPort, metatrafficLocal(meta[0..1], udp6));
+    try testing.expectError(error.NoMetatrafficPort, metatrafficLocal(meta[1..], udp4));
 }
 
 test "the capability parameter announces a broker discovery client the broker can parse" {
