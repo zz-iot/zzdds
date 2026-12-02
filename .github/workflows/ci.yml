@@ -1432,14 +1432,27 @@ jobs:
       matrix:
         lane:
           - name: normal
+            binary: normal
             suffix: ""
             report: interop-results
           - name: tsan
+            binary: tsan
             suffix: " + TSAN"
             report: interop-tsan-results
           - name: debug-allocator
+            binary: debug-allocator
             suffix: " + DebugAllocator"
             report: interop-debug-allocator-results
+          # The normal binary with transport.shmem enabled, so each pair on
+          # this runner sends its user data through shared memory
+          # (docs/design/shmem-inbox-transport.md). Tests that give the shape
+          # binary a fragment size or announcement period start its
+          # participant from the IDL defaults instead, without it.
+          - name: shmem
+            binary: normal
+            suffix: " + shared memory"
+            report: interop-shmem-results
+            shmem: true
 
     steps:
       - name: Check out zzdds
@@ -1467,11 +1480,21 @@ jobs:
       - name: Download zzdds binary
         uses: actions/download-artifact@v4
         with:
-          name: zzdds-shape-linux-${{ matrix.lane.name }}
+          name: zzdds-shape-linux-${{ matrix.lane.binary }}
           path: bins/
 
       - name: Make binary executable
         run: chmod +x bins/zzdds_shape_main_linux
+
+      - name: Enable shared memory
+        if: ${{ matrix.lane.shmem }}
+        # Each factory reads ./zzdds.toml for its participants' defaults.
+        working-directory: dds-rtps
+        run: |
+          cat > zzdds.toml <<'TOML'
+          [default_participant_config.transport.shmem]
+          enabled = true
+          TOML
 
       - name: Run self-interop suite
         working-directory: dds-rtps
