@@ -89,10 +89,12 @@ def main() -> int:
 
                 info = loan.info(0)
                 if info.valid_data:
-                    mv = loan.payload_view(0)
-                    r = zidl_cdr.CdrReader.from_bytes(mv)
-                    value = LoanedPing.deserialize(r)
-                    del mv
+                    with loan.payload_view(0) as mv:
+                        r = zidl_cdr.CdrReader.from_bytes(mv)
+                        try:
+                            value = LoanedPing.deserialize(r)
+                        finally:
+                            del r
                     if value.seq_num != expected_next[0]:
                         print(
                             f"FAIL: expected sequence={expected_next[0]} but got sequence={value.seq_num}",
@@ -113,6 +115,7 @@ def main() -> int:
 
                 if expected_next[0] == SAMPLE_COUNT:
                     all_received.set()
+                    break
 
     dr = sub.create_datareader(topic, dr_qos, LoanListener(), DDS.DATA_AVAILABLE_STATUS)
     if dr is None:

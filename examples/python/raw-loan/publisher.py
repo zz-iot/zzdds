@@ -39,9 +39,8 @@ def publish_loaned(writer: DDS.DataWriter, value: LoanedPing) -> bool:
     rc, loan = runtime.loan_raw(writer, len(payload))
     if rc != DDS.RETCODE_OK or loan is None:
         return False
-    mv = loan.view()
-    mv[:] = payload
-    del mv
+    with loan.view() as mv:
+        mv[:] = payload
     return loan.publish(value.compute_key_hash(), 0, int(DDS.WriteKind.ALIVE_WRITE_KIND), -1, 0xFFFFFFFF) == DDS.RETCODE_OK
 
 
@@ -50,9 +49,8 @@ def loan_and_cancel(writer: DDS.DataWriter, value: LoanedPing) -> bool:
     rc, loan = runtime.loan_raw(writer, len(payload))
     if rc != DDS.RETCODE_OK or loan is None:
         return False
-    mv = loan.view()
-    mv[:] = payload
-    del mv
+    with loan.view() as mv:
+        mv[:] = payload
     return loan.return_loan() == DDS.RETCODE_OK
 
 
