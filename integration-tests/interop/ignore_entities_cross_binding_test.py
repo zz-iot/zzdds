@@ -69,6 +69,7 @@ from _common import (
     executable_path,
     java_cmd,
     print_fail,
+    python_cmd,
     require_tool,
     run_build,
     run_env,
@@ -118,20 +119,23 @@ C_DIR = SUITE_ROOT / "c" / "ignore-entities"
 CPP_DIR = SUITE_ROOT / "cpp" / "ignore-entities"
 JAVA_DIR = SUITE_ROOT / "java" / "ignore-entities"
 JAVA_CP = JAVA_DIR / "build" / "classes"
+PYTHON_DIR = SUITE_ROOT / "python" / "ignore-entities"
 
-LANGS = ("zig", "c", "cpp", "java")
+LANGS = ("zig", "c", "cpp", "java", "python")
 
 # Self-test per language (ignorer/peer/bystander all the same binding),
 # plus a cross-binding rotation covering every language in every one of the
-# three roles at least once -- 8 triples total, matching every other
-# scenario's 8-pair sizing.
+# three roles at least once -- 10 triples total, matching every other
+# scenario's 10-pair sizing.
 TRIPLES = [
     ("zig", "zig", "zig"),
     ("c", "c", "c"),
     ("cpp", "cpp", "cpp"),
     ("java", "java", "java"),
-    ("zig", "java", "cpp"),
-    ("java", "cpp", "c"),
+    ("python", "python", "python"),
+    ("zig", "java", "python"),
+    ("java", "python", "cpp"),
+    ("python", "cpp", "c"),
     ("cpp", "c", "zig"),
     ("c", "zig", "java"),
 ]
@@ -168,6 +172,13 @@ def build_all(zig_out: Path) -> bool:
         print(f"FAIL: java/ignore-entities build -- see {build_log_dir}/build.log", file=sys.stderr)
         return False
 
+    print("== Building python/ignore-entities ==")
+    py_log_dir = PYTHON_DIR / "build"
+    py_log_dir.mkdir(parents=True, exist_ok=True)
+    if not run_build([sys.executable, str(PYTHON_DIR / "build.py")], cwd=PYTHON_DIR, log_path=py_log_dir / "build.log", env=env):
+        print(f"FAIL: python/ignore-entities build -- see {py_log_dir}/build.log", file=sys.stderr)
+        return False
+
     for bin_ in (
         executable_path(ZIG_DIR / "zig-out" / "bin" / "ignore_entities_ignorer"),
         executable_path(ZIG_DIR / "zig-out" / "bin" / "ignore_entities_peer"),
@@ -194,6 +205,7 @@ def ignorer_cmd(lang: str, zig_out: Path) -> list[str]:
         "c": [str(executable_path(C_DIR / "build" / "ignore_entities_ignorer"))],
         "cpp": [str(executable_path(CPP_DIR / "build" / "ignore_entities_ignorer"))],
         "java": java_cmd(zig_out, JAVA_CP, "Ignorer"),
+        "python": python_cmd(PYTHON_DIR / "ignorer.py"),
     }[lang]
 
 
@@ -203,6 +215,7 @@ def peer_cmd(lang: str, zig_out: Path) -> list[str]:
         "c": [str(executable_path(C_DIR / "build" / "ignore_entities_peer"))],
         "cpp": [str(executable_path(CPP_DIR / "build" / "ignore_entities_peer"))],
         "java": java_cmd(zig_out, JAVA_CP, "Peer"),
+        "python": python_cmd(PYTHON_DIR / "peer.py"),
     }[lang]
 
 
@@ -212,6 +225,7 @@ def bystander_cmd(lang: str, zig_out: Path) -> list[str]:
         "c": [str(executable_path(C_DIR / "build" / "ignore_entities_bystander"))],
         "cpp": [str(executable_path(CPP_DIR / "build" / "ignore_entities_bystander"))],
         "java": java_cmd(zig_out, JAVA_CP, "Bystander"),
+        "python": python_cmd(PYTHON_DIR / "bystander.py"),
     }[lang]
 
 
@@ -308,7 +322,7 @@ def main() -> int:
     if failed:
         print("FAIL: ignore-entities cross-binding integration test", file=sys.stderr)
         return 1
-    print(f"OK: all {len(TRIPLES)} ignore-entities cross-binding triples (zig, c, cpp, java) interoperate.")
+    print(f"OK: all {len(TRIPLES)} ignore-entities cross-binding triples ({', '.join(LANGS)}) interoperate.")
     return 0
 
 

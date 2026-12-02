@@ -52,6 +52,38 @@ fn findJniIncludeDir(b: *std.Build, java_path: []const u8) ?JniIncludeDirs {
     return .{ .base = base, .platform = platform };
 }
 
+fn findPythonIncludeDir(b: *std.Build, python_path: []const u8) ?[]const u8 {
+    var code: u8 = 0;
+    const out = b.runAllowFail(
+        &.{ python_path, "-B", "-c", "import sysconfig; print(sysconfig.get_path('include'))" },
+        &code,
+        .ignore,
+    ) catch return null;
+    if (code != 0) return null;
+    const inc = std.mem.trim(u8, out, " \r\n\t");
+    if (inc.len == 0) return null;
+    const py_h = std.fs.path.join(b.allocator, &.{ inc, "Python.h" }) catch return null;
+    std.Io.Dir.cwd().access(b.graph.io, py_h, .{}) catch return null;
+    return inc;
+}
+
+fn findPythonWindowsLib(b: *std.Build, python_path: []const u8) ?[]const u8 {
+    var code: u8 = 0;
+    const out = b.runAllowFail(
+        &.{
+            python_path,
+            "-B",
+            "-c",
+            "import os, sys; p = os.path.join(sys.base_prefix, 'libs', 'python3.lib'); print(p if os.path.isfile(p) else '')",
+        },
+        &code,
+        .ignore,
+    ) catch return null;
+    if (code != 0) return null;
+    const lib = std.mem.trim(u8, out, " \r\n\t");
+    return if (lib.len > 0) lib else null;
+}
+
 // C++ entity-wrapper overrides for every `--cpp-generate-impl` pass that is
 // compiled against include/zzdds_cpp.hpp (the installed binding and the C++
 // binding smoke tests). Both the dcps.idl and the zzdds.idl pass need them:
@@ -237,13 +269,13 @@ pub fn build(b: *std.Build) void {
     const c_binding = b.option(bool, "c-binding", "Generate C language binding (dcps.h + libzzdds)") orelse false;
     const cpp_binding = b.option(bool, "cpp-binding", "Generate C++ language binding (implies -Dc-binding)") orelse false;
     const java_binding = b.option(bool, "java-binding", "Generate Java language binding") orelse false;
-    // const python_binding = b.option(bool, "python-binding", ...) orelse false;  // TODO
+    const python_binding = b.option(bool, "python-binding", "Generate Python 3.11+ abi3 language binding") orelse false;
     // const dotnet_binding = b.option(bool, "dotnet-binding", ...) orelse false;  // TODO
     // const rust_binding   = b.option(bool, "rust-binding",   ...) orelse false;  // TODO
 
     // C ABI layer is a shared prerequisite for C, C++, Java, Python, .NET, Rust zig-ffi
-    // — Java's JNI bridge links against libzzdds/dcps.h the same way C/C++ do.
-    const need_c_abi = c_binding or cpp_binding or java_binding;
+    // — Java's JNI and Python's abi3 bridges link against libzzdds/dcps.h the same way C/C++ do.
+    const need_c_abi = c_binding or cpp_binding or java_binding or python_binding;
     const cdr_lib = if (need_c_abi) cdrLibrary(b, zidl_dep, runtime.codec, target, optimize, sanitize_thread) else null;
 
     // Hoisted out of the `if (need_c_abi)` block below so the Java binding
@@ -1713,6 +1745,167 @@ pub fn build(b: *std.Build) void {
             }
         } else {
             std.log.warn("jni.h not found under the detected JAVA_HOME — skipping libzzdds_jni.so (Java entity/runtime JNI bridge)", .{});
+        }
+    }
+
+    // ── Python language binding ───────────────────────────────────────────────
+
+    if (python_binding) {
+        const gen_dcps_py = b.addRunArtifact(zidl_exe);
+        gen_dcps_py.addArgs(&.{
+            "-b",                           "python",
+            "--no-typesupport",             "--generate-interfaces",
+            "--python-c-module",            "zzdds._zzdds_py",
+            "--handle-retire-hook",         "zzdds_handle_retire",
+            "--handle-retire-query",        "zzdds_handle_retire_is_retired",
+            "--listener-failure-report",    "zzdds_listener_invocation_failed",
+            "--python-init-hook",           "zzdds_python_runtime_init",
+            "--python-c-api-cdr-allocator", "-o",
+        });
+        const gen_py_dir = gen_dcps_py.addOutputDirectoryArg("zzdds-python-binding");
+        if (xtypes) gen_dcps_py.addArgs(&.{ "-D", "ZZDDS_XTYPES" });
+        gen_dcps_py.addFileArg(dcps_idl);
+        gen_only_step.dependOn(&gen_dcps_py.step);
+
+        const gen_zzdds_ext_py = b.addRunArtifact(zidl_exe);
+        gen_zzdds_ext_py.addArgs(&.{
+            "-b",                           "python",
+            "--no-typesupport",             "--generate-interfaces",
+            "--python-c-module",            "zzdds._zzdds_py",
+            "--python-import-package",      "DDS=zzdds.dcps",
+            "--handle-retire-hook",         "zzdds_handle_retire",
+            "--handle-retire-query",        "zzdds_handle_retire_is_retired",
+            "--listener-failure-report",    "zzdds_listener_invocation_failed",
+            "--python-c-api-cdr-allocator", "-I",
+        });
+        gen_zzdds_ext_py.addDirectoryArg(b.path("idl"));
+        gen_zzdds_ext_py.addArg("-o");
+        const gen_zzdds_ext_py_dir = gen_zzdds_ext_py.addOutputDirectoryArg("zzdds-ext-python-binding");
+        gen_zzdds_ext_py.addFileArg(b.path("idl/zzdds.idl"));
+        gen_only_step.dependOn(&gen_zzdds_ext_py.step);
+
+        // Install pure-Python package sources → zig-out/python/zzdds/ and zig-out/python/zidl_cdr/
+        const install_dcps_py = b.addInstallFileWithDir(gen_py_dir.path(b, "dcps.py"), .{ .custom = "python/zzdds" }, "dcps.py");
+        const install_ext_py = b.addInstallFileWithDir(gen_zzdds_ext_py_dir.path(b, "zzdds.py"), .{ .custom = "python/zzdds" }, "zzdds.py");
+        const install_init_py = b.addInstallFileWithDir(b.path("python_runtime/__init__.py"), .{ .custom = "python/zzdds" }, "__init__.py");
+        const install_rt_py = b.addInstallFileWithDir(b.path("python_runtime/runtime.py"), .{ .custom = "python/zzdds" }, "runtime.py");
+        const install_zidl_cdr_py = b.addInstallDirectory(.{
+            .source_dir = zidl_dep.path("packages/zidl-cdr-python/src/zidl_cdr"),
+            .install_dir = .{ .custom = "python" },
+            .install_subdir = "zidl_cdr",
+        });
+        b.getInstallStep().dependOn(&install_dcps_py.step);
+        b.getInstallStep().dependOn(&install_ext_py.step);
+        b.getInstallStep().dependOn(&install_init_py.step);
+        b.getInstallStep().dependOn(&install_rt_py.step);
+        b.getInstallStep().dependOn(&install_zidl_cdr_py.step);
+
+        const maybe_python = b.findProgram(.{ .names = &.{ "python3", "python" } });
+        const py_include = if (maybe_python) |py_path| findPythonIncludeDir(b, py_path) else null;
+        const py_win_lib: ?[]const u8 = if (target.result.os.tag == .windows and maybe_python != null)
+            findPythonWindowsLib(b, maybe_python.?)
+        else
+            null;
+        if (py_include) |py_inc| {
+            if (target.result.os.tag == .windows and py_win_lib == null) {
+                std.log.warn("python3.lib not found — skipping _zzdds_py abi3 C extension", .{});
+            } else {
+                const ext_suffix = if (target.result.os.tag == .windows) ".pyd" else ".abi3.so";
+                const zzdds_py_mod = b.createModule(.{
+                    .root_source_file = null,
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = true,
+                });
+                zzdds_py_mod.addCSourceFile(.{
+                    .file = gen_py_dir.path(b, "dcps_py.c"),
+                    .flags = &.{ "-Wall", "-Wextra", "-Werror", "-DZIDL_PY_EXPORT_RUNTIME" },
+                });
+                zzdds_py_mod.addCSourceFile(.{
+                    .file = gen_zzdds_ext_py_dir.path(b, "zzdds_py.c"),
+                    .flags = &.{ "-Wall", "-Wextra", "-Werror", "-DZIDL_PY_IMPORT_RUNTIME" },
+                });
+                zzdds_py_mod.addCSourceFile(.{
+                    .file = b.path("python_runtime/zzdds_python_runtime.c"),
+                    .flags = &.{ "-Wall", "-Wextra", "-Werror" },
+                });
+                zzdds_py_mod.addIncludePath(gen_c_dir_for_reuse.?);
+                zzdds_py_mod.addIncludePath(gen_zzdds_c_dir_for_reuse.?);
+                zzdds_py_mod.addIncludePath(b.path("include"));
+                zzdds_py_mod.addIncludePath(zidl_dep.path("packages/zidl-cdr/include"));
+                zzdds_py_mod.addIncludePath(.{ .cwd_relative = py_inc });
+                zzdds_py_mod.linkLibrary(zzdds_lib_for_reuse.?);
+                if (py_win_lib) |win_lib| {
+                    zzdds_py_mod.addObjectFile(.{ .cwd_relative = win_lib });
+                }
+                if (target.result.os.tag == .linux) {
+                    zzdds_py_mod.addRPathSpecial("$ORIGIN/../../lib");
+                } else if (target.result.os.tag == .macos) {
+                    zzdds_py_mod.addRPathSpecial("@loader_path/../../lib");
+                }
+                const zzdds_py_lib = b.addLibrary(.{
+                    .name = "_zzdds_py",
+                    .linkage = .dynamic,
+                    .root_module = zzdds_py_mod,
+                });
+                zzdds_py_lib.linker_allow_shlib_undefined = true;
+
+                const install_zzdds_py_ext = b.addInstallFileWithDir(
+                    zzdds_py_lib.getEmittedBin(),
+                    .{ .custom = "python/zzdds" },
+                    b.fmt("_zzdds_py{s}", .{ext_suffix}),
+                );
+                b.getInstallStep().dependOn(&install_zzdds_py_ext.step);
+
+                // End-to-end Python binding smoke test (real UDP discovery, listeners, WaitSet, CFT, loans).
+                // Runs against the actual installed zig-out/python/ tree so RPATH
+                // ($ORIGIN/../../lib on Linux, @loader_path/../../lib on macOS,
+                // ../../bin/zzdds.dll on Windows) is exercised directly.
+                const gen_smoke_py = b.addRunArtifact(zidl_exe);
+                gen_smoke_py.addArgs(&.{ "-b", "python", "--generate-zzdds-wrappers", "-o" });
+                const gen_smoke_py_dir = gen_smoke_py.addOutputDirectoryArg("zzdds-python-binding-smoke");
+                gen_smoke_py.addFileArg(smoke_idl);
+
+                const py_launcher = b.addExecutable(.{
+                    .name = "run-with-library-path-py",
+                    .root_module = b.createModule(.{
+                        .root_source_file = b.path("tools/run_with_library_path.zig"),
+                        .target = b.graph.host,
+                        .optimize = .ReleaseSafe,
+                    }),
+                });
+                const py_lib_dir: std.Build.LazyPath = .{ .relative = .{
+                    .base = if (target.result.os.tag == .windows) .install_bin else .install_lib,
+                } };
+                const py_install_dir: std.Build.LazyPath = .{ .relative = .{
+                    .base = .install_prefix,
+                    .sub_path = "python",
+                } };
+                const run_py_smoke = b.addRunArtifact(py_launcher);
+                run_py_smoke.addDirectoryArg2(py_lib_dir, .{ .make_absolute = true });
+                run_py_smoke.addArgs(&.{
+                    maybe_python.?,
+                    "-B",
+                    "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); exec(open(sys.argv[3], encoding='utf-8').read(), {'__name__': '__main__'})",
+                });
+                run_py_smoke.addDirectoryArg2(py_install_dir, .{ .make_absolute = true });
+                run_py_smoke.addDirectoryArg(gen_smoke_py_dir);
+                run_py_smoke.addFileArg(b.path("test/bindings/smoke/python_smoke.py"));
+                run_py_smoke.step.dependOn(zzdds_lib_install_step.?);
+                run_py_smoke.step.dependOn(&install_dcps_py.step);
+                run_py_smoke.step.dependOn(&install_ext_py.step);
+                run_py_smoke.step.dependOn(&install_init_py.step);
+                run_py_smoke.step.dependOn(&install_rt_py.step);
+                run_py_smoke.step.dependOn(&install_zidl_cdr_py.step);
+                run_py_smoke.step.dependOn(&install_zzdds_py_ext.step);
+                binding_smoke_step.dependOn(&run_py_smoke.step);
+
+                const py_smoke_step = b.step("test-python-smoke", "Run end-to-end Python binding smoke test");
+                py_smoke_step.dependOn(&run_py_smoke.step);
+            }
+        } else {
+            std.log.warn("Python.h not found — skipping _zzdds_py abi3 C extension", .{});
         }
     }
 

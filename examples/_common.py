@@ -99,7 +99,29 @@ def run_env(zig_out: Path) -> dict:
         var, lib_dir = "LD_LIBRARY_PATH", str(zig_out / "lib")
     existing = env.get(var, "")
     env[var] = f"{lib_dir}{os.pathsep}{existing}" if existing else lib_dir
+    py_dir = zig_out / "python"
+    if py_dir.is_dir():
+        existing_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{py_dir}{os.pathsep}{existing_py}" if existing_py else str(py_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
+
+
+def python_cmd(script: Path, *args: str) -> list[str]:
+    return [sys.executable, "-u", "-B", str(script), *args]
+
+
+def python_build_idl(zig_out: Path, idl_path: Path, out_dir: Path, *, wrappers: bool = True) -> int:
+    zidl = executable_path(zig_out / "bin" / "zidl")
+    if not require_path(zidl, "Build zzdds with -Dpython-binding=true first."):
+        return 1
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [str(zidl), "-b", "python"]
+    if wrappers:
+        cmd.append("--generate-zzdds-wrappers")
+    cmd.extend(["-o", str(out_dir), str(idl_path)])
+    proc = subprocess.run(cmd)
+    return proc.returncode
 
 
 def java_classpath(zig_out: Path, *entries: Path) -> str:

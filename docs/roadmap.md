@@ -921,7 +921,15 @@ Harness is Python, reusing the examples' `_common.py` pattern.
 Distribution model in [`language-bindings.md`](language-bindings.md). The zidl backends that
 generate these don't exist yet — see `zidl/docs/roadmap.md`.
 
-- **Python / .NET** — inline CDR; C-ABI layer via ctypes / P/Invoke.
+- **Python** — **Implemented** ([design doc](design/python-bindings-plan.md)):
+  pure-Python shared CDR runtime (`zidl-cdr-python`) + generated Python topic traversal
+  (no C/Zig compiler for user IDL), paired with a generated `Py_LIMITED_API` (`abi3`)
+  C extension (`-Dpython-binding=true`, `zzdds._zzdds_py`) for the DDS/`zzdds` C-ABI layer,
+  GIL-free C-level handle retirement, and `Py_IsFinalizing()` callback safety. Includes
+  Python ports of all 10 multi-binding examples (`examples/python/`) and all 9 cross-binding
+  integration scenarios (`integration-tests/python/`), passing `run_all.py --strict`
+  across Python↔Zig/C/C++/Java pairs.
+- **.NET** — inline CDR; C-ABI layer via P/Invoke.
 - **Rust** — [design reopened after shared CDR consolidation](design/rust-bindings-plan.md).
   Proposed first path reuses the native C ABI with owned Rust values; the
   earlier pure/zig-ffi mode list is superseded. No supported backend exists.

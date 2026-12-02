@@ -38,6 +38,7 @@ from _common import (
     executable_path,
     java_cmd,
     print_fail,
+    python_cmd,
     require_tool,
     run_build,
     run_env,
@@ -59,8 +60,9 @@ C_DIR = REPO_ROOT / "c" / "registry"
 CPP_DIR = REPO_ROOT / "cpp" / "registry"
 JAVA_DIR = REPO_ROOT / "java" / "registry"
 JAVA_CP = JAVA_DIR / "build" / "classes"
+PYTHON_DIR = REPO_ROOT / "python" / "registry"
 
-LANGS = ("zig", "c", "cpp", "java")
+LANGS = ("zig", "c", "cpp", "java", "python")
 
 # Self-test per language, plus a representative cross-binding cycle covering
 # every language as both publisher and subscriber at least once -- see the
@@ -70,8 +72,10 @@ PAIRS = [
     ("c", "c"),
     ("cpp", "cpp"),
     ("java", "java"),
+    ("python", "python"),
     ("zig", "java"),
-    ("java", "cpp"),
+    ("java", "python"),
+    ("python", "cpp"),
     ("cpp", "c"),
     ("c", "zig"),
 ]
@@ -108,6 +112,13 @@ def build_all(zig_out: Path) -> bool:
         print(f"FAIL: java/registry build -- see {build_log_dir}/build.log", file=sys.stderr)
         return False
 
+    print("== Building python/registry ==")
+    py_log_dir = PYTHON_DIR / "build"
+    py_log_dir.mkdir(parents=True, exist_ok=True)
+    if not run_build([sys.executable, str(PYTHON_DIR / "build.py")], cwd=PYTHON_DIR, log_path=py_log_dir / "build.log", env=env):
+        print(f"FAIL: python/registry build -- see {py_log_dir}/build.log", file=sys.stderr)
+        return False
+
     for bin_ in (
         executable_path(ZIG_DIR / "zig-out" / "bin" / "registry_pub"),
         executable_path(ZIG_DIR / "zig-out" / "bin" / "registry_sub"),
@@ -131,6 +142,7 @@ def pub_cmd(lang: str, zig_out: Path) -> list[str]:
         "c": [str(executable_path(C_DIR / "build" / "registry_pub"))],
         "cpp": [str(executable_path(CPP_DIR / "build" / "registry_pub"))],
         "java": java_cmd(zig_out, JAVA_CP, "Publisher"),
+        "python": python_cmd(PYTHON_DIR / "publisher.py"),
     }[lang]
 
 
@@ -140,6 +152,7 @@ def sub_cmd(lang: str, zig_out: Path) -> list[str]:
         "c": [str(executable_path(C_DIR / "build" / "registry_sub"))],
         "cpp": [str(executable_path(CPP_DIR / "build" / "registry_sub"))],
         "java": java_cmd(zig_out, JAVA_CP, "Subscriber"),
+        "python": python_cmd(PYTHON_DIR / "subscriber.py"),
     }[lang]
 
 
@@ -194,7 +207,7 @@ def main() -> int:
     if failed:
         print("FAIL: registry cross-binding smoke test", file=sys.stderr)
         return 1
-    print(f"OK: all {len(PAIRS)} registry cross-binding pairs (zig, c, cpp, java) interoperate.")
+    print(f"OK: all {len(PAIRS)} registry cross-binding pairs ({', '.join(LANGS)}) interoperate.")
     return 0
 
 

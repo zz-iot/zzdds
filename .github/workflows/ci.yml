@@ -71,11 +71,25 @@ jobs:
         with:
           version: "0.17.1"
 
+      - name: Install Python (Python binding smoke test)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Run deterministic matrix (format, sleeps, debug)
         run: python3 scripts/run_deterministic_matrix.py --only format --only sleeps --only debug
 
-      - name: C/C++ binding smoke tests
-        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true
+      - name: C/C++/Python binding smoke tests
+        shell: bash
+        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Dpython-binding=true 2>&1 | tee "$RUNNER_TEMP/binding-smoke.log"
+
+      - name: Verify Python binding was not silently skipped
+        shell: bash
+        run: |
+          if grep -qE "Python\.h not found|python3\.lib not found" "$RUNNER_TEMP/binding-smoke.log"; then
+            echo "::error::Python binding was silently skipped instead of tested"
+            exit 1
+          fi
 
   # ── Unit tests: rest of the Linux x86_64 matrix (gates nothing) ───────────
   test-linux-matrix:
@@ -96,10 +110,15 @@ jobs:
       - name: DebugAllocator lane (default allocator path only, additive to the matrix above)
         run: zig build test -Ddebug-allocator=true
 
-      # The C ABI is not in `zig build test`: what C and C++ callers free goes
+      - name: Install Python (Python binding smoke test)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The C ABI is not in `zig build test`: what C, C++, and Python callers free goes
       # through the DebugAllocator only here.
-      - name: C/C++ binding smoke tests (DebugAllocator)
-        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Ddebug-allocator=true
+      - name: C/C++/Python binding smoke tests (DebugAllocator)
+        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Dpython-binding=true -Ddebug-allocator=true
 
   # ── Unit tests: remaining platforms (independent of interop) ──────────────
   test-other:
@@ -165,20 +184,19 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: C/C++/Java binding smoke tests
+      - name: C/C++/Java/Python binding smoke tests
         shell: bash
-        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Djava-binding=true 2>&1 | tee "$RUNNER_TEMP/binding-smoke.log"
+        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true 2>&1 | tee "$RUNNER_TEMP/binding-smoke.log"
 
-      # build.zig downgrades a missing JDK/JNI headers or javac to a
-      # std.log.warn + skip, not a build failure (see build.zig's two
+      # build.zig downgrades a missing JDK/JNI headers, javac, or Python.h to a
+      # std.log.warn + skip, not a build failure (see build.zig's
       # "not found ... skipping" warnings) -- without this check, a broken
-      # setup-java wiring on a given runner would silently pass instead of
-      # actually testing the Java binding, defeating the point of running it
-      # here at all.
+      # setup-java/setup-python wiring on a given runner would silently pass
+      # instead of actually testing the binding.
       - name: Verify no binding was silently skipped
         shell: bash
         run: |
-          if grep -qE "jni\.h not found|javac not found" "$RUNNER_TEMP/binding-smoke.log"; then
+          if grep -qE "jni\.h not found|javac not found|Python\.h not found|python3\.lib not found" "$RUNNER_TEMP/binding-smoke.log"; then
             echo "::error::A binding was silently skipped instead of tested — see build.zig's std.log.warn fallbacks"
             exit 1
           fi
@@ -336,11 +354,11 @@ jobs:
           - name: Linux x86_64
             os: ubuntu-latest
             install_opencv: true
-            timeout: 42
-            # Below `timeout` with room for setup/build before it and the
-            # diagnostics upload after it. A typical run takes ~23 min,
-            # longer when the Zig cache misses (e.g. after a zidl bump).
-            test_timeout: 35
+            timeout: 60
+            # Below `timeout` with room for setup/OpenCV/build before it and the
+            # diagnostics upload after it. Runs all 5 bindings plus OpenCV
+            # (~30-35 min run + up to ~12 min apt/build on cache miss).
+            test_timeout: 48
           # All bindings and mesh scenarios run on Windows. Only OpenCV is
           # excluded, since its Windows toolchain is not installed here.
           - name: Windows x86_64
@@ -387,7 +405,7 @@ jobs:
         run: python -m unittest discover -s examples -p test_common.py
 
       - name: Build zzdds
-        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true install
+        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true install
 
       - name: Prepare failure diagnostics (Linux)
         if: runner.os == 'Linux'
@@ -525,7 +543,7 @@ jobs:
         run: command -v pkg-config || brew install pkgconf
 
       - name: Build install tree (as package-libs)
-        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Doptimize=ReleaseSafe install
+        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Doptimize=ReleaseSafe install
 
       - name: Package
         run: |
@@ -622,7 +640,7 @@ jobs:
           python-version: "3.12"
 
       - name: Build zzdds (all bindings)
-        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true install
+        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true install
 
       - name: Prepare failure diagnostics (Linux)
         if: runner.os == 'Linux'

@@ -31,6 +31,7 @@ from _common import (
     executable_path,
     java_cmd,
     print_fail,
+    python_cmd,
     require_tool,
     run_build,
     run_env,
@@ -54,8 +55,9 @@ C_DIR = SUITE_ROOT / "c" / "enable-defer"
 CPP_DIR = SUITE_ROOT / "cpp" / "enable-defer"
 JAVA_DIR = SUITE_ROOT / "java" / "enable-defer"
 JAVA_CP = JAVA_DIR / "build" / "classes"
+PYTHON_DIR = SUITE_ROOT / "python" / "enable-defer"
 
-LANGS = ("zig", "c", "cpp", "java")
+LANGS = ("zig", "c", "cpp", "java", "python")
 
 # Self-test per language, plus a representative cross-binding cycle covering
 # every language as both configurer and peer at least once -- mirrors
@@ -65,8 +67,10 @@ PAIRS = [
     ("c", "c"),
     ("cpp", "cpp"),
     ("java", "java"),
+    ("python", "python"),
     ("zig", "java"),
-    ("java", "cpp"),
+    ("java", "python"),
+    ("python", "cpp"),
     ("cpp", "c"),
     ("c", "zig"),
 ]
@@ -103,6 +107,13 @@ def build_all(zig_out: Path) -> bool:
         print(f"FAIL: java/enable-defer build -- see {build_log_dir}/build.log", file=sys.stderr)
         return False
 
+    print("== Building python/enable-defer ==")
+    py_log_dir = PYTHON_DIR / "build"
+    py_log_dir.mkdir(parents=True, exist_ok=True)
+    if not run_build([sys.executable, str(PYTHON_DIR / "build.py")], cwd=PYTHON_DIR, log_path=py_log_dir / "build.log", env=env):
+        print(f"FAIL: python/enable-defer build -- see {py_log_dir}/build.log", file=sys.stderr)
+        return False
+
     for bin_ in (
         executable_path(ZIG_DIR / "zig-out" / "bin" / "enable_defer_configurer"),
         executable_path(ZIG_DIR / "zig-out" / "bin" / "enable_defer_peer"),
@@ -126,6 +137,7 @@ def configurer_cmd(lang: str, zig_out: Path) -> list[str]:
         "c": [str(executable_path(C_DIR / "build" / "enable_defer_configurer"))],
         "cpp": [str(executable_path(CPP_DIR / "build" / "enable_defer_configurer"))],
         "java": java_cmd(zig_out, JAVA_CP, "Configurer"),
+        "python": python_cmd(PYTHON_DIR / "configurer.py"),
     }[lang]
 
 
@@ -135,6 +147,7 @@ def peer_cmd(lang: str, zig_out: Path) -> list[str]:
         "c": [str(executable_path(C_DIR / "build" / "enable_defer_peer"))],
         "cpp": [str(executable_path(CPP_DIR / "build" / "enable_defer_peer"))],
         "java": java_cmd(zig_out, JAVA_CP, "Peer"),
+        "python": python_cmd(PYTHON_DIR / "peer.py"),
     }[lang]
 
 
@@ -190,7 +203,7 @@ def main() -> int:
     if failed:
         print("FAIL: enable-defer cross-binding integration test", file=sys.stderr)
         return 1
-    print(f"OK: all {len(PAIRS)} enable-defer cross-binding pairs (zig, c, cpp, java) interoperate.")
+    print(f"OK: all {len(PAIRS)} enable-defer cross-binding pairs ({', '.join(LANGS)}) interoperate.")
     return 0
 
 
