@@ -2268,6 +2268,14 @@ const BufferSizes = struct {
     }
 };
 
+/// Whether this host has ::1 to bind: hosts without IPv6 have none, and
+/// many with IPv6 loopback have no other IPv6 address.
+pub fn ipv6LoopbackAvailable() bool {
+    const fd = createUnicastSocket(LocatorKind.udp_v6, loopback_v6, 0, .{}) catch return false;
+    socketClose(fd);
+    return true;
+}
+
 fn createUnicastSocket(addr_kind: i32, ip: [16]u8, port: u16, buffers: BufferSizes) !posix.socket_t {
     const family: u32 = if (addr_kind == LocatorKind.udp_v4) posix.AF.INET else posix.AF.INET6;
     const fd = try socketCreate(family, posix.SOCK.DGRAM);
@@ -2671,15 +2679,13 @@ test "a port bound per interface has an unannounced IPv6 loopback socket to send
     var hp: rt_testing.HostedPoll = undefined;
     try hp.init(alloc);
     defer hp.deinit();
+    if (!ipv6LoopbackAvailable()) return error.SkipZigTest;
     const udp = try UdpTransport.init(alloc, .{ .participant_id = 195, .ipv4_enabled = false }, 0, null);
     defer udp.deinit();
     try udp.transport().attachBackend(hp.backend());
     const t = udp.transport();
     var locs: std.ArrayListUnmanaged(Locator) = .empty;
     defer locs.deinit(alloc);
-    try t.unicastLocators(&locs, alloc);
-    // A host without IPv6 has no ::1 to bind.
-    if (locs.items.len == 0) return error.SkipZigTest;
 
     const port: u16 = 7400 + 2 * 195 + 10;
     const Ignore = struct {

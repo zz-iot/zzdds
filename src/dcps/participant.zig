@@ -1825,7 +1825,7 @@ pub const DomainParticipantImpl = struct {
                     "participant: its {d}-byte SPDP sample exceeds the {d}-byte TCP sample limit (discovery.broker.bootstrap.tcp_sample_limit_bytes)",
                     .{ sample.len, limits.tcp_sample_limit_bytes },
                 ),
-                error.NoMetatrafficPort => log_mod.dcps.warn("participant: it has no metatraffic port of the UDP broker address's family (IPv6 needs transport.udp.ipv6_enabled)", .{}),
+                error.NoMetatrafficPort => log_mod.dcps.warn("participant: it has no UDP metatraffic port for the broker request to leave from", .{}),
                 else => log_mod.dcps.warn("participant: cannot create its broker client ({s})", .{@errorName(err)}),
             }
             return err;

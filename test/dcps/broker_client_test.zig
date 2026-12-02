@@ -141,18 +141,6 @@ test "a participant with the broker beside SPDP is admitted by the broker over U
     try testing.expectEqual(@as(usize, 1), p.discovered_participants.count());
 }
 
-/// Whether this host has an IPv6 interface: without one, a participant has
-/// no IPv6 metatraffic port, and ::1 may be missing too.
-fn hasIpv6(alloc: std.mem.Allocator, domain: u32) !bool {
-    const probe = try UdpTransport.init(alloc, .{ .participant_id = 119, .ipv6_enabled = true }, domain, null);
-    defer probe.deinit();
-    var locs: std.ArrayListUnmanaged(Locator) = .empty;
-    defer locs.deinit(alloc);
-    try probe.transport().unicastLocators(&locs, alloc);
-    for (locs.items) |l| if (l == .udp_v6) return true;
-    return false;
-}
-
 fn serverAdmission(domain: u32, sample: []const u8) @FieldType(ServerDriver.Config, "admission") {
     return .{
         .domain_id = domain,
@@ -190,7 +178,7 @@ fn admitOver(path: Path, participant_id: u16) !void {
     }
     const udp = try UdpTransport.init(alloc, .{ .participant_id = participant_id, .ipv6_enabled = path == .udp6 }, domain, null);
     defer udp.deinit();
-    if (path != .tcp4 and !try hasIpv6(alloc, domain)) return error.SkipZigTest;
+    if (path != .tcp4 and !zzdds.udp_transport.ipv6LoopbackAvailable()) return error.SkipZigTest;
     const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), domain, 1_000);
     const factory = try DomainParticipantFactoryImpl.init(alloc, udp.transport(), disc.toDiscovery(), noop_security, .spec_random, .{});
     defer {
@@ -263,7 +251,7 @@ test "a participant with the broker at a TCP address is admitted over a connecti
     try admitOver(.tcp4, 3);
 }
 
-test "a participant with the broker at an IPv6 UDP address is admitted from its IPv6 metatraffic port" {
+test "a participant with the broker at an IPv6 UDP address is admitted from its metatraffic port" {
     try admitOver(.udp6, 4);
 }
 
@@ -309,6 +297,30 @@ fn driveUntil(mp: *ManualPoll, ctx: anytype, comptime done: fn (@TypeOf(ctx)) bo
         try mp.drive(50 * std.time.ns_per_ms);
     }
     if (!done(ctx)) return error.Timeout;
+}
+
+test "a participant without IPv6 is not created with the broker at an IPv6 UDP address" {
+    const alloc = testing.allocator;
+    const domain = test_domain.get();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 6, .ipv6_enabled = false }, domain, null);
+    defer udp.deinit();
+    const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), domain, 1_000);
+    const factory = try DomainParticipantFactoryImpl.init(alloc, udp.transport(), disc.toDiscovery(), noop_security, .spec_random, .{});
+    defer {
+        factory.deinit();
+        disc.deinit();
+    }
+    const addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse("udp://[::1]:7400")};
+    var config = config_mod.Config{};
+    config.discovery.broker.enabled = true;
+    config.discovery.broker.addresses = &addresses;
+    config.transport.udp.ipv6_enabled = false;
+    // Its metatraffic port has no IPv6 socket for the request to leave from.
+    const dp = factory.createParticipantWithConfig(domain, &.{}, null, 0, config);
+    defer if (dp.ptr != nil.NIL_PTR) {
+        _ = factory.toDDSFactory().delete_participant(dp);
+    };
+    try testing.expect(dp.ptr == nil.NIL_PTR);
 }
 
 test "a participant whose SPDP sample cannot fit the broker request in the UDP payload budget, or the TCP sample limit, is not created" {

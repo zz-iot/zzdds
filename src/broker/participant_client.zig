@@ -66,7 +66,7 @@ pub const Client = struct {
         /// The participant's discovery transport, for a UDP broker.
         udp: tr.Transport,
         /// The participant's metatraffic unicast locators: a UDP request
-        /// leaves from the port of the broker's address family, so the
+        /// leaves from their port, on the broker address's family, so the
         /// broker's replies return to it.
         metatraffic: []const Locator,
         /// Socket options for a TCP broker's connections.
@@ -79,8 +79,8 @@ pub const Client = struct {
     /// bootstrap limits are invalid; with `error.MessageTooLarge` when the
     /// directed request, `params.sample` included, cannot fit the UDP
     /// payload budget, or the sample the TCP sample limit; and with
-    /// `error.NoMetatrafficPort` when the participant has no metatraffic
-    /// port of a UDP broker's address family.
+    /// `error.NoMetatrafficPort` when the participant has no UDP
+    /// metatraffic port.
     pub fn create(alloc: std.mem.Allocator, rt: *runtime_mod.Runtime, broker: *const config_mod.BrokerConfig, params: Params) !*Client {
         if (unsupported(broker) != null) return error.UnsupportedBrokerConfig;
         const limits = try broker.bootstrap.resolve();
@@ -199,14 +199,19 @@ fn brokerLocator(address: config_mod.BrokerAddress) Locator {
     };
 }
 
-/// The wildcard on the metatraffic port of the UDP broker address's family.
+/// The wildcard of the UDP broker address's family on the metatraffic port,
+/// which both families share. A participant may announce no IPv6 locator
+/// and still have a socket there for ::1, which is not announced.
 fn metatrafficLocal(metatraffic: []const Locator, address: config_mod.BrokerAddress) error{NoMetatrafficPort}!Locator {
-    for (metatraffic) |loc| switch (loc) {
-        .udp_v4 => |u| if (address.ip == .ip4) return Locator.udp4(.{ 0, 0, 0, 0 }, u.port),
-        .udp_v6 => |u| if (address.ip == .ip6) return Locator.udp6(@splat(0), u.port),
+    const port = for (metatraffic) |loc| switch (loc) {
+        .udp_v4 => |u| break u.port,
+        .udp_v6 => |u| break u.port,
         else => {},
+    } else return error.NoMetatrafficPort;
+    return switch (address.ip) {
+        .ip4 => Locator.udp4(.{ 0, 0, 0, 0 }, port),
+        .ip6 => Locator.udp6(@splat(0), port),
     };
-    return error.NoMetatrafficPort;
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
@@ -232,7 +237,7 @@ test "one address of either transport and family, the whole view and no startup 
     for (&cases) |*c| try testing.expect(unsupported(c) != null);
 }
 
-test "a broker address names its transport and family; a UDP request leaves from the metatraffic port of its family" {
+test "a broker address names its transport and family; a UDP request leaves from the metatraffic port on its family" {
     const udp4 = try config_mod.BrokerAddress.parse("udp://192.0.2.1:7400");
     const udp6 = try config_mod.BrokerAddress.parse("udp://[2001:db8::1]:7401");
     const tcp4 = try config_mod.BrokerAddress.parse("tcp://192.0.2.1:7402");
@@ -243,11 +248,14 @@ test "a broker address names its transport and family; a UDP request leaves from
     try testing.expectEqual(Locator.tcp4(.{ 192, 0, 2, 1 }, 7402), brokerLocator(tcp4));
     try testing.expectEqual(Locator.tcp6(db8, 7403), brokerLocator(tcp6));
 
-    const meta = [_]Locator{ Locator.udp4(.{ 10, 0, 0, 1 }, 7410), Locator.udp6(db8, 7412) };
-    try testing.expectEqual(Locator.udp4(.{ 0, 0, 0, 0 }, 7410), try metatrafficLocal(&meta, udp4));
-    try testing.expectEqual(Locator.udp6(@splat(0), 7412), try metatrafficLocal(&meta, udp6));
-    try testing.expectError(error.NoMetatrafficPort, metatrafficLocal(meta[0..1], udp6));
-    try testing.expectError(error.NoMetatrafficPort, metatrafficLocal(meta[1..], udp4));
+    // Either family's locator names the port.
+    const v4_only = [_]Locator{ Locator.tcp4(.{ 10, 0, 0, 1 }, 7000), Locator.udp4(.{ 10, 0, 0, 1 }, 7410) };
+    const v6_only = [_]Locator{Locator.udp6(db8, 7410)};
+    for ([_][]const Locator{ &v4_only, &v6_only }) |meta| {
+        try testing.expectEqual(Locator.udp4(.{ 0, 0, 0, 0 }, 7410), try metatrafficLocal(meta, udp4));
+        try testing.expectEqual(Locator.udp6(@splat(0), 7410), try metatrafficLocal(meta, udp6));
+    }
+    try testing.expectError(error.NoMetatrafficPort, metatrafficLocal(v4_only[0..1], udp4));
 }
 
 test "the capability parameter announces a broker discovery client the broker can parse" {
