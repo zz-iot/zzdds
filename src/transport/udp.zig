@@ -494,8 +494,8 @@ const PortEntry = struct {
     pending_cond: condvar_mod.Condvar = .{},
     /// References keeping this entry allocated: UdpTransport.port_entries'
     /// while it is listed, one per undelivered closure (counted in
-    /// pending_closures too), and one per unlisten() waiting in
-    /// waitPendingClosuresDrained. The last unref() frees it, so a waiter
+    /// pending_closures too), one per unlisten() waiting in
+    /// waitPendingClosuresDrained, and one per running dispatch. The last unref() frees it, so a waiter
     /// woken on pending_cond never reacquires a freed mutex (PR #84 review,
     /// round 5). Guarded by mu.
     refs: usize = 1,
@@ -577,6 +577,9 @@ const PortEntry = struct {
                 count += 1;
             }
             self.dispatching += 1;
+            // A handler may unlisten itself, the port's last, from its
+            // callback: the entry then lives until this dispatch ends.
+            self.refs += 1;
         }
         var frame: DispatchFrame = .{ .pe = self, .prev = dispatch_stack };
         dispatch_stack = &frame;
@@ -586,6 +589,7 @@ const PortEntry = struct {
             self.dispatching -= 1;
             if (self.dispatching == 0) self.pending_cond.broadcast();
             self.mu.unlock();
+            self.unref();
         }
         for (snap[0..count]) |h| h.on_receive(h.ctx, buf, src, channel);
     }
@@ -2603,6 +2607,40 @@ test "unlisten of one of a port's handlers waits for a dispatch still calling it
     thread.join();
     try std.testing.expect(!returned_early);
     try std.testing.expect(un.finished_first);
+}
+
+test "a port's last handler may unlisten itself from its own callback" {
+    const alloc = std.testing.allocator;
+    var hp: rt_testing.HostedPoll = undefined;
+    try hp.init(alloc);
+    defer hp.deinit();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 196, .bind_wildcard = true, .ipv6_enabled = false }, 0, null);
+    defer udp.deinit();
+    try udp.transport().attachBackend(hp.backend());
+    const port: u16 = 7400 + 2 * 196 + 10;
+
+    const SelfRemoving = struct {
+        transport: Transport,
+        loc: Locator,
+        done: TestEvent = .{},
+        fn f(ctx: *anyopaque, _: []const u8, _: Locator, _: Channel) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.done.waitFor(0)) return;
+            self.transport.unlisten(&self.loc, self.handler());
+            self.done.set();
+        }
+        fn handler(self: *@This()) ReceiveHandler {
+            return .{ .ctx = self, .on_receive = f };
+        }
+    };
+    var h: SelfRemoving = .{ .transport = udp.transport(), .loc = Locator.udp4(.{ 0, 0, 0, 0 }, port) };
+    try udp.transport().listen(&h.loc, h.handler());
+    try udp.transport().send(&Locator.udp4(.{ 127, 0, 0, 1 }, port), "ping");
+    h.done.wait();
+    // The dispatch that called it finishes on the entry it kept.
+    udp.mu.lock();
+    defer udp.mu.unlock();
+    try std.testing.expect(udp.port_entries.get(port) == null);
 }
 
 test "two participants share one UdpTransport; independent teardown" {
