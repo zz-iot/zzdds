@@ -691,6 +691,8 @@ const NetPair = struct {
         reliability: DDS.ReliabilityQosPolicyKind = .RELIABLE_RELIABILITY_QOS,
         /// User data over loopback TCP.
         tcp: bool = false,
+        /// Shared memory beside the network transport, per participant.
+        shmem: [2]bool = .{ false, false },
     };
 
     /// The participants take `runtime`'s only owner references. A null
@@ -704,6 +706,7 @@ const NetPair = struct {
         var config: zzdds.config.Config = .{};
         if (opts.tcp) config.transport.tcp = .{ .enabled = true, .bind_address = "127.0.0.1" };
         for (0..2) |i| {
+            config.transport.shmem.enabled = opts.shmem[i];
             self.udp[i] = try UdpTransport.init(alloc, .{ .participant_id = pid_base + @as(u32, @intCast(i)) }, test_domain.get(), null);
             self.disc[i] = try self.delivery.newDiscovery();
             self.factory[i] = try DomainParticipantFactoryImpl.init(alloc, self.udp[i].transport(), self.disc[i].toDiscovery(), noop_security, .spec_random, .{});
@@ -747,6 +750,11 @@ const NetPair = struct {
     /// The participants' TCP transports, when their user data uses TCP.
     fn tcp(self: *NetPair, i: usize) *TcpTransport {
         return @as(*zzdds.dcps.DomainParticipantImpl, @ptrCast(@alignCast(self.dp[i].ptr))).owned_tcp_transport.?;
+    }
+
+    /// The participants' shared-memory transports, when they have one.
+    fn shmem(self: *NetPair, i: usize) ?*ShmemTransport {
+        return @as(*zzdds.dcps.DomainParticipantImpl, @ptrCast(@alignCast(self.dp[i].ptr))).owned_shmem_transport;
     }
 
     fn takeInto(self: *NetPair, got: *std.ArrayListUnmanaged(u8)) !void {
@@ -1294,6 +1302,117 @@ test "best-effort user data whose sends would block waits for the socket and arr
     }
     try expectInOrder(got.items);
     try testing.expectEqual(@as(u32, 30), DataDropper.dropped);
+
+    try pair.deleteParticipants();
+    try testing.expectEqual(@as(usize, 0), b.pb.sourceCount());
+    while (runtime.getState() != .backend_stopped) _ = try runtime.drive(64, 0);
+}
+
+// ── Shared memory on the runtime ─────────────────────────────────────────────
+
+const ShmemTransport = zzdds.shmem_transport.ShmemTransport;
+
+/// Writes samples_n samples on `pair` and drives `runtime` until they are
+/// all read, in order.
+fn exchangeOn(runtime: *rt.Runtime, b: *Backend, pair: *NetPair) !void {
+    for (0..samples_n) |i| try pair.write(i);
+    var got: std.ArrayListUnmanaged(u8) = .empty;
+    defer got.deinit(alloc);
+    const deadline = b.now() + 10 * SEC;
+    while (got.items.len < samples_n and b.now() < deadline) {
+        _ = try runtime.drive(64, 100 * std.time.ns_per_ms);
+        try pair.takeInto(&got);
+    }
+    try expectInOrder(got.items);
+}
+
+/// Inbox lanes of `t` that `from` holds.
+fn holds(t: *ShmemTransport, from: *ShmemTransport) bool {
+    return t.consumer.laneOf(from.key) != null;
+}
+
+test "a reliable pair with shared memory beside UDP sends its user data through the reader's inbox" {
+    if (!rt.poll_backend.supported or !zzdds.shmem_transport.supported) return error.SkipZigTest;
+    var b: Backend = undefined;
+    try b.init();
+    defer b.deinit();
+    var runtime = rt.Runtime.init(b.pb.clock(), b.backend(), .{ .mode = .manual });
+    defer runtime.deinit();
+
+    var pair: NetPair = undefined;
+    try pair.initWith(&runtime, 62, .{ .shmem = .{ true, true } });
+    defer pair.deinit();
+    const w = pair.shmem(0).?;
+    const r = pair.shmem(1).?;
+    try exchangeOn(&runtime, &b, &pair);
+    // Each reached the other's inbox: the writer for DATA, the reader for
+    // ACKNACKs.
+    try testing.expect(holds(r, w));
+    try testing.expect(holds(w, r));
+
+    try pair.deleteParticipants();
+    // The inboxes and their connections left the backend with them.
+    try testing.expectEqual(@as(usize, 0), b.pb.sourceCount());
+    while (runtime.getState() != .backend_stopped) _ = try runtime.drive(64, 0);
+}
+
+test "a reliable pair where only the writer has shared memory uses UDP, as one with none does" {
+    if (!rt.poll_backend.supported or !zzdds.shmem_transport.supported) return error.SkipZigTest;
+    var b: Backend = undefined;
+    try b.init();
+    defer b.deinit();
+    var runtime = rt.Runtime.init(b.pb.clock(), b.backend(), .{ .mode = .manual });
+    defer runtime.deinit();
+
+    var pair: NetPair = undefined;
+    try pair.initWith(&runtime, 64, .{ .shmem = .{ true, false } });
+    defer pair.deinit();
+    try testing.expect(pair.shmem(1) == null);
+    try exchangeOn(&runtime, &b, &pair);
+    // The reader announced no inbox: the writer reached none.
+    try testing.expectEqual(@as(usize, 0), pair.shmem(0).?.peers.count());
+
+    try pair.deleteParticipants();
+    try testing.expectEqual(@as(usize, 0), b.pb.sourceCount());
+    while (runtime.getState() != .backend_stopped) _ = try runtime.drive(64, 0);
+}
+
+test "a reliable pair where only the reader has shared memory uses UDP, though the reader announces its inbox first" {
+    if (!rt.poll_backend.supported or !zzdds.shmem_transport.supported) return error.SkipZigTest;
+    var b: Backend = undefined;
+    try b.init();
+    defer b.deinit();
+    var runtime = rt.Runtime.init(b.pb.clock(), b.backend(), .{ .mode = .manual });
+    defer runtime.deinit();
+
+    var pair: NetPair = undefined;
+    try pair.initWith(&runtime, 68, .{ .shmem = .{ false, true } });
+    defer pair.deinit();
+    try testing.expect(pair.shmem(0) == null);
+    // The writer, with UDP alone, must not choose the reader's inbox.
+    try exchangeOn(&runtime, &b, &pair);
+    try testing.expectEqual(@as(usize, 0), pair.shmem(1).?.peers.count());
+
+    try pair.deleteParticipants();
+    try testing.expectEqual(@as(usize, 0), b.pb.sourceCount());
+    while (runtime.getState() != .backend_stopped) _ = try runtime.drive(64, 0);
+}
+
+test "a reliable pair with shared memory beside TCP sends its user data through the reader's inbox" {
+    if (!rt.poll_backend.supported or !zzdds.shmem_transport.supported) return error.SkipZigTest;
+    var b: Backend = undefined;
+    try b.init();
+    defer b.deinit();
+    var runtime = rt.Runtime.init(b.pb.clock(), b.backend(), .{ .mode = .manual });
+    defer runtime.deinit();
+
+    var pair: NetPair = undefined;
+    try pair.initWith(&runtime, 66, .{ .tcp = true, .shmem = .{ true, true } });
+    defer pair.deinit();
+    try exchangeOn(&runtime, &b, &pair);
+    try testing.expect(holds(pair.shmem(1).?, pair.shmem(0).?));
+    // No TCP connection was needed.
+    try testing.expectEqual(@as(usize, 0), pair.tcp(0).channels.liveCount());
 
     try pair.deleteParticipants();
     try testing.expectEqual(@as(usize, 0), b.pb.sourceCount());

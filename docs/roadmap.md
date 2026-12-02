@@ -1479,9 +1479,10 @@ release notes).
   Accepted design (RTPS over shared-memory inboxes with payloads by reference, plus
   zidl-generated loaned view types): [`design/shmem-zero-copy.md`](design/shmem-zero-copy.md).
   Its phase 4, the inbox transport with payloads still copied, is designed in
-  [`design/shmem-inbox-transport.md`](design/shmem-inbox-transport.md). The first of its
-  four pull requests, the platform layer, is in `src/transport/shmem/platform.zig`, and
-  nothing uses it yet.
+  [`design/shmem-inbox-transport.md`](design/shmem-inbox-transport.md) and implemented
+  (`src/transport/shmem/`): a participant with `transport.shmem.enabled` sends user data
+  to same-host participants through their inboxes, beside UDP or TCP. It stays opt-in
+  until it has run in CI and the interop suite for a while.
 - **Reliability traffic on reliable transports (SHMEM, TCP)** — the RTPS state machines
   don't know their transport: over TCP and the planned SHMEM inboxes they still send
   periodic HEARTBEATs and ACKNACKs and still fragment at the writer's `frag_size` (16 KB

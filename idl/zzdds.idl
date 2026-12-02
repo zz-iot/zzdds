@@ -84,9 +84,25 @@ module zzdds {
                         unsigned long send_buffer_size;
     };
 
+    // User data to participants on the same host through shared memory
+    // (docs/design/shmem-inbox-transport.md), beside UDP or TCP.
+    struct ShmemConfig {
+        @default(FALSE)  boolean        enabled;
+        // The most same-host participants sending to this one at once, 1 to
+        // 1024, and each one's ring, 256 KiB to 64 MiB, a multiple of 8.
+        @default(32)     unsigned long  lanes;
+        @default(262144) unsigned long  lane_bytes;
+        // An absolute path; "" for the platform's per-user default.
+        @default("")     string         directory;
+        // How often to sweep up after crashed participants; 0 = only when
+        // created.
+        @default(10000)  unsigned long  sweep_interval_ms;
+    };
+
     struct TransportConfig {
         UdpConfig udp;
         TcpConfig tcp;
+        ShmemConfig shmem;
     };
 
     struct RtpsConfig {

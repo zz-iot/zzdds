@@ -413,35 +413,54 @@ That's 8 MiB of inbox per participant by default.
 ### Participant integration
 
 - With `transport.shmem.enabled`, the participant creates a `ShmemTransport`
-  it owns, as it does a TCP transport. It wraps it with its data transport
-  (UDP, or TCP when enabled) in a **composite**. Every vtable field is
-  accounted for, so that nothing the network transport does today is lost
-  behind it:
+  it owns, as it does a TCP transport. A participant that can't create its
+  inbox (an unsupported platform, a refused directory, a full `/dev/shm`)
+  logs a warning and runs as it would with the option off. The participant
+  wraps it with its data transport (UDP, or TCP when enabled) in a
+  **composite** (`transport/composite.zig`). Every vtable field is accounted
+  for, so that nothing the network transport does today is lost behind it:
 
   | Field | Composite |
   |---|---|
   | `capabilities` | the network transport's |
-  | `attach_backend`, `attach_runtime`, `close` | both, shared memory first |
+  | `attach_backend`, `attach_runtime`, `close` | neither side: each is attached and closed by its owner. The network side is often the factory's shared UDP transport, which a second `attach_backend` must not reach. |
   | `can_reach`, `send`, `send_gather` | by locator kind |
-  | `send_on_channel` | the network transport (shared memory has no channels) |
+  | `send_on_channel`, `open_channel`, `close_channel` | the network transport (shared memory has no channels) |
   | `connection_generation` | by locator kind: TCP's for TCP locators, so a reconnect still replays to its readers; 0 for `shmem` |
   | `notify_writable`, `cancel_writable` | the network transport, the only side that returns `would_block` |
-  | `listen`, `unlisten` | both |
+  | `listen`, `unlisten` | by locator kind |
   | `join_multicast`, `leave_multicast` | the network transport |
   | `unicast_locators` | shared memory's locator, then the network transport's (each fills its own list, since the callee clears `out`) |
   | `set_locator_change_handler` | the network transport. The handler is only a signal, and the caller re-reads `unicast_locators`. The shared-memory locator never changes. |
-- Two places in `participant.zig` take the data transport's path only when
-  TCP is enabled, and must take it with shared memory too:
+
+  The composite has an optional entry exactly when the network transport
+  does, so a caller that checks for one (`canNotifyWritable`, channels) sees
+  what the network side can do.
+- The factory attaches the shared-memory transport to the participant's
+  runtime, as it does the TCP transport: `attach_backend` lets the inbox be
+  a source, and `attach_runtime` arms the sweep timer. Without a backend,
+  the participant runs without it.
+- **`start`** listens on the inbox first, before anything is announced. Its
+  locator is announced only once it is read, so a peer never sends into an
+  inbox nobody reads.
+- Two places in `participant.zig` took the data transport's path only when
+  TCP is enabled, and take it with shared memory too:
   - **`appendDataLocators`** advertises the shared-memory locator first. With
-    TCP it then adds TCP's own locators, as now. With UDP it adds the data
-    locators derived from the metatraffic ones, as now. Without this the
-    composite's shared-memory locator would never be announced.
-  - **`data_reachable`** is given to discovery when TCP or shared memory is
-    enabled, so discovery filters a peer's locators through the composite's
-    `can_reach`. Without it, discovery filters through UDP and discards every
-    `shmem` locator.
-- `attach_backend` registers the inbox source; `attach_runtime` arms the
-  sweep timer.
+    TCP it then adds TCP's own locators. With UDP it adds the data locators
+    derived from the metatraffic ones. Without this the shared-memory locator
+    would never be announced.
+  - **`data_reachable`** is given to discovery when TCP is enabled or the
+    inbox is read, so discovery filters a peer's locators through the
+    composite's `can_reach`. Without it, discovery filters through UDP and
+    discards every `shmem` locator.
+- **Discovery must filter.** A send to a `shmem` locator whose peer
+  `can_reach` never reached is lost, and selection keeps choosing it. SPDP
+  and SEDP filter through `data_reachable`. In-process discovery
+  (`DirectDiscovery`) now does too: what a participant is told of another's
+  locators passes through the told participant's check. A participant
+  without one (UDP alone) is told none of the `shmem` locators, as SEDP's
+  filter through UDP drops them. Otherwise it would prefer a peer's inbox to
+  its network locators and lose what it sends.
 - Metatraffic stays on the discovery transport (UDP).
 - RTPS message protection (security) works unchanged, since a message is a
   message. Payload protection only matters once payloads go by reference, in

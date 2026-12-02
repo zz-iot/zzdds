@@ -54,6 +54,10 @@ pub const DiscoveryBus = struct {
         /// Used to populate WriterData/ReaderData.unicast_locators on behalf of
         /// this participant's endpoints.
         data_locators: []Locator,
+        /// The participant's own reachability check for user data, if it has
+        /// one: what it is told of other participants' locators is filtered
+        /// through it, as SEDP filters them (`reachableFor`).
+        data_reachable: ?disc_iface.DataLocatorReachability = null,
         /// Heap-owned copy of the participant's USER_DATA.
         user_data: []u8 = &.{},
         writers: std.ArrayListUnmanaged(WriterAnnouncement),
@@ -133,6 +137,7 @@ pub const DiscoveryBus = struct {
                 .domain_tag = domain_tag,
                 .callbacks = callbacks.*,
                 .data_locators = locs_copy,
+                .data_reachable = local.data_reachable,
                 .user_data = user_data,
                 .writers = .empty,
                 .readers = .empty,
@@ -142,6 +147,7 @@ pub const DiscoveryBus = struct {
         // Notify the new participant about all existing writers and readers.
         const new_callbacks = callbacks;
         for (snapshots[0..snap_count]) |snap| {
+            const locs = reachableFor(arena.allocator(), local.data_reachable, snap.data_locators);
             // Participant-level notification.
             const pd = ParticipantData{
                 .guid = snap.participant_guid,
@@ -152,7 +158,7 @@ pub const DiscoveryBus = struct {
                 .user_data = snap.user_data,
                 .metatraffic_unicast_locators = &.{},
                 .metatraffic_multicast_locators = &.{},
-                .default_unicast_locators = snap.data_locators,
+                .default_unicast_locators = locs,
                 .default_multicast_locators = &.{},
                 .lease_duration_ms = std.math.maxInt(u32),
                 .builtin_endpoint_set = 0,
@@ -162,12 +168,12 @@ pub const DiscoveryBus = struct {
 
             for (snap.writers) |w| {
                 var wq = disc_adapter.writerDiscoveredData(w.qos, w.presentation);
-                const wd = makeWriterData(&w, &wq, snap.data_locators);
+                const wd = makeWriterData(&w, &wq, locs);
                 new_callbacks.on_writer_discovered(new_callbacks.ctx, &wd);
             }
             for (snap.readers) |r| {
                 var rq = disc_adapter.readerDiscoveredData(r.qos, r.presentation);
-                const rd = makeReaderData(&r, &rq, snap.data_locators);
+                const rd = makeReaderData(&r, &rq, locs);
                 new_callbacks.on_reader_discovered(new_callbacks.ctx, &rd);
             }
         }
@@ -188,7 +194,9 @@ pub const DiscoveryBus = struct {
             .vendor_id = header_mod.VENDOR_ID,
         };
         for (snapshots[0..snap_count]) |snap| {
-            snap.callbacks.on_participant_discovered(snap.callbacks.ctx, &new_pd);
+            var pd = new_pd;
+            pd.default_unicast_locators = reachableFor(arena.allocator(), snap.data_reachable, locs_copy);
+            snap.callbacks.on_participant_discovered(snap.callbacks.ctx, &pd);
         }
     }
 
@@ -276,7 +284,9 @@ pub const DiscoveryBus = struct {
             }
         }
         for (snapshots[0..snap_count]) |snap| {
-            snap.callbacks.on_participant_discovered(snap.callbacks.ctx, &pd);
+            var for_peer = pd;
+            for_peer.default_unicast_locators = reachableFor(arena.allocator(), snap.data_reachable, pd.default_unicast_locators);
+            snap.callbacks.on_participant_discovered(snap.callbacks.ctx, &for_peer);
         }
     }
 
@@ -311,6 +321,7 @@ pub const DiscoveryBus = struct {
         var snap_count: usize = 0;
         var writer_data_locs: []const Locator = &.{};
         var own_callbacks: ?Callbacks = null;
+        var own_reach: ?disc_iface.DataLocatorReachability = null;
         var info: ?WriterAnnouncement = null;
 
         {
@@ -328,6 +339,7 @@ pub const DiscoveryBus = struct {
             // A refresh tells it nothing new: the participant matches its
             // endpoint again against what it has discovered.
             if (first) own_callbacks = e.callbacks;
+            own_reach = e.data_reachable;
             // Same-domain peers.
             for (self.entries.items) |*peer| {
                 if (peer == e or !e.sameDomainAs(peer)) continue;
@@ -341,17 +353,18 @@ pub const DiscoveryBus = struct {
 
         // Tell other participants about this new writer.
         var wq = disc_adapter.writerDiscoveredData(ann.qos, ann.presentation);
-        const wd = makeWriterData(&ann, &wq, writer_data_locs);
         for (snapshots[0..snap_count]) |snap| {
+            const wd = makeWriterData(&ann, &wq, reachableFor(arena.allocator(), snap.data_reachable, writer_data_locs));
             snap.callbacks.on_writer_discovered(snap.callbacks.ctx, &wd);
         }
         // Tell the announcing participant about all existing readers on other
         // participants so it can add reader proxies to the new writer.
         if (own_callbacks) |cb| {
             for (snapshots[0..snap_count]) |snap| {
+                const locs = reachableFor(arena.allocator(), own_reach, snap.data_locators);
                 for (snap.readers) |r| {
                     var rq = disc_adapter.readerDiscoveredData(r.qos, r.presentation);
-                    const rd = makeReaderData(&r, &rq, snap.data_locators);
+                    const rd = makeReaderData(&r, &rq, locs);
                     cb.on_reader_discovered(cb.ctx, &rd);
                 }
             }
@@ -390,6 +403,7 @@ pub const DiscoveryBus = struct {
         var snap_count: usize = 0;
         var reader_data_locs: []const Locator = &.{};
         var own_callbacks: ?Callbacks = null;
+        var own_reach: ?disc_iface.DataLocatorReachability = null;
         var info: ?ReaderAnnouncement = null;
 
         {
@@ -406,6 +420,7 @@ pub const DiscoveryBus = struct {
             // A refresh tells it nothing new: the participant matches its
             // endpoint again against what it has discovered.
             if (first) own_callbacks = e.callbacks;
+            own_reach = e.data_reachable;
             for (self.entries.items) |*peer| {
                 if (peer == e or !e.sameDomainAs(peer)) continue;
                 if (snap_count < snapshots.len) {
@@ -422,17 +437,18 @@ pub const DiscoveryBus = struct {
         // replay via MemoryTransport — the reader must pass isWriterMatched).
         if (own_callbacks) |cb| {
             for (snapshots[0..snap_count]) |snap| {
+                const locs = reachableFor(arena.allocator(), own_reach, snap.data_locators);
                 for (snap.writers) |w| {
                     var wq = disc_adapter.writerDiscoveredData(w.qos, w.presentation);
-                    const wd = makeWriterData(&w, &wq, snap.data_locators);
+                    const wd = makeWriterData(&w, &wq, locs);
                     cb.on_writer_discovered(cb.ctx, &wd);
                 }
             }
         }
         // Tell other participants about this new reader.
         var rq = disc_adapter.readerDiscoveredData(ann.qos, ann.presentation);
-        const rd = makeReaderData(&ann, &rq, reader_data_locs);
         for (snapshots[0..snap_count]) |snap| {
+            const rd = makeReaderData(&ann, &rq, reachableFor(arena.allocator(), snap.data_reachable, reader_data_locs));
             snap.callbacks.on_reader_discovered(snap.callbacks.ctx, &rd);
         }
     }
@@ -513,6 +529,7 @@ pub const DiscoveryBus = struct {
         participant_guid: Guid,
         domain_id: u32,
         callbacks: Callbacks,
+        data_reachable: ?disc_iface.DataLocatorReachability = null,
         data_locators: []const Locator = &.{},
         user_data: []const u8 = &.{},
         writers: []const WriterAnnouncement = &.{},
@@ -523,6 +540,7 @@ pub const DiscoveryBus = struct {
                 .participant_guid = e.participant_guid,
                 .domain_id = e.domain_id,
                 .callbacks = e.callbacks,
+                .data_reachable = e.data_reachable,
             };
         }
 
@@ -547,6 +565,28 @@ pub const DiscoveryBus = struct {
         }
     };
 };
+
+/// `locs`, another participant's data locators, as the participant with
+/// `reach` is told them: those its data transport reaches, as SEDP filters a
+/// remote participant's (sedp.zig's effectiveLocators). Without a check, all
+/// but shared-memory locators: such a participant sends user data on its
+/// discovery transport, which reaches none, and SEDP's filter through it
+/// drops them (`filterReachableLocators`). Told one, it would prefer it to
+/// the peer's network locators, and lose what it sends. In `arena`; none
+/// when out of memory.
+fn reachableFor(arena: std.mem.Allocator, reach: ?disc_iface.DataLocatorReachability, locs: []const Locator) []const Locator {
+    if (reach) |r| return disc_iface.filterReachableLocatorsForData(arena, locs, r);
+    for (locs, 0..) |loc, i| {
+        if (loc != .shmem) continue;
+        var out = std.ArrayList(Locator).initCapacity(arena, locs.len - 1) catch return &.{};
+        out.appendSliceAssumeCapacity(locs[0..i]);
+        for (locs[i + 1 ..]) |l| {
+            if (l != .shmem) out.appendAssumeCapacity(l);
+        }
+        return out.items;
+    }
+    return locs;
+}
 
 /// The `WriterData` delivering `ann`, with `qos` its adapted QoS, which
 /// takes the announcement's GROUP_DATA (borrowed).
@@ -989,6 +1029,130 @@ const TestCallbacks = struct {
         self.readers_lost.append(self.alloc, guid) catch {};
     }
 };
+
+/// Keeps the data locators of the last participant, writer and reader it is
+/// told of.
+const LocatorCallbacks = struct {
+    participant: [4]Locator = undefined,
+    participant_n: usize = 0,
+    writer: [4]Locator = undefined,
+    writer_n: usize = 0,
+    reader: [4]Locator = undefined,
+    reader_n: usize = 0,
+
+    fn keep(into: *[4]Locator, n: *usize, locs: []const Locator) void {
+        n.* = @min(locs.len, into.len);
+        @memcpy(into[0..n.*], locs[0..n.*]);
+    }
+
+    fn onPart(ctx: *anyopaque, data: *const ParticipantData) void {
+        const self: *LocatorCallbacks = @ptrCast(@alignCast(ctx));
+        keep(&self.participant, &self.participant_n, data.default_unicast_locators);
+    }
+    fn onWriter(ctx: *anyopaque, data: *const WriterData) void {
+        const self: *LocatorCallbacks = @ptrCast(@alignCast(ctx));
+        keep(&self.writer, &self.writer_n, data.unicast_locators);
+    }
+    fn onReader(ctx: *anyopaque, data: *const ReaderData) void {
+        const self: *LocatorCallbacks = @ptrCast(@alignCast(ctx));
+        keep(&self.reader, &self.reader_n, data.unicast_locators);
+    }
+    fn onLost(_: *anyopaque, _: Guid) void {}
+    fn onWlpAlive(_: *anyopaque, _: disc_iface.GuidPrefix, _: u8) void {}
+
+    fn callbacks(self: *LocatorCallbacks) Callbacks {
+        return .{
+            .ctx = self,
+            .on_participant_discovered = onPart,
+            .on_participant_lost = onLost,
+            .on_writer_discovered = onWriter,
+            .on_writer_lost = onLost,
+            .on_reader_discovered = onReader,
+            .on_reader_lost = onLost,
+            .on_wlp_alive = onWlpAlive,
+        };
+    }
+};
+
+test "a participant is told only the locators it reaches, by its own check or else as its discovery transport reaches them, as SEDP would tell it" {
+    const alloc = testing.allocator;
+    const bus = try DiscoveryBus.init(alloc);
+    defer bus.deinit();
+    const disc1 = try DirectDiscovery.init(alloc, bus);
+    defer disc1.deinit();
+    const disc2 = try DirectDiscovery.init(alloc, bus);
+    defer disc2.deinit();
+
+    // p2 reaches no shared-memory locator by its own check. p1 has none, so
+    // reaches what its discovery transport (UDP) does: no shared memory
+    // either.
+    const NoShmem = struct {
+        fn canReach(_: *anyopaque, loc: *const Locator) bool {
+            return loc.* != .shmem;
+        }
+    };
+    var dummy: u8 = 0;
+    const shm1: Locator = .{ .shmem = .{ .host = 1, .key = 1, .version = 1 } };
+    const shm2: Locator = .{ .shmem = .{ .host = 1, .key = 2, .version = 1 } };
+    const udp1 = Locator.udp4(.{ 10, 0, 0, 1 }, 7411);
+    const udp2 = Locator.udp4(.{ 10, 0, 0, 2 }, 7411);
+    const locs1 = [_]Locator{ shm1, udp1 };
+    const locs2 = [_]Locator{ shm2, udp2 };
+    var cb1: LocatorCallbacks = .{};
+    var cb2: LocatorCallbacks = .{};
+    var cbs1 = cb1.callbacks();
+    var cbs2 = cb2.callbacks();
+    var ann: ParticipantAnnouncement = .{
+        .guid = makeGuid(1),
+        .domain_id = 0,
+        .name = "p1",
+        .metatraffic_unicast_locators = &.{},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &locs1,
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 30000,
+        .builtin_endpoint_set = 0,
+    };
+    try disc1.toDiscovery().start(&ann, &cbs1);
+    ann.guid = makeGuid(2);
+    ann.name = "p2";
+    ann.default_unicast_locators = &locs2;
+    ann.data_reachable = .{ .ctx = &dummy, .can_reach = NoShmem.canReach };
+    try disc2.toDiscovery().start(&ann, &cbs2);
+    // Each learns of the other when p2 starts.
+    try testing.expectEqualSlices(Locator, &.{udp1}, cb2.participant[0..cb2.participant_n]);
+    try testing.expectEqualSlices(Locator, &.{udp2}, cb1.participant[0..cb1.participant_n]);
+
+    try announceWriterNow(disc1.toDiscovery(), &WriterAnnouncement{
+        .guid = makeWriterGuid(1, 1),
+        .participant_guid = makeGuid(1),
+        .topic_name = "T",
+        .type_name = "U",
+        .qos = .{},
+        .type_object = &.{},
+        .type_info_cdr = &.{},
+    });
+    try testing.expectEqualSlices(Locator, &.{udp1}, cb2.writer[0..cb2.writer_n]);
+
+    cb2.writer_n = 0;
+    try announceReaderNow(disc2.toDiscovery(), &ReaderAnnouncement{
+        .guid = makeReaderGuid(2, 1),
+        .participant_guid = makeGuid(2),
+        .topic_name = "T",
+        .type_name = "U",
+        .qos = .{},
+        .type_info_cdr = &.{},
+    });
+    // p2's new reader learns of p1's writer through p2's check; p1 learns of
+    // the reader as UDP reaches it.
+    try testing.expectEqualSlices(Locator, &.{udp1}, cb2.writer[0..cb2.writer_n]);
+    try testing.expectEqualSlices(Locator, &.{udp2}, cb1.reader[0..cb1.reader_n]);
+
+    try disc2.toDiscovery().updateUserData("hello");
+    try testing.expectEqualSlices(Locator, &.{udp2}, cb1.participant[0..cb1.participant_n]);
+    try disc1.toDiscovery().updateUserData("hello");
+    try testing.expectEqualSlices(Locator, &.{udp1}, cb2.participant[0..cb2.participant_n]);
+}
 
 test "announce writer notifies other participant immediately" {
     const alloc = testing.allocator;

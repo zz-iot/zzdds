@@ -114,6 +114,25 @@ pub const RtpsConfig = struct {
 pub const TransportConfig = struct {
     udp: UdpConfig = .{},
     tcp: TcpConfig = .{},
+    shmem: ShmemConfig = .{},
+};
+
+/// User data to participants on the same host through shared memory
+/// (docs/design/shmem-inbox-transport.md), beside UDP or TCP. Discovery
+/// stays on UDP. A participant that can't create its inbox runs without it.
+pub const ShmemConfig = struct {
+    /// Opt-in until it has run in CI and the interop suite for a while.
+    enabled: bool = false,
+    /// The most same-host participants sending to this one at once
+    /// (1 to 1024). Past that, the others use the network transport.
+    lanes: u32 = 32,
+    /// Each lane's ring, in bytes: 256 KiB to 64 MiB, a multiple of 8.
+    lane_bytes: u32 = 256 * 1024,
+    /// The per-user directory, an absolute path. "" = the platform default.
+    directory: []const u8 = "",
+    /// How often to sweep up after crashed participants. 0 = only when the
+    /// participant is created.
+    sweep_interval_ms: u32 = 10_000,
 };
 
 pub const TcpConfig = struct {
