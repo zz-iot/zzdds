@@ -732,7 +732,9 @@ pub const TcpTransport = struct {
         self.handler_mu.lock();
         defer self.handler_mu.unlock();
         self.dispatching -= 1;
-        if (self.dispatching == 0) self.dispatch_cond.broadcast();
+        // Not only at zero: an unlisten from inside a dispatch waits for
+        // the count to fall to its own.
+        self.dispatch_cond.broadcast();
     }
 
     /// Waits until the only dispatches left are this thread's own, which

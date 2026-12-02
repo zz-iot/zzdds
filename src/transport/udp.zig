@@ -589,7 +589,9 @@ const PortEntry = struct {
             dispatch_stack = frame.prev;
             self.mu.lock();
             self.dispatching -= 1;
-            if (self.dispatching == 0) self.pending_cond.broadcast();
+            // Not only at zero: an unlisten from inside a dispatch waits
+            // for the count to fall to its own.
+            self.pending_cond.broadcast();
             self.mu.unlock();
             self.unref();
         }
