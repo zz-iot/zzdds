@@ -65,7 +65,7 @@ design decisions with rationale.
 | `on_publication_matched` / `on_subscription_matched` | Complete | `src/dcps/writer.zig:230-254`, `reader.zig:673-703` |
 | `SampleLostStatus` / `on_sample_lost` | Complete | GAP-derived loss counting in `reader_sm.zig`; callback thread via `DataCallback.on_sample_lost` |
 | `LivelinessChangedStatus` / `on_liveliness_changed` | Complete | Per-writer lease tracking in `DataReaderImpl`; expiry detected in `checkTimersFn` |
-| `initial_peers` config wiring | Complete | `src/config/schema.zig`, `spdp.zig` |
+| `initial_peers` config wiring | Complete | `transport.udp` and `discovery` lists merged: `src/dcps/participant.zig`, `spdp.zig` |
 | Instance lifecycle (ALIVE / DISPOSED / UNREGISTERED) | Complete | |
 | `read()` / `take()` with all state filters | Complete | |
 | `SampleInfo` core fields | Mostly complete | Sample/view/instance state, source timestamp, instance/publication handles, and `valid_data` are populated; sample/generation rank fields currently remain at defaults |

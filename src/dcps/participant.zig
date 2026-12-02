@@ -1628,6 +1628,9 @@ pub const DomainParticipantImpl = struct {
             break :blk try self.alloc.dupe(u8, userDataBytes(&self.qos.user_data));
         };
         defer self.alloc.free(user_data);
+        // Both lists seed ordinary SPDP; SPDP drops a repeated locator.
+        const seeds = try std.mem.concat(self.alloc, []const u8, &.{ udp_cfg.initial_peers, self.config.discovery.initial_peers });
+        defer self.alloc.free(seeds);
         const ann = disc.ParticipantAnnouncement{
             .guid = self.guid,
             .domain_id = self.domain_id,
@@ -1640,7 +1643,7 @@ pub const DomainParticipantImpl = struct {
             .default_multicast_locators = &.{},
             .lease_duration_ms = part_cfg.lease_duration_ms,
             .builtin_endpoint_set = BUILTIN_ENDPOINTS,
-            .initial_peers = udp_cfg.initial_peers,
+            .initial_peers = seeds,
             .data_reachable = data_reachable,
             .tracer = self.discovery_tracer,
         };

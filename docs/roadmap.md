@@ -42,8 +42,9 @@ Forward-looking only: known gaps, planned features, and open design questions.
   guarantees require these fixes and tests before being claimed.
 - **Static and broker discovery plugins** — `src/discovery/interface.zig` and the config
   schema reserve `static` and `broker` discovery kinds, but only SPDP/SEDP and direct
-  in-process discovery are implemented. Either implement static-config loading + broker
-  client support, or remove the advertised config surface, before v1. The broker
+  in-process discovery are implemented; a participant configured for either is not
+  created. Either implement static-config loading + broker client support, or remove
+  the advertised config surface, before v1. The broker
   client/service is specified in [the broker contracts](design/concurrency-broker-status.md);
   its implementation sequence and acceptance criteria are listed there. Implemented so
   far: domain tags, the broker wire's Frame handling and borrowed body decoding

@@ -231,6 +231,38 @@ test "resolveParticipantConfigFrom: reads a [trace] section" {
     try std.testing.expectEqual(@as(u32, 1), cfg.trace.filter_participants._length);
 }
 
+test "resolveParticipantConfigFrom: reads discovery overrides and a [discovery.broker] section" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const path = "zzdds_resolve_broker_test.toml";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data =
+        \\[discovery]
+        \\kind = "DISCOVERY_BROKER"
+        \\peer_discovery_enabled = true
+        \\[discovery.broker]
+        \\addresses = ["tcp://192.0.2.1:7400", "udp://[2001:db8::1]:7400"]
+        \\view = "BROKER_VIEW_TOPIC_CANDIDATES"
+        \\startup = "BROKER_REQUIRE_READY"
+        \\[discovery.broker.bootstrap]
+        \\attempt_timeout_ms = 1500
+        \\
+    });
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    var cfg = try resolveParticipantConfigFrom(arena.allocator(), path);
+    defer cfg.deinit(arena.allocator());
+    try std.testing.expectEqual(ext.DiscoveryKind.DISCOVERY_BROKER, cfg.discovery.kind);
+    try std.testing.expectEqual(@as(?bool, true), cfg.discovery.peer_discovery_enabled);
+    try std.testing.expectEqual(@as(?bool, null), cfg.discovery.multicast_enabled);
+    try std.testing.expectEqual(@as(?bool, null), cfg.discovery.broker.enabled);
+    try std.testing.expectEqual(@as(u32, 2), cfg.discovery.broker.addresses._length);
+    try std.testing.expectEqual(ext.BrokerViewPolicy.BROKER_VIEW_TOPIC_CANDIDATES, cfg.discovery.broker.view);
+    try std.testing.expectEqual(ext.BrokerStartupPolicy.BROKER_REQUIRE_READY, cfg.discovery.broker.startup);
+    try std.testing.expectEqual(@as(?u32, 1500), cfg.discovery.broker.bootstrap.attempt_timeout_ms);
+    try std.testing.expectEqual(@as(?u32, null), cfg.discovery.broker.bootstrap.retry_max_delay_ms);
+}
+
 test "resolveParticipantConfigFrom: missing file propagates FileNotFound" {
     try std.testing.expectError(
         error.FileNotFound,
