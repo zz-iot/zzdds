@@ -18,7 +18,7 @@ const schema = broker.wire.schema;
 const intro = broker.introduction;
 const ServerDriver = broker.bootstrap_driver.ServerDriver;
 const Locator = zzdds.transport.Locator;
-const time_mod = zzdds.util.time;
+const ManualPoll = zzdds.runtime.testing.ManualPoll;
 const noop_security = zzdds.noop_security.noop_security_plugins;
 const nil = zzdds.dcps;
 
@@ -63,8 +63,18 @@ const Admitted = struct {
 };
 
 test "a participant with the broker beside SPDP is admitted by the broker over UDP, and does not discover it as a peer" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
     const alloc = testing.allocator;
     const domain = test_domain.get();
+    // Participants run on a runtime the test drives, over real sockets.
+    // Declared first, so it outlives the transports and participants.
+    var mp: ManualPoll = undefined;
+    try mp.init(alloc);
+    try zzdds.runtime.default_registry.global.install(&mp.runtime);
+    defer {
+        zzdds.runtime.default_registry.global.clear();
+        mp.deinit();
+    }
     const udp = try UdpTransport.init(alloc, .{ .participant_id = 1, .ipv6_enabled = false }, domain, null);
     defer udp.deinit();
     const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), domain, 1_000);
@@ -126,10 +136,7 @@ test "a participant with the broker beside SPDP is admitted by the broker over U
     try server.start();
     defer server.stop();
 
-    const deadline = time_mod.nanoTimestamp() + 10 * sec;
-    while (!client.established.load(.acquire) and time_mod.nanoTimestamp() < deadline)
-        time_mod.sleepNs(10 * std.time.ns_per_ms);
-    try testing.expect(client.established.load(.acquire));
+    try driveUntil(&mp, client, established);
     try testing.expectEqual(@as(u32, 1), admitted.count.load(.acquire));
 
     // The broker's offer reached SPDP on the same port, as a service
@@ -143,9 +150,7 @@ test "a participant with the broker beside SPDP is admitted by the broker over U
     const msg = try broker.bootstrap_rtps.writeDirectedSpdp(&msg_buf, peer, p.guid.prefix, 1, &.{}, peer_sample);
     const metatraffic = Locator.udp4(.{ 127, 0, 0, 1 }, @intCast(7400 + 250 * domain + 10 + 2 * 1));
     try server_udp.transport().send(&metatraffic, msg);
-    while (!discovered(p, peer) and time_mod.nanoTimestamp() < deadline)
-        time_mod.sleepNs(10 * std.time.ns_per_ms);
-    try testing.expect(discovered(p, peer));
+    try driveUntil(&mp, Peer{ .p = p, .prefix = peer }, Peer.discovered);
     p.mu.lock();
     defer p.mu.unlock();
     try testing.expectEqual(@as(usize, 1), p.discovered_participants.count());
@@ -167,10 +172,28 @@ fn ordinarySample(alloc: std.mem.Allocator, domain: u32, prefix: zzdds.discovery
     return zzdds.spdp_discovery.encodeSpdpParticipant(alloc, &ann);
 }
 
-fn discovered(p: *DomainParticipantImpl, prefix: zzdds.discovery.GuidPrefix) bool {
-    p.mu.lock();
-    defer p.mu.unlock();
-    return p.discovered_participants.contains(prefix);
+const Peer = struct {
+    p: *DomainParticipantImpl,
+    prefix: zzdds.discovery.GuidPrefix,
+
+    fn discovered(self: Peer) bool {
+        self.p.mu.lock();
+        defer self.p.mu.unlock();
+        return self.p.discovered_participants.contains(self.prefix);
+    }
+};
+
+fn established(client: *broker.participant_client.Client) bool {
+    return client.established.load(.acquire);
+}
+
+/// Drives the runtime until `done`, for at most about ten seconds.
+fn driveUntil(mp: *ManualPoll, ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool) !void {
+    for (0..200) |_| {
+        if (done(ctx)) return;
+        try mp.drive(50 * std.time.ns_per_ms);
+    }
+    if (!done(ctx)) return error.Timeout;
 }
 
 test "a participant whose SPDP sample cannot fit the broker request in the UDP payload budget is not created" {
