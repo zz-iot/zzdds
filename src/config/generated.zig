@@ -36,6 +36,9 @@ pub fn toRuntimeConfig(allocator: std.mem.Allocator, cfg: *const ext.DomainParti
     runtime.discovery.kind = toDiscoveryKind(cfg.discovery.kind);
     runtime.discovery.initial_peers = try stringSeqSlice(allocator, &cfg.discovery.initial_peers);
     runtime.discovery.static_config_file = try dupeString(allocator, cfg.discovery.static_config_file);
+    runtime.discovery.peer_discovery_enabled = cfg.discovery.peer_discovery_enabled;
+    runtime.discovery.multicast_enabled = cfg.discovery.multicast_enabled;
+    runtime.discovery.broker = try toBrokerConfig(allocator, &cfg.discovery.broker);
     // Writer/reader creation (participant.zig's HistoryCache sizing) reads
     // this back as `@bitCast(qos.history.depth)` into a u32 -- a non-positive
     // signed depth reinterprets as a huge unsigned limit, silently disabling
@@ -49,6 +52,7 @@ pub fn toRuntimeConfig(allocator: std.mem.Allocator, cfg: *const ext.DomainParti
         .history_depth = cfg.qos.history_depth,
     };
     runtime.trace = try toTraceConfig(allocator, &cfg.trace);
+    _ = runtime.resolveDiscovery() catch return error.InvalidValue;
     return runtime;
 }
 
@@ -62,6 +66,7 @@ pub fn deinitRuntimeConfig(allocator: std.mem.Allocator, cfg: *schema.Config) vo
     if (cfg.transport.udp.initial_peers.len != 0) freeStringSlice(allocator, cfg.transport.udp.initial_peers);
     if (cfg.discovery.initial_peers.len != 0) freeStringSlice(allocator, cfg.discovery.initial_peers);
     if (cfg.discovery.static_config_file.len != 0) allocator.free(cfg.discovery.static_config_file);
+    if (cfg.discovery.broker.addresses.len != 0) allocator.free(cfg.discovery.broker.addresses);
     deinitTraceConfig(allocator, &cfg.trace);
     // Zero only the heap-owning fields so a second deinit call is safe (len == 0
     // means the guards above skip the free).  Cannot use std.mem.zeroes(schema.Config)
@@ -75,6 +80,45 @@ pub fn deinitRuntimeConfig(allocator: std.mem.Allocator, cfg: *schema.Config) vo
     cfg.transport.udp.initial_peers = &.{};
     cfg.discovery.initial_peers = &.{};
     cfg.discovery.static_config_file = "";
+    cfg.discovery.broker.addresses = &.{};
+}
+
+/// Addresses are parsed here, so a malformed one fails the config.
+fn toBrokerConfig(allocator: std.mem.Allocator, broker: *const ext.BrokerDiscoveryConfig) !schema.BrokerConfig {
+    var result: schema.BrokerConfig = .{
+        .enabled = broker.enabled,
+        .view = switch (broker.view) {
+            .BROKER_VIEW_ALL => .all,
+            .BROKER_VIEW_TOPIC_CANDIDATES => .topic_candidates,
+            .BROKER_VIEW_TOPIC_PARTITION_CANDIDATES => .topic_partition_candidates,
+            _ => return error.InvalidValue,
+        },
+        .startup = switch (broker.startup) {
+            .BROKER_ALLOW_DEGRADED => .allow_degraded,
+            .BROKER_REQUIRE_READY => .require_ready,
+            _ => return error.InvalidValue,
+        },
+        .bootstrap = .{
+            .udp_payload_limit_bytes = broker.bootstrap.udp_payload_limit_bytes,
+            .tcp_sample_limit_bytes = broker.bootstrap.tcp_sample_limit_bytes,
+            .attempt_timeout_ms = broker.bootstrap.attempt_timeout_ms,
+            .startup_timeout_ms = broker.bootstrap.startup_timeout_ms,
+            .retry_min_delay_ms = broker.bootstrap.retry_min_delay_ms,
+            .retry_max_delay_ms = broker.bootstrap.retry_max_delay_ms,
+        },
+    };
+    const n = broker.addresses._length;
+    if (n == 0) return result;
+    if (n > schema.BrokerConfig.max_addresses) return error.InvalidValue;
+    const buf = broker.addresses._buffer orelse return error.NullBuffer;
+    const addresses = try allocator.alloc(schema.BrokerAddress, n);
+    errdefer allocator.free(addresses);
+    for (buf[0..n], addresses) |item, *slot| {
+        if (@intFromPtr(item) == 0) return error.NullBuffer;
+        slot.* = try schema.BrokerAddress.parse(std.mem.span(item));
+    }
+    result.addresses = addresses;
+    return result;
 }
 
 /// Validated whether or not the library traces (see the IDL's TraceConfig),
@@ -391,5 +435,60 @@ test "generated DomainParticipantConfig adapter rejects non-positive history_dep
     try std.testing.expectError(error.InvalidValue, toRuntimeConfig(std.testing.allocator, &generated));
 
     generated.qos.history_depth = 0;
+    try std.testing.expectError(error.InvalidValue, toRuntimeConfig(std.testing.allocator, &generated));
+}
+
+test "generated DomainParticipantConfig adapter maps the discovery overrides and broker config" {
+    var generated = ext.DomainParticipantConfig.default();
+    var addresses = [_][*:0]const u8{ "tcp://192.0.2.1:7400", "udp://[2001:db8::1]:7401" };
+    const saved = generated.discovery.broker.addresses;
+    defer generated.discovery.broker.addresses = saved;
+    generated.discovery.broker.addresses = .{ ._maximum = 2, ._length = 2, ._buffer = @ptrCast(&addresses), ._release = false };
+    generated.discovery.kind = .DISCOVERY_BROKER;
+    generated.discovery.peer_discovery_enabled = true;
+    generated.discovery.multicast_enabled = false;
+    generated.discovery.broker.view = .BROKER_VIEW_TOPIC_PARTITION_CANDIDATES;
+    generated.discovery.broker.startup = .BROKER_REQUIRE_READY;
+    generated.discovery.broker.bootstrap.attempt_timeout_ms = 500;
+    var runtime = try toRuntimeConfig(std.testing.allocator, &generated);
+    defer deinitRuntimeConfig(std.testing.allocator, &runtime);
+    const d = &runtime.discovery;
+    try std.testing.expectEqual(schema.DiscoveryKind.broker, d.kind);
+    try std.testing.expectEqual(@as(?bool, true), d.peer_discovery_enabled);
+    try std.testing.expectEqual(@as(?bool, false), d.multicast_enabled);
+    try std.testing.expectEqual(@as(?bool, null), d.broker.enabled);
+    try std.testing.expectEqual(@as(usize, 2), d.broker.addresses.len);
+    try std.testing.expectEqual(schema.BrokerTransport.tcp, d.broker.addresses[0].transport);
+    try std.testing.expectEqual(schema.BrokerTransport.udp, d.broker.addresses[1].transport);
+    try std.testing.expectEqual(@as(u16, 7401), d.broker.addresses[1].ip.getPort());
+    try std.testing.expectEqual(schema.BrokerViewPolicy.topic_partition_candidates, d.broker.view);
+    try std.testing.expectEqual(schema.BrokerStartupPolicy.require_ready, d.broker.startup);
+    try std.testing.expectEqual(@as(?u32, 500), d.broker.bootstrap.attempt_timeout_ms);
+    try std.testing.expectEqual(@as(?u32, null), d.broker.bootstrap.retry_min_delay_ms);
+    try std.testing.expectEqual(schema.ResolvedDiscovery{ .peer_discovery = true, .multicast = false, .broker = true }, try runtime.resolveDiscovery());
+}
+
+test "generated DomainParticipantConfig adapter rejects a malformed broker address, too many, and discovery it cannot resolve" {
+    var generated = ext.DomainParticipantConfig.default();
+    const saved = generated.discovery.broker.addresses;
+    defer generated.discovery.broker.addresses = saved;
+    var bad = [_][*:0]const u8{ "udp://192.0.2.1:7400", "udp://192.0.2.1" };
+    generated.discovery.broker.addresses = .{ ._maximum = 2, ._length = 2, ._buffer = @ptrCast(&bad), ._release = false };
+    try std.testing.expectError(error.InvalidValue, toRuntimeConfig(std.testing.allocator, &generated));
+
+    var many: [schema.BrokerConfig.max_addresses + 1][*:0]const u8 = @splat("udp://192.0.2.1:7400");
+    generated.discovery.broker.addresses = .{ ._maximum = many.len, ._length = many.len, ._buffer = @ptrCast(&many), ._release = false };
+    try std.testing.expectError(error.InvalidValue, toRuntimeConfig(std.testing.allocator, &generated));
+
+    // The BROKER preset needs an address.
+    generated.discovery.broker.addresses = saved;
+    generated.discovery.kind = .DISCOVERY_BROKER;
+    try std.testing.expectError(error.InvalidValue, toRuntimeConfig(std.testing.allocator, &generated));
+
+    generated.discovery.kind = .DISCOVERY_SPDP;
+    generated.discovery.broker.view = @fromBackingInt(@intCast(7));
+    try std.testing.expectError(error.InvalidValue, toRuntimeConfig(std.testing.allocator, &generated));
+    generated.discovery.broker.view = .BROKER_VIEW_ALL;
+    generated.discovery.broker.startup = @fromBackingInt(@intCast(7));
     try std.testing.expectError(error.InvalidValue, toRuntimeConfig(std.testing.allocator, &generated));
 }

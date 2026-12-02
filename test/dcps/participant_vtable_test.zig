@@ -1240,3 +1240,93 @@ test "participant: an interface change has discovery announce its new locators, 
     mr.settle();
     try testing.expectEqual(@as(u32, 1), ld.updates);
 }
+
+// ── Discovery configuration ──────────────────────────────────────────────────
+
+test "createParticipantWithConfig: discovery a participant does not run yet fails creation, rather than running SPDP" {
+    const net = try MockNetwork.init(testing.allocator);
+    defer net.deinit();
+    const t = try MockTransport.init(testing.allocator, net, &.{Locator.udp4(.{ 127, 0, 0, 0x92 }, 7992)});
+    defer t.deinit();
+    const factory = try DomainParticipantFactoryImpl.init(testing.allocator, t.transport(), noopDisc(), noop_security, .spec_random, .{});
+    defer factory.deinit();
+
+    const addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse("udp://192.0.2.1:7400")};
+    var configs: [6]config_mod.Config = @splat(.{});
+    configs[0].discovery.kind = .broker;
+    configs[0].discovery.broker.addresses = &addresses;
+    configs[1].discovery.broker.enabled = true;
+    configs[1].discovery.broker.addresses = &addresses;
+    configs[2].discovery.multicast_enabled = false;
+    configs[3].discovery.peer_discovery_enabled = false;
+    configs[3].discovery.multicast_enabled = false;
+    configs[4].discovery.kind = .static;
+    // Invalid, not merely unsupported: multicast without peer discovery.
+    configs[5].discovery.peer_discovery_enabled = false;
+    const qos = DDS.DomainParticipantQos{};
+    for (configs, 0..) |config, i| {
+        errdefer std.debug.print("config {d}\n", .{i});
+        const dp = factory.createParticipantWithConfig(test_domain.get(), &qos, null, 0, config);
+        defer if (dp.ptr != nil.NIL_PTR) {
+            _ = factory.toDDSFactory().delete_participant(dp);
+        };
+        try testing.expect(dp.ptr == nil.NIL_PTR);
+    }
+
+    // Broker addresses alone enable nothing.
+    var spdp = config_mod.Config{};
+    spdp.discovery.broker.addresses = &addresses;
+    const dp = factory.createParticipantWithConfig(test_domain.get(), &qos, null, 0, spdp);
+    try testing.expect(dp.ptr != nil.NIL_PTR);
+    try testing.expectEqual(DDS.RETCODE_OK, factory.toDDSFactory().delete_participant(dp));
+}
+
+const SeedDisc = struct {
+    seeds: std.ArrayListUnmanaged([]u8) = .empty,
+
+    const vtable = blk: {
+        var v = noop_vtable;
+        v.start = start;
+        break :blk v;
+    };
+
+    fn start(ctx: *anyopaque, ann: *const iface.ParticipantAnnouncement, _: *const iface.Callbacks) anyerror!void {
+        const self: *SeedDisc = @ptrCast(@alignCast(ctx));
+        for (ann.initial_peers) |peer| try self.seeds.append(testing.allocator, try testing.allocator.dupe(u8, peer));
+    }
+
+    fn discovery(self: *SeedDisc) iface.Discovery {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    fn deinit(self: *SeedDisc) void {
+        for (self.seeds.items) |s| testing.allocator.free(s);
+        self.seeds.deinit(testing.allocator);
+    }
+};
+
+test "participant: SPDP is seeded from both the UDP and the discovery initial peers" {
+    const net = try MockNetwork.init(testing.allocator);
+    defer net.deinit();
+    const t = try MockTransport.init(testing.allocator, net, &.{Locator.udp4(.{ 127, 0, 0, 0x93 }, 7993)});
+    defer t.deinit();
+    var sd: SeedDisc = .{};
+    defer sd.deinit();
+    const factory = try DomainParticipantFactoryImpl.init(testing.allocator, t.transport(), sd.discovery(), noop_security, .spec_random, .{});
+    defer factory.deinit();
+
+    var config = config_mod.Config{};
+    const udp_seeds = [_][]const u8{"192.0.2.1:7410"};
+    const discovery_seeds = [_][]const u8{ "192.0.2.2:7410", "192.0.2.1:7410" };
+    config.transport.udp.initial_peers = &udp_seeds;
+    config.discovery.initial_peers = &discovery_seeds;
+    const dp = factory.createParticipantWithConfig(test_domain.get(), &.{}, null, 0, config);
+    try testing.expect(dp.ptr != nil.NIL_PTR);
+    defer _ = factory.toDDSFactory().delete_participant(dp);
+
+    // In order; SPDP drops the repeated locator.
+    try testing.expectEqual(@as(usize, 3), sd.seeds.items.len);
+    try testing.expectEqualStrings("192.0.2.1:7410", sd.seeds.items[0]);
+    try testing.expectEqualStrings("192.0.2.2:7410", sd.seeds.items[1]);
+    try testing.expectEqualStrings("192.0.2.1:7410", sd.seeds.items[2]);
+}

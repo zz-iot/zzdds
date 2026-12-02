@@ -10,6 +10,17 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-02
 
+- Broker discovery configuration: `zzdds.idl` `DiscoveryConfig` gains
+  `peer_discovery_enabled` and `multicast_enabled` overrides of the `kind` preset, and
+  `broker` (`BrokerDiscoveryConfig`: `enabled`, `addresses` as `udp://` or `tcp://`
+  `ADDRESS:PORT`, `view`, `startup` and the optional `bootstrap` limits and timing). The
+  config is resolved and checked when it is converted and again at participant creation
+  (docs/design/broker/api.md). **Behavior change:** a participant whose resolved
+  discovery is anything but SPDP with peer discovery and multicast is no longer created.
+  That includes the `DISCOVERY_STATIC` and `DISCOVERY_BROKER` presets, which until now
+  silently ran SPDP. `discovery.initial_peers`, previously ignored, now seeds SPDP
+  together with `transport.udp.initial_peers`.
+
 - Broker bootstrap drivers: `src/broker/bootstrap_driver.zig` runs client and broker
   admission on a transport and a runtime. `ClientDriver` sends its directed request from
   a listening channel (`openChannel`) and accepts replies only from the broker on that

@@ -39,10 +39,10 @@ id = 0
 tag = "production"
 
 [discovery]
-kind = "broker"
+kind = "DISCOVERY_BROKER"
 
 [discovery.broker]
-addresses = ["tcp://discovery.example.net:7443"]
+addresses = ["tcp://192.0.2.10:7443"]
 ```
 
 The same domain tag applies with ordinary multicast, directed SPDP, mixed discovery,

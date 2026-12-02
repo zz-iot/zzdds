@@ -118,8 +118,29 @@ promise implemented relay, TypeLookup or DDS Security behavior.
 Unspecified bootstrap values resolve to finite build/platform defaults. Zero is not an
 alias for infinity or default; reject it for these fields. Require retry_min <= retry_max,
 checked duration conversion, sufficient transport/provider minima and bounded buffers.
-Publish exact resolved defaults with the implementation; this draft does not claim an
-untested timeout or safe MTU. The [lifecycle contract](protocol.md#bootstrap-sizing-and-endpoint-lifecycle)
+The resolved defaults and bounds (`config/schema.zig` BrokerBootstrapConfig) are below.
+The UDP default fits the IPv6 minimum MTU less IPv6 and UDP headers; neither it nor the
+timeouts have been measured against deployments yet.
+
+| Field | Default | Valid |
+| --- | --- | --- |
+| udp_payload_limit_bytes | 1232 | 512–65507 |
+| tcp_sample_limit_bytes | 65535 | 512–65535 |
+| attempt_timeout_ms | 2000 | ≥ 1 |
+| startup_timeout_ms | 10000 | ≥ 1 |
+| retry_min_delay_ms | 250 | ≥ 1, ≤ retry_max_delay_ms |
+| retry_max_delay_ms | 30000 | ≥ retry_min_delay_ms |
+
+Addresses are `udp://ADDRESS:PORT` or `tcp://ADDRESS:PORT`, an IPv6 address in
+brackets, with a concrete address and a non-zero port; host names are not resolved.
+The generated configuration carries them as plain strings, as it does the domain tag;
+converting the config refuses more than 16 or one over 1024 bytes.
+
+Implemented so far: the configuration, resolved and checked as above when converted and
+again at participant creation. `discovery.initial_peers` now seeds SPDP with the UDP
+transport's `initial_peers`. A participant runs only SPDP with peer discovery and
+multicast: creation fails, with a logged reason, for any other resolved discovery,
+STATIC included, rather than silently running SPDP. The [lifecycle contract](protocol.md#bootstrap-sizing-and-endpoint-lifecycle)
 defines whole-message preflight, result retention and deadlines. Use the runtime's common resource configuration and finite defaults for the initial
 resource plan; detailed wire limits are derived internally. The accepted
 [resource scope](api.md#initial-broker-resource-and-diagnostic-surface) defers additional broker-specific tuning
