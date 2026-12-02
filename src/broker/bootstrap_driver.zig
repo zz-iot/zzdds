@@ -147,13 +147,12 @@ pub const ClientDriver = struct {
         errdefer alloc.free(sample);
         var param_buf: [request_parameter_capacity]u8 = undefined;
         const param = intro.writeParameter(&param_buf, .little, intro.pid_request, wire.schema.ServiceRequestContext{}) catch unreachable;
+        // Every request parameter has this length.
         const out = try alloc.alloc(u8, @max(
-            bootstrap.directedSpdpLen(param.len, sample.len),
-            bootstrap.introduction_overhead + client_admission.max_send_frame_bytes,
+            try bootstrap.messageLen(param.len, sample.len),
+            try bootstrap.messageLen(0, client_admission.max_send_frame_bytes),
         ));
         errdefer alloc.free(out);
-        // Every request has this length: one that fits now always does.
-        _ = try bootstrap.writeDirectedSpdp(out, GuidPrefix.unknown, GuidPrefix.unknown, 1, param, sample);
         self.* = .{
             .alloc = alloc,
             .transport = transport,
@@ -246,6 +245,12 @@ pub const ClientDriver = struct {
     fn onChannelClosed(ctx: *anyopaque, channel: Channel) void {
         const self: *ClientDriver = @ptrCast(@alignCast(ctx));
         if (channel.isNone() or !std.meta.eql(channel, self.channel)) return;
+        if (self.client.phase == .idle) {
+            // Before the first attempt: it opens another channel when its
+            // timer, still armed, fires.
+            self.dropChannel();
+            return;
+        }
         self.pathLost();
         self.pump.arm(self.client.nextDeadline());
     }
@@ -343,19 +348,20 @@ pub const ServerDriver = struct {
 
     pub const CreateError = server_admission.InitError || bootstrap.WriteError;
 
-    /// Fails when the sample does not fit a directed SPDP message.
+    /// Fails when the sample, with the largest offer, or the largest reply
+    /// Frame does not fit one DATA message.
     pub fn create(alloc: std.mem.Allocator, transport: Transport, rt: *Runtime, config: Config) CreateError!*ServerDriver {
         const self = try alloc.create(ServerDriver);
         errdefer alloc.destroy(self);
         const sample = try alloc.dupe(u8, config.admission.server_sample);
         errdefer alloc.free(sample);
+        // The largest offer, and the largest Frame: Frames are padded.
+        const max_frame = std.mem.alignBackward(usize, config.admission.max_reply_frame_bytes, 4);
         const out = try alloc.alloc(u8, @max(
-            bootstrap.directedSpdpLen(server_admission.max_offer_parameter_bytes, sample.len),
-            bootstrap.introduction_overhead + config.admission.max_reply_frame_bytes,
+            try bootstrap.messageLen(server_admission.max_offer_parameter_bytes, sample.len),
+            try bootstrap.messageLen(0, max_frame),
         ));
         errdefer alloc.free(out);
-        // Offers differ only in their parameter, which `out` has room for.
-        _ = try bootstrap.writeDirectedSpdp(out, GuidPrefix.unknown, GuidPrefix.unknown, 1, &.{}, sample);
         self.* = .{
             .alloc = alloc,
             .transport = transport,
@@ -545,8 +551,9 @@ const Outcome = struct {
 };
 
 /// `sample` with a PID_PAD of `extra` bytes before its sentinel.
-fn padded(comptime sample: []const u8, comptime extra: u16) [sample.len + 4 + extra]u8 {
-    var out: [sample.len + 4 + extra]u8 = @splat(0);
+fn padded(alloc: std.mem.Allocator, sample: []const u8, extra: u16) ![]u8 {
+    const out = try alloc.alloc(u8, sample.len + 4 + extra);
+    @memset(out, 0);
     const body = sample.len - 4;
     @memcpy(out[0..body], sample[0..body]);
     std.mem.writeInt(u16, out[body + 2 ..][0..2], extra, .little);
@@ -610,7 +617,63 @@ test "a client driver is admitted by a server driver over UDP loopback" {
 }
 
 test "samples larger than a typical datagram are still admitted: the drivers size their buffers from them" {
-    try admitOverUdp(&padded(&golden_client, 3000), &padded(&golden_server, 3000), 191);
+    const client_sample = try padded(testing.allocator, &golden_client, 3000);
+    defer testing.allocator.free(client_sample);
+    const server_sample = try padded(testing.allocator, &golden_server, 3000);
+    defer testing.allocator.free(server_sample);
+    try admitOverUdp(client_sample, server_sample, 191);
+}
+
+test "a broker whose largest offer or reply Frame cannot be one DATA message is refused at create" {
+    const alloc = testing.allocator;
+    // Fits a DATA alone, but not with the largest offer parameter.
+    const sample = try padded(alloc, &golden_server, 65000);
+    defer alloc.free(sample);
+    try testing.expect(try bootstrap.messageLen(0, sample.len) > 0);
+    var config = serverAdmission();
+    config.server_sample = sample;
+    try testing.expectError(error.NoSpaceLeft, ServerDriver.create(alloc, undefined, undefined, .{
+        .admission = config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7001),
+        .transport_kind = .udp,
+    }));
+    config = serverAdmission();
+    config.max_reply_frame_bytes = 70000;
+    try testing.expectError(error.NoSpaceLeft, ServerDriver.create(alloc, undefined, undefined, .{
+        .admission = config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7001),
+        .transport_kind = .udp,
+    }));
+}
+
+test "a channel that closes before the first attempt leaves that attempt to start, on a channel of its own" {
+    const alloc = testing.allocator;
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 197, .ipv6_enabled = false }, 0, null);
+    defer udp.deinit();
+    try udp.transport().attachBackend(mp.backend());
+    const client = try ClientDriver.create(alloc, udp.transport(), &mp.runtime, .{
+        .admission = clientAdmission(.udp),
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7400 + 2 * 197 + 10),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, 7400 + 2 * 198 + 10),
+        .seed = @splat(10),
+    });
+    defer client.destroy();
+    try client.start();
+    defer client.stop();
+
+    // As the context would run it, ahead of the startup timer's fire.
+    ClientDriver.onChannelClosed(client, client.channel);
+    try testing.expect(client.channel.isNone());
+    try testing.expect(client.pump.timer.armed);
+    for (0..10) |_| {
+        if (client.client.phase != .idle) break;
+        try mp.drive(10 * ms);
+    }
+    try testing.expectEqual(client_admission.Phase.introducing, client.client.phase);
+    try testing.expect(!client.channel.isNone());
 }
 
 test "a sample that cannot be a DATA payload is refused at create, not on the first send" {
