@@ -21,6 +21,7 @@ pub const Config = struct {
     /// (DiscoveryConfig). What a participant can run is its own check.
     pub fn resolveDiscovery(self: *const Config) error{InvalidValue}!ResolvedDiscovery {
         const d = &self.discovery;
+        const seeded = d.initial_peers.len != 0 or self.transport.udp.initial_peers.len != 0;
         _ = try d.broker.bootstrap.resolve();
         if (d.broker.addresses.len > BrokerConfig.max_addresses) return error.InvalidValue;
         const preset: ResolvedDiscovery = switch (d.kind) {
@@ -28,7 +29,7 @@ pub const Config = struct {
             .broker => .{ .peer_discovery = false, .multicast = false, .broker = true },
             // Coexistence with a static source is not defined yet.
             .static => {
-                if (d.peer_discovery_enabled != null or d.multicast_enabled != null or d.broker.enabled != null)
+                if (d.peer_discovery_enabled != null or d.multicast_enabled != null or d.broker.enabled != null or seeded)
                     return error.InvalidValue;
                 return .{ .peer_discovery = false, .multicast = false, .broker = false, .static = true };
             },
@@ -40,8 +41,7 @@ pub const Config = struct {
         };
         if (r.multicast and !r.peer_discovery) return error.InvalidValue;
         // Seeds are not contacted silently with peer discovery off.
-        if (!r.peer_discovery and (d.initial_peers.len != 0 or self.transport.udp.initial_peers.len != 0))
-            return error.InvalidValue;
+        if (!r.peer_discovery and seeded) return error.InvalidValue;
         if (r.broker and d.broker.addresses.len == 0) return error.InvalidValue;
         return r;
     }
@@ -534,7 +534,7 @@ test "discovery combinations that cannot be honored are invalid" {
     const addresses = [_]BrokerAddress{try BrokerAddress.parse("tcp://192.0.2.1:7400")};
     const seeds = [_][]const u8{"192.0.2.2:7410"};
     const Case = struct { cfg: Config };
-    var cases: [7]Case = @splat(.{ .cfg = .{} });
+    var cases: [9]Case = @splat(.{ .cfg = .{} });
     // Multicast without peer discovery.
     cases[0].cfg.discovery.peer_discovery_enabled = false;
     // The BROKER preset without an address.
@@ -553,6 +553,11 @@ test "discovery combinations that cannot be honored are invalid" {
     cases[5].cfg.discovery.broker.enabled = false;
     // A bootstrap value out of range.
     cases[6].cfg.discovery.broker.bootstrap.attempt_timeout_ms = 0;
+    // STATIC runs no peer discovery either: seeds from either list.
+    cases[7].cfg.discovery.kind = .static;
+    cases[7].cfg.discovery.initial_peers = &seeds;
+    cases[8].cfg.discovery.kind = .static;
+    cases[8].cfg.transport.udp.initial_peers = &seeds;
     for (&cases, 0..) |*c, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         try std.testing.expectError(error.InvalidValue, c.cfg.resolveDiscovery());
