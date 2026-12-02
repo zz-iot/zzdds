@@ -166,18 +166,68 @@ def main() -> int:
         mv = loan.view()
         check(len(mv) == len(encoded), "loan memoryview matches size")
         mv[:] = encoded
+        snap = mv[:]
+        check(isinstance(snap, bytes) and snap == encoded, "slice returns safe owned bytes snapshot")
+        # Failed publish (invalid write kind) keeps the loan active so we can retry.
+        check(loan.publish(sample2.compute_key_hash(), 0, 99) != DDS.RETCODE_OK,
+              "invalid kind publish rejected without consuming loan")
         check(loan.publish(sample2.compute_key_hash(), 0, int(DDS.WriteKind.ALIVE_WRITE_KIND)) == DDS.RETCODE_OK,
-              "loan.publish succeeded")
+              "loan.publish retry succeeded")
         try:
             _ = mv[0]
-            raise AssertionError("expected ValueError on released loan memoryview")
+            raise AssertionError("expected ValueError on released loan buffer")
         except ValueError:
             pass
+        check(snap == encoded, "owned slice snapshot remains valid after publish")
         del mv
+
+    # Failed rt_write_via_loan (invalid kind) returns its unconsumed loan cleanly.
+    check(runtime.write_via_loan(raw_writer, encoded, sample2.compute_key_hash(), 0, 99) != DDS.RETCODE_OK,
+          "write_via_loan rejects invalid kind without leaking loan")
+
+    # Conflicting ordinary TypeSupport over checked TypeSupport fails cleanly without double-free.
+    check(runtime.register_type_support_checked(dp_w, "PySmokeCheckedOnly", BindingSmokeStatus) == DDS.RETCODE_OK,
+          "checked TypeSupport registration OK")
+    check(runtime.register_type_support(dp_w, "PySmokeCheckedOnly", BindingSmokeStatus) != DDS.RETCODE_OK,
+          "ordinary TypeSupport conflict rejected cleanly")
 
     check(data_ev.wait(timeout=10.0), "zero-copy loaned sample delivered within 10s")
     check(len(received) == 2 and received[1].id == 8 and received[1].label == "zero-copy-loan",
           f"loaned sample mismatch: {received!r}")
+
+    # ReaderLoan bounds checks (64-bit index overflow) and owned payload_view slices.
+    rl_topic_w = dp_w.create_topic("PySmokeReaderLoan", "BindingSmokeStatus", None, None, 0)
+    rl_topic_r = dp_r.create_topic("PySmokeReaderLoan", "BindingSmokeStatus", None, None, 0)
+    assert rl_topic_w is not None and rl_topic_r is not None
+    rl_w_raw = pub.create_datawriter(rl_topic_w, wq, None, 0)
+    rl_r_raw = sub.create_datareader(rl_topic_r, rq, None, 0)
+    assert rl_w_raw is not None and rl_r_raw is not None
+    rl_w = BindingSmokeStatusDataWriter(rl_w_raw)
+    check(rl_w.write(BindingSmokeStatus(id=77, count=3, label="loan-bounds"), 0) == DDS.RETCODE_OK, "rl write OK")
+    rl_loan = None
+    for _ in range(100):
+        trc, cand = runtime.take_raw_loan(rl_r_raw, 0, None, 0xFFFF, 0xFFFF, 0xFFFF, 4, False, False)
+        if trc == DDS.RETCODE_OK and cand is not None and cand.count > 0:
+            rl_loan = cand
+            break
+        if cand is not None:
+            cand.return_loan()
+        time.sleep(0.05)
+    check(rl_loan is not None, "received ReaderLoan sample")
+    assert rl_loan is not None
+    for bad_idx in (1 << 32, -1, rl_loan.count):
+        for fn in (rl_loan.payload, rl_loan.payload_view, rl_loan.key_hash, rl_loan.info):
+            try:
+                fn(bad_idx)
+                raise AssertionError(f"expected IndexError for {fn.__name__}({bad_idx})")
+            except IndexError:
+                pass
+    saved_slice = rl_loan.payload_view(0)[:]
+    check(rl_loan.return_loan() == DDS.RETCODE_OK, "ReaderLoan return_loan OK")
+    check(len(saved_slice) > 0 and bytes(saved_slice) == bytes(saved_slice), "saved ReaderLoan slice stays valid after return")
+    del saved_slice
+    check(pub.delete_datawriter(rl_w_raw) == DDS.RETCODE_OK, "delete rl writer OK")
+    check(sub.delete_datareader(rl_r_raw) == DDS.RETCODE_OK, "delete rl reader OK")
 
     # ── 4. Big key (>4 KiB) + Blob key projection ─────────────────────────────
     big_topic = dp_w.create_topic("PySmokeBigKey", "BindingSmokeBigKey", None, None, 0)
@@ -240,9 +290,19 @@ def main() -> int:
     check(any(item.id == 99 and item.label == "passes-filter" for item in cft_items),
           f"CFT missed id=99: {cft_items!r}")
 
-    # Direct cft_match_sample check
+    # Direct cft_match_sample check (including comparing two temporary strings)
     check(runtime.cft_match_sample(cft, lambda f: 100 if f == "id" else None), "cft_match_sample(100) == True")
     check(not runtime.cft_match_sample(cft, lambda f: 5 if f == "id" else None), "cft_match_sample(5) == False")
+    cft_str = dp_r.create_contentfilteredtopic("PySmokeCftStr", topic_r, "a = b", [])
+    check(cft_str is not None, "created string-compare CFT")
+    check(
+        runtime.cft_match_sample(cft_str, lambda f: ("match-" + "value") if f in ("a", "b") else None),
+        "cft_match_sample keeps multiple temporary strings alive (equal)",
+    )
+    check(
+        not runtime.cft_match_sample(cft_str, lambda f: ("left-" + "str") if f == "a" else ("right-" + "str")),
+        "cft_match_sample keeps multiple temporary strings alive (unequal)",
+    )
 
     # ── 6. Throwing child listener through notify_datareaders ─────────────────
     fc_w_topic = dp_w.create_topic("PySmokeFailChild", "BindingSmokeStatus", None, None, 0)

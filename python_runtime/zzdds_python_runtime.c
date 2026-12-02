@@ -7,17 +7,22 @@
  * linked against libzzdds.
  */
 #define Py_LIMITED_API 0x030A0000
+#define PY_SSIZE_T_CLEAN
 #include <Python.h>
-#ifndef PyBUF_READ
-#define PyBUF_READ 0x100
-#endif
-#ifndef PyBUF_WRITE
-#define PyBUF_WRITE 0x200
-#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+static long py_atomic_dec(volatile long *p) { return InterlockedDecrement(p); }
+static void py_atomic_store_int(volatile long *p, long v) { InterlockedExchange(p, v); }
+static long py_atomic_load_int(volatile long *p) { return InterlockedCompareExchange(p, 0, 0); }
+#else
+static long py_atomic_dec(volatile long *p) { return __atomic_sub_fetch(p, 1, __ATOMIC_ACQ_REL); }
+static void py_atomic_store_int(volatile long *p, long v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static long py_atomic_load_int(volatile long *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+#endif
 
 #include "dcps.h"
 #include "zzdds.h"
@@ -116,30 +121,6 @@ static int copy_key_hash16(PyObject *obj, uint8_t out[16]) {
     return 0;
 }
 
-static void release_tracked_views(PyObject **views_slot) {
-    PyObject *views = *views_slot;
-    *views_slot = NULL;
-    if (!views) return;
-    Py_ssize_t n = PyList_Size(views);
-    for (Py_ssize_t i = 0; i < n; i++) {
-        PyObject *mv = PyList_GetItem(views, i);
-        if (mv) {
-            PyObject *r = PyObject_CallMethod(mv, "release", NULL);
-            if (!r) PyErr_Clear();
-            else Py_DECREF(r);
-        }
-    }
-    Py_DECREF(views);
-}
-
-static int track_loan_view(PyObject **views_slot, PyObject *mv) {
-    if (!*views_slot) {
-        *views_slot = PyList_New(0);
-        if (!*views_slot) return -1;
-    }
-    return PyList_Append(*views_slot, mv);
-}
-
 static PyObject *box_entity_pair(void *ptr, const char *tag) {
     if (!ptr) Py_RETURN_NONE;
     PyObject *h = zidl_py_rt_handle_new(ptr);
@@ -156,6 +137,8 @@ static PyObject *box_entity_pair(void *ptr, const char *tag) {
 /* ── TypeSupport registration callbacks ──────────────────────────────────── */
 
 typedef struct py_ts_ctx {
+    volatile long refs;
+    volatile long deinit_called;
     PyObject *type_cls;
     PyObject *hash_fn;
     PyObject *hash_key_only_fn;
@@ -164,9 +147,9 @@ typedef struct py_ts_ctx {
     PyObject *project_key_fn;
 } py_ts_ctx;
 
-static void py_ts_ctx_deinit(void *raw) {
-    if (!raw) return;
-    py_ts_ctx *ctx = (py_ts_ctx *)raw;
+static void py_ts_ctx_release(py_ts_ctx *ctx) {
+    if (!ctx) return;
+    if (py_atomic_dec(&ctx->refs) != 0) return;
     if (zidl_py_rt_can_enter()) {
         PyGILState_STATE gs = PyGILState_Ensure();
         Py_XDECREF(ctx->type_cls);
@@ -178,6 +161,13 @@ static void py_ts_ctx_deinit(void *raw) {
         PyGILState_Release(gs);
     }
     free(ctx);
+}
+
+static void py_ts_ctx_deinit(void *raw) {
+    if (!raw) return;
+    py_ts_ctx *ctx = (py_ts_ctx *)raw;
+    py_atomic_store_int(&ctx->deinit_called, 1);
+    py_ts_ctx_release(ctx);
 }
 
 static int py_ts_call_hash(PyObject *fn, const uint8_t *payload, size_t len, uint8_t hash_out[16]) {
@@ -408,6 +398,8 @@ static PyObject *rt_register_type_support(PyObject *mod, PyObject *args) {
 
     py_ts_ctx *ctx = (py_ts_ctx *)calloc(1, sizeof(py_ts_ctx));
     if (!ctx) return PyErr_NoMemory();
+    ctx->refs = 2; /* 1 for native registration + 1 local guard ref */
+    ctx->deinit_called = 0;
     Py_INCREF(type_cls);
     ctx->type_cls = type_cls;
     ctx->hash_fn = get_optional_attr(type_cls, "compute_key_hash_from_cdr");
@@ -427,9 +419,13 @@ static PyObject *rt_register_type_support(PyObject *mod, PyObject *args) {
     );
     Py_END_ALLOW_THREADS
     if (rc != DDS_RETCODE_OK) {
-        py_ts_ctx_deinit(ctx);
+        if (!py_atomic_load_int(&ctx->deinit_called)) {
+            py_ts_ctx_release(ctx); /* release unused native ref */
+        }
+        py_ts_ctx_release(ctx); /* release local guard ref */
         return PyLong_FromLong(rc);
     }
+    py_ts_ctx_release(ctx); /* release local guard ref; participant owns remaining ref */
     maybe_install_key_projection(dp, type_name, type_cls);
     return PyLong_FromLong(rc);
 }
@@ -455,6 +451,8 @@ static PyObject *rt_register_type_support_checked(PyObject *mod, PyObject *args)
 
     py_ts_ctx *ctx = (py_ts_ctx *)calloc(1, sizeof(py_ts_ctx));
     if (!ctx) { Py_DECREF(process_fn); return PyErr_NoMemory(); }
+    ctx->refs = 2; /* 1 for native registration + 1 local guard ref */
+    ctx->deinit_called = 0;
     Py_INCREF(type_cls);
     ctx->type_cls = type_cls;
     ctx->process_fn = process_fn;
@@ -473,38 +471,194 @@ static PyObject *rt_register_type_support_checked(PyObject *mod, PyObject *args)
     );
     Py_END_ALLOW_THREADS
     if (rc != DDS_RETCODE_OK) {
-        py_ts_ctx_deinit(ctx);
+        if (!py_atomic_load_int(&ctx->deinit_called)) {
+            py_ts_ctx_release(ctx); /* release unused native ref */
+        }
+        py_ts_ctx_release(ctx); /* release local guard ref */
         return PyLong_FromLong(rc);
     }
+    py_ts_ctx_release(ctx); /* release local guard ref; participant owns remaining ref */
     maybe_install_key_projection(dp, type_name, type_cls);
     return PyLong_FromLong(rc);
 }
 
 /* ── Writer raw / loaned operations ──────────────────────────────────────── */
 
+enum {
+    LOAN_INACTIVE = 0,
+    LOAN_ACTIVE = 1,
+    LOAN_BUSY = 2
+};
+
 typedef struct PyWriterLoan {
     PyObject_HEAD
     PyObject *writer_obj;
-    PyObject *views;
     DDS_DataWriter writer_ptr;
     DDS_OctetSeq seq;
-    int active;
+    int state;
 } PyWriterLoan;
 
+typedef struct PyWriterLoanBuffer {
+    PyObject_HEAD
+    PyWriterLoan *loan;
+} PyWriterLoanBuffer;
+
 static PyObject *g_writer_loan_type = NULL;
+static PyObject *g_writer_loan_buf_type = NULL;
+
+static void writer_loan_buf_dealloc(PyObject *self_obj) {
+    PyWriterLoanBuffer *b = (PyWriterLoanBuffer *)self_obj;
+    Py_XDECREF(b->loan);
+    PyObject_Free(self_obj);
+}
+
+static int writer_loan_buf_require_active(PyWriterLoanBuffer *b) {
+    if (!b->loan || b->loan->state != LOAN_ACTIVE || !b->loan->seq._buffer) {
+        PyErr_SetString(PyExc_ValueError, "WriterLoan is no longer active");
+        return -1;
+    }
+    return 0;
+}
+
+static Py_ssize_t writer_loan_buf_len(PyObject *self_obj) {
+    PyWriterLoanBuffer *b = (PyWriterLoanBuffer *)self_obj;
+    if (writer_loan_buf_require_active(b) < 0) return -1;
+    return (Py_ssize_t)b->loan->seq._length;
+}
+
+static PyObject *writer_loan_buf_subscript(PyObject *self_obj, PyObject *key) {
+    PyWriterLoanBuffer *b = (PyWriterLoanBuffer *)self_obj;
+    if (writer_loan_buf_require_active(b) < 0) return NULL;
+    Py_ssize_t len = (Py_ssize_t)b->loan->seq._length;
+    const uint8_t *buf = b->loan->seq._buffer;
+
+    if (PyIndex_Check(key)) {
+        Py_ssize_t idx = PyNumber_AsSsize_t(key, PyExc_IndexError);
+        if (idx == -1 && PyErr_Occurred()) return NULL;
+        if (idx < 0) idx += len;
+        if (idx < 0 || idx >= len) {
+            PyErr_SetString(PyExc_IndexError, "WriterLoanBuffer index out of range");
+            return NULL;
+        }
+        return PyLong_FromUnsignedLong((unsigned long)buf[idx]);
+    }
+    if (PySlice_Check(key)) {
+        Py_ssize_t start = 0, stop = 0, step = 0;
+        if (PySlice_Unpack(key, &start, &stop, &step) < 0) return NULL;
+        Py_ssize_t slicelength = PySlice_AdjustIndices(len, &start, &stop, step);
+        if (slicelength <= 0) return PyBytes_FromStringAndSize("", 0);
+        if (step == 1) {
+            return PyBytes_FromStringAndSize((const char *)(buf + start), slicelength);
+        }
+        uint8_t *tmp = (uint8_t *)malloc((size_t)slicelength);
+        if (!tmp) return PyErr_NoMemory();
+        for (Py_ssize_t i = 0, cur = start; i < slicelength; i++, cur += step) {
+            tmp[i] = buf[cur];
+        }
+        PyObject *out = PyBytes_FromStringAndSize((const char *)tmp, slicelength);
+        free(tmp);
+        return out;
+    }
+    PyErr_SetString(PyExc_TypeError, "WriterLoanBuffer indices must be integers or slices");
+    return NULL;
+}
+
+static int writer_loan_buf_ass_subscript(PyObject *self_obj, PyObject *key, PyObject *value) {
+    PyWriterLoanBuffer *b = (PyWriterLoanBuffer *)self_obj;
+    if (writer_loan_buf_require_active(b) < 0) return -1;
+    if (!value) {
+        PyErr_SetString(PyExc_TypeError, "WriterLoanBuffer does not support item deletion");
+        return -1;
+    }
+    Py_ssize_t len = (Py_ssize_t)b->loan->seq._length;
+    uint8_t *buf = b->loan->seq._buffer;
+
+    if (PyIndex_Check(key)) {
+        Py_ssize_t idx = PyNumber_AsSsize_t(key, PyExc_IndexError);
+        if (idx == -1 && PyErr_Occurred()) return -1;
+        if (idx < 0) idx += len;
+        if (idx < 0 || idx >= len) {
+            PyErr_SetString(PyExc_IndexError, "WriterLoanBuffer index out of range");
+            return -1;
+        }
+        long v = PyLong_AsLong(value);
+        if (v == -1 && PyErr_Occurred()) return -1;
+        if (v < 0 || v > 255) {
+            PyErr_SetString(PyExc_ValueError, "byte must be in range(0, 256)");
+            return -1;
+        }
+        buf[idx] = (uint8_t)v;
+        return 0;
+    }
+    if (PySlice_Check(key)) {
+        Py_ssize_t start = 0, stop = 0, step = 0;
+        if (PySlice_Unpack(key, &start, &stop, &step) < 0) return -1;
+        Py_ssize_t slicelength = PySlice_AdjustIndices(len, &start, &stop, step);
+
+        const uint8_t *src = NULL;
+        Py_ssize_t src_len = 0;
+        PyObject *owned_bytes = NULL;
+        if (PyBytes_Check(value)) {
+            src = (const uint8_t *)PyBytes_AsString(value);
+            src_len = PyBytes_Size(value);
+        } else if (PyByteArray_Check(value)) {
+            src = (const uint8_t *)PyByteArray_AsString(value);
+            src_len = PyByteArray_Size(value);
+        } else {
+            owned_bytes = PyBytes_FromObject(value);
+            if (!owned_bytes) return -1;
+            src = (const uint8_t *)PyBytes_AsString(owned_bytes);
+            src_len = PyBytes_Size(owned_bytes);
+        }
+
+        if (src_len != slicelength) {
+            Py_XDECREF(owned_bytes);
+            PyErr_Format(PyExc_ValueError, "cannot assign %zd bytes to slice of length %zd", src_len, slicelength);
+            return -1;
+        }
+        if (slicelength > 0) {
+            if (step == 1) {
+                memcpy(buf + start, src, (size_t)slicelength);
+            } else {
+                for (Py_ssize_t i = 0, cur = start; i < slicelength; i++, cur += step) {
+                    buf[cur] = src[i];
+                }
+            }
+        }
+        Py_XDECREF(owned_bytes);
+        return 0;
+    }
+    PyErr_SetString(PyExc_TypeError, "WriterLoanBuffer indices must be integers or slices");
+    return -1;
+}
+
+static PyType_Slot g_writer_loan_buf_slots[] = {
+    {Py_tp_dealloc, (void *)writer_loan_buf_dealloc},
+    {Py_mp_length, (void *)writer_loan_buf_len},
+    {Py_mp_subscript, (void *)writer_loan_buf_subscript},
+    {Py_mp_ass_subscript, (void *)writer_loan_buf_ass_subscript},
+    {0, NULL}
+};
+
+static PyType_Spec g_writer_loan_buf_spec = {
+    "zzdds._zzdds_py.WriterLoanBuffer",
+    sizeof(PyWriterLoanBuffer),
+    0,
+    Py_TPFLAGS_DEFAULT,
+    g_writer_loan_buf_slots
+};
 
 static void writer_loan_dealloc(PyObject *self_obj) {
     PyWriterLoan *l = (PyWriterLoan *)self_obj;
-    release_tracked_views(&l->views);
-    if (l->active && l->writer_ptr) {
+    if (l->state == LOAN_ACTIVE && l->writer_ptr) {
         int retired = 0;
         DDS_DataWriter w = (DDS_DataWriter)zidl_py_rt_handle_ptr(l->writer_obj, &retired);
+        l->state = LOAN_INACTIVE;
         if (!retired && w) {
             Py_BEGIN_ALLOW_THREADS
             (void)DDS_DataWriter_return_loan_raw(w, &l->seq);
             Py_END_ALLOW_THREADS
         }
-        l->active = 0;
     }
     Py_XDECREF(l->writer_obj);
     PyObject_Free(self_obj);
@@ -513,25 +667,21 @@ static void writer_loan_dealloc(PyObject *self_obj) {
 static PyObject *writer_loan_get_view(PyObject *self_obj, PyObject *args) {
     (void)args;
     PyWriterLoan *l = (PyWriterLoan *)self_obj;
-    if (!l->active || !l->seq._buffer) {
+    if (l->state != LOAN_ACTIVE || !l->seq._buffer) {
         PyErr_SetString(PyExc_ValueError, "WriterLoan is no longer active");
         return NULL;
     }
-    PyObject *mv = PyMemoryView_FromMemory((char *)l->seq._buffer, (Py_ssize_t)l->seq._length, PyBUF_WRITE);
-    if (!mv) return NULL;
-    if (track_loan_view(&l->views, mv) < 0) {
-        PyObject *r = PyObject_CallMethod(mv, "release", NULL);
-        if (!r) PyErr_Clear(); else Py_DECREF(r);
-        Py_DECREF(mv);
-        return NULL;
-    }
-    return mv;
+    PyWriterLoanBuffer *b = PyObject_New(PyWriterLoanBuffer, (PyTypeObject *)g_writer_loan_buf_type);
+    if (!b) return NULL;
+    Py_INCREF(l);
+    b->loan = l;
+    return (PyObject *)b;
 }
 
 static PyObject *writer_loan_get_size(PyObject *self_obj, PyObject *args) {
     (void)args;
     PyWriterLoan *l = (PyWriterLoan *)self_obj;
-    return PyLong_FromUnsignedLong(l->active ? l->seq._length : 0);
+    return PyLong_FromUnsignedLong(l->state == LOAN_ACTIVE ? l->seq._length : 0);
 }
 
 static PyObject *writer_loan_publish(PyObject *self_obj, PyObject *args) {
@@ -542,37 +692,41 @@ static PyObject *writer_loan_publish(PyObject *self_obj, PyObject *args) {
     int sec = -1;
     unsigned int nanosec = 0xFFFFFFFFu;
     if (!PyArg_ParseTuple(args, "O|KiiI", &py_kh, &handle, &kind, &sec, &nanosec)) return NULL;
-    if (!l->active) return PyLong_FromLong(DDS_RETCODE_PRECONDITION_NOT_MET);
+    if (l->state != LOAN_ACTIVE) return PyLong_FromLong(DDS_RETCODE_PRECONDITION_NOT_MET);
     uint8_t kh[16];
     if (copy_key_hash16(py_kh, kh) < 0) return NULL;
-    release_tracked_views(&l->views);
     int retired = 0;
     DDS_DataWriter w = (DDS_DataWriter)zidl_py_rt_handle_ptr(l->writer_obj, &retired);
-    if (retired || !w) { l->active = 0; return PyLong_FromLong(DDS_RETCODE_ALREADY_DELETED); }
+    if (retired || !w) { l->state = LOAN_INACTIVE; return PyLong_FromLong(DDS_RETCODE_ALREADY_DELETED); }
 
     DDS_OctetSeq kh_seq = { ._maximum = 16, ._length = 16, ._buffer = kh, ._release = false };
     DDS_Time_t ts = { .sec = (int32_t)sec, .nanosec = (uint32_t)nanosec };
-    l->active = 0;
+    l->state = LOAN_BUSY;
     DDS_ReturnCode_t rc;
     Py_BEGIN_ALLOW_THREADS
     rc = DDS_DataWriter_publish_loan_raw(w, &l->seq, &kh_seq, (DDS_InstanceHandle_t)handle, (DDS_WriteKind)kind, &ts);
     Py_END_ALLOW_THREADS
+    /* publish_loan_raw zeros seq._buffer once it takes ownership of the loan;
+     * if it rejected the call early without consuming seq, keep the loan active
+     * so the caller (or context manager / dealloc) can retry or cancel it. */
+    l->state = (l->seq._buffer == NULL) ? LOAN_INACTIVE : LOAN_ACTIVE;
     return PyLong_FromLong(rc);
 }
 
 static PyObject *writer_loan_return(PyObject *self_obj, PyObject *args) {
     (void)args;
     PyWriterLoan *l = (PyWriterLoan *)self_obj;
-    release_tracked_views(&l->views);
-    if (!l->active) return PyLong_FromLong(DDS_RETCODE_OK);
+    if (l->state == LOAN_INACTIVE) return PyLong_FromLong(DDS_RETCODE_OK);
+    if (l->state == LOAN_BUSY) return PyLong_FromLong(DDS_RETCODE_PRECONDITION_NOT_MET);
     int retired = 0;
     DDS_DataWriter w = (DDS_DataWriter)zidl_py_rt_handle_ptr(l->writer_obj, &retired);
-    l->active = 0;
-    if (retired || !w) return PyLong_FromLong(DDS_RETCODE_ALREADY_DELETED);
+    if (retired || !w) { l->state = LOAN_INACTIVE; return PyLong_FromLong(DDS_RETCODE_ALREADY_DELETED); }
+    l->state = LOAN_BUSY;
     DDS_ReturnCode_t rc;
     Py_BEGIN_ALLOW_THREADS
     rc = DDS_DataWriter_return_loan_raw(w, &l->seq);
     Py_END_ALLOW_THREADS
+    l->state = (rc == DDS_RETCODE_OK || l->seq._buffer == NULL) ? LOAN_INACTIVE : LOAN_ACTIVE;
     return PyLong_FromLong(rc);
 }
 
@@ -641,10 +795,9 @@ static PyObject *rt_loan_raw(PyObject *mod, PyObject *args) {
     }
     Py_INCREF(py_writer);
     loan->writer_obj = py_writer;
-    loan->views = NULL;
     loan->writer_ptr = w;
     loan->seq = seq;
-    loan->active = 1;
+    loan->state = LOAN_ACTIVE;
     PyObject *rc_obj = PyLong_FromLong(rc);
     if (!rc_obj) { Py_DECREF(loan); return NULL; }
     PyObject *tup = PyTuple_New(2);
@@ -686,6 +839,9 @@ static PyObject *rt_write_via_loan(PyObject *mod, PyObject *args) {
     if (rc == DDS_RETCODE_OK) {
         if (payload_len > 0 && seq._buffer) memcpy(seq._buffer, payload_ptr, (size_t)payload_len);
         rc = DDS_DataWriter_publish_loan_raw(w, &seq, &kh_seq, (DDS_InstanceHandle_t)handle, (DDS_WriteKind)kind, &ts);
+        if (rc != DDS_RETCODE_OK && seq._buffer != NULL) {
+            (void)DDS_DataWriter_return_loan_raw(w, &seq);
+        }
     }
     Py_END_ALLOW_THREADS
     Py_XDECREF(payload_pin);
@@ -825,28 +981,26 @@ static PyObject *rt_lookup_instance_writer_raw(PyObject *mod, PyObject *args) {
 typedef struct PyReaderLoan {
     PyObject_HEAD
     PyObject *reader_obj;
-    PyObject *views;
     DDS_DataReader reader_ptr;
     DDS_OctetSeqSeq payloads;
     DDS_OctetSeq key_hashes;
     DDS_SampleInfoSeq infos;
-    int active;
+    int state;
 } PyReaderLoan;
 
 static PyObject *g_reader_loan_type = NULL;
 
 static void reader_loan_dealloc(PyObject *self_obj) {
     PyReaderLoan *l = (PyReaderLoan *)self_obj;
-    release_tracked_views(&l->views);
-    if (l->active && l->reader_ptr) {
+    if (l->state == LOAN_ACTIVE && l->reader_ptr) {
         int retired = 0;
         DDS_DataReader r = (DDS_DataReader)zidl_py_rt_handle_ptr(l->reader_obj, &retired);
+        l->state = LOAN_INACTIVE;
         if (!retired && r) {
             Py_BEGIN_ALLOW_THREADS
             (void)DDS_DataReader_return_loan_raw(r, &l->payloads, &l->key_hashes, &l->infos);
             Py_END_ALLOW_THREADS
         }
-        l->active = 0;
     }
     Py_XDECREF(l->reader_obj);
     PyObject_Free(self_obj);
@@ -855,14 +1009,14 @@ static void reader_loan_dealloc(PyObject *self_obj) {
 static PyObject *reader_loan_get_count(PyObject *self_obj, void *closure) {
     (void)closure;
     PyReaderLoan *l = (PyReaderLoan *)self_obj;
-    return PyLong_FromUnsignedLong(l->active ? l->payloads._length : 0);
+    return PyLong_FromUnsignedLong(l->state == LOAN_ACTIVE ? l->payloads._length : 0);
 }
 
 static PyObject *reader_loan_payload(PyObject *self_obj, PyObject *args) {
     PyReaderLoan *l = (PyReaderLoan *)self_obj;
     Py_ssize_t idx = 0;
     if (!PyArg_ParseTuple(args, "n", &idx)) return NULL;
-    if (!l->active || idx < 0 || (uint32_t)idx >= l->payloads._length) {
+    if (l->state != LOAN_ACTIVE || idx < 0 || (uint64_t)idx >= (uint64_t)l->payloads._length) {
         PyErr_SetString(PyExc_IndexError, "ReaderLoan payload index out of range");
         return NULL;
     }
@@ -874,21 +1028,17 @@ static PyObject *reader_loan_payload_view(PyObject *self_obj, PyObject *args) {
     PyReaderLoan *l = (PyReaderLoan *)self_obj;
     Py_ssize_t idx = 0;
     if (!PyArg_ParseTuple(args, "n", &idx)) return NULL;
-    if (!l->active || idx < 0 || (uint32_t)idx >= l->payloads._length) {
+    if (l->state != LOAN_ACTIVE || idx < 0 || (uint64_t)idx >= (uint64_t)l->payloads._length) {
         PyErr_SetString(PyExc_IndexError, "ReaderLoan payload index out of range");
         return NULL;
     }
     const DDS_OctetSeq *p = &l->payloads._buffer[idx];
-    PyObject *mv = (!p->_buffer || p->_length == 0)
-        ? PyMemoryView_FromMemory("", 0, PyBUF_READ)
-        : PyMemoryView_FromMemory((char *)p->_buffer, (Py_ssize_t)p->_length, PyBUF_READ);
-    if (!mv) return NULL;
-    if (track_loan_view(&l->views, mv) < 0) {
-        PyObject *r = PyObject_CallMethod(mv, "release", NULL);
-        if (!r) PyErr_Clear(); else Py_DECREF(r);
-        Py_DECREF(mv);
-        return NULL;
-    }
+    /* Return a memoryview backed by an owned bytes object so saved slices
+     * cannot outlive native loan memory after return_loan(). */
+    PyObject *b = PyBytes_FromStringAndSize(p->_buffer ? (const char *)p->_buffer : "", (Py_ssize_t)p->_length);
+    if (!b) return NULL;
+    PyObject *mv = PyMemoryView_FromObject(b);
+    Py_DECREF(b);
     return mv;
 }
 
@@ -896,7 +1046,7 @@ static PyObject *reader_loan_key_hash(PyObject *self_obj, PyObject *args) {
     PyReaderLoan *l = (PyReaderLoan *)self_obj;
     Py_ssize_t idx = 0;
     if (!PyArg_ParseTuple(args, "n", &idx)) return NULL;
-    if (!l->active || idx < 0 || (uint32_t)idx >= l->payloads._length) {
+    if (l->state != LOAN_ACTIVE || idx < 0 || (uint64_t)idx >= (uint64_t)l->payloads._length) {
         PyErr_SetString(PyExc_IndexError, "ReaderLoan key_hash index out of range");
         return NULL;
     }
@@ -919,7 +1069,7 @@ static PyObject *reader_loan_info(PyObject *self_obj, PyObject *args) {
     PyReaderLoan *l = (PyReaderLoan *)self_obj;
     Py_ssize_t idx = 0;
     if (!PyArg_ParseTuple(args, "n", &idx)) return NULL;
-    if (!l->active || idx < 0 || (uint32_t)idx >= l->infos._length) {
+    if (l->state != LOAN_ACTIVE || idx < 0 || (uint64_t)idx >= (uint64_t)l->infos._length) {
         PyErr_SetString(PyExc_IndexError, "ReaderLoan info index out of range");
         return NULL;
     }
@@ -954,16 +1104,17 @@ static PyObject *reader_loan_info(PyObject *self_obj, PyObject *args) {
 static PyObject *reader_loan_return(PyObject *self_obj, PyObject *args) {
     (void)args;
     PyReaderLoan *l = (PyReaderLoan *)self_obj;
-    release_tracked_views(&l->views);
-    if (!l->active) return PyLong_FromLong(DDS_RETCODE_OK);
+    if (l->state == LOAN_INACTIVE) return PyLong_FromLong(DDS_RETCODE_OK);
+    if (l->state == LOAN_BUSY) return PyLong_FromLong(DDS_RETCODE_PRECONDITION_NOT_MET);
     int retired = 0;
     DDS_DataReader r = (DDS_DataReader)zidl_py_rt_handle_ptr(l->reader_obj, &retired);
-    l->active = 0;
-    if (retired || !r) return PyLong_FromLong(DDS_RETCODE_ALREADY_DELETED);
+    if (retired || !r) { l->state = LOAN_INACTIVE; return PyLong_FromLong(DDS_RETCODE_ALREADY_DELETED); }
+    l->state = LOAN_BUSY;
     DDS_ReturnCode_t rc;
     Py_BEGIN_ALLOW_THREADS
     rc = DDS_DataReader_return_loan_raw(r, &l->payloads, &l->key_hashes, &l->infos);
     Py_END_ALLOW_THREADS
+    l->state = (rc == DDS_RETCODE_OK) ? LOAN_INACTIVE : LOAN_ACTIVE;
     return PyLong_FromLong(rc);
 }
 
@@ -971,22 +1122,23 @@ static PyObject *reader_loan_return_failed(PyObject *self_obj, PyObject *args) {
     PyReaderLoan *l = (PyReaderLoan *)self_obj;
     PyObject *py_failed = NULL;
     if (!PyArg_ParseTuple(args, "O", &py_failed)) return NULL;
-    if (!l->active) return PyLong_FromLong(DDS_RETCODE_OK);
+    if (l->state == LOAN_INACTIVE) return PyLong_FromLong(DDS_RETCODE_OK);
+    if (l->state == LOAN_BUSY) return PyLong_FromLong(DDS_RETCODE_PRECONDITION_NOT_MET);
     const uint8_t *fp = NULL;
     uint32_t flen = 0;
     PyObject *failed_pin = NULL;
     if (parse_bytes_for_nogil(py_failed, &fp, &flen, &failed_pin, "failed") < 0) return NULL;
-    release_tracked_views(&l->views);
     int retired = 0;
     DDS_DataReader r = (DDS_DataReader)zidl_py_rt_handle_ptr(l->reader_obj, &retired);
-    if (retired || !r) { Py_XDECREF(failed_pin); l->active = 0; return PyLong_FromLong(DDS_RETCODE_ALREADY_DELETED); }
+    if (retired || !r) { Py_XDECREF(failed_pin); l->state = LOAN_INACTIVE; return PyLong_FromLong(DDS_RETCODE_ALREADY_DELETED); }
     DDS_OctetSeq fseq = { ._maximum = flen, ._length = flen, ._buffer = (uint8_t *)fp, ._release = false };
+    l->state = LOAN_BUSY;
     DDS_ReturnCode_t rc;
     Py_BEGIN_ALLOW_THREADS
     rc = DDS_DataReader_return_loan_raw_failed(r, &l->payloads, &l->key_hashes, &l->infos, &fseq);
     Py_END_ALLOW_THREADS
     Py_XDECREF(failed_pin);
-    if (rc == DDS_RETCODE_OK) l->active = 0;
+    l->state = (rc == DDS_RETCODE_OK) ? LOAN_INACTIVE : LOAN_ACTIVE;
     return PyLong_FromLong(rc);
 }
 
@@ -1095,12 +1247,11 @@ static PyObject *rt_take_raw_loan(PyObject *mod, PyObject *args) {
     }
     Py_INCREF(py_reader);
     loan->reader_obj = py_reader;
-    loan->views = NULL;
     loan->reader_ptr = r;
     loan->payloads = payloads;
     loan->key_hashes = key_hashes;
     loan->infos = infos;
-    loan->active = 1;
+    loan->state = LOAN_ACTIVE;
     PyObject *rc_obj = PyLong_FromLong(rc);
     if (!rc_obj) { Py_DECREF(loan); return NULL; }
     PyObject *tup = PyTuple_New(2);
@@ -1144,7 +1295,7 @@ static PyObject *rt_lookup_instance_reader_raw(PyObject *mod, PyObject *args) {
 
 typedef struct py_cft_match_ctx {
     PyObject *accessor;
-    PyObject *keep_str;
+    PyObject *keep_list;
 } py_cft_match_ctx;
 
 static bool py_cft_field_get(void *raw, const char *field, size_t field_len, zzdds_filter_value *out) {
@@ -1156,9 +1307,18 @@ static bool py_cft_field_get(void *raw, const char *field, size_t field_len, zzd
     Py_DECREF(fname);
     if (!res) { PyErr_Clear(); return false; }
     if (PyUnicode_Check(res)) {
-        Py_XDECREF(ctx->keep_str);
-        ctx->keep_str = res; /* keep alive until next field lookup */
-        return py_fill_filter_value(res, out, NULL, 0);
+        if (!ctx->keep_list) {
+            ctx->keep_list = PyList_New(0);
+            if (!ctx->keep_list) { PyErr_Clear(); Py_DECREF(res); return false; }
+        }
+        if (PyList_Append(ctx->keep_list, res) < 0) {
+            PyErr_Clear();
+            Py_DECREF(res);
+            return false;
+        }
+        bool ok = py_fill_filter_value(res, out, NULL, 0);
+        Py_DECREF(res); /* keep_list retains the reference until match_sample returns */
+        return ok;
     }
     bool ok = py_fill_filter_value(res, out, NULL, 0);
     Py_DECREF(res);
@@ -1173,9 +1333,9 @@ static PyObject *rt_cft_match_sample(PyObject *mod, PyObject *args) {
     if (!py_cft || py_cft == Py_None) Py_RETURN_TRUE;
     DDS_ContentFilteredTopic cft = (DDS_ContentFilteredTopic)zidl_py_rt_handle_ptr(py_cft, NULL);
     if (!cft) Py_RETURN_TRUE;
-    py_cft_match_ctx ctx = { .accessor = accessor, .keep_str = NULL };
+    py_cft_match_ctx ctx = { .accessor = accessor, .keep_list = NULL };
     bool matched = zzdds_cft_match_sample(cft, &ctx, py_cft_field_get);
-    Py_XDECREF(ctx.keep_str);
+    Py_XDECREF(ctx.keep_list);
     return PyBool_FromLong(matched ? 1 : 0);
 }
 
@@ -1392,6 +1552,10 @@ int zzdds_python_runtime_init(PyObject *module) {
     if (!g_writer_loan_type) {
         g_writer_loan_type = PyType_FromSpec(&g_writer_loan_spec);
         if (!g_writer_loan_type) return -1;
+    }
+    if (!g_writer_loan_buf_type) {
+        g_writer_loan_buf_type = PyType_FromSpec(&g_writer_loan_buf_spec);
+        if (!g_writer_loan_buf_type) return -1;
     }
     if (!g_reader_loan_type) {
         g_reader_loan_type = PyType_FromSpec(&g_reader_loan_spec);
