@@ -354,11 +354,11 @@ jobs:
           - name: Linux x86_64
             os: ubuntu-latest
             install_opencv: true
-            timeout: 42
-            # Below `timeout` with room for setup/build before it and the
-            # diagnostics upload after it. A typical run takes ~23 min,
-            # longer when the Zig cache misses (e.g. after a zidl bump).
-            test_timeout: 35
+            timeout: 60
+            # Below `timeout` with room for setup/OpenCV/build before it and the
+            # diagnostics upload after it. Runs all 5 bindings plus OpenCV
+            # (~30-35 min run + up to ~12 min apt/build on cache miss).
+            test_timeout: 48
           # All bindings and mesh scenarios run on Windows. Only OpenCV is
           # excluded, since its Windows toolchain is not installed here.
           - name: Windows x86_64
