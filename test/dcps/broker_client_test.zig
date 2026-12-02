@@ -188,9 +188,7 @@ fn admitOver(path: Path, participant_id: u16) !void {
         zzdds.runtime.default_registry.global.clear();
         mp.deinit();
     }
-    // IPv6 sockets are bound per interface address, loopback aside, so a
-    // request to ::1 leaves from the wildcard socket.
-    const udp = try UdpTransport.init(alloc, .{ .participant_id = participant_id, .ipv6_enabled = path == .udp6, .bind_wildcard = path == .udp6 }, domain, null);
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = participant_id, .ipv6_enabled = path == .udp6 }, domain, null);
     defer udp.deinit();
     if (path != .tcp4 and !try hasIpv6(alloc, domain)) return error.SkipZigTest;
     const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), domain, 1_000);

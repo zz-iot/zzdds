@@ -275,6 +275,137 @@ test "tcp transport: fan-out to two handlers" {
     try testing.expectEqual(@as(usize, 2), latch_b.n);
 }
 
+/// A one-shot event.
+const Event = struct {
+    mu: Mutex = .{},
+    cond: Condvar = .{},
+    is_set: bool = false,
+
+    fn set(self: *Event) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.is_set = true;
+        self.cond.broadcast();
+    }
+
+    fn wait(self: *Event) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        while (!self.is_set) self.cond.wait(&self.mu);
+    }
+
+    /// Whether it was set within `timeout_ns`.
+    fn waitFor(self: *Event, timeout_ns: u64) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (!self.is_set) self.cond.timedWaitNs(&self.mu, timeout_ns) catch {};
+        return self.is_set;
+    }
+};
+
+test "tcp transport: unlisten of a handler waits for a dispatch still calling it" {
+    var hp: HostedPoll = undefined;
+    try hp.init(testing.allocator);
+    defer hp.deinit();
+    const alloc = testing.allocator;
+    const server = try TcpTransport.init(alloc, .{ .bind_address = "127.0.0.1" });
+    defer server.deinit();
+    try server.transport().attachBackend(hp.backend());
+    const st = server.transport();
+
+    const Blocking = struct {
+        entered: Event = .{},
+        release: Event = .{},
+        finished: std.atomic.Value(bool) = .init(false),
+        fn f(ctx: *anyopaque, _: []const u8, _: Locator, _: iface.Channel) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.finished.load(.acquire)) return;
+            self.entered.set();
+            self.release.wait();
+            self.finished.store(true, .release);
+        }
+        fn handler(self: *@This()) ReceiveHandler {
+            return .{ .ctx = self, .on_receive = f };
+        }
+    };
+    const Ignore = struct {
+        fn f(_: *anyopaque, _: []const u8, _: Locator, _: iface.Channel) void {}
+    };
+    var other: u8 = 0;
+    const keep: ReceiveHandler = .{ .ctx = &other, .on_receive = Ignore.f };
+    var blocking: Blocking = .{};
+    // The transport keeps a handler, so unlisten closes no listener.
+    const port = try listenAndGetPort(st, keep, alloc);
+    const listen_loc = Locator.tcp4(.{ 127, 0, 0, 1 }, port);
+    defer st.unlisten(&listen_loc, keep);
+    try st.listen(&listen_loc, blocking.handler());
+
+    const client = try TcpTransport.init(alloc, .{});
+    defer client.deinit();
+    try client.transport().attachBackend(hp.backend());
+    try client.transport().send(&listen_loc, "ping");
+    blocking.entered.wait();
+
+    const Unlisten = struct {
+        done: Event = .{},
+        finished_first: bool = false,
+        fn run(self: *@This(), t: iface.Transport, loc: *const Locator, h: ReceiveHandler, b: *Blocking) void {
+            t.unlisten(loc, h);
+            self.finished_first = b.finished.load(.acquire);
+            self.done.set();
+        }
+    };
+    var un: Unlisten = .{};
+    const thread = try std.Thread.spawn(.{}, Unlisten.run, .{ &un, st, &listen_loc, blocking.handler(), &blocking });
+    // Without the wait, unlisten returns while the callback is still blocked.
+    const returned_early = un.done.waitFor(200 * std.time.ns_per_ms);
+    blocking.release.set();
+    thread.join();
+    try testing.expect(!returned_early);
+    try testing.expect(un.finished_first);
+}
+
+test "tcp transport: a handler may unlisten itself from its own callback" {
+    var hp: HostedPoll = undefined;
+    try hp.init(testing.allocator);
+    defer hp.deinit();
+    const alloc = testing.allocator;
+    const server = try TcpTransport.init(alloc, .{ .bind_address = "127.0.0.1" });
+    defer server.deinit();
+    try server.transport().attachBackend(hp.backend());
+
+    const SelfRemoving = struct {
+        transport: iface.Transport,
+        loc: Locator = undefined,
+        done: Event = .{},
+        fn f(ctx: *anyopaque, _: []const u8, _: Locator, _: iface.Channel) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.done.waitFor(0)) return;
+            self.transport.unlisten(&self.loc, self.handler());
+            self.done.set();
+        }
+        fn handler(self: *@This()) ReceiveHandler {
+            return .{ .ctx = self, .on_receive = f };
+        }
+    };
+    var other: u8 = 0;
+    const Ignore = struct {
+        fn f(_: *anyopaque, _: []const u8, _: Locator, _: iface.Channel) void {}
+    };
+    const keep: ReceiveHandler = .{ .ctx = &other, .on_receive = Ignore.f };
+    const port = try listenAndGetPort(server.transport(), keep, alloc);
+    var h: SelfRemoving = .{ .transport = server.transport(), .loc = Locator.tcp4(.{ 127, 0, 0, 1 }, port) };
+    defer server.transport().unlisten(&h.loc, keep);
+    try server.transport().listen(&h.loc, h.handler());
+
+    const client = try TcpTransport.init(alloc, .{});
+    defer client.deinit();
+    try client.transport().attachBackend(hp.backend());
+    try client.transport().send(&h.loc, "ping");
+    // Returns: the dispatch calling it does not wait for itself.
+    h.done.wait();
+}
+
 // ── Connection reuse by host ──────────────────────────────────────────────────
 
 test "tcp transport: default does not reuse by host" {
