@@ -42,6 +42,9 @@ const disc = @import("../discovery/interface.zig");
 const transport_if = @import("../transport/interface.zig");
 const IngressBudget = @import("../transport/ingress_budget.zig").IngressBudget;
 const TcpTransport = @import("../transport/tcp.zig").TcpTransport;
+const shmem_transport = @import("../transport/shmem/transport.zig");
+const ShmemTransport = shmem_transport.ShmemTransport;
+const Composite = @import("../transport/composite.zig").Composite;
 const security_if = @import("../security/interface.zig");
 const parser_mod = @import("../rtps/message/parser.zig");
 const submsg_mod = @import("../rtps/message/submessage.zig");
@@ -1061,6 +1064,18 @@ pub const DomainParticipantImpl = struct {
     /// privately constructed and must deinit() itself. Null when `transport`
     /// is just the shared, externally-owned discovery_transport (the default).
     owned_tcp_transport: ?*TcpTransport,
+    /// Non-null with `transport.shmem.enabled` once its inbox is created:
+    /// the shared-memory transport this participant owns, beside its
+    /// network transport (UDP, or TCP) in `composite`, which `transport`
+    /// then is (docs/design/shmem-inbox-transport.md#participant-integration).
+    owned_shmem_transport: ?*ShmemTransport,
+    /// While its inbox is listened on: its locator is announced, and
+    /// discovery filters peers' data locators through `transport`. Read by
+    /// the locator timer, so atomic.
+    shmem_listening: std.atomic.Value(bool) = .init(false),
+    /// Routes `shmem` locators to `owned_shmem_transport`, the others to the
+    /// network transport. Set only with it.
+    composite: Composite = undefined,
     discovery: Discovery,
     security: SecurityPlugins,
     config: config_mod.Config,
@@ -1287,6 +1302,10 @@ pub const DomainParticipantImpl = struct {
             owned_tcp = tcp;
             break :blk tcp.transport();
         } else transport;
+        // Beside it, shared memory to participants on this host. Without it
+        // the participant runs as it would with the option off.
+        const owned_shmem: ?*ShmemTransport = if (config.transport.shmem.enabled) createShmem(alloc, &config.transport.shmem) else null;
+        errdefer if (owned_shmem) |s| s.deinit();
 
         const self = try alloc.create(Self);
         self.* = .{
@@ -1308,6 +1327,7 @@ pub const DomainParticipantImpl = struct {
             .transport = data_transport,
             .discovery_transport = transport,
             .owned_tcp_transport = owned_tcp,
+            .owned_shmem_transport = owned_shmem,
             .discovery = discovery,
             .security = security,
             .config = config,
@@ -1353,6 +1373,10 @@ pub const DomainParticipantImpl = struct {
             .mu = .{},
         };
         errdefer alloc.destroy(self);
+        if (owned_shmem) |s| {
+            self.composite = Composite.init(s.transport(), data_transport);
+            self.transport = self.composite.transport();
+        }
         // Its own handle is its registry's first.
         self.instance_handle = (try self.entities.getOrPut(alloc, .{ .guid = guid })).handle;
         errdefer self.entities.deinit(alloc);
@@ -1373,6 +1397,24 @@ pub const DomainParticipantImpl = struct {
         generated_config_mod.applyQosDefaults(&self.default_topic_qos.value, &self.config.qos);
         self.builtin_sub = BuiltinSubscriberState.init(alloc, self) catch null;
         return self;
+    }
+
+    /// The participant's shared-memory transport, or null with a warning
+    /// when it can't have one.
+    fn createShmem(alloc: std.mem.Allocator, cfg: *const config_mod.ShmemConfig) ?*ShmemTransport {
+        if (comptime !shmem_transport.supported) {
+            log_mod.dcps.warn("participant: shared memory is not supported on this platform; running without it", .{});
+            return null;
+        }
+        return ShmemTransport.init(alloc, .{
+            .directory = cfg.directory,
+            .lanes = cfg.lanes,
+            .lane_bytes = cfg.lane_bytes,
+            .sweep_interval_ms = cfg.sweep_interval_ms,
+        }) catch |err| {
+            log_mod.dcps.warn("participant: no shared-memory inbox ({s}); running without it", .{@errorName(err)});
+            return null;
+        };
     }
 
     /// Bounds on the datagrams queued for ingress and not yet processed, by
@@ -1560,6 +1602,15 @@ pub const DomainParticipantImpl = struct {
         //     transport with no port-formula concept.
         //   UDP (default) → data_unicast_port override, or meta port + (D3 - D1)
         //     offset, exactly as before.
+        // The inbox first: its locator is announced only once it is read.
+        if (self.owned_shmem_transport) |s| {
+            const loc = s.locator();
+            if (s.transport().listen(&loc, self.userDataHandler())) |_| {
+                self.shmem_listening.store(true, .release);
+            } else |err| {
+                log_mod.dcps.warn("participant: its shared-memory inbox is not read ({s}); running without it", .{@errorName(err)});
+            }
+        }
         var data_locators: std.ArrayListUnmanaged(Locator) = .empty;
         defer data_locators.deinit(self.alloc);
         var mc_locs_buf: [1]Locator = undefined;
@@ -1617,7 +1668,9 @@ pub const DomainParticipantImpl = struct {
         // discovery ever holding that transport itself — see the
         // DataLocatorReachability doc comment. &self.transport is stable for
         // the participant's lifetime, well past this start() call.
-        const data_reachable: ?disc.DataLocatorReachability = if (self.config.transport.tcp.enabled)
+        // So too with shared memory beside UDP: discovery's own filter drops
+        // `shmem` locators, which only `transport` (the composite) reaches.
+        const data_reachable: ?disc.DataLocatorReachability = if (self.config.transport.tcp.enabled or self.shmem_listening.load(.acquire))
             .{ .ctx = &self.transport, .can_reach = dataTransportCanReach }
         else
             null;
@@ -1733,14 +1786,16 @@ pub const DomainParticipantImpl = struct {
     }
 
     /// This participant's user-data unicast locators, given its metatraffic
-    /// ones `meta`: its TCP transport's own, or `meta`'s addresses on the
-    /// data port (the data_unicast_port override, or the RTPS offset from
-    /// the metatraffic port).
+    /// ones `meta`: its shared-memory locator first while its inbox is read,
+    /// so that a peer that reaches it prefers it; then its TCP transport's
+    /// own, or `meta`'s addresses on the data port (the data_unicast_port
+    /// override, or the RTPS offset from the metatraffic port).
     fn appendDataLocators(self: *Self, meta: []const Locator, out: *std.ArrayListUnmanaged(Locator)) !void {
+        if (self.shmem_listening.load(.acquire)) try out.append(self.alloc, self.owned_shmem_transport.?.locator());
         if (self.config.transport.tcp.enabled) {
             var tcp_locs: std.ArrayListUnmanaged(Locator) = .empty;
             defer tcp_locs.deinit(self.alloc);
-            try self.transport.unicastLocators(&tcp_locs, self.alloc);
+            try self.owned_tcp_transport.?.transport().unicastLocators(&tcp_locs, self.alloc);
             try out.appendSlice(self.alloc, tcp_locs.items);
             return;
         }
@@ -1818,6 +1873,11 @@ pub const DomainParticipantImpl = struct {
             self.transport.unlisten(&loc, self.userDataHandler());
         }
         self.data_listening = false;
+        if (self.shmem_listening.swap(false, .acq_rel)) {
+            const s = self.owned_shmem_transport.?;
+            const loc = s.locator();
+            s.transport().unlisten(&loc, self.userDataHandler());
+        }
         // Mirror start()'s metatraffic-port fallback registration, if any --
         // otherwise a packet arriving on that port after this point calls
         // userDataOnReceive with a freed `self` (SEDP's own registration on
@@ -1983,6 +2043,7 @@ pub const DomainParticipantImpl = struct {
         // self.transport (e.g. sending final BYE/unregister traffic) during
         // their own deinit.
         if (self.owned_tcp_transport) |t| t.deinit();
+        if (self.owned_shmem_transport) |s| s.deinit();
 
         // One thread runs one turn at a time: at most one of these is set.
         if (deferred.timers) {

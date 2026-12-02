@@ -10,6 +10,15 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-02
 
+- Shared memory between participants on one host: with `transport.shmem.enabled`, a
+  participant creates a shared-memory inbox beside its UDP or TCP transport, announces
+  its locator first, and sends user data through the inboxes of same-host peers that
+  announce one (`docs/design/shmem-inbox-transport.md`). Discovery stays on UDP. Opt-in;
+  `lanes`, `lane_bytes`, `directory` and `sweep_interval_ms` configure it, and a
+  participant that can't create its inbox runs without it. `DirectDiscovery` now filters
+  what it tells a participant of another's locators through the told participant's own
+  `data_reachable`, as SEDP does, and tells a participant without one no shared-memory
+  locators.
 - Broker bootstrap drivers: `src/broker/bootstrap_driver.zig` runs client and broker
   admission on a transport and a runtime. `ClientDriver` sends its directed request from
   a listening channel (`openChannel`) and accepts replies only from the broker on that

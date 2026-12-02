@@ -325,6 +325,15 @@ pub const DomainParticipantFactoryImpl = struct {
             p.deinit();
             return null;
         };
+        // So does its shared-memory transport, and its sweep. Without the
+        // backend its inbox isn't read, and the participant runs without it.
+        if (p.owned_shmem_transport) |s| {
+            if (s.transport().attachBackend(rt.backend)) |_| {
+                s.transport().attachRuntime(rt);
+            } else |err| {
+                log_mod.dcps.warn("create_participant: shared memory cannot run on this runtime ({s}); running without it", .{@errorName(err)});
+            }
+        }
         // config_deinit_allocator is set AFTER participants.append so that p.deinit()
         // on any failure path below doesn't free config — the caller retains ownership
         // and handles cleanup on error.
