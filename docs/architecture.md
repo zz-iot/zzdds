@@ -271,6 +271,13 @@ reuse_connection_by_host = false
 recv_buffer_size = 0          # bytes, per connection; 0 = OS default, which grows as needed
 send_buffer_size = 0
 
+[transport.shmem]             # docs/design/shmem-inbox-transport.md
+enabled = false               # user data to same-host participants through shared memory, beside UDP or TCP
+lanes = 32                    # most same-host participants sending to this one at once, 1 to 1024
+lane_bytes = 262144           # per lane, 256 KiB to 64 MiB, a multiple of 8
+directory = ""                # "" = the platform's per-user default
+sweep_interval_ms = 10000     # sweeps up after crashed participants; 0 = only at creation
+
 [discovery]
 kind = "DISCOVERY_SPDP"  # "DISCOVERY_SPDP" (implemented) | "DISCOVERY_STATIC" | "DISCOVERY_BROKER" (planned) | custom
 initial_peers = []       # e.g. ["192.168.1.100:7400"]

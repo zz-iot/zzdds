@@ -253,6 +253,31 @@ test "resolveParticipantConfigFrom: malformed value propagates InvalidValue" {
     try std.testing.expectError(error.InvalidValue, resolveParticipantConfigFrom(arena.allocator(), path));
 }
 
+test "resolveProcessConfigFrom: shared memory is enabled for every participant by its table" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const path = "zzdds_resolve_shmem_test.toml";
+    // As the shared-memory self-interop lane in CI writes it, and more.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data =
+        \\[default_participant_config.transport.shmem]
+        \\enabled = true
+        \\lanes = 8
+        \\directory = "/tmp/zzdds-shm"
+        \\
+    });
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    var cfg = try resolveProcessConfigFrom(arena.allocator(), path);
+    defer cfg.deinit(arena.allocator());
+    const shmem = cfg.default_participant_config.transport.shmem;
+    try std.testing.expect(shmem.enabled);
+    try std.testing.expectEqual(@as(u32, 8), shmem.lanes);
+    try std.testing.expectEqual(@as(u32, 262144), shmem.lane_bytes);
+    try std.testing.expectEqualStrings("/tmp/zzdds-shm", shmem.directory);
+    try std.testing.expectEqual(@as(u32, 10000), shmem.sweep_interval_ms);
+}
+
 test "resolveProcessConfig: no zzdds.toml in cwd falls back to defaults" {
     // The test runner's cwd has no zzdds.toml.
     var cfg = try resolveProcessConfig(std.testing.allocator);

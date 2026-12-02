@@ -30,6 +30,11 @@ pub fn toRuntimeConfig(allocator: std.mem.Allocator, cfg: *const ext.DomainParti
     runtime.transport.tcp.reuse_connection_by_host = cfg.transport.tcp.reuse_connection_by_host;
     runtime.transport.tcp.recv_buffer_size = cfg.transport.tcp.recv_buffer_size;
     runtime.transport.tcp.send_buffer_size = cfg.transport.tcp.send_buffer_size;
+    runtime.transport.shmem.enabled = cfg.transport.shmem.enabled;
+    runtime.transport.shmem.lanes = cfg.transport.shmem.lanes;
+    runtime.transport.shmem.lane_bytes = cfg.transport.shmem.lane_bytes;
+    runtime.transport.shmem.directory = try dupeString(allocator, cfg.transport.shmem.directory);
+    runtime.transport.shmem.sweep_interval_ms = cfg.transport.shmem.sweep_interval_ms;
     runtime.rtps.fragment_size = cfg.rtps.fragment_size;
     runtime.rtps.reassembly_max_samples = cfg.rtps.reassembly_max_samples;
     runtime.rtps.reassembly_max_bytes = cfg.rtps.reassembly_max_bytes;
@@ -56,6 +61,7 @@ pub fn deinitRuntimeConfig(allocator: std.mem.Allocator, cfg: *schema.Config) vo
     if (cfg.domain.tag.len != 0) allocator.free(cfg.domain.tag);
     if (cfg.participant.name.len != 0) allocator.free(cfg.participant.name);
     if (cfg.transport.tcp.bind_address.len != 0) allocator.free(cfg.transport.tcp.bind_address);
+    if (cfg.transport.shmem.directory.len != 0) allocator.free(cfg.transport.shmem.directory);
     if (cfg.transport.udp.multicast_group_v4.len != 0) allocator.free(cfg.transport.udp.multicast_group_v4);
     if (cfg.transport.udp.multicast_group_v6.len != 0) allocator.free(cfg.transport.udp.multicast_group_v6);
     if (cfg.transport.udp.interfaces.len != 0) freeStringSlice(allocator, cfg.transport.udp.interfaces);
@@ -69,6 +75,7 @@ pub fn deinitRuntimeConfig(allocator: std.mem.Allocator, cfg: *schema.Config) vo
     cfg.domain.tag = "";
     cfg.participant.name = "";
     cfg.transport.tcp.bind_address = "";
+    cfg.transport.shmem.directory = "";
     cfg.transport.udp.multicast_group_v4 = "";
     cfg.transport.udp.multicast_group_v6 = "";
     cfg.transport.udp.interfaces = &.{};
@@ -320,6 +327,27 @@ test "generated DomainParticipantConfig adapter maps overrides" {
     try std.testing.expectEqual(schema.DiscoveryKind.static, runtime.discovery.kind);
     try std.testing.expectEqual(schema.ReliabilityKind.reliable, runtime.qos.reliability_kind);
     try std.testing.expectEqual(@as(i32, 8), runtime.qos.history_depth);
+}
+
+test "generated DomainParticipantConfig adapter maps the shared-memory config" {
+    var generated = ext.DomainParticipantConfig.default();
+    try std.testing.expect(!generated.transport.shmem.enabled);
+    generated.transport.shmem.enabled = true;
+    generated.transport.shmem.lanes = 4;
+    generated.transport.shmem.lane_bytes = 1 << 20;
+    generated.transport.shmem.directory = "/run/user/1000/zzdds";
+    generated.transport.shmem.sweep_interval_ms = 0;
+
+    var runtime = try toRuntimeConfig(std.testing.allocator, &generated);
+    defer deinitRuntimeConfig(std.testing.allocator, &runtime);
+    const shmem = runtime.transport.shmem;
+    try std.testing.expect(shmem.enabled);
+    try std.testing.expectEqual(@as(u32, 4), shmem.lanes);
+    try std.testing.expectEqual(@as(u32, 1 << 20), shmem.lane_bytes);
+    try std.testing.expectEqualStrings("/run/user/1000/zzdds", shmem.directory);
+    try std.testing.expectEqual(@as(u32, 0), shmem.sweep_interval_ms);
+    // Its own copy, freed with the rest.
+    try std.testing.expect(shmem.directory.ptr != generated.transport.shmem.directory.ptr);
 }
 
 test "generated DomainParticipantConfig adapter maps the trace config" {
