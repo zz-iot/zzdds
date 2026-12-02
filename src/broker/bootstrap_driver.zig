@@ -106,6 +106,10 @@ pub const ClientDriver = struct {
         broker: Locator,
         /// The largest bootstrap Frame accepted.
         max_frame_bytes: usize = 4096,
+        /// The largest message sent, wrapping included, as a UDP payload
+        /// budget gives it; null for none. `create` refuses a directed
+        /// request past it, and admission a REGISTER.
+        max_message_bytes: ?usize = null,
         /// Called in the driver's context once ACCEPT is validated.
         on_established: ?Callback = null,
         seed: ?Seed = null,
@@ -136,9 +140,10 @@ pub const ClientDriver = struct {
     out: []u8,
     listening: bool = false,
 
-    pub const CreateError = bootstrap.WriteError || error{ UnsupportedEndian, OutOfMemory };
+    pub const CreateError = bootstrap.WriteError || error{ UnsupportedEndian, MessageTooLarge, OutOfMemory };
 
-    /// Fails when the sample does not fit a directed SPDP message.
+    /// Fails when the sample does not fit a directed SPDP message, or the
+    /// request past `max_message_bytes`.
     pub fn create(alloc: std.mem.Allocator, transport: Transport, rt: *Runtime, config: Config) CreateError!*ClientDriver {
         if (config.admission.inline_endian != .little) return error.UnsupportedEndian;
         const self = try alloc.create(ClientDriver);
@@ -148,10 +153,13 @@ pub const ClientDriver = struct {
         var param_buf: [request_parameter_capacity]u8 = undefined;
         const param = intro.writeParameter(&param_buf, .little, intro.pid_request, wire.schema.ServiceRequestContext{}) catch unreachable;
         // Every request parameter has this length.
-        const out = try alloc.alloc(u8, @max(
-            try bootstrap.messageLen(param.len, sample.len),
-            try bootstrap.messageLen(0, client_admission.max_send_frame_bytes),
-        ));
+        const request_len = try bootstrap.messageLen(param.len, sample.len);
+        var admission = config.admission;
+        if (config.max_message_bytes) |max| {
+            if (request_len > max or max <= bootstrap.introduction_overhead) return error.MessageTooLarge;
+            admission.send_frame_limit = @min(admission.send_frame_limit, max - bootstrap.introduction_overhead);
+        }
+        const out = try alloc.alloc(u8, @max(request_len, try bootstrap.messageLen(0, client_admission.max_send_frame_bytes)));
         errdefer alloc.free(out);
         self.* = .{
             .alloc = alloc,
@@ -163,6 +171,7 @@ pub const ClientDriver = struct {
             .local_prefix = .{ .bytes = config.admission.guid_prefix },
             .out = out,
         };
+        self.config.admission = admission;
         self.config.admission.client_sample = sample;
         self.client = .init(self.config.admission, self.prng.random());
         self.pump.init(alloc, .{ .ctx = self, .on_receive = onReceive, .on_channel_closed = onChannelClosed }, onTimer);
@@ -692,6 +701,28 @@ test "a sample that cannot be a DATA payload is refused at create, not on the fi
         .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7001),
         .transport_kind = .udp,
     }));
+}
+
+test "a client driver refuses a directed request past its message budget, and gives admission the rest for frames" {
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(testing.allocator);
+    defer mp.deinit();
+    var param_buf: [request_parameter_capacity]u8 = undefined;
+    const param = try intro.writeParameter(&param_buf, .little, intro.pid_request, wire.schema.ServiceRequestContext{});
+    const exact = try bootstrap.messageLen(param.len, golden_client.len);
+    const config: ClientDriver.Config = .{
+        .admission = clientAdmission(.udp),
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7000),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, 7001),
+    };
+    var over = config;
+    over.max_message_bytes = exact - 1;
+    try testing.expectError(error.MessageTooLarge, ClientDriver.create(testing.allocator, undefined, &mp.runtime, over));
+    var fits = config;
+    fits.max_message_bytes = exact;
+    const client = try ClientDriver.create(testing.allocator, undefined, &mp.runtime, fits);
+    defer client.destroy();
+    try testing.expectEqual(exact - bootstrap.introduction_overhead, client.config.admission.send_frame_limit);
 }
 
 test "a client driver refuses big-endian requests, which its little-endian directed SPDP cannot carry" {

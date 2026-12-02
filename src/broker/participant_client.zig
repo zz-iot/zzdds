@@ -71,7 +71,9 @@ pub const Client = struct {
     };
 
     /// Fails for a broker configuration `unsupported` refuses, or one whose
-    /// bootstrap limits are invalid.
+    /// bootstrap limits are invalid, and with `error.MessageTooLarge` when
+    /// the directed request, `params.sample` included, cannot fit the UDP
+    /// payload budget.
     pub fn create(alloc: std.mem.Allocator, transport: tr.Transport, rt: *runtime_mod.Runtime, broker: *const config_mod.BrokerConfig, params: Params) !*Client {
         if (unsupported(broker) != null) return error.UnsupportedBrokerConfig;
         const limits = try broker.bootstrap.resolve();
@@ -105,6 +107,8 @@ pub const Client = struct {
             .local = Locator.udp4(.{ 0, 0, 0, 0 }, params.metatraffic_port),
             .broker = brokerLocator(broker.addresses[0]),
             .max_frame_bytes = max_frame,
+            // Bootstrap is unfragmented: every message sent fits one datagram.
+            .max_message_bytes = limits.udp_payload_limit_bytes,
             .on_established = .{ .ctx = self, .run = onEstablished },
             .seed = params.seed,
         });

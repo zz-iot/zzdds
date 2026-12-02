@@ -49,6 +49,10 @@ pub const Config = struct {
     /// Backoff between failed attempts, before jitter.
     retry_min_ns: u64,
     retry_max_ns: u64,
+    /// The largest Frame the path carries out, at most
+    /// `max_send_frame_bytes`: a REGISTER past it fails admission as
+    /// `message_too_large` rather than being sent.
+    send_frame_limit: usize = max_send_frame_bytes,
 };
 
 pub const Phase = enum { idle, introducing, registering, established, backoff, failed };
@@ -408,7 +412,7 @@ pub const Client = struct {
         req.scope.domain_id = c.domain_id;
         req.scope.domain_tag = try @FieldType(schema.ScopeValue, "domain_tag").fromSlice(c.domain_tag);
         for (self.endpoints) |p| req.control_endpoints.appendAssumeCapacity(p);
-        return wire.writeFrame(&self.register_frame, .register, req);
+        return wire.writeFrame(self.register_frame[0..@min(register_capacity, self.config.send_frame_limit)], .register, req);
     }
 
     fn backOff(self: *Client, now: u64, failure: Failure, hint_ns: u64) Action {
@@ -1012,6 +1016,28 @@ test "the broker sample must name its GUID and scope, and offer the server role"
         try testing.expectEqual(Action.none, client.onOffer(1, &sample, try broker.offerFor(&sample)));
         try testing.expectEqual(case.failure, client.failure);
     }
+}
+
+test "a REGISTER past the path's frame limit fails admission as too large, unsent" {
+    var prng = std.Random.DefaultPrng.init(1);
+    var config = testConfig(.tcp);
+    var broker: FakeBroker = .{};
+    var full = Client.init(config, prng.random());
+    var buf: [register_capacity]u8 = undefined;
+    const register = try toRegister(&full, &broker, &buf);
+
+    config.send_frame_limit = register.len;
+    var fits = Client.init(config, prng.random());
+    broker = .{};
+    _ = try toRegister(&fits, &broker, &buf);
+
+    config.send_frame_limit = register.len - 1;
+    var client = Client.init(config, prng.random());
+    broker = .{};
+    try broker.takeRequest(client.start(0));
+    try testing.expectEqual(Action.none, client.onOffer(2, &golden_server, try broker.offer()));
+    try testing.expectEqual(Phase.failed, client.phase);
+    try testing.expectEqual(Failure.message_too_large, client.failure);
 }
 
 test "running out of fresh endpoint identities fails admission" {

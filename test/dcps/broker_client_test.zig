@@ -133,11 +133,73 @@ test "a participant with the broker beside SPDP is admitted by the broker over U
     try testing.expectEqual(@as(u32, 1), admitted.count.load(.acquire));
 
     // The broker's offer reached SPDP on the same port, as a service
-    // introduction, not a participant.
-    var handles = DDS.InstanceHandleSeq{};
-    defer if (handles._release) {
-        if (handles._buffer) |b| alloc.free(b[0..handles._length]);
+    // introduction, not a participant. An ordinary announcement sent to
+    // that port after it is processed after it: once SPDP has discovered
+    // that peer, it has seen the offer, and discovered only the peer.
+    const peer: zzdds.discovery.GuidPrefix = .{ .bytes = @splat(0x6c) };
+    const peer_sample = try ordinarySample(alloc, domain, peer);
+    defer alloc.free(peer_sample);
+    var msg_buf: [1024]u8 = undefined;
+    const msg = try broker.bootstrap_rtps.writeDirectedSpdp(&msg_buf, peer, p.guid.prefix, 1, &.{}, peer_sample);
+    const metatraffic = Locator.udp4(.{ 127, 0, 0, 1 }, @intCast(7400 + 250 * domain + 10 + 2 * 1));
+    try server_udp.transport().send(&metatraffic, msg);
+    while (!discovered(p, peer) and time_mod.nanoTimestamp() < deadline)
+        time_mod.sleepNs(10 * std.time.ns_per_ms);
+    try testing.expect(discovered(p, peer));
+    p.mu.lock();
+    defer p.mu.unlock();
+    try testing.expectEqual(@as(usize, 1), p.discovered_participants.count());
+}
+
+/// An ordinary participant's SPDP sample for `domain`.
+fn ordinarySample(alloc: std.mem.Allocator, domain: u32, prefix: zzdds.discovery.GuidPrefix) ![]u8 {
+    const ann: zzdds.discovery.ParticipantAnnouncement = .{
+        .guid = .{ .prefix = prefix, .entity_id = zzdds.discovery.EntityIds.participant },
+        .domain_id = domain,
+        .name = "peer",
+        .metatraffic_unicast_locators = &.{},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
     };
-    try testing.expectEqual(DDS.RETCODE_OK, dp.vtable.get_discovered_participants(dp.ptr, &handles));
-    try testing.expectEqual(@as(u32, 0), handles._length);
+    return zzdds.spdp_discovery.encodeSpdpParticipant(alloc, &ann);
+}
+
+fn discovered(p: *DomainParticipantImpl, prefix: zzdds.discovery.GuidPrefix) bool {
+    p.mu.lock();
+    defer p.mu.unlock();
+    return p.discovered_participants.contains(prefix);
+}
+
+test "a participant whose SPDP sample cannot fit the broker request in the UDP payload budget is not created" {
+    const alloc = testing.allocator;
+    const domain = test_domain.get();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 2, .ipv6_enabled = false }, domain, null);
+    defer udp.deinit();
+    const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), domain, 1_000);
+    const factory = try DomainParticipantFactoryImpl.init(alloc, udp.transport(), disc.toDiscovery(), noop_security, .spec_random, .{});
+    defer {
+        factory.deinit();
+        disc.deinit();
+    }
+    const addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse("udp://127.0.0.1:7400")};
+    var config = config_mod.Config{};
+    config.discovery.broker.enabled = true;
+    config.discovery.broker.addresses = &addresses;
+    var user_data: [2048]u8 = @splat(0xab);
+    var qos = DDS.DomainParticipantQos{};
+    qos.user_data.value = .{ ._buffer = &user_data, ._length = user_data.len, ._maximum = user_data.len, ._release = false };
+    const dp = factory.createParticipantWithConfig(domain, &qos, null, 0, config);
+    defer if (dp.ptr != nil.NIL_PTR) {
+        _ = factory.toDDSFactory().delete_participant(dp);
+    };
+    try testing.expect(dp.ptr == nil.NIL_PTR);
+
+    // A larger budget carries it.
+    config.discovery.broker.bootstrap.udp_payload_limit_bytes = 4096;
+    const fits = factory.createParticipantWithConfig(domain, &qos, null, 0, config);
+    try testing.expect(fits.ptr != nil.NIL_PTR);
+    try testing.expectEqual(DDS.RETCODE_OK, factory.toDDSFactory().delete_participant(fits));
 }

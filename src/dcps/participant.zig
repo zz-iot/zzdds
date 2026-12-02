@@ -1808,14 +1808,20 @@ pub const DomainParticipantImpl = struct {
         } else return error.NoMetatrafficPort;
         const sample = (try self.discovery.copyLocalSample(self.alloc)) orelse return error.NoParticipantSample;
         defer self.alloc.free(sample);
-        const client = try broker_client.Client.create(self.alloc, self.discovery_transport, self.runtime.?, &self.config.discovery.broker, .{
+        const client = broker_client.Client.create(self.alloc, self.discovery_transport, self.runtime.?, &self.config.discovery.broker, .{
             .domain_id = @intCast(self.domain_id),
             .domain_tag = self.config.domain.tag,
             .guid_prefix = self.guid.prefix.bytes,
             .sample = sample,
             .metatraffic_port = port,
             .lease_duration_ms = self.config.participant.lease_duration_ms,
-        });
+        }) catch |err| {
+            if (err == error.MessageTooLarge) log_mod.dcps.warn(
+                "participant: its {d}-byte SPDP sample makes the broker request exceed the {d}-byte UDP payload budget (discovery.broker.bootstrap.udp_payload_limit_bytes)",
+                .{ sample.len, (self.config.discovery.broker.bootstrap.resolve() catch unreachable).udp_payload_limit_bytes },
+            ) else log_mod.dcps.warn("participant: cannot create its broker client ({s})", .{@errorName(err)});
+            return err;
+        };
         client.start() catch |err| {
             client.stop();
             client.destroy();

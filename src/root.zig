@@ -55,6 +55,7 @@ pub const broker = struct {
     pub const wire = @import("broker/wire.zig");
     pub const introduction = @import("broker/introduction.zig");
     pub const server_admission = @import("broker/server_admission.zig");
+    pub const bootstrap_rtps = @import("broker/bootstrap_rtps.zig");
     pub const bootstrap_driver = @import("broker/bootstrap_driver.zig");
     pub const participant_client = @import("broker/participant_client.zig");
 };
