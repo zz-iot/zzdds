@@ -32,6 +32,8 @@ fn logFn(
 pub const transport = @import("transport/interface.zig");
 pub const udp_transport = @import("transport/udp.zig");
 pub const tcp_transport = @import("transport/tcp.zig");
+pub const shmem_transport = @import("transport/shmem/transport.zig");
+pub const composite_transport = @import("transport/composite.zig");
 pub const mock_transport = @import("transport/mock.zig");
 pub const memory_transport = @import("transport/memory.zig");
 pub const lossy_transport = @import("transport/lossy.zig");
@@ -173,6 +175,7 @@ test {
     _ = @import("transport/shmem/platform.zig");
     _ = @import("transport/shmem/inbox.zig");
     _ = @import("transport/shmem/transport.zig");
+    _ = @import("transport/composite.zig");
     _ = @import("discovery/interface.zig");
     _ = @import("discovery/builtin_endpoint.zig");
     _ = @import("broker/wire.zig");
