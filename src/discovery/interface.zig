@@ -132,6 +132,11 @@ pub const ParticipantAnnouncement = struct {
     initial_peers: []const []const u8 = &.{},
     /// Bit mask of built-in endpoints this participant supports (RTPS §8.5.4.2).
     builtin_endpoint_set: u32,
+    /// zzdds vendor parameters for the SPDP payload, encoded little-endian
+    /// and padded, without a sentinel: the broker service capabilities
+    /// (0x8004) when this participant takes part in broker discovery. They
+    /// are part of the canonical sample every peer sees.
+    service_parameters: []const u8 = &.{},
     /// Optional reachability check for this participant's user-data transport,
     /// when it differs from the discovery transport (e.g. TCP data + UDP
     /// discovery). Null (the default) means the data transport IS the

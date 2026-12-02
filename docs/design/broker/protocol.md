@@ -756,7 +756,10 @@ datagram cannot each claim all of it. A minimal client sample's request can fall
 its challenge plus wrapping; the retransmission then supplies the credit. Ordinary SPDP
 skips zzdds directed SPDP carrying a service request or offer, on the SPDP port and when
 relayed from the metatraffic unicast port, so an introduction never installs an
-ordinary participant. Nothing sends or receives these messages yet.
+ordinary participant. A participant's announcement can carry the 0x8004 capabilities
+(`ParticipantAnnouncement.service_parameters`), and `SpdpEndpoints.copyLocalSample`
+gives the exact announced bytes an attempt binds. Nothing sends or receives these
+messages yet.
 
 <a id="origin-inventory-barrier-and-future-pipelining"></a>
 ## Origin inventory barrier and future pipelining
