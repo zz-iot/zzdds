@@ -22,6 +22,7 @@ const trace_mod = @import("../trace.zig");
 const c_abi_handle = @import("../util/c_abi_handle.zig");
 const runtime_mod = @import("../runtime/core.zig");
 const default_registry = @import("../runtime/default_registry.zig");
+const broker_client = @import("../broker/participant_client.zig");
 const log_mod = @import("../log.zig");
 const listener_box_mod = @import("../util/listener_box.zig");
 
@@ -271,19 +272,26 @@ pub const DomainParticipantFactoryImpl = struct {
     }
 
     /// A participant runs ordinary SPDP with peer discovery and multicast,
-    /// and nothing else yet: any other resolved discovery fails creation
-    /// rather than silently running SPDP.
+    /// beside it a broker client as far as ACCEPT (participant_client.zig
+    /// `unsupported`), and nothing else yet: any other resolved discovery
+    /// fails creation rather than silently running something else.
     fn discoverySupported(config: *const config_mod.Config) bool {
         const plan = config.resolveDiscovery() catch {
             log_mod.dcps.warn("create_participant: the discovery configuration is invalid", .{});
             return false;
         };
-        if (plan.peer_discovery and plan.multicast and !plan.broker and !plan.static) return true;
-        log_mod.dcps.warn(
-            "create_participant: unsupported discovery (peer discovery {}, multicast {}, broker {}, static {}): only SPDP with peer discovery and multicast is implemented",
-            .{ plan.peer_discovery, plan.multicast, plan.broker, plan.static },
-        );
-        return false;
+        if (!plan.peer_discovery or !plan.multicast or plan.static) {
+            log_mod.dcps.warn(
+                "create_participant: unsupported discovery (peer discovery {}, multicast {}, broker {}, static {}): only SPDP with peer discovery and multicast is implemented, with or without a broker",
+                .{ plan.peer_discovery, plan.multicast, plan.broker, plan.static },
+            );
+            return false;
+        }
+        if (plan.broker) if (broker_client.unsupported(&config.discovery.broker)) |reason| {
+            log_mod.dcps.warn("create_participant: unsupported broker configuration: {s}", .{reason});
+            return false;
+        };
+        return true;
     }
 
     pub fn createParticipantWithConfigOwned(

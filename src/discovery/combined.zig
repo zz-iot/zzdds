@@ -291,7 +291,14 @@ pub const SpdpSedpDiscovery = struct {
         .attach_runtime = vtAttachRuntime,
         .update_locators = vtUpdateLocators,
         .update_user_data = vtUpdateUserData,
+        .copy_local_sample = vtCopyLocalSample,
     };
+
+    /// SPDP's announced payload.
+    fn vtCopyLocalSample(ctx: *anyopaque, alloc: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        return self.spdp.copyLocalSample(alloc);
+    }
 
     /// SPDP's announcement carries it.
     fn vtUpdateUserData(ctx: *anyopaque, user_data: []const u8) anyerror!void {

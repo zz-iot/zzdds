@@ -2052,6 +2052,7 @@ pub fn build(b: *std.Build) void {
         "test/dcps/reader_vtable_test.zig",
         "test/dcps/factory_vtable_test.zig",
         "test/dcps/participant_vtable_test.zig",
+        "test/dcps/broker_client_test.zig",
         "test/dcps/writer_vtable_test.zig",
         "test/dcps/handle_retirement_test.zig",
         "test/dcps/discovery_race_test.zig",
