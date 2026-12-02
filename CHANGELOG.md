@@ -10,6 +10,13 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-02
 
+- Broker client in the participant: with `discovery.broker.enabled` beside SPDP, a
+  participant announces itself as a broker discovery client in SPDP and runs bootstrap
+  from its metatraffic unicast port to the broker's ACCEPT
+  (`src/broker/participant_client.zig`). Nothing runs past ACCEPT yet. It needs one IPv4
+  `udp://` address, `BROKER_VIEW_ALL` and `BROKER_ALLOW_DEGRADED`. Other broker settings
+  still fail creation with a logged reason. `Discovery` gains an optional
+  `copy_local_sample`, which the SPDP/SEDP plugin implements.
 - Shared memory between participants on one host: with `transport.shmem.enabled`, a
   participant creates a shared-memory inbox beside its UDP or TCP transport, announces
   its locator first, and sends user data through the inboxes of same-host peers that
