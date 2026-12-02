@@ -43,6 +43,7 @@ const transport_if = @import("../transport/interface.zig");
 const IngressBudget = @import("../transport/ingress_budget.zig").IngressBudget;
 const TcpTransport = @import("../transport/tcp.zig").TcpTransport;
 const shmem_transport = @import("../transport/shmem/transport.zig");
+const broker_client = @import("../broker/participant_client.zig");
 const ShmemTransport = shmem_transport.ShmemTransport;
 const Composite = @import("../transport/composite.zig").Composite;
 const security_if = @import("../security/interface.zig");
@@ -1073,6 +1074,9 @@ pub const DomainParticipantImpl = struct {
     /// discovery filters peers' data locators through `transport`. Read by
     /// the locator timer, so atomic.
     shmem_listening: std.atomic.Value(bool) = .init(false),
+    /// While started with the broker enabled: the client taking this
+    /// participant to the broker's ACCEPT, beside ordinary SPDP.
+    broker_client: ?*broker_client.Client = null,
     /// Routes `shmem` locators to `owned_shmem_transport`, the others to the
     /// network transport. Set only with it.
     composite: Composite = undefined,
@@ -1684,6 +1688,10 @@ pub const DomainParticipantImpl = struct {
         // Both lists seed ordinary SPDP; SPDP drops a repeated locator.
         const seeds = try std.mem.concat(self.alloc, []const u8, &.{ udp_cfg.initial_peers, self.config.discovery.initial_peers });
         defer self.alloc.free(seeds);
+        // With the broker, SPDP announces this participant as its client.
+        const broker_enabled = (self.config.resolveDiscovery() catch return error.InvalidConfig).broker;
+        var capability_buf: [broker_client.capability_parameter_capacity]u8 = undefined;
+        const service_parameters: []const u8 = if (broker_enabled) broker_client.capabilityParameter(&capability_buf) else &.{};
         const ann = disc.ParticipantAnnouncement{
             .guid = self.guid,
             .domain_id = self.domain_id,
@@ -1697,6 +1705,7 @@ pub const DomainParticipantImpl = struct {
             .lease_duration_ms = part_cfg.lease_duration_ms,
             .builtin_endpoint_set = BUILTIN_ENDPOINTS,
             .initial_peers = seeds,
+            .service_parameters = service_parameters,
             .data_reachable = data_reachable,
             .tracer = self.discovery_tracer,
         };
@@ -1784,8 +1793,41 @@ pub const DomainParticipantImpl = struct {
             }
         }
 
+        if (broker_enabled) try self.startBrokerClient(meta_locators.items);
+
         // The DEADLINE/LIVELINESS checks are armed on the runtime as they
         // become due (armCheck).
+    }
+
+    /// Sends the broker this participant's SPDP announcement, from its
+    /// metatraffic port, where discovery already listens.
+    fn startBrokerClient(self: *Self, meta: []const Locator) !void {
+        const port = for (meta) |loc| switch (loc) {
+            .udp_v4 => |u| break u.port,
+            else => {},
+        } else return error.NoMetatrafficPort;
+        const sample = (try self.discovery.copyLocalSample(self.alloc)) orelse return error.NoParticipantSample;
+        defer self.alloc.free(sample);
+        const client = broker_client.Client.create(self.alloc, self.discovery_transport, self.runtime.?, &self.config.discovery.broker, .{
+            .domain_id = @intCast(self.domain_id),
+            .domain_tag = self.config.domain.tag,
+            .guid_prefix = self.guid.prefix.bytes,
+            .sample = sample,
+            .metatraffic_port = port,
+            .lease_duration_ms = self.config.participant.lease_duration_ms,
+        }) catch |err| {
+            if (err == error.MessageTooLarge) log_mod.dcps.warn(
+                "participant: its {d}-byte SPDP sample makes the broker request exceed the {d}-byte UDP payload budget (discovery.broker.bootstrap.udp_payload_limit_bytes)",
+                .{ sample.len, (self.config.discovery.broker.bootstrap.resolve() catch unreachable).udp_payload_limit_bytes },
+            ) else log_mod.dcps.warn("participant: cannot create its broker client ({s})", .{@errorName(err)});
+            return err;
+        };
+        client.start() catch |err| {
+            client.stop();
+            client.destroy();
+            return err;
+        };
+        self.broker_client = client;
     }
 
     /// This participant's user-data unicast locators, given its metatraffic
@@ -1860,6 +1902,12 @@ pub const DomainParticipantImpl = struct {
 
     /// Stops discovery and the receives `start` began, those it got to.
     fn stopReceiving(self: *Self) void {
+        // Before discovery stops listening on the port it shares.
+        if (self.broker_client) |client| {
+            client.stop();
+            client.destroy();
+            self.broker_client = null;
+        }
         // Before discovery stops: the transport calls it under its lock, so
         // once this returns, it is not running.
         if (self.locator_handler_set) self.discovery_transport.setLocatorChangeHandler(null);

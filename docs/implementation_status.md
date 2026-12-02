@@ -25,7 +25,7 @@ design decisions with rationale.
 | `SpdpSedpDiscovery` (SPDP + SEDP over UDP) | Complete | `src/discovery/spdp.zig`, `sedp.zig` |
 | `DirectDiscovery` (in-process, synchronous) | Complete | `src/discovery/direct.zig` |
 | Static config discovery | Not implemented | — |
-| Centralized broker discovery | Not implemented | — |
+| Centralized broker discovery | Partial: a participant beside SPDP reaches the broker's ACCEPT over UDP; nothing past it | `src/broker/` |
 | mDNS / DNS-SD discovery | Not implemented | Extension point only |
 
 ## RTPS Protocol

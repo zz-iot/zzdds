@@ -52,7 +52,11 @@ Forward-looking only: known gaps, planned features, and open design questions.
   and version/feature selection (`src/broker/introduction.zig`), and the client's
   admission state machine through ACCEPT (`src/broker/client_admission.zig`), and the
   broker's side of it (`src/broker/server_admission.zig`), and the RTPS messages that
-  carry bootstrap (`src/broker/bootstrap_rtps.zig`).
+  carry bootstrap (`src/broker/bootstrap_rtps.zig`), and drivers that run both sides on
+  a transport (`src/broker/bootstrap_driver.zig`), and the discovery configuration, and
+  a participant client beside SPDP, as far as ACCEPT over one IPv4 UDP address
+  (`src/broker/participant_client.zig`). Next: TCP and IPv6 addresses, established
+  endpoints, inventory, view and readiness, then reconnect across addresses.
 - **MTU-aware fragment sizing** — `rtps.fragment_size` is a static config value. Add an
   interface-MTU / path-MTU aware default (accounting for IP / UDP / RTPS / future security
   overhead) while keeping the explicit override for deterministic tests.

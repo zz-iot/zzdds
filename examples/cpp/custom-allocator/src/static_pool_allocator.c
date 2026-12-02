@@ -17,8 +17,10 @@ static void portable_mutex_lock(portable_mutex_t *m) { pthread_mutex_lock(m); }
 static void portable_mutex_unlock(portable_mutex_t *m) { pthread_mutex_unlock(m); }
 #endif
 
+/* Fits zzdds's largest single allocation, the participant itself (a little
+ * over 4 KiB), with room to grow. */
 #ifndef STATIC_POOL_BLOCK_SIZE
-#define STATIC_POOL_BLOCK_SIZE 4096
+#define STATIC_POOL_BLOCK_SIZE 8192
 #endif
 #ifndef STATIC_POOL_BLOCK_COUNT
 #define STATIC_POOL_BLOCK_COUNT 512

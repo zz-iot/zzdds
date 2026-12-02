@@ -548,6 +548,12 @@ pub const Discovery = struct {
         /// report it as an update of the participant. Fails changing
         /// nothing. Null for a plugin whose announcement carries none.
         update_user_data: ?*const fn (ctx: *anyopaque, user_data: []const u8) anyerror!void = null,
+
+        /// After a successful `start`, before `stop`: a copy, in `alloc`, of
+        /// the participant data payload announced now, exactly, so a broker
+        /// introduction can carry it. Null from the call before `start`, and
+        /// the field null for a plugin that announces no such payload.
+        copy_local_sample: ?*const fn (ctx: *anyopaque, alloc: std.mem.Allocator) error{OutOfMemory}!?[]u8 = null,
     };
 
     // Forwarding helpers
@@ -618,6 +624,12 @@ pub const Discovery = struct {
 
     pub fn updateUserData(self: Discovery, user_data: []const u8) anyerror!void {
         if (self.vtable.update_user_data) |f| try f(self.ctx, user_data);
+    }
+
+    /// Null when the plugin announces no participant data payload.
+    pub fn copyLocalSample(self: Discovery, alloc: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+        const f = self.vtable.copy_local_sample orelse return null;
+        return f(self.ctx, alloc);
     }
 };
 

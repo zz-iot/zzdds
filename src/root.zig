@@ -50,6 +50,15 @@ pub const disc_qos_adapter = @import("discovery/qos_adapter.zig");
 pub const wlp_discovery = @import("discovery/wlp.zig");
 pub const combined_discovery = @import("discovery/combined.zig");
 pub const direct_discovery = @import("discovery/direct.zig");
+/// Broker discovery, for tests that run a broker beside a participant.
+pub const broker = struct {
+    pub const wire = @import("broker/wire.zig");
+    pub const introduction = @import("broker/introduction.zig");
+    pub const server_admission = @import("broker/server_admission.zig");
+    pub const bootstrap_rtps = @import("broker/bootstrap_rtps.zig");
+    pub const bootstrap_driver = @import("broker/bootstrap_driver.zig");
+    pub const participant_client = @import("broker/participant_client.zig");
+};
 pub const protocol = @import("protocol/interface.zig");
 pub const security = @import("security/interface.zig");
 pub const noop_security = @import("security/noop.zig");
@@ -184,6 +193,7 @@ test {
     _ = @import("broker/server_admission.zig");
     _ = @import("broker/bootstrap_rtps.zig");
     _ = @import("broker/bootstrap_driver.zig");
+    _ = @import("broker/participant_client.zig");
     _ = @import("security/interface.zig");
     _ = @import("security/noop.zig");
     _ = @import("rtps/guid.zig");
