@@ -17,13 +17,14 @@ const IngressBudget = @import("ingress_budget.zig").IngressBudget;
 pub const QueuedReceive = struct {
     alloc: std.mem.Allocator,
     context: *core.Context,
-    /// Only its `on_receive` runs, in a turn of `context`.
+    /// Its `on_receive`, and its `on_channel_closed` when set, run in turns
+    /// of `context`, a closure after the datagrams queued before it.
     target: ReceiveHandler,
     /// Bounds what is queued and not yet processed, in aggregate and per
     /// peer; shared by every queue for `context`.
     budget: *IngressBudget,
-    /// Datagrams dropped: a bound reached, the context closed, or no
-    /// memory.
+    /// Datagrams and closures dropped: a bound reached, the context closed,
+    /// or no memory.
     drops: std.atomic.Value(u64) = .init(0),
 
     /// Past this many queued bytes datagrams are dropped, as a full socket
@@ -43,14 +44,18 @@ pub const QueuedReceive = struct {
 
     /// The handler to listen and unlisten with. Must not move afterwards.
     pub fn handler(self: *QueuedReceive) ReceiveHandler {
-        return .{ .ctx = self, .on_receive = onReceive };
+        return .{
+            .ctx = self,
+            .on_receive = onReceive,
+            .on_channel_closed = if (self.target.on_channel_closed != null) onChannelClosed else null,
+        };
     }
 
     /// For the context's close: drops a datagram that was queued and never
     /// processed.
     pub fn discard(req: *core.Request) void {
         const item = Item.of(req);
-        item.queue.budget.release(item.admission);
+        if (item.admission) |adm| item.queue.budget.release(adm);
         Item.destroy(req);
     }
 
@@ -66,6 +71,22 @@ pub const QueuedReceive = struct {
             return self.drop(adm);
         };
         item.* = .{ .alloc = self.alloc, .queue = self, .src = src, .channel = channel, .data = data, .admission = adm };
+        self.submit(item);
+    }
+
+    /// A closure takes no ingress budget: there is one per socket or
+    /// connection, and the context's pending limit still bounds them.
+    fn onChannelClosed(ctx: *anyopaque, channel: Channel) void {
+        const self: *QueuedReceive = @ptrCast(@alignCast(ctx));
+        const item = self.alloc.create(Item) catch {
+            _ = self.drops.fetchAdd(1, .monotonic);
+            return;
+        };
+        item.* = .{ .alloc = self.alloc, .queue = self, .src = undefined, .channel = channel, .data = &.{}, .admission = null };
+        self.submit(item);
+    }
+
+    fn submit(self: *QueuedReceive, item: *Item) void {
         item.req.on_done = Item.destroy;
         // Freed with the owner's allocator: before its close can finish.
         item.req.done_before_release = true;
@@ -84,10 +105,12 @@ pub const QueuedReceive = struct {
         req: core.Request = core.Request.init(run),
         alloc: std.mem.Allocator,
         queue: *QueuedReceive,
+        /// Undefined for a closure.
         src: Locator,
         channel: Channel,
         data: []u8,
-        admission: IngressBudget.Admission,
+        /// Null for a closure.
+        admission: ?IngressBudget.Admission,
 
         fn of(req: *core.Request) *Item {
             return @fieldParentPtr("req", req);
@@ -96,8 +119,12 @@ pub const QueuedReceive = struct {
         fn run(req: *core.Request, _: *core.Turn) core.Outcome {
             const item = of(req);
             const q = item.queue;
+            const adm = item.admission orelse {
+                q.target.on_channel_closed.?(q.target.ctx, item.channel);
+                return .done;
+            };
             q.target.on_receive(q.target.ctx, item.data, item.src, item.channel);
-            q.budget.release(item.admission);
+            q.budget.release(adm);
             return .done;
         }
 
@@ -171,6 +198,60 @@ test "a datagram's buffer is freed before its context can close, so its owner's 
     // Only the queue itself was left when the owner closed the context.
     try std.testing.expectEqual(@as(?isize, 1), Owner.live_at_close);
     try std.testing.expectEqual(@as(isize, 0), Counting.live);
+
+    ctx.deinit();
+    runtime.releaseOwner();
+    _ = try runtime.drive(10, 0);
+    runtime.deinit();
+}
+
+test "a channel closure runs in the context after the datagrams queued before it, and only for a target that handles closures" {
+    const alloc = std.testing.allocator;
+    var sb = backend.ScriptedBackend.init(1_000);
+    var runtime = core.Runtime.init(sb.clock(), sb.backend(), .{ .mode = .manual });
+    var ctx = core.Context.init(&runtime, 16);
+    const Owner = struct {
+        events: [4]u8 = undefined,
+        len: usize = 0,
+        closed: Channel = .none,
+
+        fn onReceive(c: *anyopaque, data: []const u8, _: Locator, _: Channel) void {
+            const self: *@This() = @ptrCast(@alignCast(c));
+            self.events[self.len] = data[0];
+            self.len += 1;
+        }
+        fn onClosed(c: *anyopaque, channel: Channel) void {
+            const self: *@This() = @ptrCast(@alignCast(c));
+            self.events[self.len] = 'x';
+            self.len += 1;
+            self.closed = channel;
+        }
+    };
+    var owner: Owner = .{};
+    var budget = QueuedReceive.budgetFor(&ctx);
+    var q = QueuedReceive.init(alloc, &ctx, &budget, .{ .ctx = &owner, .on_receive = Owner.onReceive, .on_channel_closed = Owner.onClosed });
+    const h = q.handler();
+    const ch: Channel = .{ .token = 2, .generation = 5 };
+    h.on_receive(h.ctx, "a", Locator.udp4(.{ 127, 0, 0, 1 }, 7400), ch);
+    h.on_channel_closed.?(h.ctx, ch);
+    // Nothing runs on the transport's stack.
+    try std.testing.expectEqual(@as(usize, 0), owner.len);
+    _ = try runtime.drive(10, 0);
+    try std.testing.expectEqualSlices(u8, "ax", owner.events[0..owner.len]);
+    try std.testing.expectEqual(ch, owner.closed);
+
+    // A closure still queued when the context closes is freed unrun.
+    h.on_channel_closed.?(h.ctx, ch);
+    const d = ctx.closeDiscarding();
+    var it = d.requests;
+    while (it) |req| {
+        it = req.next;
+        QueuedReceive.discard(req);
+    }
+    try std.testing.expectEqual(@as(usize, 2), owner.len);
+
+    var plain = QueuedReceive.init(alloc, &ctx, &budget, .{ .ctx = &owner, .on_receive = Owner.onReceive });
+    try std.testing.expect(plain.handler().on_channel_closed == null);
 
     ctx.deinit();
     runtime.releaseOwner();

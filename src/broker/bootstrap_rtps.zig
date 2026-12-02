@@ -37,6 +37,12 @@ pub const introduction_overhead = rtps_header_len + info_dst_len + data_fixed_le
 
 pub const WriteError = error{ NoSpaceLeft, Unaligned };
 
+/// The length of a directed SPDP message with `params_len` bytes of
+/// parameters and a `sample_len`-byte sample.
+pub fn directedSpdpLen(params_len: usize, sample_len: usize) usize {
+    return introduction_overhead + (if (params_len != 0) params_len + sentinel_len else 0) + sample_len;
+}
+
 /// The RTPS message for a directed SPDP sample: INFO_DST to `destination`
 /// (unknown while the broker's prefix is not known), then DATA from the
 /// SPDP participant writer whose inline QoS is `params` and whose

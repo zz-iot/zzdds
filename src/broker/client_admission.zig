@@ -65,6 +65,8 @@ pub const Failure = enum {
     backend_failure,
     /// The broker expired this attempt's introduction.
     transaction_expired,
+    /// The socket or connection the attempt used closed.
+    path_closed,
     /// A correlated reply broke the protocol.
     protocol_failure,
     /// A bootstrap message would not fit its buffer.
@@ -107,6 +109,8 @@ pub const Action = union(enum) {
 
 const register_capacity = 1024;
 const challenge_capacity = 256;
+/// The largest Frame a client sends (`Action.send_frame`).
+pub const max_send_frame_bytes = @max(register_capacity, challenge_capacity);
 
 pub const Client = struct {
     config: Config,
@@ -169,6 +173,15 @@ pub const Client = struct {
             .backoff => return if (now >= self.retry_at) self.newAttempt(now) else .none,
             .idle, .established, .failed => return .none,
         }
+    }
+
+    /// The socket or connection the current attempt used closed: the
+    /// attempt ends, and the next follows backoff.
+    pub fn pathClosed(self: *Client, now: u64) Action {
+        return switch (self.phase) {
+            .introducing, .registering => self.backOff(now, .path_closed, 0),
+            .idle, .backoff, .established, .failed => .none,
+        };
     }
 
     /// The current attempt has reached its deadline: no reply may complete
@@ -696,6 +709,26 @@ test "TCP admission needs no path challenge, and refuses one" {
     var register: [1024]u8 = undefined;
     @memcpy(register[0..sent.send_frame.len], sent.send_frame);
     try testing.expectEqual(Action.established, client.onFrame(2, try broker.accept(register[0..sent.send_frame.len], null)));
+}
+
+test "a closed path ends the attempt in progress, and the next follows backoff" {
+    var prng = std.Random.DefaultPrng.init(9);
+    var client = Client.init(testConfig(.tcp), prng.random());
+    var broker: FakeBroker = .{};
+    try testing.expectEqual(Action.none, client.pathClosed(0));
+    try testing.expectEqual(Phase.idle, client.phase);
+    try broker.takeRequest(client.start(0));
+    // Registering: the REGISTER went out on the path that closed.
+    try testing.expect(client.onOffer(1, &golden_server, try broker.offer()) == .send_frame);
+    try testing.expectEqual(Action.none, client.pathClosed(2));
+    try testing.expectEqual(Phase.backoff, client.phase);
+    try testing.expectEqual(Failure.path_closed, client.failure);
+    const retry_at = client.nextDeadline().?;
+    try testing.expect(retry_at >= 2 + 50 * ms and retry_at <= 2 + 100 * ms);
+    // Already backing off: nothing more to end.
+    try testing.expectEqual(Action.none, client.pathClosed(3));
+    try testing.expectEqual(retry_at, client.nextDeadline().?);
+    try testing.expect(client.poll(retry_at) == .send_request);
 }
 
 test "uncorrelated replies are dropped without effect" {
