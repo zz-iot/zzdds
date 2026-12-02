@@ -359,18 +359,19 @@ fn errno() posix.E {
 
 const lock_ex_nb: c_int = posix.LOCK.EX | posix.LOCK.NB;
 
-const FileInfo = struct { uid: u32, mode: u32, size: u64 };
+/// `blocks`: 512-byte blocks allocated.
+const FileInfo = struct { uid: u32, mode: u32, size: u64, blocks: u64 };
 
 fn fileInfo(fd: c.fd_t) ?FileInfo {
     if (comptime is_linux) {
         var stx: std.os.linux.Statx = undefined;
         const empty_path: u32 = 0x1000; // AT_EMPTY_PATH: `fd` itself
-        if (c.statx(fd, "", empty_path, .{ .TYPE = true, .MODE = true, .UID = true, .SIZE = true }, &stx) != 0) return null;
-        return .{ .uid = stx.uid, .mode = stx.mode, .size = stx.size };
+        if (c.statx(fd, "", empty_path, .{ .TYPE = true, .MODE = true, .UID = true, .SIZE = true, .BLOCKS = true }, &stx) != 0) return null;
+        return .{ .uid = stx.uid, .mode = stx.mode, .size = stx.size, .blocks = stx.blocks };
     }
     var st: c.Stat = undefined;
     if (c.fstat(fd, &st) != 0) return null;
-    return .{ .uid = st.uid, .mode = st.mode, .size = @intCast(st.size) };
+    return .{ .uid = st.uid, .mode = st.mode, .size = @intCast(st.size), .blocks = @intCast(st.blocks) };
 }
 
 fn writeAll(f: File, bytes: []const u8) bool {
@@ -992,8 +993,19 @@ pub const Mapping = struct {
         if (fd < 0) return if (errno() == .EXIST) error.AlreadyExists else error.Unavailable;
         defer _ = c.close(fd);
         errdefer removeObject(dir, key, object);
-        if (c.ftruncate(fd, @intCast(size)) != 0) return error.Unavailable;
+        if (comptime is_linux) {
+            try reserve(fd, size);
+        } else if (c.ftruncate(fd, @intCast(size)) != 0) return error.Unavailable;
         return mapFd(fd, size);
+    }
+
+    /// Linux: sizes the file with all its pages allocated now. A sparse file
+    /// on a tmpfs that later fills would fault with SIGBUS on the first
+    /// touch of a page; this way creating it fails instead. A file system
+    /// that can't allocate ahead gets a sparse file.
+    fn reserve(fd: c.fd_t, size: usize) MapError!void {
+        if (c.fallocate(fd, 0, 0, @intCast(size)) == 0) return;
+        if (errno() != .OPNOTSUPP or c.ftruncate(fd, @intCast(size)) != 0) return error.Unavailable;
     }
 
     /// Maps all of `key`'s `object`.
@@ -1450,6 +1462,26 @@ test "a mapping's size is rounded up to whole pages, and opening it reports the 
     const b = try Mapping.open(&t.dir, key, .inbox);
     defer b.unmap();
     try testing.expectEqual(a.bytes.len, b.bytes.len);
+}
+
+test "on Linux, a mapping is allocated in full when it is created" {
+    if (!is_linux) return error.SkipZigTest;
+    var t = try TestDir.init();
+    defer t.deinit();
+    const key = newKey();
+    const size = 1024 * 1024;
+    const a = try Mapping.create(&t.dir, key, .inbox, size);
+    defer {
+        removeObject(&t.dir, key, .inbox);
+        a.unmap();
+    }
+    var buf: PathBuf = undefined;
+    const fd = c.open(t.dir.entry(&buf, key, inbox_suffix), .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    try testing.expect(fd >= 0);
+    defer _ = c.close(fd);
+    const info = fileInfo(fd).?;
+    try testing.expectEqual(@as(u64, size), info.size);
+    try testing.expect(info.blocks * 512 >= size);
 }
 
 test "a held lock file is alive, and a released one gone" {
