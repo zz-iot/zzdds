@@ -140,10 +140,11 @@ Implemented so far: the configuration, resolved and checked as above when conver
 again at participant creation. `discovery.initial_peers` now seeds SPDP with the UDP
 transport's `initial_peers`. A participant runs SPDP with peer discovery and
 multicast, and beside it, with the broker enabled, a client that goes as far as ACCEPT
-(`src/broker/participant_client.zig`). That client needs one IPv4 `udp://` address, the
-whole view and ALLOW_DEGRADED. It announces its service capabilities in SPDP and sends
-the directed request from the metatraffic unicast port, where SPDP already ignores
-service introductions. Creation fails, with a logged reason, for any other resolved
+(`src/broker/participant_client.zig`). That client needs one address, `udp://` or `tcp://`,
+IPv4 or IPv6, the whole view and ALLOW_DEGRADED. It announces its service capabilities
+in SPDP. Over UDP it sends the directed request from the metatraffic unicast port of the
+address's family, where SPDP already ignores service introductions; over TCP it
+connects on a transport of its own. Creation fails, with a logged reason, for any other resolved
 discovery or broker setting, STATIC included, rather than silently running something
 else. The [lifecycle contract](protocol.md#bootstrap-sizing-and-endpoint-lifecycle)
 defines whole-message preflight, result retention and deadlines. Use the runtime's common resource configuration and finite defaults for the initial
