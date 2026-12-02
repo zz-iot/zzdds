@@ -19,7 +19,8 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   discovery is anything but SPDP with peer discovery and multicast is no longer created.
   That includes the `DISCOVERY_STATIC` and `DISCOVERY_BROKER` presets, which until now
   silently ran SPDP. `discovery.initial_peers`, previously ignored, now seeds SPDP
-  together with `transport.udp.initial_peers`.
+  together with `transport.udp.initial_peers`. Needs zidl v0.3.49, whose C-ABI mirror
+  gives an optional boolean the default `false`.
 
 - Broker bootstrap drivers: `src/broker/bootstrap_driver.zig` runs client and broker
   admission on a transport and a runtime. `ClientDriver` sends its directed request from
