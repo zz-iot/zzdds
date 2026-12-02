@@ -141,6 +141,18 @@ test "a participant with the broker beside SPDP is admitted by the broker over U
     try testing.expectEqual(@as(usize, 1), p.discovered_participants.count());
 }
 
+/// Whether this host has an IPv6 interface: without one, a participant has
+/// no IPv6 metatraffic port, and ::1 may be missing too.
+fn hasIpv6(alloc: std.mem.Allocator, domain: u32) !bool {
+    const probe = try UdpTransport.init(alloc, .{ .participant_id = 119, .ipv6_enabled = true }, domain, null);
+    defer probe.deinit();
+    var locs: std.ArrayListUnmanaged(Locator) = .empty;
+    defer locs.deinit(alloc);
+    try probe.transport().unicastLocators(&locs, alloc);
+    for (locs.items) |l| if (l == .udp_v6) return true;
+    return false;
+}
+
 fn serverAdmission(domain: u32, sample: []const u8) @FieldType(ServerDriver.Config, "admission") {
     return .{
         .domain_id = domain,
@@ -180,15 +192,7 @@ fn admitOver(path: Path, participant_id: u16) !void {
     // request to ::1 leaves from the wildcard socket.
     const udp = try UdpTransport.init(alloc, .{ .participant_id = participant_id, .ipv6_enabled = path == .udp6, .bind_wildcard = path == .udp6 }, domain, null);
     defer udp.deinit();
-    if (path == .udp6) {
-        // A host without IPv6 has no IPv6 metatraffic port to send from.
-        var locs: std.ArrayListUnmanaged(Locator) = .empty;
-        defer locs.deinit(alloc);
-        try udp.transport().unicastLocators(&locs, alloc);
-        for (locs.items) |l| {
-            if (l == .udp_v6) break;
-        } else return error.SkipZigTest;
-    }
+    if (path != .tcp4 and !try hasIpv6(alloc, domain)) return error.SkipZigTest;
     const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), domain, 1_000);
     const factory = try DomainParticipantFactoryImpl.init(alloc, udp.transport(), disc.toDiscovery(), noop_security, .spec_random, .{});
     defer {
