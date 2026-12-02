@@ -35,7 +35,11 @@ the language; see `zidl/docs/runtime_libraries.md` §"CDR Runtime Strategy":
 - Zig: import `zidl_cdr` for codecs and `zidl_bindings` for generated binding support
 - Java: `zidl-cdr-java` pure Java JAR for shared-runtime generators; older
   generators inline CDR. The Java SDK installs the matching JAR under `share/java`.
-- Python / C#: none — CDR is inlined into the generated file
+- Python: `zidl-cdr-python` pure-Python runtime package (`zidl_cdr`)
+  for generated topic traversal, paired with a generated `Py_LIMITED_API` (`abi3`)
+  C extension (`zzdds._zzdds_py`) installed under `python/zzdds/` (no C/Zig compiler
+  needed for user IDL). See the [Python bindings plan](design/python-bindings-plan.md).
+- C#: none — CDR is inlined into the generated file (proposal)
 - Rust (proposed): safe codec wrapper over the shared `zidl-cdr` C ABI;
   generated owned values and borrowed DDS loans have separate contracts.
   See the [Rust follow-up plan](design/rust-bindings-plan.md).

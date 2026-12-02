@@ -135,14 +135,16 @@ def main() -> int:
 
     # Mirrors zzdds/build.zig exactly: -Dc-binding installs include/zzdds_c.h;
     # -Dcpp-binding additionally installs src/dcps_impl.cpp; -Djava-binding
-    # installs java/ and (like every binding) needs the shared bin/zidl.
+    # installs java/; -Dpython-binding installs python/zzdds/ and (like every
+    # binding) needs the shared bin/zidl.
     c_binding = (zig_out / "include" / "zzdds_c.h").is_file()
     cpp_binding = (zig_out / "src" / "dcps_impl.cpp").is_file()
     java_binding = (zig_out / "java").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
+    python_binding = (zig_out / "python" / "zzdds").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
     opencv = has_opencv()
 
     print(f"ZZDDS_ZIG_OUT={zig_out}")
-    print(f"Detected: c-binding={int(c_binding)} cpp-binding={int(cpp_binding)} java-binding={int(java_binding)} opencv={int(opencv)}")
+    print(f"Detected: c-binding={int(c_binding)} cpp-binding={int(cpp_binding)} java-binding={int(java_binding)} python-binding={int(python_binding)} opencv={int(opencv)}")
     if strict:
         print("Mode: --strict (missing prerequisites are failures)")
     print()
@@ -172,65 +174,78 @@ def main() -> int:
     else:
         skip_or_fail("java", "zzdds not built with -Djava-binding=true (missing java/ or bin/zidl)", strict)
 
+    # ── Python ───────────────────────────────────────────────────────────
+    if python_binding:
+        def run_python() -> bool:
+            python_dir = SCRIPT_DIR / "python"
+            return run_script(python_dir / "build_all.py", env=env) and run_script(python_dir / "run_all.py", env=env)
+
+        run_section("python", run_python)
+    else:
+        skip_or_fail("python", "zzdds not built with -Dpython-binding=true (missing python/zzdds/ or bin/zidl)", strict)
+
     # ── Cross-binding interop (needs both c and cpp) ────────────────────
     if c_binding and cpp_binding:
         run_section("interop/cross-binding", lambda: run_script(SCRIPT_DIR / "interop" / "cross_binding_smoke_test.py", env=env))
     else:
         skip_or_fail("interop/cross-binding", "needs both c-binding and cpp-binding", strict)
 
-    # ── Shape cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    all_bindings = c_binding and cpp_binding and java_binding and python_binding
+    all_bindings_reason = "needs c-binding, cpp-binding, java-binding, and python-binding"
+
+    # ── Shape cross-binding interop ──────────────────────────────────────
+    if all_bindings:
         run_section("interop/shape-cross-binding", lambda: run_script(SCRIPT_DIR / "interop" / "shape_cross_binding_smoke_test.py", env=env))
     else:
-        skip_or_fail("interop/shape-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/shape-cross-binding", all_bindings_reason, strict)
 
-    # ── hello_world cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── hello_world cross-binding interop ────────────────────────────────
+    if all_bindings:
         run_section("interop/hello-world-cross-binding", lambda: run_script(SCRIPT_DIR / "interop" / "hello_world_cross_binding_smoke_test.py", env=env))
     else:
-        skip_or_fail("interop/hello-world-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/hello-world-cross-binding", all_bindings_reason, strict)
 
-    # ── WaitSet cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── WaitSet cross-binding interop ────────────────────────────────────
+    if all_bindings:
         run_section("interop/waitset-cross-binding", lambda: run_script(SCRIPT_DIR / "interop" / "waitset_cross_binding_smoke_test.py", env=env))
     else:
-        skip_or_fail("interop/waitset-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/waitset-cross-binding", all_bindings_reason, strict)
 
-    # ── Presence cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Presence cross-binding interop ───────────────────────────────────
+    if all_bindings:
         run_section("interop/presence-cross-binding", lambda: run_script(SCRIPT_DIR / "interop" / "presence_cross_binding_smoke_test.py", env=env))
     else:
-        skip_or_fail("interop/presence-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/presence-cross-binding", all_bindings_reason, strict)
 
-    # ── Registry cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Registry cross-binding interop ───────────────────────────────────
+    if all_bindings:
         run_section("interop/registry-cross-binding", lambda: run_script(SCRIPT_DIR / "interop" / "registry_cross_binding_smoke_test.py", env=env))
     else:
-        skip_or_fail("interop/registry-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/registry-cross-binding", all_bindings_reason, strict)
 
-    # ── Catchup cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Catchup cross-binding interop ────────────────────────────────────
+    if all_bindings:
         run_section("interop/catchup-cross-binding", lambda: run_script(SCRIPT_DIR / "interop" / "catchup_cross_binding_smoke_test.py", env=env))
     else:
-        skip_or_fail("interop/catchup-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/catchup-cross-binding", all_bindings_reason, strict)
 
-    # ── Discovery cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Discovery cross-binding interop ──────────────────────────────────
+    if all_bindings:
         run_section("interop/discovery-cross-binding", lambda: run_script(SCRIPT_DIR / "interop" / "discovery_cross_binding_smoke_test.py", env=env))
     else:
-        skip_or_fail("interop/discovery-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/discovery-cross-binding", all_bindings_reason, strict)
 
-    # ── Participant-config cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Participant-config cross-binding interop ─────────────────────────
+    if all_bindings:
         run_section("interop/participant-config-cross-binding", lambda: run_script(SCRIPT_DIR / "interop" / "participant_config_cross_binding_smoke_test.py", env=env))
     else:
-        skip_or_fail("interop/participant-config-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/participant-config-cross-binding", all_bindings_reason, strict)
 
-    # ── raw-loan cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── raw-loan cross-binding interop ───────────────────────────────────
+    if all_bindings:
         run_section("interop/raw-loan-cross-binding", lambda: run_script(SCRIPT_DIR / "interop" / "raw_loan_cross_binding_smoke_test.py", env=env))
     else:
-        skip_or_fail("interop/raw-loan-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/raw-loan-cross-binding", all_bindings_reason, strict)
 
     # ── opencv_zzdds (needs cpp-binding and OpenCV) ─────────────────────
     if skip_opencv:

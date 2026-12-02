@@ -39,7 +39,7 @@ test "existing configuration files retain their values" {
         "examples/config/unicast-only.toml",        "examples/config/tcp-non-discovery.toml",
         "examples/config/short-lease.toml",         "examples/config/custom-ports.toml",
         "examples/c/custom-allocator/zzdds.toml",   "examples/cpp/custom-allocator/zzdds.toml",
-        "examples/java/listener-pubsub/zzdds.toml",
+        "examples/java/listener-pubsub/zzdds.toml", "examples/python/listener-pubsub/zzdds.toml",
     };
     for (paths) |p| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);

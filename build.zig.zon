@@ -5,14 +5,15 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zidl = .{
-            .url = "https://github.com/zz-iot/zidl/archive/refs/tags/v0.3.49-zig.0.17.1.tar.gz",
-            .hash = "zidl-0.3.49-zig.0.17.1-H6NwLvGRQACvIkOfLAieYsevgzEtCLBntBQtKb5gKkog",
+            .url = "https://github.com/zz-iot/zidl/archive/refs/tags/v0.4.0-zig.0.17.1.tar.gz",
+            .hash = "zidl-0.4.0-zig.0.17.1-H6NwLj3MRgAouD_jZ_b1rCkock8NbXvLHCs1rgHfGaWr",
         },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "include",
+        "python_runtime",
         "src",
         "idl",
         "test",
@@ -23,6 +24,7 @@
         "examples/c/custom-allocator/zzdds.toml",
         "examples/cpp/custom-allocator/zzdds.toml",
         "examples/java/listener-pubsub/zzdds.toml",
+        "examples/python/listener-pubsub/zzdds.toml",
         // build.zig runs scripts/fix_macos_dylib_exports.sh during a macOS
         // `-Dc-binding` install, so it must travel with the package.
         "scripts",

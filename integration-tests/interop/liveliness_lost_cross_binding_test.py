@@ -38,6 +38,7 @@ from _common import (
     executable_path,
     java_cmd,
     print_fail,
+    python_cmd,
     require_tool,
     run_build,
     run_env,
@@ -64,8 +65,9 @@ C_DIR = SUITE_ROOT / "c" / "liveliness-lost"
 CPP_DIR = SUITE_ROOT / "cpp" / "liveliness-lost"
 JAVA_DIR = SUITE_ROOT / "java" / "liveliness-lost"
 JAVA_CP = JAVA_DIR / "build" / "classes"
+PYTHON_DIR = SUITE_ROOT / "python" / "liveliness-lost"
 
-LANGS = ("zig", "c", "cpp", "java")
+LANGS = ("zig", "c", "cpp", "java", "python")
 
 # Self-test per language, plus a representative cross-binding cycle covering
 # every language as both subscriber and publisher at least once -- mirrors
@@ -75,8 +77,10 @@ PAIRS = [
     ("c", "c"),
     ("cpp", "cpp"),
     ("java", "java"),
+    ("python", "python"),
     ("zig", "java"),
-    ("java", "cpp"),
+    ("java", "python"),
+    ("python", "cpp"),
     ("cpp", "c"),
     ("c", "zig"),
 ]
@@ -113,6 +117,13 @@ def build_all(zig_out: Path) -> bool:
         print(f"FAIL: java/liveliness-lost build -- see {build_log_dir}/build.log", file=sys.stderr)
         return False
 
+    print("== Building python/liveliness-lost ==")
+    py_log_dir = PYTHON_DIR / "build"
+    py_log_dir.mkdir(parents=True, exist_ok=True)
+    if not run_build([sys.executable, str(PYTHON_DIR / "build.py")], cwd=PYTHON_DIR, log_path=py_log_dir / "build.log", env=env):
+        print(f"FAIL: python/liveliness-lost build -- see {py_log_dir}/build.log", file=sys.stderr)
+        return False
+
     for bin_ in (
         executable_path(ZIG_DIR / "zig-out" / "bin" / "liveliness_lost_publisher"),
         executable_path(ZIG_DIR / "zig-out" / "bin" / "liveliness_lost_subscriber"),
@@ -136,6 +147,7 @@ def publisher_cmd(lang: str, zig_out: Path) -> list[str]:
         "c": [str(executable_path(C_DIR / "build" / "liveliness_lost_publisher"))],
         "cpp": [str(executable_path(CPP_DIR / "build" / "liveliness_lost_publisher"))],
         "java": java_cmd(zig_out, JAVA_CP, "Publisher"),
+        "python": python_cmd(PYTHON_DIR / "publisher.py"),
     }[lang]
 
 
@@ -145,6 +157,7 @@ def subscriber_cmd(lang: str, zig_out: Path) -> list[str]:
         "c": [str(executable_path(C_DIR / "build" / "liveliness_lost_subscriber"))],
         "cpp": [str(executable_path(CPP_DIR / "build" / "liveliness_lost_subscriber"))],
         "java": java_cmd(zig_out, JAVA_CP, "Subscriber"),
+        "python": python_cmd(PYTHON_DIR / "subscriber.py"),
     }[lang]
 
 
@@ -199,7 +212,7 @@ def main() -> int:
     if failed:
         print("FAIL: liveliness-lost cross-binding integration test", file=sys.stderr)
         return 1
-    print(f"OK: all {len(PAIRS)} liveliness-lost cross-binding pairs (zig, c, cpp, java) interoperate.")
+    print(f"OK: all {len(PAIRS)} liveliness-lost cross-binding pairs ({', '.join(LANGS)}) interoperate.")
     return 0
 
 

@@ -34,6 +34,7 @@ from _common import (
     executable_path,
     java_cmd,
     print_fail,
+    python_cmd,
     require_tool,
     run_build,
     run_env,
@@ -58,8 +59,9 @@ C_DIR = REPO_ROOT / "c" / "catchup"
 CPP_DIR = REPO_ROOT / "cpp" / "catchup"
 JAVA_DIR = REPO_ROOT / "java" / "catchup"
 JAVA_CP = JAVA_DIR / "build" / "classes"
+PYTHON_DIR = REPO_ROOT / "python" / "catchup"
 
-LANGS = ("zig", "c", "cpp", "java")
+LANGS = ("zig", "c", "cpp", "java", "python")
 
 # Full 4x3 mesh: every language as both publisher and subscriber against
 # every other language (excluding self-pairs, which the per-binding build
@@ -102,6 +104,13 @@ def build_all(zig_out: Path) -> bool:
         print(f"FAIL: java/catchup build -- see {build_log_dir}/build.log", file=sys.stderr)
         return False
 
+    print("== Building python/catchup ==")
+    py_log_dir = PYTHON_DIR / "build"
+    py_log_dir.mkdir(parents=True, exist_ok=True)
+    if not run_build([sys.executable, str(PYTHON_DIR / "build.py")], cwd=PYTHON_DIR, log_path=py_log_dir / "build.log", env=env):
+        print(f"FAIL: python/catchup build -- see {py_log_dir}/build.log", file=sys.stderr)
+        return False
+
     for bin_ in (
         executable_path(ZIG_DIR / "zig-out" / "bin" / "catchup_pub"),
         executable_path(ZIG_DIR / "zig-out" / "bin" / "catchup_sub"),
@@ -125,6 +134,7 @@ def pub_cmd(lang: str, zig_out: Path) -> list[str]:
         "c": [str(executable_path(C_DIR / "build" / "catchup_pub"))],
         "cpp": [str(executable_path(CPP_DIR / "build" / "catchup_pub"))],
         "java": java_cmd(zig_out, JAVA_CP, "Publisher"),
+        "python": python_cmd(PYTHON_DIR / "publisher.py"),
     }[lang]
 
 
@@ -134,6 +144,7 @@ def sub_cmd(lang: str, zig_out: Path) -> list[str]:
         "c": [str(executable_path(C_DIR / "build" / "catchup_sub"))],
         "cpp": [str(executable_path(CPP_DIR / "build" / "catchup_sub"))],
         "java": java_cmd(zig_out, JAVA_CP, "Subscriber"),
+        "python": python_cmd(PYTHON_DIR / "subscriber.py"),
     }[lang]
 
 
@@ -190,7 +201,7 @@ def main() -> int:
     if failed:
         print("FAIL: catchup cross-binding smoke test", file=sys.stderr)
         return 1
-    print(f"OK: all {len(PAIRS)} catchup cross-binding pairs (zig, c, cpp, java) interoperate.")
+    print(f"OK: all {len(PAIRS)} catchup cross-binding pairs ({', '.join(LANGS)}) interoperate.")
     return 0
 
 

@@ -95,9 +95,10 @@ def main() -> int:
     c_binding = (zig_out / "include" / "zzdds_c.h").is_file()
     cpp_binding = (zig_out / "src" / "dcps_impl.cpp").is_file()
     java_binding = (zig_out / "java").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
+    python_binding = (zig_out / "python" / "zzdds").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
 
     print(f"ZZDDS_ZIG_OUT={zig_out}")
-    print(f"Detected: c-binding={int(c_binding)} cpp-binding={int(cpp_binding)} java-binding={int(java_binding)}")
+    print(f"Detected: c-binding={int(c_binding)} cpp-binding={int(cpp_binding)} java-binding={int(java_binding)} python-binding={int(python_binding)}")
     if strict:
         print("Mode: --strict (missing prerequisites are failures)")
     print()
@@ -123,86 +124,95 @@ def main() -> int:
     else:
         skip_or_fail("java", "zzdds not built with -Djava-binding=true (missing java/ or bin/zidl)", strict)
 
-    # ── Coherent-sets cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Python ───────────────────────────────────────────────────────────
+    if python_binding:
+        run_section("python", lambda: run_script(SCRIPT_DIR / "python" / "build_all.py", env=env))
+    else:
+        skip_or_fail("python", "zzdds not built with -Dpython-binding=true (missing python/zzdds/ or bin/zidl)", strict)
+
+    all_bindings = c_binding and cpp_binding and java_binding and python_binding
+    all_bindings_reason = "needs c-binding, cpp-binding, java-binding, and python-binding"
+
+    # ── Coherent-sets cross-binding interop ──────────────────────────────
+    if all_bindings:
         run_section(
             "interop/coherent-sets-cross-binding",
             lambda: run_script(SCRIPT_DIR / "interop" / "coherent_sets_cross_binding_test.py", env=env),
         )
     else:
-        skip_or_fail("interop/coherent-sets-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/coherent-sets-cross-binding", all_bindings_reason, strict)
 
-    # ── Delete-contained-entities cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Delete-contained-entities cross-binding interop ──────────────────
+    if all_bindings:
         run_section(
             "interop/delete-contained-entities-cross-binding",
             lambda: run_script(SCRIPT_DIR / "interop" / "delete_contained_entities_cross_binding_test.py", env=env),
         )
     else:
-        skip_or_fail("interop/delete-contained-entities-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/delete-contained-entities-cross-binding", all_bindings_reason, strict)
 
-    # ── Sample-rejected-lost cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Sample-rejected-lost cross-binding interop ───────────────────────
+    if all_bindings:
         run_section(
             "interop/sample-rejected-lost-cross-binding",
             lambda: run_script(SCRIPT_DIR / "interop" / "sample_rejected_lost_cross_binding_test.py", env=env),
         )
     else:
-        skip_or_fail("interop/sample-rejected-lost-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/sample-rejected-lost-cross-binding", all_bindings_reason, strict)
 
-    # ── Enable-defer cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Enable-defer cross-binding interop ───────────────────────────────
+    if all_bindings:
         run_section(
             "interop/enable-defer-cross-binding",
             lambda: run_script(SCRIPT_DIR / "interop" / "enable_defer_cross_binding_test.py", env=env),
         )
     else:
-        skip_or_fail("interop/enable-defer-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/enable-defer-cross-binding", all_bindings_reason, strict)
 
-    # ── Wait-for-historical-data cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Wait-for-historical-data cross-binding interop ───────────────────
+    if all_bindings:
         run_section(
             "interop/wait-for-historical-data-cross-binding",
             lambda: run_script(SCRIPT_DIR / "interop" / "wait_for_historical_data_cross_binding_test.py", env=env),
         )
     else:
-        skip_or_fail("interop/wait-for-historical-data-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/wait-for-historical-data-cross-binding", all_bindings_reason, strict)
 
-    # ── Ignore-entities cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Ignore-entities cross-binding interop ────────────────────────────
+    if all_bindings:
         run_section(
             "interop/ignore-entities-cross-binding",
             lambda: run_script(SCRIPT_DIR / "interop" / "ignore_entities_cross_binding_test.py", env=env),
         )
     else:
-        skip_or_fail("interop/ignore-entities-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/ignore-entities-cross-binding", all_bindings_reason, strict)
 
-    # ── Cft-reconfigure cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Cft-reconfigure cross-binding interop ────────────────────────────
+    if all_bindings:
         run_section(
             "interop/cft-reconfigure-cross-binding",
             lambda: run_script(SCRIPT_DIR / "interop" / "cft_reconfigure_cross_binding_test.py", env=env),
         )
     else:
-        skip_or_fail("interop/cft-reconfigure-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/cft-reconfigure-cross-binding", all_bindings_reason, strict)
 
-    # ── Source-timestamp cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Source-timestamp cross-binding interop ───────────────────────────
+    if all_bindings:
         run_section(
             "interop/source-timestamp-cross-binding",
             lambda: run_script(SCRIPT_DIR / "interop" / "source_timestamp_cross_binding_test.py", env=env),
         )
     else:
-        skip_or_fail("interop/source-timestamp-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/source-timestamp-cross-binding", all_bindings_reason, strict)
 
-    # ── Liveliness-lost cross-binding interop (needs c, cpp, and java; zig is native) ──
-    if c_binding and cpp_binding and java_binding:
+    # ── Liveliness-lost cross-binding interop ────────────────────────────
+    if all_bindings:
         run_section(
             "interop/liveliness-lost-cross-binding",
             lambda: run_script(SCRIPT_DIR / "interop" / "liveliness_lost_cross_binding_test.py", env=env),
         )
     else:
-        skip_or_fail("interop/liveliness-lost-cross-binding", "needs c-binding, cpp-binding, and java-binding", strict)
+        skip_or_fail("interop/liveliness-lost-cross-binding", all_bindings_reason, strict)
 
     # ── Summary ──────────────────────────────────────────────────────────
     print("======================================")

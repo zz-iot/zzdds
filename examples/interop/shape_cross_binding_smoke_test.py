@@ -35,6 +35,7 @@ from _common import (
     executable_path,
     java_cmd,
     print_fail,
+    python_cmd,
     require_tool,
     run_build,
     run_env,
@@ -55,8 +56,9 @@ C_DIR = REPO_ROOT / "c" / "shape"
 CPP_DIR = REPO_ROOT / "cpp" / "shape"
 JAVA_DIR = REPO_ROOT / "java" / "shape"
 JAVA_CP = JAVA_DIR / "build" / "classes"
+PYTHON_DIR = REPO_ROOT / "python" / "shape"
 
-LANGS = ("zig", "c", "cpp", "java")
+LANGS = ("zig", "c", "cpp", "java", "python")
 
 MATCHED_RE = re.compile(r"^Square\s+[A-Za-z_]+\s+\d{3}\s+\d{3}\s+\[\d+\]", re.MULTILINE)
 
@@ -92,6 +94,13 @@ def build_all(zig_out: Path) -> bool:
         print(f"FAIL: java/shape build -- see {build_log_dir}/build.log", file=sys.stderr)
         return False
 
+    print("== Building python/shape ==")
+    py_log_dir = PYTHON_DIR / "build"
+    py_log_dir.mkdir(parents=True, exist_ok=True)
+    if not run_build([sys.executable, str(PYTHON_DIR / "build.py")], cwd=PYTHON_DIR, log_path=py_log_dir / "build.log", env=env):
+        print(f"FAIL: python/shape build -- see {py_log_dir}/build.log", file=sys.stderr)
+        return False
+
     for bin_ in (
         executable_path(ZIG_DIR / "zig-out" / "bin" / "shape_main"),
         executable_path(C_DIR / "build" / "shape_main"),
@@ -112,6 +121,7 @@ def base_cmd(lang: str, zig_out: Path) -> list[str]:
         "c": [str(executable_path(C_DIR / "build" / "shape_main"))],
         "cpp": [str(executable_path(CPP_DIR / "build" / "shape_main"))],
         "java": java_cmd(zig_out, JAVA_CP, "ShapeMain"),
+        "python": python_cmd(PYTHON_DIR / "shape_main.py"),
     }[lang]
 
 
@@ -311,7 +321,7 @@ def main() -> int:
     if failed:
         print("FAIL: shape cross-binding smoke test", file=sys.stderr)
         return 1
-    print("OK: all 12 shape_main cross-binding pairs (zig, c, cpp, java) interoperate.")
+    print(f"OK: all {len(LANGS) * (len(LANGS) - 1)} shape_main cross-binding pairs ({', '.join(LANGS)}) interoperate.")
 
     cft_failed = False
     for lang in LANGS:
@@ -320,7 +330,7 @@ def main() -> int:
     if cft_failed:
         print("FAIL: shape ContentFilteredTopic check", file=sys.stderr)
         return 1
-    print("OK: --cft filters correctly in all 4 bindings (zig, c, cpp, java).")
+    print(f"OK: --cft filters correctly in all {len(LANGS)} bindings ({', '.join(LANGS)}).")
     return 0
 
 
