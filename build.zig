@@ -269,7 +269,7 @@ pub fn build(b: *std.Build) void {
     const c_binding = b.option(bool, "c-binding", "Generate C language binding (dcps.h + libzzdds)") orelse false;
     const cpp_binding = b.option(bool, "cpp-binding", "Generate C++ language binding (implies -Dc-binding)") orelse false;
     const java_binding = b.option(bool, "java-binding", "Generate Java language binding") orelse false;
-    const python_binding = b.option(bool, "python-binding", "Generate Python 3.10+ abi3 language binding") orelse false;
+    const python_binding = b.option(bool, "python-binding", "Generate Python 3.11+ abi3 language binding") orelse false;
     // const dotnet_binding = b.option(bool, "dotnet-binding", ...) orelse false;  // TODO
     // const rust_binding   = b.option(bool, "rust-binding",   ...) orelse false;  // TODO
 

@@ -1,4 +1,4 @@
-"""zzdds Python language binding (Python 3.10+ abi3)."""
+"""zzdds Python language binding (Python 3.11+ abi3)."""
 from __future__ import annotations
 
 import os

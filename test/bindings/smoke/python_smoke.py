@@ -10,6 +10,7 @@ and clean entity teardown + handle retirement.
 from __future__ import annotations
 
 import os
+import struct
 import sys
 import threading
 import time
@@ -164,22 +165,53 @@ def main() -> int:
     check(lrc == DDS.RETCODE_OK and loan is not None, "loan_raw succeeded")
     with loan:
         mv = loan.view()
+        check(isinstance(mv, memoryview) and not mv.readonly, "loan.view() returns writable memoryview")
         check(len(mv) == len(encoded), "loan memoryview matches size")
+        # Buffer protocol consumers (struct.pack_into, memoryview(), slices) write directly in place.
+        struct.pack_into("<I", mv, 0, 0x11223344)
+        mv2 = memoryview(mv)
+        check(struct.unpack_from("<I", mv2, 0)[0] == 0x11223344, "struct.pack_into wrote zero-copy loan buffer")
+        mv2.release()
         mv[:] = encoded
-        snap = mv[:]
-        check(isinstance(snap, bytes) and snap == encoded, "slice returns safe owned bytes snapshot")
+        w_slice = mv[:4]
+        check(bytes(w_slice) == encoded[:4], "derived memoryview slice reads loan bytes")
+        # Publishing while any exported view or slice is still alive raises BufferError.
+        try:
+            loan.publish(sample2.compute_key_hash(), 0, int(DDS.WriteKind.ALIVE_WRITE_KIND))
+            raise AssertionError("expected BufferError publishing while loan view is exported")
+        except BufferError:
+            pass
+        mv.release()
+        # Derived slice still pins the loan until it is also released.
+        try:
+            loan.publish(sample2.compute_key_hash(), 0, int(DDS.WriteKind.ALIVE_WRITE_KIND))
+            raise AssertionError("expected BufferError publishing while derived slice is exported")
+        except BufferError:
+            pass
+        w_slice.release()
         # Failed publish (invalid write kind) keeps the loan active so we can retry.
         check(loan.publish(sample2.compute_key_hash(), 0, 99) != DDS.RETCODE_OK,
               "invalid kind publish rejected without consuming loan")
         check(loan.publish(sample2.compute_key_hash(), 0, int(DDS.WriteKind.ALIVE_WRITE_KIND)) == DDS.RETCODE_OK,
               "loan.publish retry succeeded")
         try:
-            _ = mv[0]
-            raise AssertionError("expected ValueError on released loan buffer")
+            _ = loan.view()
+            raise AssertionError("expected ValueError requesting view on published loan")
         except ValueError:
             pass
-        check(snap == encoded, "owned slice snapshot remains valid after publish")
-        del mv
+
+    # Deferred WriterLoan return: returning while a zero-copy slice is alive pins native memory until release.
+    lrc2, loan2 = runtime.loan_raw(raw_writer, 16)
+    check(lrc2 == DDS.RETCODE_OK and loan2 is not None, "second loan_raw succeeded")
+    assert loan2 is not None
+    w_mv2 = loan2.view()
+    struct.pack_into("<4I", w_mv2, 0, 1, 2, 3, 4)
+    w_saved = w_mv2[:]
+    w_mv2.release()
+    check(loan2.return_loan() == DDS.RETCODE_OK, "deferred WriterLoan.return_loan OK")
+    check(struct.unpack_from("<4I", w_saved, 0) == (1, 2, 3, 4), "saved WriterLoan slice valid after deferred return")
+    w_saved.release()
+    del loan2
 
     # Failed rt_write_via_loan (invalid kind) returns its unconsumed loan cleanly.
     check(runtime.write_via_loan(raw_writer, encoded, sample2.compute_key_hash(), 0, 99) != DDS.RETCODE_OK,
@@ -222,10 +254,21 @@ def main() -> int:
                 raise AssertionError(f"expected IndexError for {fn.__name__}({bad_idx})")
             except IndexError:
                 pass
-    saved_slice = rl_loan.payload_view(0)[:]
-    check(rl_loan.return_loan() == DDS.RETCODE_OK, "ReaderLoan return_loan OK")
-    check(len(saved_slice) > 0 and bytes(saved_slice) == bytes(saved_slice), "saved ReaderLoan slice stays valid after return")
-    del saved_slice
+    rv = rl_loan.payload_view(0)
+    check(isinstance(rv, memoryview) and rv.readonly, "ReaderLoan.payload_view returns readonly memoryview")
+    expected_payload = rl_loan.payload(0)
+    saved_slice = rv[:]
+    rv.release()
+    try:
+        rl_loan.return_loan_failed(b"\x01")
+        raise AssertionError("expected BufferError calling return_loan_failed while view is exported")
+    except BufferError:
+        pass
+    check(rl_loan.return_loan() == DDS.RETCODE_OK, "ReaderLoan deferred return_loan OK")
+    check(len(saved_slice) > 0 and bytes(saved_slice) == expected_payload,
+          "saved ReaderLoan zero-copy slice stays valid after deferred return")
+    saved_slice.release()
+    del saved_slice, rl_loan
     check(pub.delete_datawriter(rl_w_raw) == DDS.RETCODE_OK, "delete rl writer OK")
     check(sub.delete_datareader(rl_r_raw) == DDS.RETCODE_OK, "delete rl reader OK")
 
@@ -295,12 +338,21 @@ def main() -> int:
     check(not runtime.cft_match_sample(cft, lambda f: 5 if f == "id" else None), "cft_match_sample(5) == False")
     cft_str = dp_r.create_contentfilteredtopic("PySmokeCftStr", topic_r, "a = b", [])
     check(cft_str is not None, "created string-compare CFT")
+    # Build dynamically allocated strings at call time (preventing bytecode constant folding)
+    # so the CFT evaluator must retain every returned PyObject across field lookups.
+    dyn_suffix = f"{id(cft_str):x}"
     check(
-        runtime.cft_match_sample(cft_str, lambda f: ("match-" + "value") if f in ("a", "b") else None),
+        runtime.cft_match_sample(
+            cft_str,
+            lambda f: "".join(("match-", dyn_suffix)) if f in ("a", "b") else None,
+        ),
         "cft_match_sample keeps multiple temporary strings alive (equal)",
     )
     check(
-        not runtime.cft_match_sample(cft_str, lambda f: ("left-" + "str") if f == "a" else ("right-" + "str")),
+        not runtime.cft_match_sample(
+            cft_str,
+            lambda f: "".join(("left-", dyn_suffix)) if f == "a" else "".join(("right-", dyn_suffix)),
+        ),
         "cft_match_sample keeps multiple temporary strings alive (unequal)",
     )
 

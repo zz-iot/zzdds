@@ -47,7 +47,7 @@ Adopt the same two-layer split that `zzdds`'s Java binding uses:
   import the generated `.py` files directly with **no C or Zig compiler** in
   user builds.
 - **DDS & `zzdds` C-ABI binding (`-Dpython-binding=true`):** Generated
-  **`Py_LIMITED_API` (`0x030A0000`, Python 3.10+ `abi3`) C extension**
+  **`Py_LIMITED_API` (`0x030B0000`, Python 3.11+ `abi3`) C extension**
   (`dcps_py.c` + `zzdds_ext_py.c` + hand-written `python_runtime/zzdds_python_runtime.c`),
   compiled once per OS/arch against `dcps.h`, `zzdds.h`, `zzdds_c.h`, and
   `libzzdds`.
@@ -65,7 +65,7 @@ Updating the three-artifact model in [`../language-bindings.md`](../language-bin
    (`zzdds.dcps`) and `idl/zzdds.idl` (`zzdds.ext`), plus `zzdds.runtime` and
    the compiled `_zzdds_py.abi3.so`/`.pyd` extension linked against `libzzdds`.
    - Built in `zzdds/build.zig` via `-Dpython-binding=true` (which implies
-     `need_c_abi = true`, discovers `Python.h` via Python 3.10+ `sysconfig`,
+     `need_c_abi = true`, discovers `Python.h` via Python 3.11+ `sysconfig`,
      compiles the `abi3` extension, and installs the package tree under
      `zig-out/python/` alongside `zidl_cdr`).
    - Invokes `zidl -b python --generate-interfaces` with:
