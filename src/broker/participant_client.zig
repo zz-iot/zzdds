@@ -1,14 +1,17 @@
 //! A participant's broker client: from its resolved broker configuration,
 //! the service capabilities its SPDP announcement carries and the bootstrap
-//! driver that takes it to ACCEPT (protocol.md "SPDP-based broker service
-//! establishment"). Nothing past ACCEPT runs yet: no established
-//! endpoints, inventory, view or readiness.
+//! driver that takes it to ACCEPT and confirms it on the session's CONTROL
+//! stream (protocol.md "SPDP-based broker service establishment" and
+//! "Establishment ordering"). Nothing past that runs yet: no inventory,
+//! view or readiness.
 
 const std = @import("std");
 const wire = @import("wire.zig");
 const intro = @import("introduction.zig");
 const bootstrap = @import("bootstrap_rtps.zig");
 const driver_mod = @import("bootstrap_driver.zig");
+const established = @import("established.zig");
+const writer_sm = @import("../rtps/writer_sm.zig");
 const client_admission = @import("client_admission.zig");
 const config_mod = @import("../config/schema.zig");
 const tr = @import("../transport/interface.zig");
@@ -151,6 +154,11 @@ pub const Client = struct {
             // UDP bootstrap is unfragmented: every message sent fits one
             // datagram.
             .max_message_bytes = if (address.transport == .udp) limits.udp_payload_limit_bytes else null,
+            // Established messages fit a datagram too, in fragments.
+            .fragment_size = switch (address.transport) {
+                .udp => @intCast(@min(limits.udp_payload_limit_bytes -| established.message_overhead, std.math.maxInt(u16))),
+                .tcp => writer_sm.DEFAULT_FRAG_SIZE,
+            },
             .on_established = .{ .ctx = self, .run = onEstablished },
             .seed = params.seed,
         });

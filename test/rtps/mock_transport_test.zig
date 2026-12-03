@@ -208,8 +208,6 @@ test "BEST_EFFORT: write after proxy → delivered in one round" {
         alloc,
         READER_GUID,
         mt_r.transport(),
-        .keep_last,
-        1,
         false,
     );
     defer reader.deinit();
@@ -265,8 +263,6 @@ test "RELIABLE KEEP_ALL: write before proxy → all samples replayed on match" {
         alloc,
         READER_GUID,
         mt_r.transport(),
-        .keep_all,
-        0,
         true,
     );
     defer reader.deinit();
@@ -329,8 +325,6 @@ test "RELIABLE KEEP_LAST depth=1: write before proxy → only last sample replay
         alloc,
         READER_GUID,
         mt_r.transport(),
-        .keep_last,
-        1,
         true,
     );
     defer reader.deinit();
@@ -396,8 +390,6 @@ test "RELIABLE: Heartbeat→AckNack→retransmit completes in two rounds" {
         alloc,
         READER_GUID,
         mt_r.transport(),
-        .keep_all,
-        0,
         true,
     );
     defer reader.deinit();

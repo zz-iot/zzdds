@@ -190,9 +190,9 @@ test "fan_out: one writer, two readers — both receive all samples" {
     );
     defer writer.deinit();
 
-    const reader1 = try StatefulReader.init(alloc, R1_GUID, mt_r1.transport(), .keep_all, 0, true);
+    const reader1 = try StatefulReader.init(alloc, R1_GUID, mt_r1.transport(), true);
     defer reader1.deinit();
-    const reader2 = try StatefulReader.init(alloc, R2_GUID, mt_r2.transport(), .keep_all, 0, true);
+    const reader2 = try StatefulReader.init(alloc, R2_GUID, mt_r2.transport(), true);
     defer reader2.deinit();
 
     var col1 = Collector.init(alloc);
@@ -277,7 +277,7 @@ test "fan_in: two writers, one reader — per-proxy ReceivedSet independent" {
     );
     defer writer2.deinit();
 
-    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), true);
     defer reader.deinit();
 
     var col = Collector.init(alloc);
@@ -352,7 +352,7 @@ test "late_join: KEEP_LAST-2 writer fills firstSN virtual gap on HEARTBEAT" {
     );
     defer writer.deinit();
 
-    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), true);
     defer reader.deinit();
 
     var col = Collector.init(alloc);
@@ -435,7 +435,7 @@ test "loss_recovery: initial HB dropped, initial NACK from addMatchedWriter draw
     );
     defer writer.deinit();
 
-    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), true);
     defer reader.deinit();
 
     var col = Collector.init(alloc);
@@ -535,7 +535,7 @@ test "loss_nack_drop: initial NACK dropped, HB-triggered NACK recovers data" {
     );
     defer writer.deinit();
 
-    const reader = try StatefulReader.init(alloc, R1_GUID, lossy_r.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, R1_GUID, lossy_r.transport(), true);
     defer reader.deinit();
 
     var col = Collector.init(alloc);
@@ -639,7 +639,7 @@ test "loss_nack_drop_two: two NACKs dropped; periodic HB re-triggers recovery" {
     );
     defer writer.deinit();
 
-    const reader = try StatefulReader.init(alloc, R1_GUID, lossy_r.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, R1_GUID, lossy_r.transport(), true);
     defer reader.deinit();
 
     var col = Collector.init(alloc);
@@ -761,7 +761,7 @@ test "loss_keep_last_eviction: NACKed SN evicted from cache; HB virtual GAP unbl
     );
     defer writer.deinit();
 
-    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), true);
     defer reader.deinit();
 
     var col = Collector.init(alloc);
@@ -854,7 +854,7 @@ test "suppress_live_data: live write during history replay is ordered after hist
     );
     defer writer.deinit();
 
-    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), true);
     defer reader.deinit();
 
     var col = Collector.init(alloc);
@@ -952,7 +952,7 @@ test "suppress_live_data: KEEP_LAST eviction past floor clears flag, no malforme
     );
     defer writer.deinit();
 
-    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), true);
     defer reader.deinit();
 
     var col = Collector.init(alloc);
@@ -1100,7 +1100,7 @@ test "dispose_survives_nack_replay: not_alive_disposed replayed with correct STA
     );
     defer writer.deinit();
 
-    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), true);
     defer reader.deinit();
 
     var col = KindCollector.init(alloc);
@@ -1189,7 +1189,7 @@ test "acknack_dedup: same count after retransmit is suppressed; new count is pro
     );
     defer writer.deinit();
 
-    const reader = try StatefulReader.init(alloc, R1_GUID, lossy_r.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, R1_GUID, lossy_r.transport(), true);
     defer reader.deinit();
 
     var col = Collector.init(alloc);
@@ -1292,7 +1292,7 @@ test "coherent_set: writes deferred until endCoherentSet" {
     );
     defer writer.deinit();
 
-    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), true);
     defer reader.deinit();
 
     var col = Collector.init(alloc);
@@ -1377,7 +1377,7 @@ test "coherent_set: mode=none sends without PID_COHERENT_SET" {
     );
     defer writer.deinit();
 
-    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), true);
     defer reader.deinit();
 
     var col = Collector.init(alloc);
@@ -1439,7 +1439,7 @@ test "coherent_set: mode=group_seq_only emits group_seq_num but not coherent_set
     );
     defer writer.deinit();
 
-    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), true);
     defer reader.deinit();
 
     var col = Collector.init(alloc);

@@ -57,6 +57,7 @@ pub const broker = struct {
     pub const server_admission = @import("broker/server_admission.zig");
     pub const bootstrap_rtps = @import("broker/bootstrap_rtps.zig");
     pub const bootstrap_driver = @import("broker/bootstrap_driver.zig");
+    pub const established = @import("broker/established.zig");
     pub const participant_client = @import("broker/participant_client.zig");
 };
 pub const protocol = @import("protocol/interface.zig");
@@ -193,6 +194,7 @@ test {
     _ = @import("broker/server_admission.zig");
     _ = @import("broker/bootstrap_rtps.zig");
     _ = @import("broker/bootstrap_driver.zig");
+    _ = @import("broker/established.zig");
     _ = @import("broker/participant_client.zig");
     _ = @import("security/interface.zig");
     _ = @import("security/noop.zig");
@@ -204,6 +206,7 @@ test {
     _ = @import("rtps/message/parser.zig");
     _ = @import("rtps/message/builder.zig");
     _ = @import("rtps/history.zig");
+    _ = @import("rtps/payload.zig");
     _ = @import("rtps/writer_sm.zig");
     _ = @import("rtps/reader_sm.zig");
     _ = @import("rtps/reassembly.zig");

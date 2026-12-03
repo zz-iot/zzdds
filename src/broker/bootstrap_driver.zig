@@ -3,7 +3,14 @@
 //! answers on the broker's side (protocol.md "SPDP-based broker service
 //! establishment"). Each owns one runtime context, in which its received
 //! messages and its timer run one at a time, so its state machine needs no
-//! lock. Neither installs established CONTROL/STATE endpoints yet.
+//! lock.
+//!
+//! Past ACCEPT, each side installs the session's CONTROL and STATE streams
+//! (`established.zig`) on the admission's channel. The client confirms
+//! ACCEPT with a VIEW_REQUEST on CONTROL; the broker confirms the
+//! registration when that arrives, and only then starts its own output
+//! (protocol.md "Establishment ordering"). Nothing acts on established
+//! frames beyond that yet.
 
 const std = @import("std");
 const wire = @import("wire.zig");
@@ -11,6 +18,8 @@ const intro = @import("introduction.zig");
 const client_admission = @import("client_admission.zig");
 const server_admission = @import("server_admission.zig");
 const bootstrap = @import("bootstrap_rtps.zig");
+const established = @import("established.zig");
+const parser = @import("../rtps/message/parser.zig");
 const tr = @import("../transport/interface.zig");
 const QueuedReceive = @import("../transport/queued_receive.zig").QueuedReceive;
 const IngressBudget = @import("../transport/ingress_budget.zig").IngressBudget;
@@ -32,6 +41,11 @@ pub const Seed = [std.Random.DefaultCsprng.secret_seed_length]u8;
 
 const pending_limit: u32 = 64;
 const request_parameter_capacity = 64;
+const view_request_capacity = 256;
+
+/// Fragments that keep established messages within the default UDP
+/// payload budget.
+pub const default_fragment_size: u16 = 1232 - established.message_overhead;
 
 /// The context, timer and receive queue a driver runs on.
 const Pump = struct {
@@ -57,13 +71,30 @@ const Pump = struct {
         return @intCast(@max(self.runtime.clock.nowNs(), 0));
     }
 
+    /// From the timer's own turn, or before it first fires: the timer
+    /// fires at `deadline`, or not at all.
     fn arm(self: *Pump, deadline: ?u64) void {
         self.mu.lock();
         defer self.mu.unlock();
         if (self.stopping) return;
         if (deadline) |d| {
-            _ = self.runtime.armTimer(&self.timer, @intCast(@min(d, std.math.maxInt(i64))));
+            _ = self.runtime.armTimer(&self.timer, clamp(d));
         } else self.runtime.cancelTimer(&self.timer);
+    }
+
+    /// From any other turn: the timer fires by `deadline`, perhaps earlier,
+    /// when the owner polls and arms it exactly. Re-arming would make a fire
+    /// already queued stale, so a deadline already due would never run while
+    /// messages kept arriving, each turn re-arming it.
+    fn bringForward(self: *Pump, deadline: ?u64) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.stopping) return;
+        if (deadline) |d| _ = self.runtime.armTimerNoLater(&self.timer, clamp(d));
+    }
+
+    fn clamp(deadline: u64) i64 {
+        return @intCast(@min(deadline, std.math.maxInt(i64)));
     }
 
     /// After the transport stops delivering: no turn runs once it returns.
@@ -110,8 +141,13 @@ pub const ClientDriver = struct {
         /// budget gives it; null for none. `create` refuses a directed
         /// request past it, and admission a REGISTER.
         max_message_bytes: ?usize = null,
-        /// Called in the driver's context once ACCEPT is validated.
+        /// Established frames larger than this go as fragments.
+        fragment_size: u16 = default_fragment_size,
+        /// Called in the driver's context once ACCEPT is validated and the
+        /// session's streams are installed.
         on_established: ?Callback = null,
+        /// Each established frame the broker sends, in the driver's context.
+        on_frame: ?established.FrameHandler = null,
         seed: ?Seed = null,
     };
 
@@ -143,6 +179,8 @@ pub const ClientDriver = struct {
     /// Fits the largest message the client sends.
     out: []u8,
     listening: bool = false,
+    /// The established session's streams, on `channel`.
+    streams: ?*established.Streams = null,
 
     pub const CreateError = bootstrap.WriteError || error{ UnsupportedEndian, MessageTooLarge, OutOfMemory };
 
@@ -202,6 +240,7 @@ pub const ClientDriver = struct {
     pub fn stop(self: *ClientDriver) void {
         self.unlisten();
         self.pump.close();
+        self.dropStreams();
         self.dropChannel();
     }
 
@@ -230,6 +269,7 @@ pub const ClientDriver = struct {
             if (!self.openPath()) action = self.client.pathClosed(now);
         }
         self.act(action);
+        self.pump.arm(self.client.nextDeadline());
     }
 
     /// The first attempt uses the channel `start` opened; each later one
@@ -262,6 +302,9 @@ pub const ClientDriver = struct {
         const self: *ClientDriver = @ptrCast(@alignCast(ctx));
         if (!self.opened.load(.acquire)) return;
         if (channel.isNone() or !std.meta.eql(channel, self.channel)) return;
+        // An established session's streams go with its path. Nothing
+        // reconnects it yet.
+        self.dropStreams();
         if (self.client.phase == .idle) {
             // Before the first attempt: it opens another channel when its
             // timer, still armed, fires.
@@ -269,7 +312,7 @@ pub const ClientDriver = struct {
             return;
         }
         self.pathLost();
-        self.pump.arm(self.client.nextDeadline());
+        self.pump.bringForward(self.client.nextDeadline());
     }
 
     fn onReceive(ctx: *anyopaque, data: []const u8, from: Locator, channel: Channel) void {
@@ -294,6 +337,8 @@ pub const ClientDriver = struct {
                 },
             }
         }
+        if (self.streams) |s| s.onMessage(data);
+        self.pump.bringForward(self.client.nextDeadline());
     }
 
     /// Only the broker's replies, on the path the request took.
@@ -316,9 +361,47 @@ pub const ClientDriver = struct {
                 // Frames are padded, and within `max_send_frame_bytes`.
                 self.send(bootstrap.writeIntroduction(self.out, self.local_prefix, self.broker_prefix, self.introduction_sn, frame) catch unreachable);
             },
-            .established => if (self.config.on_established) |cb| cb.run(cb.ctx, self.client.session()),
+            .established => {
+                self.establish(self.client.session());
+                if (self.config.on_established) |cb| cb.run(cb.ctx, self.client.session());
+            },
         }
-        self.pump.arm(self.client.nextDeadline());
+    }
+
+    /// Installs the session's streams on the admission's channel and
+    /// confirms ACCEPT with a VIEW_REQUEST for the admitted view. Failing
+    /// that, the broker retires the unconfirmed registration at its
+    /// establishment deadline.
+    fn establish(self: *ClientDriver, session: *const client_admission.Session) void {
+        std.debug.assert(self.streams == null);
+        const streams = established.Streams.create(self.alloc, self.transport, self.pump.runtime, .{
+            .local = session.client_endpoints,
+            .remote = session.broker_endpoints,
+            .channel = self.channel,
+            .peer = self.config.broker,
+            .max_receive_frame_bytes = self.config.admission.receive_limits.maximum_frame_bytes,
+            .max_send_frame_bytes = session.broker_receive_limits.maximum_frame_bytes,
+            .fragment_size = self.config.fragment_size,
+            .on_frame = .{ .ctx = self, .run = onFrame },
+        }) catch return;
+        self.streams = streams;
+        var request_id: wire.schema.Id128 = undefined;
+        self.prng.random().bytes(&request_id);
+        var buf: [view_request_capacity]u8 = undefined;
+        const body: wire.schema.ViewRequest = .{ .view_mode = session.view_mode, .view_generation = 1 };
+        const frame = wire.writeEnvelope(&buf, .view_request, request_id, &.{}, body) catch unreachable;
+        streams.startOutput() catch return;
+        streams.send(.control, frame) catch {};
+    }
+
+    fn onFrame(ctx: *anyopaque, class: established.Class, frame: wire.Frame) void {
+        const self: *ClientDriver = @ptrCast(@alignCast(ctx));
+        if (self.config.on_frame) |h| h.run(h.ctx, class, frame);
+    }
+
+    fn dropStreams(self: *ClientDriver) void {
+        if (self.streams) |s| s.destroy();
+        self.streams = null;
     }
 
     /// A lost send is a lost datagram: the attempt's own resends cover it.
@@ -341,8 +424,19 @@ pub const ServerDriver = struct {
         /// Where the broker service listens.
         local: Locator,
         transport_kind: server_admission.Transport,
+        /// Established frames larger than this go as fragments.
+        fragment_size: u16 = default_fragment_size,
         on_admitted: ?Callback = null,
+        /// A registration's client confirmed ACCEPT.
+        on_confirmed: ?Callback = null,
+        /// Each established frame a client sends, in the driver's context.
+        on_frame: ?FrameHandler = null,
         seed: ?Seed = null,
+    };
+
+    pub const FrameHandler = struct {
+        ctx: *anyopaque,
+        run: *const fn (ctx: *anyopaque, token: server_admission.Token, class: established.Class, frame: wire.Frame) void,
     };
 
     pub const Callback = struct {
@@ -363,6 +457,17 @@ pub const ServerDriver = struct {
     /// Fits the largest message the broker sends.
     out: []u8,
     listening: bool = false,
+    /// One per registration the server can hold: its streams, while the
+    /// server holds it.
+    sessions: []Session,
+
+    const Session = struct {
+        driver: *ServerDriver = undefined,
+        streams: ?*established.Streams = null,
+        token: server_admission.Token = undefined,
+        path: server_admission.Path = undefined,
+        client_prefix: GuidPrefix = undefined,
+    };
 
     pub const CreateError = server_admission.InitError || bootstrap.WriteError;
 
@@ -380,6 +485,9 @@ pub const ServerDriver = struct {
             try bootstrap.messageLen(0, max_frame),
         ));
         errdefer alloc.free(out);
+        const sessions = try alloc.alloc(Session, config.admission.max_registrations);
+        errdefer alloc.free(sessions);
+        @memset(sessions, .{ .driver = self });
         self.* = .{
             .alloc = alloc,
             .transport = transport,
@@ -389,6 +497,7 @@ pub const ServerDriver = struct {
             .pump = .{ .runtime = rt },
             .local_prefix = undefined,
             .out = out,
+            .sessions = sessions,
         };
         self.config.admission.server_sample = sample;
         self.config.admission.reply_overhead_bytes = bootstrap.introduction_overhead;
@@ -411,9 +520,11 @@ pub const ServerDriver = struct {
         if (self.listening) self.transport.unlisten(&self.config.local, self.pump.rx.handler());
         self.listening = false;
         self.pump.close();
+        for (self.sessions) |*session| dropSession(session);
     }
 
     pub fn destroy(self: *ServerDriver) void {
+        self.alloc.free(self.sessions);
         self.server.deinit();
         self.alloc.free(self.out);
         self.alloc.free(self.sample);
@@ -424,6 +535,7 @@ pub const ServerDriver = struct {
         const pump: *Pump = @fieldParentPtr("timer", t);
         const self: *ServerDriver = @fieldParentPtr("pump", pump);
         self.server.poll(@intCast(@max(turn.now_ns, 0)));
+        self.retireSessions();
         self.pump.arm(self.server.nextDeadline());
     }
 
@@ -448,7 +560,8 @@ pub const ServerDriver = struct {
     fn onChannelClosed(ctx: *anyopaque, channel: Channel) void {
         const self: *ServerDriver = @ptrCast(@alignCast(ctx));
         self.server.pathClosed(self.config.transport_kind, pathGeneration(channel));
-        self.pump.arm(self.server.nextDeadline());
+        self.retireSessions();
+        self.pump.bringForward(self.server.nextDeadline());
     }
 
     fn onReceive(ctx: *anyopaque, data: []const u8, from: Locator, channel: Channel) void {
@@ -461,18 +574,95 @@ pub const ServerDriver = struct {
                 .spdp => |m| {
                     if (m.kind != .request) continue;
                     const r = self.server.onRequest(now, path, m.sample, m.inline_qos, m.endian, m.credit);
-                    self.reply(r, m.sender, from, channel);
+                    self.reply(r, m.sender, path, from, channel);
                 },
                 .introduction => |m| {
                     const frame = wire.preflight(m.frame, self.config.admission.max_reply_frame_bytes) catch continue;
-                    self.reply(self.server.onFrame(now, path, frame), m.sender, from, channel);
+                    self.reply(self.server.onFrame(now, path, frame), m.sender, path, from, channel);
                 },
             }
         }
-        self.pump.arm(self.server.nextDeadline());
+        if (self.sessionOn(&path, data)) |session| session.streams.?.onMessage(data);
+        self.retireSessions();
+        self.pump.bringForward(self.server.nextDeadline());
     }
 
-    fn reply(self: *ServerDriver, r: server_admission.Reply, to: GuidPrefix, from: Locator, channel: Channel) void {
+    /// The session whose client sent `data` on `path`.
+    fn sessionOn(self: *ServerDriver, path: *const server_admission.Path, data: []const u8) ?*Session {
+        const it = parser.MessageIterator.init(data) catch return null;
+        for (self.sessions) |*session| {
+            if (session.streams == null) continue;
+            if (session.client_prefix.eql(it.header.guid_prefix) and session.path.eql(path)) return session;
+        }
+        return null;
+    }
+
+    /// Installs a newly admitted registration's streams, before its ACCEPT
+    /// leaves. They send nothing of their own until the client confirms.
+    /// Without them the registration is withdrawn: nothing could confirm it.
+    fn installSession(self: *ServerDriver, token: server_admission.Token, path: server_admission.Path, from: Locator, channel: Channel) bool {
+        const reg = self.server.registration(token).?;
+        // The server may have expired a registration within this receive,
+        // to make room for this one: its streams go first.
+        self.retireSessions();
+        const session = for (self.sessions) |*free| {
+            if (free.streams == null) break free;
+        } else unreachable; // One per registration, and retired ones are dropped.
+        session.streams = established.Streams.create(self.alloc, self.transport, self.pump.runtime, .{
+            .local = reg.broker_endpoints,
+            .remote = reg.client_endpoints,
+            .channel = channel,
+            .peer = from,
+            .max_receive_frame_bytes = self.config.admission.receive_limits.maximum_frame_bytes,
+            .max_send_frame_bytes = reg.client_receive_limits.maximum_frame_bytes,
+            .fragment_size = self.config.fragment_size,
+            .on_frame = .{ .ctx = session, .run = onFrame },
+        }) catch {
+            _ = self.server.close(token);
+            return false;
+        };
+        session.token = token;
+        session.path = path;
+        session.client_prefix = .{ .bytes = reg.participant_guid[0..12].* };
+        return true;
+    }
+
+    /// An established frame from a session's client. The first valid
+    /// VIEW_REQUEST on CONTROL confirms its registration; nothing else is
+    /// acted on yet.
+    fn onFrame(ctx: *anyopaque, class: established.Class, frame: wire.Frame) void {
+        const session: *Session = @ptrCast(@alignCast(ctx));
+        const self = session.driver;
+        if (self.config.on_frame) |h| h.run(h.ctx, session.token, class, frame);
+        if (class != .control or frame.operation != .view_request) return;
+        const reg = self.server.registration(session.token) orelse return;
+        if (reg.confirmed) return;
+        const env = wire.decodeEnvelope(frame) catch return;
+        var request: wire.schema.ViewRequest.View = .{};
+        env.decodeBody(wire.schema.ViewRequest, &request, std.mem.Allocator.failing) catch return;
+        if (!self.server.confirm(self.pump.now(), session.token)) return;
+        // Without output the session cannot answer; its owner withdraws it.
+        session.streams.?.startOutput() catch {
+            _ = self.server.close(session.token);
+            return;
+        };
+        if (self.config.on_confirmed) |cb| cb.run(cb.ctx, session.token);
+    }
+
+    /// Drops the streams of each registration the server no longer holds:
+    /// expired unconfirmed, closed, or gone with its path.
+    fn retireSessions(self: *ServerDriver) void {
+        for (self.sessions) |*session| {
+            if (session.streams != null and self.server.registration(session.token) == null) dropSession(session);
+        }
+    }
+
+    fn dropSession(session: *Session) void {
+        if (session.streams) |s| s.destroy();
+        session.streams = null;
+    }
+
+    fn reply(self: *ServerDriver, r: server_admission.Reply, to: GuidPrefix, path: server_admission.Path, from: Locator, channel: Channel) void {
         const msg = switch (r) {
             .none => return,
             // `create` sized `out` for these, and checked the sample; Frames
@@ -486,6 +676,7 @@ pub const ServerDriver = struct {
                 break :blk bootstrap.writeIntroduction(self.out, self.local_prefix, to, self.introduction_sn, frame) catch unreachable;
             },
             .admitted => |a| blk: {
+                if (!self.installSession(a.token, path, from, channel)) return;
                 self.introduction_sn += 1;
                 if (self.config.on_admitted) |cb| cb.run(cb.ctx, a.token);
                 break :blk bootstrap.writeIntroduction(self.out, self.local_prefix, to, self.introduction_sn, a.frame) catch unreachable;
@@ -502,6 +693,7 @@ const testing = std.testing;
 const rt_testing = @import("../runtime/testing.zig");
 const UdpTransport = @import("../transport/udp.zig").UdpTransport;
 const TcpTransport = @import("../transport/tcp.zig").TcpTransport;
+const LossyTransport = @import("../transport/lossy.zig").LossyTransport;
 
 fn hex(comptime text: []const u8) [text.len / 2]u8 {
     @setEvalBranchQuota(20000);
@@ -557,8 +749,26 @@ fn clientAdmission(transport: client_admission.Transport) client_admission.Confi
 const Outcome = struct {
     session: ?client_admission.Session = null,
     token: ?server_admission.Token = null,
+    confirmed: ?server_admission.Token = null,
+    confirmations: usize = 0,
+    /// Established frames each side received.
+    to_server: usize = 0,
+    to_client: usize = 0,
 
-    fn established(ctx: *anyopaque, s: *const client_admission.Session) void {
+    fn confirm(ctx: *anyopaque, t: server_admission.Token) void {
+        const self: *Outcome = @ptrCast(@alignCast(ctx));
+        self.confirmed = t;
+        self.confirmations += 1;
+    }
+    fn serverFrame(ctx: *anyopaque, _: server_admission.Token, _: established.Class, _: wire.Frame) void {
+        const self: *Outcome = @ptrCast(@alignCast(ctx));
+        self.to_server += 1;
+    }
+    fn clientFrame(ctx: *anyopaque, _: established.Class, _: wire.Frame) void {
+        const self: *Outcome = @ptrCast(@alignCast(ctx));
+        self.to_client += 1;
+    }
+    fn accepted(ctx: *anyopaque, s: *const client_admission.Session) void {
         const self: *Outcome = @ptrCast(@alignCast(ctx));
         self.session = s.*;
     }
@@ -600,6 +810,8 @@ fn admitOverUdp(client_sample: []const u8, server_sample: []const u8, participan
         .local = Locator.udp4(.{ 0, 0, 0, 0 }, server_port),
         .transport_kind = .udp,
         .on_admitted = .{ .ctx = &outcome, .run = Outcome.admitted },
+        .on_confirmed = .{ .ctx = &outcome, .run = Outcome.confirm },
+        .on_frame = .{ .ctx = &outcome, .run = Outcome.serverFrame },
         .seed = @splat(1),
     });
     defer server.destroy();
@@ -609,7 +821,8 @@ fn admitOverUdp(client_sample: []const u8, server_sample: []const u8, participan
         .admission = client_config,
         .local = Locator.udp4(.{ 0, 0, 0, 0 }, client_port),
         .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
-        .on_established = .{ .ctx = &outcome, .run = Outcome.established },
+        .on_established = .{ .ctx = &outcome, .run = Outcome.accepted },
+        .on_frame = .{ .ctx = &outcome, .run = Outcome.clientFrame },
         .seed = @splat(2),
     });
     defer client.destroy();
@@ -628,10 +841,270 @@ fn admitOverUdp(client_sample: []const u8, server_sample: []const u8, participan
     try testing.expectEqual(token.owner_generation, session.owner_generation);
     try testing.expectEqualSlices(u8, server_sample[8..20], session.broker_endpoints[0].writer_guid[0..12]);
     try testing.expect(server.server.registration(token) != null);
+    try testing.expect(client.streams != null);
+
+    // The client's VIEW_REQUEST, on its CONTROL stream, confirms ACCEPT;
+    // only then does the broker's output start.
+    try waitConfirmed(&mp, &outcome);
+    try testing.expect(outcome.confirmed.?.eql(token));
+    try testing.expect(server.server.registration(token).?.confirmed);
+    const broker_streams = for (server.sessions) |sn| {
+        if (sn.streams) |st| break st;
+    } else return error.NoSession;
+    try testing.expectEqual([2]bool{ true, true }, broker_streams.matched);
+
+    // Later frames, on either stream, confirm nothing again.
+    var buf: [256]u8 = undefined;
+    const again = try wire.writeEnvelope(&buf, .view_request, @splat(9), &.{}, wire.schema.ViewRequest{ .view_mode = session.view_mode, .view_generation = 2 });
+    try client.streams.?.send(.control, again);
+    try client.streams.?.send(.state, again);
+    // And the broker's reach the client.
+    try broker_streams.send(.control, again);
+    try driveUntilCounted(&mp, &outcome, 3, 1);
+    try testing.expectEqual(@as(usize, 1), outcome.confirmations);
+}
+
+fn waitConfirmed(mp: *rt_testing.ManualPoll, outcome: *const Outcome) !void {
+    const until = mp.runtime.clock.nowNs() + 10 * sec;
+    while (outcome.confirmed == null) {
+        if (mp.runtime.clock.nowNs() >= until) return error.NotConfirmed;
+        try mp.drive(100 * ms);
+    }
+}
+
+fn driveUntilCounted(mp: *rt_testing.ManualPoll, outcome: *const Outcome, to_server: usize, to_client: usize) !void {
+    const until = mp.runtime.clock.nowNs() + 10 * sec;
+    while (outcome.to_server < to_server or outcome.to_client < to_client) {
+        if (mp.runtime.clock.nowNs() >= until) return error.NotDelivered;
+        try mp.drive(100 * ms);
+    }
+}
+
+/// Drives until the server no longer holds `token`'s registration, for at
+/// most `ns` on the runtime's clock: established traffic wakes each drive
+/// early, so a count of drives is no measure of time.
+fn driveUntilGone(mp: *rt_testing.ManualPoll, server: *const ServerDriver, token: server_admission.Token, ns: i64) !void {
+    const until = mp.runtime.clock.nowNs() + ns;
+    while (server.server.registration(token) != null) {
+        if (mp.runtime.clock.nowNs() >= until) return error.NotRetired;
+        try mp.drive(100 * ms);
+    }
+}
+
+fn sessionCount(server: *const ServerDriver) usize {
+    var n: usize = 0;
+    for (server.sessions) |s| n += @intFromBool(s.streams != null);
+    return n;
 }
 
 test "a client driver is admitted by a server driver over UDP loopback" {
     try admitOverUdp(&golden_client, &golden_server, 185);
+}
+
+test "a due timer fires while received messages keep its context busy" {
+    var sb = @import("../runtime/backend.zig").ScriptedBackend.init(0);
+    var rt = Runtime.init(sb.clock(), sb.backend(), .{ .mode = .manual });
+    // Each received message brings the timer forward to a deadline already
+    // due, as a driver's receive turn does.
+    const Owner = struct {
+        pump: Pump,
+        fired: bool = false,
+
+        fn onReceive(ctx: *anyopaque, _: []const u8, _: Locator, _: Channel) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.pump.bringForward(0);
+        }
+        fn onTimer(t: *Timer, _: *runtime_mod.Turn) void {
+            const pump: *Pump = @fieldParentPtr("timer", t);
+            const self: *@This() = @fieldParentPtr("pump", pump);
+            self.fired = true;
+        }
+    };
+    var owner: Owner = .{ .pump = .{ .runtime = &rt } };
+    owner.pump.init(testing.allocator, .{ .ctx = &owner, .on_receive = Owner.onReceive }, Owner.onTimer);
+    owner.pump.arm(0);
+    // Messages are queued before each drive, so the fire is queued behind
+    // them every time.
+    const h = owner.pump.rx.handler();
+    for (0..4) |_| {
+        if (owner.fired) break;
+        for (0..2) |_| h.on_receive(h.ctx, "message", Locator.udp4(.{ 127, 0, 0, 1 }, 7400), Channel.none);
+        _ = try rt.drive(64, 0);
+    }
+    try testing.expect(owner.fired);
+
+    owner.pump.close();
+    rt.releaseOwner();
+    while (rt.getState() != .backend_stopped) _ = try rt.drive(64, 0);
+    rt.deinit();
+}
+
+test "a registration whose client never confirms ACCEPT retires at its deadline, its streams with it" {
+    const alloc = testing.allocator;
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 189, .ipv6_enabled = false }, 0, null);
+    defer udp.deinit();
+    try udp.transport().attachBackend(mp.backend());
+    // Nothing the client sends once it has ACCEPT arrives, its
+    // VIEW_REQUEST included.
+    const AfterAccept = struct {
+        client: ?*ClientDriver = null,
+        fn drop(ctx: *anyopaque, _: *const Locator, _: []const u8, _: u64) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            return self.client.?.client.phase == .established;
+        }
+    };
+    var after_accept: AfterAccept = .{};
+    const lossy = try LossyTransport.init(alloc, udp.transport(), .{ .ctx = &after_accept, .should_drop = AfterAccept.drop });
+    defer lossy.deinit(alloc);
+
+    const server_port: u16 = 7400 + 2 * 189 + 10;
+    const client_port: u16 = 7400 + 2 * 190 + 10;
+    var outcome: Outcome = .{};
+    var server_config = serverAdmission();
+    server_config.establishment_timeout_ns = 300 * ms;
+    server_config.admission_retry_window_ns = 200 * ms;
+    const server = try ServerDriver.create(alloc, udp.transport(), &mp.runtime, .{
+        .admission = server_config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, server_port),
+        .transport_kind = .udp,
+        .on_admitted = .{ .ctx = &outcome, .run = Outcome.admitted },
+        .on_confirmed = .{ .ctx = &outcome, .run = Outcome.confirm },
+        .seed = @splat(5),
+    });
+    defer server.destroy();
+    const client = try ClientDriver.create(alloc, lossy.transport(), &mp.runtime, .{
+        .admission = clientAdmission(.udp),
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, client_port),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
+        .on_established = .{ .ctx = &outcome, .run = Outcome.accepted },
+        .seed = @splat(6),
+    });
+    defer client.destroy();
+    after_accept.client = client;
+    try server.start();
+    defer server.stop();
+    try client.start();
+    defer client.stop();
+
+    for (0..100) |_| {
+        if (outcome.session != null) break;
+        try mp.drive(100 * ms);
+    }
+    const token = outcome.token orelse return error.NotEstablished;
+    try testing.expect(outcome.session != null);
+    try testing.expectEqual(@as(usize, 1), sessionCount(server));
+    try driveUntilGone(&mp, server, token, 3 * sec);
+    try testing.expect(lossy.dropped.load(.monotonic) > 0);
+    try testing.expectEqual(@as(usize, 0), sessionCount(server));
+    try testing.expect(outcome.confirmed == null);
+}
+
+test "a registration that expires in the receive admitting another gives its streams up first" {
+    const alloc = testing.allocator;
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 200, .ipv6_enabled = false }, 0, null);
+    defer udp.deinit();
+    try udp.transport().attachBackend(mp.backend());
+    // A never confirms. B's REGISTER arrives only once A's deadline has
+    // passed, and nothing else reaches the broker before it.
+    const Policy = struct {
+        a: ?*ClientDriver = null,
+        b: ?*ClientDriver = null,
+        runtime: *Runtime,
+        a_deadline: u64 = std.math.maxInt(u64),
+        fn dropA(ctx: *anyopaque, _: *const Locator, _: []const u8, _: u64) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            return self.a.?.client.phase == .established;
+        }
+        fn dropB(ctx: *anyopaque, _: *const Locator, _: []const u8, _: u64) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            const now: u64 = @intCast(self.runtime.clock.nowNs());
+            return self.b.?.client.phase == .registering and now <= self.a_deadline;
+        }
+    };
+    var policy: Policy = .{ .runtime = &mp.runtime };
+    const lossy_a = try LossyTransport.init(alloc, udp.transport(), .{ .ctx = &policy, .should_drop = Policy.dropA });
+    defer lossy_a.deinit(alloc);
+    const lossy_b = try LossyTransport.init(alloc, udp.transport(), .{ .ctx = &policy, .should_drop = Policy.dropB });
+    defer lossy_b.deinit(alloc);
+
+    const server_port: u16 = 7400 + 2 * 200 + 10;
+    var server_outcome: Outcome = .{};
+    var server_config = serverAdmission();
+    server_config.max_registrations = 1;
+    server_config.establishment_timeout_ns = 300 * ms;
+    server_config.admission_retry_window_ns = 200 * ms;
+    const server = try ServerDriver.create(alloc, udp.transport(), &mp.runtime, .{
+        .admission = server_config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, server_port),
+        .transport_kind = .udp,
+        .on_admitted = .{ .ctx = &server_outcome, .run = Outcome.admitted },
+        .on_confirmed = .{ .ctx = &server_outcome, .run = Outcome.confirm },
+        .seed = @splat(5),
+    });
+    defer server.destroy();
+    var a_outcome: Outcome = .{};
+    const a = try ClientDriver.create(alloc, lossy_a.transport(), &mp.runtime, .{
+        .admission = clientAdmission(.udp),
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7400 + 2 * 201 + 10),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
+        .on_established = .{ .ctx = &a_outcome, .run = Outcome.accepted },
+        .seed = @splat(6),
+    });
+    defer a.destroy();
+    // B: another participant.
+    var b_sample = golden_client;
+    b_sample[19] ^= 0xff;
+    var b_admission = clientAdmission(.udp);
+    b_admission.client_sample = &b_sample;
+    b_admission.guid_prefix = b_sample[8..20].*;
+    b_admission.incarnation_id = @splat(0x78);
+    var b_outcome: Outcome = .{};
+    const b = try ClientDriver.create(alloc, lossy_b.transport(), &mp.runtime, .{
+        .admission = b_admission,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7400 + 2 * 202 + 10),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
+        .on_established = .{ .ctx = &b_outcome, .run = Outcome.accepted },
+        .seed = @splat(7),
+    });
+    defer b.destroy();
+    policy.a = a;
+    policy.b = b;
+    try server.start();
+    defer server.stop();
+    try a.start();
+    defer a.stop();
+
+    const until = mp.runtime.clock.nowNs() + 10 * sec;
+    while (a_outcome.session == null) {
+        if (mp.runtime.clock.nowNs() >= until) return error.NotEstablished;
+        try mp.drive(100 * ms);
+    }
+    const a_token = server_outcome.token.?;
+    policy.a_deadline = server.server.registration(a_token).?.establishment_deadline;
+    // The broker's timer stays quiet, so only a receive retires A.
+    {
+        server.pump.mu.lock();
+        defer server.pump.mu.unlock();
+        server.pump.stopping = true;
+        mp.runtime.cancelTimer(&server.pump.timer);
+    }
+    try b.start();
+    defer b.stop();
+    while (server_outcome.confirmed == null) {
+        if (mp.runtime.clock.nowNs() >= until) return error.NotConfirmed;
+        try mp.drive(100 * ms);
+    }
+    try testing.expect(server.server.registration(a_token) == null);
+    try testing.expect(b_outcome.session != null);
+    try testing.expectEqual(@as(usize, 1), sessionCount(server));
+    try testing.expect(lossy_b.dropped.load(.monotonic) > 0);
+    server.pump.stopping = false;
 }
 
 test "samples larger than a typical datagram are still admitted: the drivers size their buffers from them" {
@@ -865,6 +1338,7 @@ test "a client driver is admitted by a server driver over TCP, on a connection o
         .local = Locator.tcp4(.{ 127, 0, 0, 1 }, server_port),
         .transport_kind = .tcp,
         .on_admitted = .{ .ctx = &outcome, .run = Outcome.admitted },
+        .on_confirmed = .{ .ctx = &outcome, .run = Outcome.confirm },
         .seed = @splat(3),
     });
     defer server.destroy();
@@ -872,7 +1346,7 @@ test "a client driver is admitted by a server driver over TCP, on a connection o
         .admission = clientAdmission(.tcp),
         .local = Locator.tcp4(.{ 127, 0, 0, 1 }, client_port),
         .broker = Locator.tcp4(.{ 127, 0, 0, 1 }, server_port),
-        .on_established = .{ .ctx = &outcome, .run = Outcome.established },
+        .on_established = .{ .ctx = &outcome, .run = Outcome.accepted },
         .seed = @splat(4),
     });
     defer client.destroy();
@@ -896,16 +1370,16 @@ test "a client driver is admitted by a server driver over TCP, on a connection o
         try testing.expectEqual(@as(usize, 0), client_tcp.connections.count());
     }
 
-    // The unconfirmed registration goes with its connection, well before
-    // its establishment deadline.
-    try testing.expect(server.server.registration(token) != null);
+    // Confirmed over the same connection.
+    try waitConfirmed(&mp, &outcome);
+    try testing.expect(server.server.registration(token).?.confirmed);
+    try testing.expectEqual(@as(usize, 1), sessionCount(server));
+
+    // The registration and its streams go with the connection.
     client.stop();
     client_running = false;
-    for (0..20) |_| {
-        if (server.server.registration(token) == null) break;
-        try mp.drive(100 * ms);
-    }
-    try testing.expect(server.server.registration(token) == null);
+    try driveUntilGone(&mp, server, token, 2 * sec);
+    try testing.expectEqual(@as(usize, 0), sessionCount(server));
 }
 
 test "a TCP client opens a connection for each attempt, so it reaches a broker that starts late" {
@@ -935,7 +1409,7 @@ test "a TCP client opens a connection for each attempt, so it reaches a broker t
         .admission = clientAdmission(.tcp),
         .local = Locator.tcp4(.{ 127, 0, 0, 1 }, client_port),
         .broker = Locator.tcp4(.{ 127, 0, 0, 1 }, server_port),
-        .on_established = .{ .ctx = &outcome, .run = Outcome.established },
+        .on_established = .{ .ctx = &outcome, .run = Outcome.accepted },
         .seed = @splat(7),
     });
     defer client.destroy();

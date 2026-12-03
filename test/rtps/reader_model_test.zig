@@ -226,7 +226,7 @@ const ReaderModel = struct {
 };
 
 fn makeReader(alloc: std.mem.Allocator, rec: *Recording, col: *Collector) !*StatefulReader {
-    const reader = try StatefulReader.init(alloc, READER_GUID, rec.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(alloc, READER_GUID, rec.transport(), true);
     const wp = try WriterProxy.init(alloc, WRITER_GUID, &.{WRITER_LOC}, &.{}, true);
     try reader.addMatchedWriter(wp);
     reader.setCallback(col.callback());

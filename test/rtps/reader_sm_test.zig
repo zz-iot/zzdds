@@ -194,8 +194,6 @@ fn makeReaderWith(
         testing.allocator,
         reader_guid,
         rec.makeTransport(),
-        .keep_all,
-        0,
         reliable,
     );
     const wp = try WriterProxy.init(testing.allocator, writer_guid, &.{writer_loc}, &.{}, reliable);
@@ -218,7 +216,7 @@ test "addMatchedWriter: is_local proxy does not send the match-time AckNack" {
     const writer_loc = Locator.udp4(.{ 127, 0, 0, 1 }, 7400);
 
     var rec: Recording = .{};
-    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), .keep_all, 0, true);
+    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), true);
     defer r.deinit();
 
     var wp = try WriterProxy.init(testing.allocator, writer_guid, &.{writer_loc}, &.{}, true);
@@ -234,7 +232,7 @@ test "addMatchedWriter: non-local proxy still sends the match-time AckNack" {
     const writer_loc = Locator.udp4(.{ 127, 0, 0, 1 }, 7400);
 
     var rec: Recording = .{};
-    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), .keep_all, 0, true);
+    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), true);
     defer r.deinit();
 
     const wp = try WriterProxy.init(testing.allocator, writer_guid, &.{writer_loc}, &.{}, true);
@@ -284,7 +282,7 @@ test "data callbacks run under the reader's lock and on_flush after it is releas
     const writer_loc = Locator.udp4(.{ 127, 0, 0, 1 }, 7400);
 
     var rec: Recording = .{};
-    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), .keep_all, 0, true);
+    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), true);
     defer r.deinit();
     var probe = FlushProbe{ .reader = r };
     r.setCallback(.{ .ctx = &probe, .on_data = FlushProbe.onData, .on_flush = FlushProbe.onFlush });
@@ -328,7 +326,7 @@ test "addOrRefreshMatchedWriter: true for a new match, false for a refresh, true
     const writer_loc = Locator.udp4(.{ 127, 0, 0, 1 }, 7400);
 
     var rec: Recording = .{};
-    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), .keep_all, 0, true);
+    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), true);
     defer r.deinit();
 
     try testing.expect(try r.addOrRefreshMatchedWriter(try WriterProxy.init(testing.allocator, writer_guid, &.{writer_loc}, &.{}, true)));
@@ -663,13 +661,9 @@ test "handleData: duplicate SN is discarded without re-delivery" {
     try r.handleData(writer_guid, ch);
     try r.handleData(writer_guid, ch); // duplicate
 
-    // History cache must have exactly one entry.
-    try testing.expectEqual(@as(usize, 1), r.cache.changes.items.len);
-    // Callback may be called for the first delivery only; not for the duplicate.
-    // (The cache dedup occurs in addReaderChange; callback may or may not fire for dup.)
-    // At minimum: total deliveries <= 2, history has 1 entry.
-    try testing.expect(delivered <= 2);
-    try testing.expectEqual(@as(usize, 1), r.cache.changes.items.len);
+    // Delivered once: the duplicate is turned away by the writer proxy's
+    // received set, before the callback.
+    try testing.expectEqual(@as(usize, 1), delivered);
 }
 
 // ── WriterProxy: out-of-order DATA → AckNack bitmap reflects gap ──────────────
@@ -735,8 +729,6 @@ fn makeReliableReader(
         testing.allocator,
         reader_guid,
         rec.makeTransport(),
-        .keep_all,
-        0,
         true,
     );
     const wp = try WriterProxy.init(testing.allocator, writer_guid, &.{writer_loc}, &.{}, true);
@@ -903,7 +895,7 @@ test "BEST_EFFORT: data from a writer not yet matched is delivered in SN order o
     const reader_guid = makeGuid(0x2C, READER_EID);
     const writer_guid = makeGuid(0x2D, WRITER_EID);
     var rec: Recording = .{};
-    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), .keep_all, 0, false);
+    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), false);
     defer r.deinit();
 
     var recorder = Recorder.init(testing.allocator);
@@ -945,7 +937,7 @@ test "effectiveLocators: dual-stack writer proxy collapses to a single family" {
     const loc_v6 = Locator.udp6(v6Public(1), 7521);
 
     var rec: Recording = .{};
-    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), .keep_all, 0, true);
+    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), true);
     defer r.deinit();
     const wp = try WriterProxy.init(testing.allocator, writer_guid, &.{ loc_v4, loc_v6 }, &.{}, true);
     try r.addMatchedWriter(wp);
@@ -965,7 +957,7 @@ test "effectiveLocators: loopback preferred over public at same family (reader s
     const loc_lo = Locator.udp4(.{ 127, 0, 0, 1 }, 7523);
 
     var rec: Recording = .{};
-    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), .keep_all, 0, true);
+    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), true);
     defer r.deinit();
     // Public listed first so a naive "first-wins" bug (ignoring tier) would fail this.
     const wp = try WriterProxy.init(testing.allocator, writer_guid, &.{ loc_pub, loc_lo }, &.{}, true);
@@ -984,7 +976,7 @@ test "effectiveLocators: unicast-over-multicast preference unchanged when only m
     const loc_mc = Locator.udp4(.{ 239, 255, 0, 1 }, 7524);
 
     var rec: Recording = .{};
-    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), .keep_all, 0, true);
+    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), true);
     defer r.deinit();
     const wp = try WriterProxy.init(testing.allocator, writer_guid, &.{}, &.{loc_mc}, true);
     try r.addMatchedWriter(wp);
@@ -1002,7 +994,7 @@ test "addMatchedWriter: lease refresh recomputes cached selection when locators 
     const loc_lo = Locator.udp4(.{ 127, 0, 0, 1 }, 7526);
 
     var rec: Recording = .{};
-    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), .keep_all, 0, true);
+    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), true);
     defer r.deinit();
 
     // First match: only the public locator is offered.
@@ -1037,7 +1029,7 @@ test "addMatchedWriter: UnsupportedLocatorKind send error is silently ignored" {
     const writer_loc = Locator.udp4(.{ 127, 0, 0, 1 }, 7527);
 
     var rec: Recording = .{ .send_error = error.UnsupportedLocatorKind };
-    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), .keep_all, 0, true);
+    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), true);
     defer r.deinit();
 
     const wp = try WriterProxy.init(testing.allocator, writer_guid, &.{writer_loc}, &.{}, true);
@@ -1056,7 +1048,7 @@ test "addMatchedWriter: a non-UnsupportedLocatorKind send error is logged and sw
     defer std.testing.log_level = prev_log_level;
 
     var rec: Recording = .{ .send_error = error.ConnectionResetByPeer };
-    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), .keep_all, 0, true);
+    const r = try StatefulReader.init(testing.allocator, reader_guid, rec.makeTransport(), true);
     defer r.deinit();
 
     const wp = try WriterProxy.init(testing.allocator, writer_guid, &.{writer_loc}, &.{}, true);
@@ -1139,7 +1131,7 @@ test "protocol_ready: BEST_EFFORT proxy fires ready immediately at match" {
     const writer_loc = Locator.udp4(.{ 127, 0, 0, 1 }, 7602);
 
     var rec: Recording = .{};
-    const r = try StatefulReader.init(alloc, reader_guid, rec.makeTransport(), .keep_all, 0, true);
+    const r = try StatefulReader.init(alloc, reader_guid, rec.makeTransport(), true);
     defer r.deinit();
 
     var pr = ProtocolReadyResult{};
@@ -1219,7 +1211,7 @@ test "addMatchedWriter: proxy-list append OOM releases self.mu instead of leakin
     const writer_loc = Locator.udp4(.{ 127, 0, 0, 1 }, 7607);
 
     var rec: Recording = .{};
-    const r = try StatefulReader.init(alloc, reader_guid, rec.makeTransport(), .keep_all, 0, true);
+    const r = try StatefulReader.init(alloc, reader_guid, rec.makeTransport(), true);
     defer r.deinit();
 
     // Constructed with the real allocator -- addMatchedWriter never takes
@@ -1288,7 +1280,7 @@ const HistoryWait = struct {
 };
 
 fn historyReader(rec: *Recording) !*StatefulReader {
-    return StatefulReader.init(testing.allocator, makeGuid(0x01, READER_EID), rec.makeTransport(), .keep_all, 0, true);
+    return StatefulReader.init(testing.allocator, makeGuid(0x01, READER_EID), rec.makeTransport(), true);
 }
 
 test "a historical-data wait covers the writers that owed history when it began" {
@@ -1417,25 +1409,6 @@ test "history the reader drops fails the wait; history it filters does not" {
         const expected: history_wait.Outcome = if (dropped) .part_failed else .satisfied;
         try testing.expectEqual(@as(?history_wait.Outcome, expected), wait.outcome());
     }
-}
-
-test "history the protocol reader's cache has no room for fails the wait" {
-    var rec: Recording = .{};
-    const r = try historyReader(&rec);
-    defer r.deinit();
-    const a = makeGuid(0x02, WRITER_EID);
-    try matchHistoryWriter(r, a, 7300);
-
-    var wait: HistoryWait = undefined;
-    try wait.begin(r, null);
-    defer wait.end(r);
-    r.handleHeartbeat(a, READER_EID, 1, 1, 1, false);
-    const cache_alloc = r.cache.alloc;
-    var failing = std.testing.FailingAllocator.init(cache_alloc, .{ .fail_index = 0 });
-    r.cache.alloc = failing.allocator();
-    defer r.cache.alloc = cache_alloc;
-    try testing.expectError(error.OutOfMemory, deliverSamples(r, a, 1, 1));
-    try testing.expectEqual(@as(?history_wait.Outcome, .part_failed), wait.outcome());
 }
 
 test "a dropped live sample does not fail a historical-data wait" {

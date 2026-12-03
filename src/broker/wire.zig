@@ -177,6 +177,26 @@ pub fn writeFrame(out: []u8, operation: Operation, value: anytype) ![]u8 {
     return finishFrame(out, operation, w.len);
 }
 
+/// Serializes an established `operation` Frame into `out`: the final
+/// `Envelope` (`request_id`, `required_features`) around `body`, the
+/// operation's body type, encoded as an independent blob. A full `out` is
+/// `error.NoSpaceLeft`.
+pub fn writeEnvelope(out: []u8, operation: Operation, request_id: schema.Id128, required_features: []const u32, body: anytype) ![]u8 {
+    std.debug.assert(operation.mapping() == .established);
+    if (required_features.len > 128) return error.SequenceTooLong;
+    const fixed = 16 + 4 + 4 * required_features.len + 4;
+    if (out.len < header_len + fixed) return error.NoSpaceLeft;
+    const env = out[header_len..];
+    env[0..16].* = request_id;
+    std.mem.writeInt(u32, env[16..20], @intCast(required_features.len), .little);
+    for (required_features, 0..) |f, k| std.mem.writeInt(u32, env[20 + 4 * k ..][0..4], f, .little);
+    // The body aligns from its own first byte; `fixed` is a multiple of 4.
+    var w = zidl_cdr.RuntimeWriter.initFixed(env[fixed..], .xcdr2, .little);
+    @TypeOf(body).serialize(&w, body) catch |e| return if (e == error.Overflow) error.NoSpaceLeft else e;
+    std.mem.writeInt(u32, env[fixed - 4 ..][0..4], @intCast(w.len), .little);
+    return finishFrame(out, operation, fixed + w.len);
+}
+
 // Decoding adds to the generated decoders' errors `error.WrongOperation`
 // (the Frame's operation has the other body mapping) and
 // `error.TrailingBytes` (a body not consumed exactly).
@@ -380,6 +400,26 @@ test "an established frame's envelope and operation body decode in place" {
     try testing.expectEqual(@as(u64, 23), sync.ready_through_delivery_seq);
     var accept: schema.AcceptReply.View = .{};
     try testing.expectError(error.WrongOperation, decodeBootstrap(schema.AcceptReply, frame, &accept, testing.allocator));
+}
+
+test "an envelope written around an operation body is the golden frame's bytes" {
+    var buf: [256]u8 = undefined;
+    const sync: schema.ViewSync = .{ .view_generation = 5, .ready_through_delivery_seq = 23 };
+    try testing.expectEqualSlices(u8, &view_sync_frame, try writeEnvelope(&buf, .view_sync, @splat(0x33), &.{}, sync));
+
+    // Required features before a body that needs padding at its end.
+    const request: schema.ViewRequest = .{ .view_mode = schema.VIEW_ALL, .view_generation = 9 };
+    const frame = try preflight(try writeEnvelope(&buf, .view_request, @splat(1), &.{ 2, 6 }, request), buf.len);
+    const env = try decodeEnvelope(frame);
+    try testing.expectEqual(@as(usize, 2), env.required_features.count());
+    var view: schema.ViewRequest.View = .{};
+    defer view.deinit(testing.allocator);
+    try env.decodeBody(schema.ViewRequest, &view, testing.allocator);
+    try testing.expectEqual(schema.VIEW_ALL, view.view_mode);
+    try testing.expectEqual(@as(u64, 9), view.view_generation);
+
+    try testing.expectError(error.NoSpaceLeft, writeEnvelope(buf[0..100], .view_request, @splat(1), &.{}, request));
+    try testing.expectError(error.NoSpaceLeft, writeEnvelope(buf[0..40], .view_request, @splat(1), &.{}, request));
 }
 
 test "established bodies must be consumed exactly" {
