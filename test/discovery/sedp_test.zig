@@ -123,6 +123,7 @@ const SnapshotW = struct {
     user_data: []u8,
     partitions: [][]u8, // owned deep copy of WriterData.partition_names
     qos: dwire.DiscoveredWriterData, // owned clone
+    origin: ?iface.origin.Version = null,
     alloc: std.mem.Allocator,
     fn deinit(self: *@This()) void {
         self.alloc.free(self.topic);
@@ -223,6 +224,7 @@ const Recorder = struct {
             .user_data = user_data,
             .partitions = parts,
             .qos = qos,
+            .origin = d.origin,
         };
         self.writers_found.append(self.alloc, s) catch {};
     }
@@ -262,6 +264,8 @@ const Participant = struct {
     sedp: *SedpEndpoints,
     cbs: *Callbacks,
     rec: *Recorder,
+    /// The vendor its peers' SPDP samples are taken to come from.
+    peer_vendor: iface.VendorId = .{ .bytes = .{ 0x00, 0x00 } },
 
     fn init(net: *MockNetwork, p: u8) !Participant {
         const alloc = testing.allocator;
@@ -337,7 +341,7 @@ const Participant = struct {
             .default_multicast_locators = &.{},
             .lease_duration_ms = 10_000,
             .builtin_endpoint_set = ALL_SEDP_ENDPOINTS,
-            .vendor_id = .{ .bytes = .{ 0x00, 0x00 } },
+            .vendor_id = self.peer_vendor,
         };
         SedpEndpoints.onParticipantDiscovered(self.sedp, &data);
     }
@@ -1389,4 +1393,43 @@ test "SEDP: a writer prepared again is announced with the replacement only once 
     try testing.expect(!std.meta.eql(first, r.sedp.pub_writer.?.cache.changes.items[0].sequence_number));
     r.sedp.retractWriter(guid);
     try testing.expectEqualSlices(history_kind, &.{.not_alive_disposed}, r.history(&buf));
+}
+
+test "SEDP: a zzdds peer's writer arrives with its origin version, and its disposal with the removal version is applied" {
+    const net = try MockNetwork.init(testing.allocator);
+    defer net.deinit();
+
+    var local = try Participant.init(net, 0x07);
+    var remote = try Participant.init(net, 0x08);
+    defer local.deinit();
+    defer remote.deinit();
+    remote.peer_vendor = zzdds.rtps.message.header.VENDOR_ID;
+
+    local.discoverPeer(0x08);
+    remote.discoverPeer(0x07);
+
+    const version: iface.origin.Version = .{ .incarnation = @splat(0x71), .revision = 1 };
+    const writer_guid = makeGuid(0x07, 0x10);
+    try announceWriterNow(local.sedp, &.{
+        .guid = writer_guid,
+        .participant_guid = makeGuid(0x07, 0x01),
+        .topic_name = "T",
+        .type_name = "TT",
+        .qos = .{},
+        .type_object = &.{},
+        .type_info_cdr = &.{},
+        .origin = version,
+        .removal_origin = .{ .incarnation = version.incarnation, .revision = 2 },
+    });
+    net.deliverAll();
+    try testing.expectEqual(@as(usize, 1), remote.rec.writers_found.items.len);
+    try testing.expectEqual(@as(?iface.origin.Version, version), remote.rec.writers_found.items[0].origin);
+
+    local.sedp.retractWriter(writer_guid);
+    const disposal = local.sedp.pub_writer.?.cache.changes.items[0];
+    try testing.expectEqual(zzdds.rtps.history.ChangeKind.not_alive_disposed, disposal.kind);
+    const removal: iface.origin.Version = .{ .incarnation = version.incarnation, .revision = 2 };
+    try testing.expectEqualSlices(u8, &removal.encode(.little), disposal.inline_qos);
+    net.deliverAll();
+    try testing.expectEqual(@as(usize, 1), remote.rec.writers_lost.items.len);
 }

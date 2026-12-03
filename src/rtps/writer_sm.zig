@@ -274,6 +274,7 @@ pub const StatelessWriter = struct {
                     null,
                 .is_key = ch.kind != .alive,
                 .status_info = statusInfoFromKind(ch.kind),
+                .inline_qos_params = ch.inline_qos,
             }, ch.data);
             self.tracer.submit(.{ .send_data = .{
                 .src_prefix = self.guid.prefix,
@@ -1666,6 +1667,7 @@ pub const StatefulWriter = struct {
                     .group_seq_num = ch.group_seq_num,
                     .group_coherent_sn = ch.group_coherent_sn,
                     .writer_group_info = ch.writer_group_info,
+                    .inline_qos_params = ch.inline_qos,
                     .lifespan = if (ch.kind == .alive) self.lifespan else null,
                 }, ch.data);
                 for (locs) |loc| {
@@ -1846,6 +1848,8 @@ pub const StatefulWriter = struct {
             group_seq_num: ?SequenceNumber,
             group_coherent_sn: ?SequenceNumber,
             writer_group_info: ?[4]u8,
+            /// Held by `payload`.
+            inline_qos: []const u8 = &.{},
             marker: ?EndMarker = null,
         };
         var changes: std.ArrayListUnmanaged(ChangeSnapshot) = .empty;
@@ -1910,6 +1914,7 @@ pub const StatefulWriter = struct {
                 .group_seq_num = ch.group_seq_num,
                 .group_coherent_sn = ch.group_coherent_sn,
                 .writer_group_info = ch.writer_group_info,
+                .inline_qos = ch.inline_qos,
             }) catch |err| {
                 held.release();
                 return err;
@@ -1976,6 +1981,7 @@ pub const StatefulWriter = struct {
                     .group_seq_num = c.group_seq_num,
                     .group_coherent_sn = c.group_coherent_sn,
                     .writer_group_info = c.writer_group_info,
+                    .inline_qos_params = c.inline_qos,
                     .lifespan = if (c.kind == .alive) self_lifespan else null,
                 }, c.payload.bytes);
             }
@@ -2272,6 +2278,8 @@ pub const StatefulWriter = struct {
     /// hold on `data`, and sends it. With `uses_reservation`, the
     /// change takes a slot `reserveChanges` made; without, it must replace
     /// its instance's change under KEEP_LAST 1. Not for coherent sets.
+    /// `inline_qos` is sent with it (`CacheChange.inline_qos`), held by
+    /// `data`'s owner.
     pub fn writeReserved(
         self: *Self,
         kind: ChangeKind,
@@ -2280,11 +2288,12 @@ pub const StatefulWriter = struct {
         key_hash: [16]u8,
         data: PayloadRef,
         uses_reservation: bool,
+        inline_qos: []const u8,
     ) SequenceNumber {
         self.mu.lock();
         defer self.mu.unlock();
         std.debug.assert(!self.coherent_active);
-        const sn = self.cache.addReservedWriterChange(kind, self.guid, source_timestamp, instance_handle, key_hash, data, uses_reservation);
+        const sn = self.cache.addReservedWriterChange(kind, self.guid, source_timestamp, instance_handle, key_hash, data, uses_reservation, inline_qos);
         self.last_committed_sn = sn;
         if (self.cache.getChange(sn)) |ch| {
             self.sendChangeToAllLocked(ch, true);
@@ -2586,6 +2595,7 @@ pub const StatefulWriter = struct {
                             .group_seq_num = ch.group_seq_num,
                             .group_coherent_sn = ch.group_coherent_sn,
                             .writer_group_info = ch.writer_group_info,
+                            .inline_qos_params = ch.inline_qos,
                             .lifespan = if (ch.kind == .alive) w.lifespan else null,
                         }, ch.data);
                         for (proxy.effectiveLocators()) |loc| sendIovecs(w.transport, &loc, b.iovecs()) catch {};
@@ -2847,6 +2857,8 @@ pub const StatefulWriter = struct {
             const ch_group_seq_num = ch.group_seq_num;
             const ch_group_coherent_sn = ch.group_coherent_sn;
             const ch_writer_group_info = ch.writer_group_info;
+            // Held, like the payload, by `held`.
+            const ch_inline_qos = ch.inline_qos;
             const ch_source_timestamp = ch.source_timestamp;
             const self_guid = self.guid;
             const self_lifespan = self.lifespan;
@@ -2872,6 +2884,7 @@ pub const StatefulWriter = struct {
                     .group_seq_num = ch_group_seq_num,
                     .group_coherent_sn = ch_group_coherent_sn,
                     .writer_group_info = ch_writer_group_info,
+                    .inline_qos_params = ch_inline_qos,
                     .lifespan = if (ch_kind == .alive) self_lifespan else null,
                 }, held.bytes);
                 if (!sendDataIovecs(self_transport, s.locs[0..s.n_locs], b.iovecs(), self_hold)) {

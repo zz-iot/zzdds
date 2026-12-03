@@ -114,6 +114,10 @@ pub const CacheChange = struct {
     data: []const u8,
     /// The owner of `data`, or null when it is borrowed (or empty).
     owner: ?*PayloadOwner = null,
+    /// More inline QoS parameters to send with the change, encoded as
+    /// `MessageBuilder.DataParams.inline_qos_params`, and held like `data`.
+    /// Not sent with a change that is fragmented.
+    inline_qos: []const u8 = &.{},
     /// When non-null, this change is part of a coherent set.
     /// Value = the writer SN of the set's first sample; emitted as PID_COHERENT_SET.
     coherent_set_sn: ?SequenceNumber = null,
@@ -303,9 +307,12 @@ pub const HistoryCache = struct {
         key_hash: [16]u8,
         data: PayloadRef,
         uses_reservation: bool,
+        inline_qos: []const u8,
     ) SequenceNumber {
         if (uses_reservation) self.reserved -= 1;
-        return self.addOwnedLocked(kind, writer_guid, source_timestamp, instance_handle, key_hash, data);
+        const sn = self.addOwnedLocked(kind, writer_guid, source_timestamp, instance_handle, key_hash, data);
+        self.changes.items[self.changes.items.len - 1].inline_qos = inline_qos;
+        return sn;
     }
 
     /// Adds a change holding `data` into capacity already made.

@@ -16,7 +16,6 @@ const client_admission = @import("client_admission.zig");
 const config_mod = @import("../config/schema.zig");
 const tr = @import("../transport/interface.zig");
 const runtime_mod = @import("../runtime/core.zig");
-const guid_gen = @import("../util/guid_gen.zig");
 const log_mod = @import("../log.zig");
 const TcpTransport = @import("../transport/tcp.zig").TcpTransport;
 
@@ -64,6 +63,9 @@ pub const Client = struct {
         domain_id: u32,
         domain_tag: []const u8,
         guid_prefix: [12]u8,
+        /// The participant's incarnation, which its SPDP sample's origin
+        /// version carries.
+        incarnation: [16]u8,
         /// The participant's announced SPDP payload; copied.
         sample: []const u8,
         /// The participant's discovery transport, for a UDP broker.
@@ -106,8 +108,6 @@ pub const Client = struct {
                 .ip6 => Locator.tcp6(loopback6, 0),
             },
         };
-        var incarnation: schema.Id128 = undefined;
-        guid_gen.fillOsRandom(&incarnation);
 
         const self = try alloc.create(Client);
         errdefer alloc.destroy(self);
@@ -137,7 +137,7 @@ pub const Client = struct {
                 .domain_id = params.domain_id,
                 .domain_tag = params.domain_tag,
                 .guid_prefix = params.guid_prefix,
-                .incarnation_id = incarnation,
+                .incarnation_id = params.incarnation,
                 .client_sample = params.sample,
                 .view_mode = schema.VIEW_ALL,
                 .receive_limits = .{ .maximum_frame_bytes = max_frame },

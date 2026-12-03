@@ -44,6 +44,7 @@ const IngressBudget = @import("../transport/ingress_budget.zig").IngressBudget;
 const TcpTransport = @import("../transport/tcp.zig").TcpTransport;
 const shmem_transport = @import("../transport/shmem/transport.zig");
 const broker_client = @import("../broker/participant_client.zig");
+const guid_gen = @import("../util/guid_gen.zig");
 const ShmemTransport = shmem_transport.ShmemTransport;
 const Composite = @import("../transport/composite.zig").Composite;
 const security_if = @import("../security/interface.zig");
@@ -1212,6 +1213,12 @@ pub const DomainParticipantImpl = struct {
     /// Wire tracer for discovery's built-in endpoints, handed to the
     /// discovery plugin when it starts serving this participant.
     discovery_tracer: trace_mod.Tracer,
+    /// This participant's incarnation and the origin revisions its discovery
+    /// announcements take (docs/design/broker/coexistence.md "Origin update
+    /// boundary"): one for each prepared change of an endpoint, and one for
+    /// each participant sample SPDP builds. The broker client registers
+    /// under the same incarnation.
+    origin_clock: disc.origin.Clock,
 
     /// The clock internal interval timers (deadline, liveliness) read: its
     /// runtime's.
@@ -1373,6 +1380,7 @@ pub const DomainParticipantImpl = struct {
             .meta_userdata_listen_port = 0,
             .tracer = trace_mod.Tracer.noop(),
             .discovery_tracer = trace_mod.Tracer.noop(),
+            .origin_clock = .init(freshIncarnation()),
             .timer_clock = timer_clock,
             .mu = .{},
         };
@@ -1708,6 +1716,7 @@ pub const DomainParticipantImpl = struct {
             .service_parameters = service_parameters,
             .data_reachable = data_reachable,
             .tracer = self.discovery_tracer,
+            .origin_clock = &self.origin_clock,
         };
         try self.discovery.start(&ann, &self.disc_callbacks);
         {
@@ -1799,6 +1808,15 @@ pub const DomainParticipantImpl = struct {
         // become due (armCheck).
     }
 
+    /// A participant incarnation: random, and never all zero, which the
+    /// origin-version extension reserves.
+    fn freshIncarnation() [16]u8 {
+        var out: [16]u8 = undefined;
+        guid_gen.fillOsRandom(&out);
+        if (std.mem.allEqual(u8, &out, 0)) out[15] = 1;
+        return out;
+    }
+
     /// Sends the broker this participant's SPDP announcement: to a UDP
     /// broker from its metatraffic port, where discovery already listens;
     /// to a TCP broker on a connection of the client's own.
@@ -1810,6 +1828,7 @@ pub const DomainParticipantImpl = struct {
             .domain_id = @intCast(self.domain_id),
             .domain_tag = self.config.domain.tag,
             .guid_prefix = self.guid.prefix.bytes,
+            .incarnation = self.origin_clock.incarnation,
             .sample = sample,
             .udp = self.discovery_transport,
             .metatraffic = meta,
@@ -4771,6 +4790,9 @@ pub const DomainParticipantImpl = struct {
                 // takes a copy.
                 const topic_data: topic_mod.TopicData = if (ep.topic) |t| try t.topicData(self.alloc) else .{};
                 defer freeOctets(self.alloc, topic_data.bytes);
+                // This content's version, then its disposal's.
+                const version = self.origin_clock.next();
+                const removal = self.origin_clock.next();
                 const borrowed: AnnouncementOf(kind) = switch (kind) {
                     .writer => .{
                         .guid = ep.guid,
@@ -4785,6 +4807,8 @@ pub const DomainParticipantImpl = struct {
                         .topic_data = topic_data.bytes,
                         .type_object = &.{},
                         .type_info_cdr = self.type_info_registry.get(ep.type_name) orelse &.{},
+                        .origin = version,
+                        .removal_origin = removal,
                     },
                     .reader => .{
                         .guid = ep.guid,
@@ -4797,6 +4821,8 @@ pub const DomainParticipantImpl = struct {
                         .group_data = group_data orelse ep.group_data,
                         .topic_data = topic_data.bytes,
                         .type_info_cdr = self.type_info_registry.get(ep.type_name) orelse &.{},
+                        .origin = version,
+                        .removal_origin = removal,
                     },
                 };
                 staged.appendAssumeCapacity(.{
