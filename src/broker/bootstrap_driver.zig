@@ -602,6 +602,9 @@ pub const ServerDriver = struct {
     /// Without them the registration is withdrawn: nothing could confirm it.
     fn installSession(self: *ServerDriver, token: server_admission.Token, path: server_admission.Path, from: Locator, channel: Channel) bool {
         const reg = self.server.registration(token).?;
+        // The server may have expired a registration within this receive,
+        // to make room for this one: its streams go first.
+        self.retireSessions();
         const session = for (self.sessions) |*free| {
             if (free.streams == null) break free;
         } else unreachable; // One per registration, and retired ones are dropped.
@@ -997,6 +1000,111 @@ test "a registration whose client never confirms ACCEPT retires at its deadline,
     try testing.expect(lossy.dropped.load(.monotonic) > 0);
     try testing.expectEqual(@as(usize, 0), sessionCount(server));
     try testing.expect(outcome.confirmed == null);
+}
+
+test "a registration that expires in the receive admitting another gives its streams up first" {
+    const alloc = testing.allocator;
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 200, .ipv6_enabled = false }, 0, null);
+    defer udp.deinit();
+    try udp.transport().attachBackend(mp.backend());
+    // A never confirms. B's REGISTER arrives only once A's deadline has
+    // passed, and nothing else reaches the broker before it.
+    const Policy = struct {
+        a: ?*ClientDriver = null,
+        b: ?*ClientDriver = null,
+        runtime: *Runtime,
+        a_deadline: u64 = std.math.maxInt(u64),
+        fn dropA(ctx: *anyopaque, _: *const Locator, _: []const u8, _: u64) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            return self.a.?.client.phase == .established;
+        }
+        fn dropB(ctx: *anyopaque, _: *const Locator, _: []const u8, _: u64) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            const now: u64 = @intCast(self.runtime.clock.nowNs());
+            return self.b.?.client.phase == .registering and now <= self.a_deadline;
+        }
+    };
+    var policy: Policy = .{ .runtime = &mp.runtime };
+    const lossy_a = try LossyTransport.init(alloc, udp.transport(), .{ .ctx = &policy, .should_drop = Policy.dropA });
+    defer lossy_a.deinit(alloc);
+    const lossy_b = try LossyTransport.init(alloc, udp.transport(), .{ .ctx = &policy, .should_drop = Policy.dropB });
+    defer lossy_b.deinit(alloc);
+
+    const server_port: u16 = 7400 + 2 * 200 + 10;
+    var server_outcome: Outcome = .{};
+    var server_config = serverAdmission();
+    server_config.max_registrations = 1;
+    server_config.establishment_timeout_ns = 300 * ms;
+    server_config.admission_retry_window_ns = 200 * ms;
+    const server = try ServerDriver.create(alloc, udp.transport(), &mp.runtime, .{
+        .admission = server_config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, server_port),
+        .transport_kind = .udp,
+        .on_admitted = .{ .ctx = &server_outcome, .run = Outcome.admitted },
+        .on_confirmed = .{ .ctx = &server_outcome, .run = Outcome.confirm },
+        .seed = @splat(5),
+    });
+    defer server.destroy();
+    var a_outcome: Outcome = .{};
+    const a = try ClientDriver.create(alloc, lossy_a.transport(), &mp.runtime, .{
+        .admission = clientAdmission(.udp),
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7400 + 2 * 201 + 10),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
+        .on_established = .{ .ctx = &a_outcome, .run = Outcome.accepted },
+        .seed = @splat(6),
+    });
+    defer a.destroy();
+    // B: another participant.
+    var b_sample = golden_client;
+    b_sample[19] ^= 0xff;
+    var b_admission = clientAdmission(.udp);
+    b_admission.client_sample = &b_sample;
+    b_admission.guid_prefix = b_sample[8..20].*;
+    b_admission.incarnation_id = @splat(0x78);
+    var b_outcome: Outcome = .{};
+    const b = try ClientDriver.create(alloc, lossy_b.transport(), &mp.runtime, .{
+        .admission = b_admission,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, 7400 + 2 * 202 + 10),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
+        .on_established = .{ .ctx = &b_outcome, .run = Outcome.accepted },
+        .seed = @splat(7),
+    });
+    defer b.destroy();
+    policy.a = a;
+    policy.b = b;
+    try server.start();
+    defer server.stop();
+    try a.start();
+    defer a.stop();
+
+    const until = mp.runtime.clock.nowNs() + 10 * sec;
+    while (a_outcome.session == null) {
+        if (mp.runtime.clock.nowNs() >= until) return error.NotEstablished;
+        try mp.drive(100 * ms);
+    }
+    const a_token = server_outcome.token.?;
+    policy.a_deadline = server.server.registration(a_token).?.establishment_deadline;
+    // The broker's timer stays quiet, so only a receive retires A.
+    {
+        server.pump.mu.lock();
+        defer server.pump.mu.unlock();
+        server.pump.stopping = true;
+        mp.runtime.cancelTimer(&server.pump.timer);
+    }
+    try b.start();
+    defer b.stop();
+    while (server_outcome.confirmed == null) {
+        if (mp.runtime.clock.nowNs() >= until) return error.NotConfirmed;
+        try mp.drive(100 * ms);
+    }
+    try testing.expect(server.server.registration(a_token) == null);
+    try testing.expect(b_outcome.session != null);
+    try testing.expectEqual(@as(usize, 1), sessionCount(server));
+    try testing.expect(lossy_b.dropped.load(.monotonic) > 0);
+    server.pump.stopping = false;
 }
 
 test "samples larger than a typical datagram are still admitted: the drivers size their buffers from them" {

@@ -32,6 +32,7 @@ const Runtime = runtime_mod.Runtime;
 const Guid = guid_mod.Guid;
 const GuidPrefix = guid_mod.GuidPrefix;
 const EntityId = guid_mod.EntityId;
+const EntityIds = guid_mod.EntityIds;
 const StatefulWriter = writer_sm.StatefulWriter;
 const StatefulReader = reader_sm.StatefulReader;
 const CacheChange = history_mod.CacheChange;
@@ -183,6 +184,9 @@ pub const Streams = struct {
         const r = try StatefulReader.init(self.alloc, guidOf(self.config.local[k].reader_guid), self.output.transport(), .keep_last, 1, true);
         errdefer r.deinit();
         r.setReassemblyLimits(.{ .max_samples = 2, .max_bytes = self.config.max_receive_frame_bytes });
+        // Frames behind a missing one: the peer has at most this many
+        // unacknowledged; past either limit they wait for repair.
+        r.setPendingLimits(.{ .max_samples = self.config.max_unacknowledged, .max_bytes = self.config.max_receive_frame_bytes });
         r.setCallback(.{ .ctx = &self.sinks[k], .on_data = onData, .on_flush = onFlush });
         var proxy = try reader_sm.WriterProxy.init(self.alloc, guidOf(self.config.remote[k].writer_guid), &.{self.config.peer}, &.{}, true);
         r.addMatchedWriter(proxy) catch |e| {
@@ -225,6 +229,9 @@ pub const Streams = struct {
     /// go to their state machines; the rest are ignored.
     pub fn onMessage(self: *Streams, data: []const u8) void {
         var it = parser.MessageIterator.init(data) catch return;
+        // What reached the readers before a malformed submessage is still
+        // handed over.
+        defer self.handOver();
         var sender = it.header.guid_prefix;
         var vendor = it.header.vendor_id;
         var addressed = true;
@@ -241,13 +248,12 @@ pub const Streams = struct {
                 else => if (addressed and sender.eql(self.remote_prefix) and vendor.eql(header_mod.VENDOR_ID)) self.route(sm, timestamp),
             }
         }
-        self.handOver();
     }
 
     fn route(self: *Streams, sm: sub.SubMessage, timestamp: time_mod.RtpsTimestamp) void {
         switch (sm) {
             .data => |d| {
-                const k = self.fromPeerWriter(d.writer_entity_id) orelse return;
+                const k = self.fromPeerWriter(d.writer_entity_id, d.reader_entity_id) orelse return;
                 if (!d.hasData() or d.isKey()) return;
                 const change: CacheChange = .{
                     .kind = .alive,
@@ -261,19 +267,19 @@ pub const Streams = struct {
                 self.readers[k].handleData(change.writer_guid, change) catch {};
             },
             .data_frag => |df| {
-                const k = self.fromPeerWriter(df.writer_entity_id) orelse return;
+                const k = self.fromPeerWriter(df.writer_entity_id, df.reader_entity_id) orelse return;
                 self.readers[k].handleDataFrag(self.peerWriter(k), timestamp, df) catch {};
             },
             .heartbeat => |hb| {
-                const k = self.fromPeerWriter(hb.writer_entity_id) orelse return;
+                const k = self.fromPeerWriter(hb.writer_entity_id, hb.reader_entity_id) orelse return;
                 self.readers[k].handleHeartbeat(self.peerWriter(k), hb.reader_entity_id, hb.first_sn, hb.last_sn, hb.count, hb.isFinal());
             },
             .heartbeat_frag => |hf| {
-                const k = self.fromPeerWriter(hf.writer_entity_id) orelse return;
+                const k = self.fromPeerWriter(hf.writer_entity_id, hf.reader_entity_id) orelse return;
                 self.readers[k].handleHeartbeatFrag(self.peerWriter(k), hf.writer_sn, hf.last_fragment_num, hf.count);
             },
             .gap => |g| {
-                const k = self.fromPeerWriter(g.writer_entity_id) orelse return;
+                const k = self.fromPeerWriter(g.writer_entity_id, g.reader_entity_id) orelse return;
                 self.readers[k].handleGap(self.peerWriter(k), g.gap_start, g.gap_list);
             },
             .acknack => |an| {
@@ -288,9 +294,14 @@ pub const Streams = struct {
         }
     }
 
-    /// The class whose peer writer is `writer`.
-    fn fromPeerWriter(self: *const Streams, writer: EntityId) ?usize {
-        for (0..2) |k| if (guidOf(self.config.remote[k].writer_guid).entity_id.eql(writer)) return k;
+    /// The class whose peer writer is `writer`, addressing that class's
+    /// reader or any.
+    fn fromPeerWriter(self: *const Streams, writer: EntityId, reader: EntityId) ?usize {
+        for (0..2) |k| {
+            if (!guidOf(self.config.remote[k].writer_guid).entity_id.eql(writer)) continue;
+            if (!reader.eql(EntityIds.unknown) and !reader.eql(guidOf(self.config.local[k].reader_guid).entity_id)) return null;
+            return k;
+        }
         return null;
     }
 
@@ -724,4 +735,60 @@ test "only the peer's messages to this side's endpoints are taken, and only fram
     try client.send(.control, try testFrame(&buf, 2, 0));
     h.link.pump();
     try testing.expectEqual(@as(usize, 2), h.received[1].frames.items.len);
+}
+
+/// The offset of the first submessage with `id` in an RTPS message.
+fn submessageAt(msg: []const u8, id: u8) usize {
+    var at: usize = 20;
+    while (at + 4 <= msg.len) {
+        if (msg[at] == id) return at;
+        const len = if (msg[at + 1] & 1 != 0) std.mem.readInt(u16, msg[at + 2 ..][0..2], .little) else std.mem.readInt(u16, msg[at + 2 ..][0..2], .big);
+        at += 4 + len;
+    }
+    unreachable;
+}
+
+test "DATA for another reader of the peer is ignored, and the stream takes its SN later" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    const client = try h.open(0, .{});
+    const broker = try h.open(1, .{});
+    try client.startOutput();
+    h.link.pump();
+
+    var buf: [512]u8 = undefined;
+    try client.send(.control, try testFrame(&buf, 1, 0));
+    const data = h.link.queue.items[0].bytes;
+    // The DATA's readerId names the broker's STATE reader instead.
+    const misaddressed = try testing.allocator.dupe(u8, data);
+    defer testing.allocator.free(misaddressed);
+    const at = submessageAt(misaddressed, 0x15);
+    misaddressed[at + 8 ..][0..4].* = pairs(broker_prefix, 1)[1].reader_guid[12..16].*;
+    broker.onMessage(misaddressed);
+    try testing.expectEqual(@as(usize, 0), h.received[1].frames.items.len);
+
+    h.link.pump();
+    try testing.expectEqual(@as(usize, 1), h.received[1].frames.items.len);
+}
+
+test "frames before a malformed submessage are still handed over" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    const client = try h.open(0, .{});
+    const broker = try h.open(1, .{});
+    try client.startOutput();
+    h.link.pump();
+
+    var buf: [512]u8 = undefined;
+    try client.send(.control, try testFrame(&buf, 1, 0));
+    const data = h.link.queue.items[0].bytes;
+    // A trailing submessage whose length runs past the message.
+    const truncated = try testing.allocator.alloc(u8, data.len + 4);
+    defer testing.allocator.free(truncated);
+    @memcpy(truncated[0..data.len], data);
+    truncated[data.len..][0..4].* = .{ 0x15, 0x01, 0xff, 0x00 };
+    broker.onMessage(truncated);
+    try testing.expectEqual(@as(usize, 1), h.received[1].frames.items.len);
 }

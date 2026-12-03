@@ -42,6 +42,13 @@ pub const Transport = iface.Transport;
 pub const Locator = iface.Locator;
 pub const ReassemblyEntry = reassembly_mod.ReassemblyEntry;
 pub const ReassemblyLimits = reassembly_mod.Limits;
+
+/// What a reliable reader holds per writer, received out of order and
+/// waiting behind a missing SN. Zero is unlimited.
+pub const PendingLimits = struct {
+    max_samples: u32 = 0,
+    max_bytes: u32 = 0,
+};
 pub const UnmatchedCache = unmatched_mod.UnmatchedCache;
 pub const Prematch = unmatched_mod.Prematch;
 pub const MatchCommit = writer_sm.MatchCommit;
@@ -296,6 +303,8 @@ pub const StatefulReader = struct {
     sample_processor: ?SampleProcessor = null,
     /// Per matched writer (see setReassemblyLimits).
     reassembly_limits: ReassemblyLimits = .{},
+    /// Per matched writer (see setPendingLimits).
+    pending_limits: PendingLimits = .{},
     mu: mutex_mod.Mutex,
     tracer: trace.Tracer,
     /// When true, out-of-order changes are buffered per WriterProxy and
@@ -357,6 +366,13 @@ pub const StatefulReader = struct {
     /// Set before the reader is published.
     pub fn setReassemblyLimits(self: *Self, limits: ReassemblyLimits) void {
         self.reassembly_limits = limits;
+    }
+
+    /// Set before the reader is published. A change past a limit is not
+    /// held, nor counted received: the writer repairs it once the SNs
+    /// before it have arrived.
+    pub fn setPendingLimits(self: *Self, limits: PendingLimits) void {
+        self.pending_limits = limits;
     }
 
     /// Install before the protocol reader is published. Its independent pin
@@ -810,6 +826,17 @@ pub const StatefulReader = struct {
         }
     }
 
+    /// Whether `wp` may hold one more out-of-order change of `len` bytes
+    /// within `pending_limits`.
+    fn pendingRoomLocked(self: *const Self, wp: *const WriterProxy, len: usize) bool {
+        const lim = self.pending_limits;
+        if (lim.max_samples != 0 and wp.pending_changes.items.len >= lim.max_samples) return false;
+        if (lim.max_bytes == 0) return true;
+        var bytes: u64 = len;
+        for (wp.pending_changes.items) |pc| bytes += pc.data.len;
+        return bytes <= lim.max_bytes;
+    }
+
     const Admission = enum { start, skip, never };
 
     /// Whether `wp` may start reassembling `sn`, which declares `size` bytes,
@@ -984,6 +1011,7 @@ pub const StatefulReader = struct {
                 for (wp.pending_changes.items) |pc| {
                     if (pc.sequence_number == sn) return;
                 }
+                if (!self.pendingRoomLocked(wp, change.data.len)) return;
                 // Buffer the change (including EOC markers, which have data.len == 0)
                 // so deliverPendingLocked can fire on_eoc when the gap fills.  Without
                 // buffering the EOC, the writer's coherent set would never end.
@@ -2569,4 +2597,55 @@ test "checked sample processing also rejects malformed data held before matching
     _ = try reader.addOrRefreshMatchedWriterWith(try WriterProxy.init(testing.allocator, writer, &.{}, &.{}, true), &prematch, null);
     try testing.expectEqual(@as(usize, 1), processor.calls);
     try testing.expect(!reader.writer_proxies.items[0].received.contains(1));
+}
+
+/// A reliable reader matched with one writer, holding out-of-order
+/// changes within `limits`.
+fn pendingReader(id: u8, limits: PendingLimits) !*StatefulReader {
+    const null_transport = Transport{ .ctx = undefined, .vtable = &test_null_vtable };
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(id, 0xC7), null_transport, .keep_all, 0, true);
+    errdefer reader.deinit();
+    reader.setPendingLimits(limits);
+    try reader.addMatchedWriter(try WriterProxy.init(testing.allocator, makeGuid(id, 0xC2), &.{}, &.{}, true));
+    return reader;
+}
+
+fn pendingChange(id: u8, sn: SequenceNumber, data: []const u8) CacheChange {
+    return .{
+        .kind = .alive,
+        .writer_guid = makeGuid(id, 0xC2),
+        .sequence_number = sn,
+        .source_timestamp = ZERO_TS,
+        .instance_handle = NIL_IH,
+        .key_hash = NIL_KH,
+        .data = @constCast(data),
+    };
+}
+
+test "StatefulReader pending limits: a change past the sample limit is not held, and is repaired in order" {
+    const reader = try pendingReader(52, .{ .max_samples = 2 });
+    defer reader.deinit();
+    const wguid = makeGuid(52, 0xC2);
+    const wp = &reader.writer_proxies.items[0];
+    // SN 1 withheld: 2 and 3 are held, 4 is not, nor counted received.
+    for (2..5) |sn| try reader.handleData(wguid, pendingChange(52, @intCast(sn), "abcd"));
+    try testing.expectEqual(@as(usize, 2), wp.pending_changes.items.len);
+    try testing.expect(!wp.received.contains(4));
+    // SN 1 delivers 1–3; the repaired 4 follows.
+    try reader.handleData(wguid, pendingChange(52, 1, "abcd"));
+    try testing.expectEqual(@as(SequenceNumber, 3), wp.received.cumulativeAck());
+    try reader.handleData(wguid, pendingChange(52, 4, "abcd"));
+    try testing.expectEqual(@as(SequenceNumber, 4), wp.received.cumulativeAck());
+    try testing.expectEqual(@as(usize, 0), wp.pending_changes.items.len);
+}
+
+test "StatefulReader pending limits: a change past the byte limit is not held" {
+    const reader = try pendingReader(53, .{ .max_bytes = 10 });
+    defer reader.deinit();
+    const wguid = makeGuid(53, 0xC2);
+    const wp = &reader.writer_proxies.items[0];
+    try reader.handleData(wguid, pendingChange(53, 2, "abcdefgh"));
+    try reader.handleData(wguid, pendingChange(53, 3, "abcd"));
+    try testing.expectEqual(@as(usize, 1), wp.pending_changes.items.len);
+    try testing.expect(!wp.received.contains(3));
 }
