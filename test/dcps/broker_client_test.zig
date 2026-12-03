@@ -193,73 +193,120 @@ const Held = struct {
     }
 };
 
+/// A participant with the broker enabled, on a ManualPoll runtime, and,
+/// once `admit` starts it, the broker.
+const OriginFixture = struct {
+    mp: ManualPoll,
+    udp: *UdpTransport,
+    disc: *SpdpSedpDiscovery,
+    factory: *DomainParticipantFactoryImpl,
+    addresses: [1]config_mod.BrokerAddress,
+    address_buf: [32]u8,
+    dp: DDS.DomainParticipant,
+    p: *DomainParticipantImpl,
+    publisher: DDS.Publisher,
+    topic: DDS.Topic,
+    server_udp: *UdpTransport,
+    sample: []u8,
+    admitted: Admitted,
+    server: *ServerDriver,
+
+    /// In place: the runtime must not move. Writers made before `admit` go
+    /// in the participant's first inventory.
+    fn init(self: *OriginFixture) !void {
+        const alloc = testing.allocator;
+        const domain = test_domain.get();
+        try self.mp.init(alloc);
+        errdefer self.mp.deinit();
+        try zzdds.runtime.default_registry.global.install(&self.mp.runtime);
+        errdefer zzdds.runtime.default_registry.global.clear();
+        self.udp = try UdpTransport.init(alloc, .{ .participant_id = 2, .ipv6_enabled = false }, domain, null);
+        errdefer self.udp.deinit();
+        self.disc = try SpdpSedpDiscovery.init(alloc, self.udp.transport(), domain, 1_000);
+        errdefer self.disc.deinit();
+        self.factory = try DomainParticipantFactoryImpl.init(alloc, self.udp.transport(), self.disc.toDiscovery(), noop_security, .spec_random, .{});
+        errdefer self.factory.deinit();
+        const address_text = try std.fmt.bufPrint(&self.address_buf, "udp://127.0.0.1:{d}", .{brokerPort()});
+        self.addresses = .{try config_mod.BrokerAddress.parse(address_text)};
+        var config = config_mod.Config{};
+        config.discovery.broker.enabled = true;
+        config.discovery.broker.addresses = &self.addresses;
+        config.discovery.broker.bootstrap.attempt_timeout_ms = 1_000;
+        config.discovery.broker.bootstrap.retry_min_delay_ms = 50;
+        config.discovery.broker.bootstrap.retry_max_delay_ms = 200;
+        self.dp = self.factory.createParticipantWithConfig(domain, &.{}, null, 0, config);
+        if (self.dp.ptr == nil.NIL_PTR) return error.NoParticipant;
+        self.p = @ptrCast(@alignCast(self.dp.ptr));
+        self.publisher = self.dp.create_publisher(.{}, null, 0);
+        self.topic = self.dp.create_topic("BrokerOrigin", "OriginType", .{}, null, 0);
+    }
+
+    fn brokerPort() u16 {
+        return @intCast(7400 + 250 * test_domain.get() + 10 + 2 * 61);
+    }
+
+    /// Starts the broker, with `max_records` as its bound. On failure, the
+    /// participant is the caller's to drop.
+    fn admit(self: *OriginFixture, max_records: u32) !Held {
+        const alloc = testing.allocator;
+        const domain = test_domain.get();
+        self.server_udp = try UdpTransport.init(alloc, .{ .participant_id = 61, .ipv6_enabled = false }, domain, null);
+        errdefer self.server_udp.deinit();
+        try self.server_udp.transport().attachBackend(self.p.runtime.?.backend);
+        self.sample = try serverSample(alloc, domain);
+        errdefer alloc.free(self.sample);
+        self.admitted = .{};
+        var admission = serverAdmission(domain, self.sample);
+        admission.receive_limits.maximum_records = max_records;
+        self.server = try ServerDriver.create(alloc, self.server_udp.transport(), self.p.runtime.?, .{
+            .admission = admission,
+            .local = Locator.udp4(.{ 0, 0, 0, 0 }, brokerPort()),
+            .transport_kind = .udp,
+            .on_confirmed = .{ .ctx = &self.admitted, .run = Admitted.confirm },
+        });
+        errdefer self.server.destroy();
+        try self.server.start();
+        var guid: [16]u8 = undefined;
+        guid[0..12].* = self.p.guid.prefix.bytes;
+        guid[12..16].* = .{ 0, 0, 1, 0xc1 };
+        return .{ .server = self.server, .identity = .{ .participant_guid = guid, .incarnation = self.p.origin_clock.incarnation } };
+    }
+
+    /// After a successful `admit`.
+    fn deinit(self: *OriginFixture) void {
+        self.server.stop();
+        self.server.destroy();
+        testing.allocator.free(self.sample);
+        self.server_udp.deinit();
+        _ = self.factory.toDDSFactory().delete_participant(self.dp);
+        self.factory.deinit();
+        self.disc.deinit();
+        self.udp.deinit();
+        zzdds.runtime.default_registry.global.clear();
+        self.mp.deinit();
+    }
+};
+
 test "an admitted participant's inventory reaches the broker's store, and its endpoint and USER_DATA changes follow" {
     if (!ManualPoll.supported) return error.SkipZigTest;
-    const alloc = testing.allocator;
-    const domain = test_domain.get();
-    var mp: ManualPoll = undefined;
-    try mp.init(alloc);
-    try zzdds.runtime.default_registry.global.install(&mp.runtime);
-    defer {
-        zzdds.runtime.default_registry.global.clear();
-        mp.deinit();
-    }
-    const udp = try UdpTransport.init(alloc, .{ .participant_id = 2, .ipv6_enabled = false }, domain, null);
-    defer udp.deinit();
-    const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), domain, 1_000);
-    const factory = try DomainParticipantFactoryImpl.init(alloc, udp.transport(), disc.toDiscovery(), noop_security, .spec_random, .{});
-    defer {
-        factory.deinit();
-        disc.deinit();
-    }
-    const broker_port: u16 = @intCast(7400 + 250 * domain + 10 + 2 * 61);
-    var address_buf: [32]u8 = undefined;
-    const address_text = try std.fmt.bufPrint(&address_buf, "udp://127.0.0.1:{d}", .{broker_port});
-    const addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse(address_text)};
-    var config = config_mod.Config{};
-    config.discovery.broker.enabled = true;
-    config.discovery.broker.addresses = &addresses;
-    config.discovery.broker.bootstrap.attempt_timeout_ms = 1_000;
-    config.discovery.broker.bootstrap.retry_min_delay_ms = 50;
-    config.discovery.broker.bootstrap.retry_max_delay_ms = 200;
-    const dp = factory.createParticipantWithConfig(domain, &.{}, null, 0, config);
-    try testing.expect(dp.ptr != nil.NIL_PTR);
-    defer _ = factory.toDDSFactory().delete_participant(dp);
-    const p: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
+    var fx: OriginFixture = undefined;
+    try fx.init();
+    const mp = &fx.mp;
+    const dp = fx.dp;
+    const publisher = fx.publisher;
+    const topic = fx.topic;
     // A writer committed before the broker admits the participant is in its
     // inventory.
-    const publisher = dp.create_publisher(.{}, null, 0);
-    const topic = dp.create_topic("BrokerOrigin", "OriginType", .{}, null, 0);
     const early = publisher.create_datawriter(topic, .{}, null, 0);
     try testing.expect(early.ptr != nil.NIL_PTR);
-
-    const server_udp = try UdpTransport.init(alloc, .{ .participant_id = 61, .ipv6_enabled = false }, domain, null);
-    defer server_udp.deinit();
-    const rt = p.runtime.?;
-    try server_udp.transport().attachBackend(rt.backend);
-    const sample = try serverSample(alloc, domain);
-    defer alloc.free(sample);
-    var admitted: Admitted = .{};
-    const server = try ServerDriver.create(alloc, server_udp.transport(), rt, .{
-        .admission = serverAdmission(domain, sample),
-        .local = Locator.udp4(.{ 0, 0, 0, 0 }, broker_port),
-        .transport_kind = .udp,
-        .on_confirmed = .{ .ctx = &admitted, .run = Admitted.confirm },
-    });
-    defer server.destroy();
-    try server.start();
-    defer server.stop();
-
-    var guid: [16]u8 = undefined;
-    guid[0..12].* = p.guid.prefix.bytes;
-    guid[12..16].* = .{ 0, 0, 1, 0xc1 };
-    const held: Held = .{ .server = server, .identity = .{ .participant_guid = guid, .incarnation = p.origin_clock.incarnation } };
-    try driveUntil(&mp, held, Held.hasWriter);
+    const held = try fx.admit(16);
+    defer fx.deinit();
+    try driveUntil(mp, held, Held.hasWriter);
     try testing.expect(held.hasParticipant());
 
     // Deleted, its removal follows.
     try testing.expectEqual(DDS.RETCODE_OK, publisher.delete_datawriter(early));
-    try driveUntil(&mp, held, Held.writerRemoved);
+    try driveUntil(mp, held, Held.writerRemoved);
 
     // A new USER_DATA is a new participant sample, at a later revision.
     const before = held.participantRevision().?;
@@ -274,13 +321,32 @@ test "an admitted participant's inventory reaches the broker's store, and its en
             return (self.held.participantRevision() orelse 0) > self.before;
         }
     };
-    try driveUntil(&mp, Later{ .held = held, .before = before }, Later.done);
+    try driveUntil(mp, Later{ .held = held, .before = before }, Later.done);
 
     // A writer made now goes straight to the broker.
     const late = publisher.create_datawriter(topic, .{}, null, 0);
     try testing.expect(late.ptr != nil.NIL_PTR);
-    try driveUntil(&mp, held, Held.hasWriter);
+    try driveUntil(mp, held, Held.hasWriter);
     try testing.expectEqual(@as(usize, 1), held.writers(.remove));
+}
+
+test "a participant whose inventory exceeds the broker's bounds is stored once it fits again" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init();
+    const w1 = fx.publisher.create_datawriter(fx.topic, .{}, null, 0);
+    const w2 = fx.publisher.create_datawriter(fx.topic, .{}, null, 0);
+    try testing.expect(w1.ptr != nil.NIL_PTR and w2.ptr != nil.NIL_PTR);
+    // The participant and two writers, past a bound of two records.
+    const held = try fx.admit(2);
+    defer fx.deinit();
+    try driveUntil(&fx.mp, &fx.admitted, Admitted.wasConfirmed);
+    for (0..10) |_| try fx.mp.drive(20 * std.time.ns_per_ms);
+    try testing.expect(!held.hasParticipant());
+    // One fewer, a retry fits.
+    try testing.expectEqual(DDS.RETCODE_OK, fx.publisher.delete_datawriter(w2));
+    try driveUntil(&fx.mp, held, Held.hasWriter);
+    try testing.expect(held.hasParticipant());
 }
 
 fn serverAdmission(domain: u32, sample: []const u8) @FieldType(ServerDriver.Config, "admission") {
