@@ -40,12 +40,12 @@ test "LocatorWire.toLocator: udp_v6" {
 }
 
 test "LocatorWire.toLocator: shmem" {
-    var addr: [16]u8 = undefined;
+    var addr: [16]u8 = @splat(0);
     std.mem.writeInt(u64, addr[0..8], 0xDEAD_BEEF_1234_5678, .little);
-    std.mem.writeInt(u64, addr[8..16], 0x0102_0304_0506_0708, .little);
+    std.mem.writeInt(u32, addr[8..12], 0x0506_0708, .little);
     const w = LocatorWire{ .kind = LocatorKind.shmem, .port = 42, .address = addr };
     try testing.expectEqual(
-        Locator{ .shmem = .{ .host = 0xDEAD_BEEF_1234_5678, .key = 0x0102_0304_0506_0708, .version = 42 } },
+        Locator{ .shmem = .{ .host = 0xDEAD_BEEF_1234_5678, .key = 0x0506_0708, .version = 42 } },
         w.toLocator(),
     );
 }
@@ -74,9 +74,11 @@ test "Locator.toRtpsWire: invalid maps to LocatorWire.invalid" {
 }
 
 test "Locator.toRtpsWire round-trip: shmem" {
-    const orig = Locator{ .shmem = .{ .host = 0xCAFE_F00D_0000_0001, .key = 0xABCD_EF01_0203_0405, .version = 100 } };
+    const orig = Locator{ .shmem = .{ .host = 0xCAFE_F00D_0000_0001, .key = 0x0203_0405, .version = 100 } };
     const wire = orig.toRtpsWire();
     try testing.expectEqual(orig, wire.toLocator());
+    // The key is 32 bits; the address's last four bytes are zero.
+    try testing.expectEqualSlices(u8, &.{ 0x05, 0x04, 0x03, 0x02, 0, 0, 0, 0 }, wire.address[8..16]);
 }
 
 // ── Locator.isMulticast ───────────────────────────────────────────────────────

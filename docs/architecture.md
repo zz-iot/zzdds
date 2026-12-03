@@ -274,7 +274,7 @@ send_buffer_size = 0
 [transport.shmem]             # docs/design/shmem-inbox-transport.md
 enabled = false               # user data to same-host participants through shared memory, beside UDP or TCP
 lanes = 32                    # most same-host participants sending to this one at once, 1 to 1024
-lane_bytes = 262144           # per lane, 256 KiB to 64 MiB, a multiple of 8
+lane_bytes = 262144           # per lane, a power of two from 256 KiB to 64 MiB
 directory = ""                # "" = the platform's per-user default
 sweep_interval_ms = 10000     # sweeps up after crashed participants; 0 = only at creation
 

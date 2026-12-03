@@ -126,7 +126,7 @@ pub const ShmemConfig = struct {
     /// The most same-host participants sending to this one at once
     /// (1 to 1024). Past that, the others use the network transport.
     lanes: u32 = 32,
-    /// Each lane's ring, in bytes: 256 KiB to 64 MiB, a multiple of 8.
+    /// Each lane's ring, in bytes: a power of two from 256 KiB to 64 MiB.
     lane_bytes: u32 = 256 * 1024,
     /// The per-user directory, an absolute path. "" = the platform default.
     directory: []const u8 = "",

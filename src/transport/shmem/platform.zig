@@ -1,13 +1,13 @@
 //! The shared-memory inbox transport's platform layer
 //! (`docs/design/shmem-inbox-transport.md`): the per-user directory and its
-//! host token, named shared objects, lock files and sweeps, and the AF_UNIX
-//! stream sockets the doorbell uses. Linux, macOS and Windows. Nothing here
-//! knows the inbox's layout.
+//! host token and key counter, named shared objects, lock files and sweeps,
+//! and the AF_UNIX stream sockets the doorbell uses. Linux, macOS and
+//! Windows. Nothing here knows the inbox's layout.
 //!
 //! Every name a participant owns comes from its key: in the directory
 //! `<key>.lock` and `<key>.sock` (and on Linux the inbox, `<key>.inbox`),
-//! where `<key>` is 16 lowercase hex digits. Files being written before
-//! they are renamed into place are `<random>.tmp`.
+//! where `<key>` is 8 lowercase hex digits. Files being written before
+//! they are linked or renamed into place are `<random>.tmp`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -24,13 +24,18 @@ const is_darwin = builtin.os.tag.isDarwin();
 /// Whether this platform has the transport.
 pub const supported = is_linux or is_darwin or is_windows;
 
-/// A participant's key: random and nonzero. It names everything the
-/// participant owns.
-pub const Key = u64;
+/// A participant's key: nonzero, from the directory's key counter
+/// (`takeKey`), and unique among the directory's live participants. It names
+/// everything the participant owns.
+pub const Key = u32;
 
-pub fn newKey() Key {
+/// A key written as 8 hex digits.
+const key_digits = 8;
+
+/// For tests: a random key, which no participant of a fresh directory holds.
+pub fn randomKey() Key {
     while (true) {
-        const k = randomU64();
+        const k: Key = @truncate(randomU64());
         if (k != 0) return k;
     }
 }
@@ -50,16 +55,18 @@ const socket_suffix = ".sock";
 const temp_suffix = ".tmp";
 const inbox_suffix = ".inbox";
 const host_name = "host";
+const keys_name = "keys";
 
 /// The longest socket path, without its NUL: 107 bytes, 103 on macOS.
 pub const max_socket_path = @typeInfo(@FieldType(posix.sockaddr.un, "path")).array.len - 1;
 
 /// The longest directory path: one that leaves room for `<key>.sock` in a
 /// socket path.
-pub const max_dir_path = max_socket_path - (1 + 16 + socket_suffix.len);
+pub const max_dir_path = max_socket_path - (1 + key_digits + socket_suffix.len);
 
-/// Room for any path in the directory, with its NUL.
-const path_cap = max_dir_path + 1 + 16 + inbox_suffix.len + 1;
+/// Room for any path in the directory, with its NUL, and for any object
+/// name.
+const path_cap = max_dir_path + 1 + key_digits + inbox_suffix.len + 1;
 
 const PathBuf = [path_cap]u8;
 
@@ -87,6 +94,7 @@ const win = if (is_windows) struct {
     ) callconv(.winapi) HANDLE;
     extern "kernel32" fn ReadFile(h: HANDLE, buf: [*]u8, len: u32, read: ?*u32, overlapped: ?*anyopaque) callconv(.winapi) BOOL;
     extern "kernel32" fn WriteFile(h: HANDLE, buf: [*]const u8, len: u32, written: ?*u32, overlapped: ?*anyopaque) callconv(.winapi) BOOL;
+    extern "kernel32" fn GetFileSizeEx(h: HANDLE, size: *i64) callconv(.winapi) BOOL;
     extern "kernel32" fn DeleteFileW(name: [*:0]const u16) callconv(.winapi) BOOL;
     extern "kernel32" fn MoveFileExW(from: [*:0]const u16, to: [*:0]const u16, flags: u32) callconv(.winapi) BOOL;
     extern "kernel32" fn CreateDirectoryW(name: [*:0]const u16, security: ?*anyopaque) callconv(.winapi) BOOL;
@@ -99,7 +107,7 @@ const win = if (is_windows) struct {
         protect: u32,
         size_high: u32,
         size_low: u32,
-        name: [*:0]const u16,
+        name: ?[*:0]const u16,
     ) callconv(.winapi) ?HANDLE;
     extern "kernel32" fn OpenFileMappingW(access: u32, inherit: BOOL, name: [*:0]const u16) callconv(.winapi) ?HANDLE;
     extern "kernel32" fn MapViewOfFile(h: HANDLE, access: u32, offset_high: u32, offset_low: u32, len: usize) callconv(.winapi) ?*anyopaque;
@@ -137,6 +145,8 @@ const win = if (is_windows) struct {
 
     const ERROR_FILE_NOT_FOUND: u32 = 2;
     const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_SHARING_VIOLATION: u32 = 32;
     const ERROR_FILE_EXISTS: u32 = 80;
     const ERROR_ALREADY_EXISTS: u32 = 183;
 
@@ -398,11 +408,15 @@ pub const DirError = error{
     Unsafe,
 };
 
-/// The per-user directory: lock files, doorbell sockets, the host token,
-/// and on Linux the inboxes.
+/// The per-user directory: lock files, doorbell sockets, the host token, the
+/// key counter, and on Linux the inboxes.
 pub const Dir = struct {
     buf: [max_dir_path]u8 = undefined,
     len: usize = 0,
+    /// The directory's host token, set from `hostToken` before any shared
+    /// object is named: macOS and Windows object names carry it, since they
+    /// live outside the directory.
+    token: u64 = 0,
 
     /// Opens `override`, or when it is empty the platform default, creating
     /// it if needed, and checks that only this user can use it or replace it.
@@ -419,7 +433,7 @@ pub const Dir = struct {
 
     /// `<dir>/<key><suffix>`, NUL-terminated, in `out`.
     fn entry(self: *const Dir, out: *PathBuf, key: Key, suffix: []const u8) [:0]const u8 {
-        return printZ(out, "{s}{c}{x:0>16}{s}", .{ self.path(), sep, key, suffix }) catch unreachable;
+        return printZ(out, "{s}{c}{x:0>8}{s}", .{ self.path(), sep, key, suffix }) catch unreachable;
     }
 
     /// `<dir>/<name>`, NUL-terminated, in `out`.
@@ -601,7 +615,7 @@ const Temp = struct {
 
     fn create(dir: *const Dir) error{Unavailable}!Temp {
         var t: Temp = .{ .file = undefined, .buf = undefined, .len = 0 };
-        const p = dir.entry(&t.buf, randomU64(), temp_suffix);
+        const p = dir.entry(&t.buf, @truncate(randomU64()), temp_suffix);
         t.len = p.len;
         if (comptime is_windows) {
             var w: [path_cap]u16 = undefined;
@@ -646,6 +660,75 @@ const Temp = struct {
     }
 };
 
+// ── Private files: the host token and the key counter ────────────────────────
+
+/// A file another user could have written, perhaps while the directory was
+/// open to them, is refused.
+fn untrusted(p: []const u8) error{Untrusted} {
+    log.transport.warn("shared memory: '{s}' is another user's, or they can change it", .{p});
+    return error.Untrusted;
+}
+
+/// Opens `<dir>/<name>` to read, and if `writable` to write too. Null when
+/// there is none.
+fn openPrivate(dir: *const Dir, name: []const u8, writable: bool) error{ Unavailable, Untrusted }!?File {
+    var buf: PathBuf = undefined;
+    const p = dir.named(&buf, name).?;
+    if (comptime is_windows) {
+        var w: [path_cap]u16 = undefined;
+        const h = win.CreateFileW(
+            win.wide(&w, p),
+            win.GENERIC_READ | if (writable) win.GENERIC_WRITE else 0,
+            win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+            null,
+            win.OPEN_EXISTING,
+            0,
+            null,
+        );
+        if (h == win.INVALID_HANDLE_VALUE) {
+            return if (win.notFound(win.GetLastError())) null else error.Unavailable;
+        }
+        errdefer closeFile(h);
+        if (!(win.handleIsPrivate(h) orelse return error.Unavailable)) return untrusted(p);
+        return h;
+    }
+    const fd = c.open(p, .{ .ACCMODE = if (writable) .RDWR else .RDONLY, .NOFOLLOW = true, .CLOEXEC = true });
+    if (fd < 0) return if (errno() == .NOENT) null else error.Unavailable;
+    errdefer _ = c.close(fd);
+    const info = fileInfo(fd) orelse return error.Unavailable;
+    if (info.uid != c.geteuid() or info.mode & 0o022 != 0) return untrusted(p);
+    return fd;
+}
+
+/// Writes `bytes` to a temporary file and links it into place as
+/// `<dir>/<name>`, unless another participant's is there first. Fails when
+/// a sweep removed the temporary file, to be tried again.
+fn publishPrivate(dir: *const Dir, name: []const u8, bytes: []const u8) error{Unavailable}!void {
+    const tmp = try Temp.create(dir);
+    if (!writeAll(tmp.file, bytes)) {
+        tmp.discard();
+        return error.Unavailable;
+    }
+    var buf: PathBuf = undefined;
+    const p = dir.named(&buf, name).?;
+    if (comptime is_windows) {
+        closeFile(tmp.file);
+        var wf: [path_cap]u16 = undefined;
+        var wt: [path_cap]u16 = undefined;
+        // Without MOVEFILE_REPLACE_EXISTING: fails if one is in place.
+        if (win.MoveFileExW(win.wide(&wf, tmp.path()), win.wide(&wt, p), 0) != 0) return;
+        const err = win.GetLastError();
+        _ = win.DeleteFileW(win.wide(&wf, tmp.path()));
+        if (err == win.ERROR_ALREADY_EXISTS or err == win.ERROR_FILE_EXISTS) return;
+        return error.Unavailable;
+    }
+    // link fails if one is in place, where rename would replace it.
+    const rc = c.link(tmp.path(), p);
+    const e = errno();
+    tmp.discard();
+    if (rc != 0 and e != .EXIST) return error.Unavailable;
+}
+
 // ── The host token ───────────────────────────────────────────────────────────
 
 pub const TokenError = error{
@@ -657,55 +740,35 @@ pub const TokenError = error{
 
 /// The directory's host token, which the first participant to look for it
 /// creates. Two processes see the same token exactly when they share the
-/// directory.
+/// directory. Set `dir.token` from it before naming any shared object.
 pub fn hostToken(dir: *const Dir) TokenError!u64 {
     var attempt: u32 = 0;
     while (attempt < 4) : (attempt += 1) {
         if (try readToken(dir)) |t| return t;
-        publishToken(dir) catch continue;
+        var token = randomU64();
+        while (token == 0) token = randomU64();
+        var text: [17]u8 = undefined;
+        _ = std.fmt.bufPrint(&text, "{x:0>16}\n", .{token}) catch unreachable;
+        publishPrivate(dir, host_name, &text) catch continue;
     }
     return error.Unavailable;
 }
 
-/// A token another user could have written, perhaps while the directory
-/// was open to them, is refused.
-fn untrustedToken(p: []const u8) TokenError {
-    log.transport.warn("shared memory: host token '{s}' is another user's, or they can change it", .{p});
-    return error.BadToken;
-}
-
 /// Null when there is no token yet.
 fn readToken(dir: *const Dir) TokenError!?u64 {
-    var buf: PathBuf = undefined;
-    const p = dir.named(&buf, host_name).?;
+    const f = (openPrivate(dir, host_name, false) catch |err| return switch (err) {
+        error.Untrusted => error.BadToken,
+        error.Unavailable => error.Unavailable,
+    }) orelse return null;
+    defer closeFile(f);
     var text: [17]u8 = undefined;
     var n: usize = 0;
     if (comptime is_windows) {
-        var w: [path_cap]u16 = undefined;
-        const h = win.CreateFileW(
-            win.wide(&w, p),
-            win.GENERIC_READ,
-            win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
-            null,
-            win.OPEN_EXISTING,
-            0,
-            null,
-        );
-        if (h == win.INVALID_HANDLE_VALUE) {
-            return if (win.notFound(win.GetLastError())) null else error.Unavailable;
-        }
-        defer closeFile(h);
-        if (!(win.handleIsPrivate(h) orelse return error.Unavailable)) return untrustedToken(p);
         var got: u32 = 0;
-        if (win.ReadFile(h, &text, text.len, &got, null) == 0) return error.Unavailable;
+        if (win.ReadFile(f, &text, text.len, &got, null) == 0) return error.Unavailable;
         n = got;
     } else {
-        const fd = c.open(p, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true });
-        if (fd < 0) return if (errno() == .NOENT) null else error.Unavailable;
-        defer _ = c.close(fd);
-        const info = fileInfo(fd) orelse return error.Unavailable;
-        if (info.uid != c.geteuid() or info.mode & 0o022 != 0) return untrustedToken(p);
-        const got = c.read(fd, &text, text.len);
+        const got = c.read(f, &text, text.len);
         if (got < 0) return error.Unavailable;
         n = @intCast(got);
     }
@@ -714,39 +777,91 @@ fn readToken(dir: *const Dir) TokenError!?u64 {
     return if (token == 0) error.BadToken else token;
 }
 
-/// Writes a new token to a temporary file and links it into place, unless
-/// another participant's is there first. Fails when a sweep removed the
-/// temporary file, to be tried again.
-fn publishToken(dir: *const Dir) error{Unavailable}!void {
-    var token = randomU64();
-    while (token == 0) token = randomU64();
-    var text: [17]u8 = undefined;
-    _ = std.fmt.bufPrint(&text, "{x:0>16}\n", .{token}) catch unreachable;
+// ── The key counter ──────────────────────────────────────────────────────────
 
-    const tmp = try Temp.create(dir);
-    if (!writeAll(tmp.file, &text)) {
-        tmp.discard();
-        return error.Unavailable;
+pub const KeyError = error{
+    Unavailable,
+    /// `<dir>/keys` isn't a counter, or another user could have written it.
+    BadKeys,
+};
+
+/// Keys tried before giving up: each one passed over is a live
+/// participant's, or one starting or leaving.
+const max_key_attempts = 1024;
+
+/// Takes this participant's key from `<dir>/keys`, and its lock file, which
+/// makes the key its own. The counter is one 32-bit word, the next key,
+/// which every participant maps and takes its key from with one
+/// fetch-and-add, skipping 0. It repeats a key only after 2^32 participants
+/// of this directory, and a key whose lock file is in place is passed over,
+/// so no two live participants share one.
+pub fn takeKey(dir: *const Dir) KeyError!LockFile {
+    const counter = try KeyCounter.map(dir);
+    defer counter.unmap();
+    var attempt: u32 = 0;
+    while (attempt < max_key_attempts) : (attempt += 1) {
+        const key = counter.next.fetchAdd(1, .monotonic);
+        if (key == 0) continue;
+        return LockFile.acquire(dir, key) catch |err| switch (err) {
+            error.Taken => continue,
+            error.Unavailable => return error.Unavailable,
+        };
     }
-    var buf: PathBuf = undefined;
-    const p = dir.named(&buf, host_name).?;
-    if (comptime is_windows) {
-        closeFile(tmp.file);
-        var wf: [path_cap]u16 = undefined;
-        var wt: [path_cap]u16 = undefined;
-        // Without MOVEFILE_REPLACE_EXISTING: fails if a token is in place.
-        if (win.MoveFileExW(win.wide(&wf, tmp.path()), win.wide(&wt, p), 0) != 0) return;
-        const err = win.GetLastError();
-        _ = win.DeleteFileW(win.wide(&wf, tmp.path()));
-        if (err == win.ERROR_ALREADY_EXISTS or err == win.ERROR_FILE_EXISTS) return;
-        return error.Unavailable;
-    }
-    // link fails if a token is in place, where rename would replace it.
-    const rc = c.link(tmp.path(), p);
-    const e = errno();
-    tmp.discard();
-    if (rc != 0 and e != .EXIST) return error.Unavailable;
+    return error.Unavailable;
 }
+
+/// `<dir>/keys`, mapped. The word is in this host's byte order, and starts
+/// at 1.
+const KeyCounter = struct {
+    next: *std.atomic.Value(u32),
+
+    const size = @sizeOf(u32);
+
+    /// Maps the counter, which the first participant to look for it
+    /// creates.
+    fn map(dir: *const Dir) KeyError!KeyCounter {
+        var attempt: u32 = 0;
+        while (attempt < 4) : (attempt += 1) {
+            const f = (openPrivate(dir, keys_name, true) catch |err| return switch (err) {
+                error.Untrusted => error.BadKeys,
+                error.Unavailable => error.Unavailable,
+            }) orelse {
+                publishPrivate(dir, keys_name, &std.mem.toBytes(@as(u32, 1))) catch {};
+                continue;
+            };
+            defer closeFile(f);
+            return mapFile(f);
+        }
+        return error.Unavailable;
+    }
+
+    fn mapFile(f: File) KeyError!KeyCounter {
+        if (comptime is_windows) {
+            // A mapping larger than the file would grow it.
+            var len: i64 = 0;
+            if (win.GetFileSizeEx(f, &len) == 0) return error.Unavailable;
+            if (len != size) return error.BadKeys;
+            const m = win.CreateFileMappingW(f, null, win.PAGE_READWRITE, 0, size, null) orelse return error.Unavailable;
+            defer closeFile(m);
+            const p = win.MapViewOfFile(m, win.FILE_MAP_READ | win.FILE_MAP_WRITE, 0, 0, size) orelse return error.Unavailable;
+            return .{ .next = @ptrCast(@alignCast(p)) };
+        }
+        const info = fileInfo(f) orelse return error.Unavailable;
+        // Touching a page past the end of the file faults.
+        if (info.size != size) return error.BadKeys;
+        const p = c.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, f, 0);
+        if (p == c.MAP_FAILED) return error.Unavailable;
+        return .{ .next = @ptrCast(@alignCast(p)) };
+    }
+
+    fn unmap(self: KeyCounter) void {
+        if (comptime is_windows) {
+            _ = win.UnmapViewOfFile(self.next);
+        } else {
+            _ = c.munmap(@ptrCast(@alignCast(self.next)), size);
+        }
+    }
+};
 
 // ── Lock files ───────────────────────────────────────────────────────────────
 
@@ -755,15 +870,24 @@ fn publishToken(dir: *const Dir) error{Unavailable}!void {
 /// locator.
 ///
 /// - POSIX: an `flock`ed file, created and locked under a temporary name
-///   and then renamed into place, so a sweep never finds it unlocked while
-///   its owner lives.
-/// - Windows: a file opened with no sharing and deleted on close, so the
-///   kernel removes it when its owner exits, crash included.
+///   and then linked into place, so a sweep never finds it unlocked while
+///   its owner lives. Linked, not renamed: a link fails when a lock file is
+///   already there, where a rename would replace it.
+/// - Windows: a file created only if none is there, opened with no sharing
+///   and deleted on close, so the kernel removes it when its owner exits,
+///   crash included.
 pub const LockFile = struct {
     file: File,
     key: Key,
 
-    pub fn acquire(dir: *const Dir, key: Key) error{Unavailable}!LockFile {
+    pub const Error = error{
+        /// `key`'s lock file is already there: another participant's,
+        /// living, starting or leaving.
+        Taken,
+        Unavailable,
+    };
+
+    pub fn acquire(dir: *const Dir, key: Key) Error!LockFile {
         var buf: PathBuf = undefined;
         const p = dir.entry(&buf, key, lock_suffix);
         if (comptime is_windows) {
@@ -777,17 +901,32 @@ pub const LockFile = struct {
                 win.FILE_ATTRIBUTE_TEMPORARY | win.FILE_FLAG_DELETE_ON_CLOSE,
                 null,
             );
-            if (h == win.INVALID_HANDLE_VALUE) return error.Unavailable;
+            if (h == win.INVALID_HANDLE_VALUE) return switch (win.GetLastError()) {
+                // There, held open, or being deleted by its closing owner.
+                win.ERROR_FILE_EXISTS,
+                win.ERROR_ALREADY_EXISTS,
+                win.ERROR_SHARING_VIOLATION,
+                win.ERROR_ACCESS_DENIED,
+                => error.Taken,
+                else => error.Unavailable,
+            };
             return .{ .file = h, .key = key };
         }
         var attempt: u32 = 0;
         while (attempt < 4) : (attempt += 1) {
             const tmp = Temp.create(dir) catch continue;
-            if (c.rename(tmp.path(), p) == 0) return .{ .file = tmp.file, .key = key };
+            if (c.link(tmp.path(), p) == 0) {
+                _ = c.unlink(tmp.path());
+                return .{ .file = tmp.file, .key = key };
+            }
             const e = errno();
             tmp.discard();
-            // A sweep removed the temporary file before it was locked.
-            if (e != .NOENT) return error.Unavailable;
+            switch (e) {
+                .EXIST => return error.Taken,
+                // A sweep removed the temporary file before it was locked.
+                .NOENT => continue,
+                else => return error.Unavailable,
+            }
         }
         return error.Unavailable;
     }
@@ -900,14 +1039,14 @@ pub fn sweep(dir: *const Dir, own: Key) Swept {
     return swept;
 }
 
-/// `<16 hex digits><suffix>`.
+/// `<8 hex digits><suffix>`.
 fn parseEntry(name: []const u8) ?struct { Key, []const u8 } {
-    if (name.len <= 16) return null;
-    for (name[0..16]) |b| switch (b) {
+    if (name.len <= key_digits) return null;
+    for (name[0..key_digits]) |b| switch (b) {
         '0'...'9', 'a'...'f' => {},
         else => return null,
     };
-    return .{ std.fmt.parseInt(Key, name[0..16], 16) catch return null, name[16..] };
+    return .{ std.fmt.parseInt(Key, name[0..key_digits], 16) catch return null, name[key_digits..] };
 }
 
 fn removeTemp(dir: *const Dir, name: []const u8) bool {
@@ -932,16 +1071,23 @@ pub const Object = enum {
     inbox,
 
     /// - Linux: `<dir>/<key>.inbox`, on tmpfs for the default directory.
-    /// - macOS: `/zz<key>i` (POSIX shared memory names are at most 31 bytes).
-    /// - Windows: `Local\zzdds-<key>-inbox`, a pagefile-backed mapping.
+    /// - macOS: `/zz<token><key>i`, 28 bytes (POSIX shared memory names are
+    ///   at most 31).
+    /// - Windows: `Local\zzdds-<token>-<key>-inbox`, a pagefile-backed
+    ///   mapping.
+    ///
+    /// A key is unique only in its directory, and macOS and Windows names
+    /// live outside it, in a namespace shared by the whole machine or logon
+    /// session, so they carry the directory's host token too.
     fn name(self: Object, dir: *const Dir, out: *PathBuf, key: Key) [:0]const u8 {
+        if (comptime !is_linux) std.debug.assert(dir.token != 0);
         return switch (self) {
             .inbox => if (comptime is_linux)
                 dir.entry(out, key, inbox_suffix)
             else if (comptime is_darwin)
-                printZ(out, "/zz{x:0>16}i", .{key}) catch unreachable
+                printZ(out, "/zz{x:0>16}{x:0>8}i", .{ dir.token, key }) catch unreachable
             else
-                printZ(out, "Local\\zzdds-{x:0>16}-inbox", .{key}) catch unreachable,
+                printZ(out, "Local\\zzdds-{x:0>16}-{x:0>8}-inbox", .{ dir.token, key }) catch unreachable,
         };
     }
 };
@@ -1237,7 +1383,8 @@ pub const closeSocket = sock.close;
 const testing = std.testing;
 
 /// For tests: a fresh directory beside the platform default, removed with
-/// all it holds.
+/// all it holds. Its token is random, with no `<dir>/host` written, so that
+/// tests can name shared objects and still race for the token file.
 pub const TestDir = struct {
     dir: Dir,
 
@@ -1246,7 +1393,9 @@ pub const TestDir = struct {
         try base.setDefault();
         var buf: [path_cap]u8 = undefined;
         const p = try std.fmt.bufPrint(&buf, "{s}-{x:0>6}", .{ base.path(), @as(u24, @truncate(randomU64())) });
-        return .{ .dir = try Dir.open(p) };
+        var dir = try Dir.open(p);
+        dir.token = randomU64() | 1;
+        return .{ .dir = dir };
     }
 
     pub fn deinit(self: *TestDir) void {
@@ -1263,10 +1412,77 @@ pub const TestDir = struct {
     }
 };
 
-test "keys are nonzero and differ" {
-    const a = newKey();
-    const b = newKey();
-    try testing.expect(a != 0 and b != 0 and a != b);
+test "keys come from the counter in turn, passing over one whose lock file is in place" {
+    if (!supported) return error.SkipZigTest;
+    var t = try TestDir.init();
+    defer t.deinit();
+    const a = try takeKey(&t.dir);
+    defer a.release(&t.dir);
+    try testing.expectEqual(@as(Key, 1), a.key);
+    try testing.expectError(error.Taken, LockFile.acquire(&t.dir, a.key));
+    // Key 2's lock file is in place, so the counter's next key is passed over.
+    const held = try LockFile.acquire(&t.dir, 2);
+    defer held.release(&t.dir);
+    const b = try takeKey(&t.dir);
+    defer b.release(&t.dir);
+    try testing.expectEqual(@as(Key, 3), b.key);
+    try testing.expectEqual(Swept{}, sweep(&t.dir, 0)); // no temporary files left
+}
+
+test "the key counter passes over 0 when it wraps" {
+    if (!supported) return error.SkipZigTest;
+    var t = try TestDir.init();
+    defer t.deinit();
+    const counter = try KeyCounter.map(&t.dir);
+    counter.next.store(std.math.maxInt(Key), .monotonic);
+    counter.unmap();
+    const a = try takeKey(&t.dir);
+    defer a.release(&t.dir);
+    try testing.expectEqual(@as(Key, std.math.maxInt(Key)), a.key);
+    const b = try takeKey(&t.dir);
+    defer b.release(&t.dir);
+    try testing.expectEqual(@as(Key, 1), b.key);
+}
+
+test "threads racing for keys each take their own, from one counter" {
+    if (!supported) return error.SkipZigTest;
+    var t = try TestDir.init();
+    defer t.deinit();
+    var locks: [8]?LockFile = @splat(null);
+    var threads: [locks.len]std.Thread = undefined;
+    for (&threads, &locks) |*th, *l| {
+        th.* = try std.Thread.spawn(.{}, struct {
+            fn run(dir: *const Dir, out: *?LockFile) void {
+                out.* = takeKey(dir) catch null;
+            }
+        }.run, .{ &t.dir, l });
+    }
+    for (threads) |th| th.join();
+    var seen: [locks.len + 1]bool = @splat(false);
+    for (locks) |l| {
+        const k = l.?.key;
+        // One counter, created once: the keys are 1 to 8.
+        try testing.expect(k >= 1 and k <= locks.len and !seen[k]);
+        seen[k] = true;
+        l.?.release(&t.dir);
+    }
+    try testing.expectEqual(Swept{}, sweep(&t.dir, 0));
+}
+
+test "a key counter that isn't one word, or that another user could change, is refused" {
+    if (!supported) return error.SkipZigTest;
+    var t = try TestDir.init();
+    defer t.deinit();
+    try publishPrivate(&t.dir, keys_name, "ab");
+    try testing.expectError(error.BadKeys, takeKey(&t.dir));
+    if (comptime is_windows) return;
+
+    var u = try TestDir.init();
+    defer u.deinit();
+    (try takeKey(&u.dir)).release(&u.dir);
+    var buf: PathBuf = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.chmod(u.dir.named(&buf, keys_name).?, 0o666));
+    try testing.expectError(error.BadKeys, takeKey(&u.dir));
 }
 
 test "the directory is created private, and opens again" {
@@ -1432,7 +1648,7 @@ test "a mapping is shared by name, and is gone once removed and unmapped" {
     if (!supported) return error.SkipZigTest;
     var t = try TestDir.init();
     defer t.deinit();
-    const key = newKey();
+    const key = randomKey();
     const size = 64 * 1024;
     const a = try Mapping.create(&t.dir, key, .inbox, size);
     try testing.expectError(error.AlreadyExists, Mapping.create(&t.dir, key, .inbox, size));
@@ -1452,7 +1668,7 @@ test "a mapping's size is rounded up to whole pages, and opening it reports the 
     if (!supported) return error.SkipZigTest;
     var t = try TestDir.init();
     defer t.deinit();
-    const key = newKey();
+    const key = randomKey();
     const page = std.heap.pageSize();
     const a = try Mapping.create(&t.dir, key, .inbox, page + 1);
     defer {
@@ -1465,11 +1681,32 @@ test "a mapping's size is rounded up to whole pages, and opening it reports the 
     try testing.expectEqual(a.bytes.len, b.bytes.len);
 }
 
+test "two directories' participants with the same key have objects of their own" {
+    if (!supported) return error.SkipZigTest;
+    var t = try TestDir.init();
+    defer t.deinit();
+    var u = try TestDir.init();
+    defer u.deinit();
+    const key = randomKey();
+    const a = try Mapping.create(&t.dir, key, .inbox, 4096);
+    defer {
+        removeObject(&t.dir, key, .inbox);
+        a.unmap();
+    }
+    const b = try Mapping.create(&u.dir, key, .inbox, 4096);
+    defer {
+        removeObject(&u.dir, key, .inbox);
+        b.unmap();
+    }
+    a.bytes[0] = 1;
+    try testing.expectEqual(@as(u8, 0), b.bytes[0]);
+}
+
 test "on Linux, a mapping is allocated in full when it is created" {
     if (!is_linux) return error.SkipZigTest;
     var t = try TestDir.init();
     defer t.deinit();
-    const key = newKey();
+    const key = randomKey();
     const size = 1024 * 1024;
     const a = try Mapping.create(&t.dir, key, .inbox, size);
     defer {
@@ -1489,7 +1726,7 @@ test "a held lock file is alive, and a released one gone" {
     if (!supported) return error.SkipZigTest;
     var t = try TestDir.init();
     defer t.deinit();
-    const key = newKey();
+    const key = randomKey();
     try testing.expectEqual(Liveness.gone, probe(&t.dir, key));
     const lock = try LockFile.acquire(&t.dir, key);
     try testing.expectEqual(Liveness.alive, probe(&t.dir, key));
@@ -1515,11 +1752,11 @@ test "a sweep removes a dead participant's remains, and leaves a live one's" {
     if (!supported) return error.SkipZigTest;
     var t = try TestDir.init();
     defer t.deinit();
-    const dead = newKey();
+    const dead = randomKey();
     try leaveCrashedParticipant(&t, dead);
     try testing.expect(t.exists(dead, socket_suffix));
 
-    const live = newKey();
+    const live = randomKey();
     const lock = try LockFile.acquire(&t.dir, live);
     const l = try Listener.open(&t.dir, live, 4);
     const m = try Mapping.create(&t.dir, live, .inbox, 4096);
@@ -1547,7 +1784,7 @@ test "probing a dead participant's lock elects one reaper" {
     if (comptime is_windows or !supported) return error.SkipZigTest;
     var t = try TestDir.init();
     defer t.deinit();
-    const key = newKey();
+    const key = randomKey();
     try leaveCrashedParticipant(&t, key);
     const first = probe(&t.dir, key);
     try testing.expect(first == .dead);
@@ -1570,7 +1807,7 @@ test "a doorbell connects with its owner not accepting, rings, and reports a han
     if (!supported) return error.SkipZigTest;
     var t = try TestDir.init();
     defer t.deinit();
-    const key = newKey();
+    const key = randomKey();
     const l = try Listener.open(&t.dir, key, 4);
     defer l.close(&t.dir);
     try testing.expectEqual(@as(?posix.socket_t, null), try l.accept());
@@ -1611,14 +1848,14 @@ test "a connect to a missing doorbell is refused" {
     if (!supported) return error.SkipZigTest;
     var t = try TestDir.init();
     defer t.deinit();
-    try testing.expectError(error.Refused, connect(&t.dir, newKey(), 100));
+    try testing.expectError(error.Refused, connect(&t.dir, randomKey(), 100));
 }
 
 test "a connect to a full backlog is refused at once on POSIX" {
     if (comptime is_windows or !supported) return error.SkipZigTest;
     var t = try TestDir.init();
     defer t.deinit();
-    const key = newKey();
+    const key = randomKey();
     const l = try Listener.open(&t.dir, key, 1);
     defer l.close(&t.dir);
     var held: [64]posix.socket_t = undefined;
