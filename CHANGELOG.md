@@ -8,6 +8,17 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-03
+
+- Broker established streams: past ACCEPT, the broker client and the broker each install
+  the session's reliable CONTROL and STATE streams (`src/broker/established.zig`), the
+  RTPS reliable writer and reader on the admission's channel, with the endpoint GUIDs
+  REGISTER and ACCEPT exchanged. The client confirms ACCEPT with a VIEW_REQUEST on
+  CONTROL; the broker confirms the registration when it arrives, and only then starts
+  its own output. An unconfirmed registration retires with its streams at its
+  establishment deadline. Over UDP, established messages are fragmented to fit
+  `udp_payload_limit_bytes`. Nothing acts on established frames past confirmation yet.
+
 ## 2026-12-02
 
 - Broker client over TCP and IPv6: the participant's broker address may be `udp://` or
