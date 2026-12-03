@@ -2706,7 +2706,7 @@ test "checked sample processing also rejects malformed data held before matching
 /// changes within `limits`.
 fn pendingReader(id: u8, limits: PendingLimits) !*StatefulReader {
     const null_transport = Transport{ .ctx = undefined, .vtable = &test_null_vtable };
-    const reader = try StatefulReader.init(testing.allocator, makeGuid(id, 0xC7), null_transport, .keep_all, 0, true);
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(id, 0xC7), null_transport, true);
     errdefer reader.deinit();
     reader.setPendingLimits(limits);
     try reader.addMatchedWriter(try WriterProxy.init(testing.allocator, makeGuid(id, 0xC2), &.{}, &.{}, true));
