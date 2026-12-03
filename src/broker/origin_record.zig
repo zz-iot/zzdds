@@ -480,23 +480,27 @@ test "a record encodes as the generated decoder reads it, and decodes back" {
     try testing.expectEqualSlices(u8, r.payload, back.payload);
 }
 
+/// `list` reads, whole, as the generated MetadataList.
+fn expectGeneratedMetadataList(list: []const u8) !void {
+    var buf: [64]u8 = undefined;
+    @memset(buf[0..4], 0);
+    @memcpy(buf[4..][0..list.len], list);
+    var reader: zidl_cdr.CdrReader = .{
+        .data = buf[0 .. 4 + list.len],
+        .pos = 4,
+        .byte_order = .little,
+        .xcdr_version = .xcdr2,
+        .is_pl_cdr = false,
+    };
+    var view: schema.MetadataList.View = .{};
+    try schema.MetadataList.deserializeView(&view, &reader, testing.allocator);
+    defer view.deinit(testing.allocator);
+    try testing.expectEqual(reader.data.len, reader.pos);
+}
+
 test "the canned metadata lists read as the generated MetadataList" {
-    inline for (.{ &metadata_full_data, &metadata_empty }) |list| {
-        var buf: [64]u8 = undefined;
-        @memset(buf[0..4], 0);
-        @memcpy(buf[4..][0..list.len], list);
-        var reader: zidl_cdr.CdrReader = .{
-            .data = buf[0 .. 4 + list.len],
-            .pos = 4,
-            .byte_order = .little,
-            .xcdr_version = .xcdr2,
-            .is_pl_cdr = false,
-        };
-        var view: schema.MetadataList.View = .{};
-        try schema.MetadataList.deserializeView(&view, &reader, testing.allocator);
-        defer view.deinit(testing.allocator);
-        try testing.expectEqual(reader.data.len, reader.pos);
-    }
+    try expectGeneratedMetadataList(&metadata_full_data);
+    try expectGeneratedMetadataList(&metadata_empty);
     const md = try parseMetadata(&metadata_full_data);
     try testing.expectEqual(KeyRepresentation.full_data, md.key_representation.?);
     try testing.expectEqual(@as(?KeyRepresentation, null), (try parseMetadata(&metadata_empty)).key_representation);
