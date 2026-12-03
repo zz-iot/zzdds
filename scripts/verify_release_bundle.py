@@ -46,12 +46,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 
@@ -187,8 +189,16 @@ def check_zidl_runs(prefix: Path) -> None:
 # ── step 4/5: CMake consumers ───────────────────────────────────────────────
 
 def cmake_configure(src: Path, build: Path, prefix: Path, extra: list[str] | None = None) -> None:
+    extra_args = list(extra or [])
+    if (
+        sys.platform == "win32"
+        and platform.machine().lower() in ("arm64", "aarch64")
+        and "CMAKE_GENERATOR" not in os.environ
+        and "-A" not in extra_args
+    ):
+        extra_args.extend(["-A", "ARM64"])
     proc = run(
-        ["cmake", "-S", str(src), "-B", str(build), f"-DCMAKE_PREFIX_PATH={prefix}", *(extra or [])],
+        ["cmake", "-S", str(src), "-B", str(build), f"-DCMAKE_PREFIX_PATH={prefix}", *extra_args],
         capture=True, timeout=600,
     )
     if proc.returncode != 0:
@@ -280,18 +290,91 @@ def check_pkgconfig(prefix: Path, work: Path, required: bool) -> None:
     log(f"pkg-config: consumer binary ran -- {proc.stdout.strip()}")
 
 
-def check_java(prefix: Path, examples: Path, skip_run: bool, domain: int) -> None:
+def _check_relocatable_rpath(binary: Path, required_linux: list[str], required_macos: list[str]) -> None:
+    if sys.platform.startswith("linux") and shutil.which("readelf"):
+        proc = run(["readelf", "-d", str(binary)], capture=True, timeout=60)
+        if proc.returncode != 0:
+            fail(f"could not inspect RUNPATH of {binary}:\n{proc.stdout}")
+        rpath_entries: list[str] = []
+        for ln in proc.stdout.splitlines():
+            if "(RUNPATH)" in ln or "(RPATH)" in ln:
+                lb = ln.find("[")
+                rb = ln.rfind("]")
+                if lb != -1 and rb > lb:
+                    rpath_entries.extend(ln[lb + 1 : rb].split(":"))
+        for req in required_linux:
+            if req not in rpath_entries:
+                fail(f"{binary} RUNPATH missing required entry {req!r} (got {rpath_entries!r})")
+        bad_rpath = [e for e in rpath_entries if not e.startswith("$ORIGIN")]
+        if bad_rpath:
+            fail(f"{binary} RUNPATH contains non-relocatable build path entries: {bad_rpath!r}")
+    elif sys.platform == "darwin" and shutil.which("otool"):
+        proc = run(["otool", "-l", str(binary)], capture=True, timeout=60)
+        if proc.returncode != 0:
+            fail(f"could not inspect LC_RPATH of {binary}:\n{proc.stdout}")
+        rpaths: list[str] = []
+        lines = proc.stdout.splitlines()
+        for idx, ln in enumerate(lines):
+            if "cmd LC_RPATH" in ln:
+                for sub in lines[idx + 1 : idx + 6]:
+                    s = sub.strip()
+                    if s.startswith("path "):
+                        rpaths.append(s.split()[1])
+                        break
+        for req in required_macos:
+            if req not in rpaths:
+                fail(f"{binary} LC_RPATH missing required entry {req!r} (got {rpaths!r})")
+        bad_rpath = [e for e in rpaths if not e.startswith("@loader_path")]
+        if bad_rpath:
+            fail(f"{binary} LC_RPATH contains non-relocatable build path entries: {bad_rpath!r}")
+
+
+def _extract_bundle(bundle: Path, extract_root: Path) -> None:
+    if bundle.suffix.lower() == ".zip":
+        root_resolved = extract_root.resolve()
+        with zipfile.ZipFile(bundle) as zf:
+            for info in zf.infolist():
+                dest = (extract_root / info.filename).resolve()
+                if dest != root_resolved and root_resolved not in dest.parents:
+                    fail(f"zip member escapes extraction directory: {info.filename!r}")
+                if info.is_dir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                mode = (info.external_attr >> 16) & 0o777
+                if mode and sys.platform != "win32":
+                    os.chmod(dest, mode)
+    else:
+        with tarfile.open(bundle) as tf:
+            if sys.version_info >= (3, 12):
+                tf.extractall(extract_root, filter="data")
+            else:
+                tf.extractall(extract_root)  # noqa: S202 -- our own release artifact
+
+
+def check_java(prefix: Path, examples: Path, work: Path, skip_run: bool, domain: int) -> None:
     java_root = prefix / "java/io/zzdds"
     for path in [java_root / "dcps/Dcps.java", java_root / "ext/Zzdds.java",
                  java_root / "runtime/ZzddsRuntime.java"]:
         if not path.is_file():
             fail(f"Java SDK source missing: {path}")
-    if not any((prefix / path).is_file() for path in
-               ["lib/libzzdds_jni.so", "lib/libzzdds_jni.dylib", "bin/zzdds_jni.dll", "lib/zzdds_jni.dll"]):
+    jni_candidates = [prefix / rel for rel in
+                      ("lib/libzzdds_jni.so", "lib/libzzdds_jni.dylib", "bin/zzdds_jni.dll", "lib/zzdds_jni.dll")]
+    jni_lib = next((p for p in jni_candidates if p.is_file()), None)
+    if jni_lib is None:
         fail("Java SDK has no JNI library")
+    _check_relocatable_rpath(jni_lib, ["$ORIGIN"], ["@loader_path"])
+
+    zzdds_jar = prefix / "share/java/zzdds.jar"
+    if not zzdds_jar.is_file():
+        fail(f"Java SDK prebuilt jar missing: {zzdds_jar}")
+    zidl_cdr_jar = prefix / "share/java/zidl-cdr-java.jar"
     if "io.zidl.cdr" in (java_root / "dcps/Dcps.java").read_text(encoding="utf-8"):
-        if not (prefix / "share/java/zidl-cdr-java.jar").is_file():
+        if not zidl_cdr_jar.is_file():
             fail("Java SDK codecs require share/java/zidl-cdr-java.jar")
+
     env = os.environ.copy()
     env["ZZDDS_ZIG_OUT"] = str(prefix.resolve())
     env.pop("ZIDL_EXECUTABLE", None)
@@ -304,7 +387,67 @@ def check_java(prefix: Path, examples: Path, skip_run: bool, domain: int) -> Non
         result = subprocess.run([sys.executable, str(example / "run.py"), "-d", str(domain)], env=env, timeout=90)
         if result.returncode:
             fail("Java hello_world failed against the relocated SDK")
-    log("Java SDK: relocated generator, sources, codec classpath and JNI checked")
+
+    # Verify share/java/zzdds.jar compiles hello_world directly (no raw SDK sources)
+    # and loads libzzdds_jni + libzzdds without LD_LIBRARY_PATH / DYLD_LIBRARY_PATH.
+    jar_work = work / "java_jar_hello_world"
+    shutil.copytree(example, jar_work, ignore=shutil.ignore_patterns("build", "__pycache__"))
+    gen_dir = jar_work / "build" / "gen"
+    cls_dir = jar_work / "build" / "classes"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    cls_dir.mkdir(parents=True, exist_ok=True)
+    zidl = prefix / "bin" / ("zidl.exe" if (prefix / "bin/zidl.exe").is_file() else "zidl")
+    gen = run(
+        [str(zidl), "-b", "java", "--generate-zzdds-wrappers", "--java-import-package", "DDS=io.zzdds.dcps",
+         "-o", str(gen_dir), str(jar_work / "idl/hello_world.idl")],
+        capture=True,
+        timeout=120,
+    )
+    if gen.returncode != 0:
+        fail(f"relocated zidl failed to generate Java hello_world:\n{gen.stdout}")
+    cp_entries = [str(zzdds_jar)]
+    if zidl_cdr_jar.is_file():
+        cp_entries.append(str(zidl_cdr_jar))
+    jar_cp = os.pathsep.join(cp_entries)
+    java_srcs = sorted(gen_dir.glob("*.java")) + [jar_work / "Publisher.java", jar_work / "Subscriber.java"]
+    comp = run(["javac", "-cp", jar_cp, "-d", str(cls_dir), *(str(s) for s in java_srcs)], capture=True, timeout=180)
+    if comp.returncode != 0:
+        fail(f"compiling Java hello_world against share/java/zzdds.jar failed:\n{comp.stdout}")
+
+    jni_dir = jni_lib.parent
+    run_cp = os.pathsep.join([str(cls_dir), *cp_entries])
+    clean_env = os.environ.copy()
+    clean_env.pop("LD_LIBRARY_PATH", None)
+    clean_env.pop("DYLD_LIBRARY_PATH", None)
+    if sys.platform == "win32":
+        clean_env["PATH"] = str(jni_dir) + os.pathsep + clean_env.get("PATH", "")
+    # Verify JNI loads cleanly via -Djava.library.path alone (proving $ORIGIN / @loader_path).
+    smoke_src = jar_work / "JarSmoke.java"
+    smoke_src.write_text(
+        "import io.zzdds.ext.Zzdds;\n"
+        "public final class JarSmoke {\n"
+        "  public static void main(String[] args) {\n"
+        "    Zzdds.zzdds.DomainParticipantFactory f = Zzdds.zzdds.DomainParticipantFactory.create();\n"
+        "    if (f == null) throw new AssertionError(\"factory null\");\n"
+        "    if (f.destroy() != 0) throw new AssertionError(\"destroy failed\");\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    comp_smoke = run(["javac", "-cp", jar_cp, "-d", str(cls_dir), str(smoke_src)], capture=True, timeout=60)
+    if comp_smoke.returncode != 0:
+        fail(f"compiling JarSmoke against share/java/zzdds.jar failed:\n{comp_smoke.stdout}")
+    smoke_run = subprocess.run(
+        ["java", "--enable-native-access=ALL-UNNAMED", f"-Djava.library.path={jni_dir}", "-cp", run_cp, "JarSmoke"],
+        env=clean_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60,
+    )
+    if smoke_run.returncode != 0:
+        fail(f"JarSmoke against share/java/zzdds.jar failed:\n{smoke_run.stdout}")
+    log("Java SDK: relocated generator, sources, prebuilt zzdds.jar, codec classpath and JNI checked")
 
 
 def _clean_python_env(extra_pythonpath: list[Path] | None = None) -> dict[str, str]:
@@ -417,40 +560,7 @@ def check_python(prefix: Path, examples: Path, work: Path, skip_run: bool, domai
     if ext is None:
         fail("Python SDK has no compiled _zzdds_py abi3 extension")
 
-    if sys.platform.startswith("linux") and shutil.which("readelf"):
-        proc = run(["readelf", "-d", str(ext)], capture=True, timeout=60)
-        if proc.returncode != 0:
-            fail(f"could not inspect RUNPATH of {ext}:\n{proc.stdout}")
-        rpath_entries: list[str] = []
-        for ln in proc.stdout.splitlines():
-            if "(RUNPATH)" in ln or "(RPATH)" in ln:
-                lb = ln.find("[")
-                rb = ln.rfind("]")
-                if lb != -1 and rb > lb:
-                    rpath_entries.extend(ln[lb + 1 : rb].split(":"))
-        if "$ORIGIN" not in rpath_entries or "$ORIGIN/../../lib" not in rpath_entries:
-            fail(f"{ext} RUNPATH must include exact entries $ORIGIN and $ORIGIN/../../lib (got {rpath_entries!r})")
-        bad_rpath = [e for e in rpath_entries if not e.startswith("$ORIGIN")]
-        if bad_rpath:
-            fail(f"{ext} RUNPATH contains non-relocatable build path entries: {bad_rpath!r}")
-    elif sys.platform == "darwin" and shutil.which("otool"):
-        proc = run(["otool", "-l", str(ext)], capture=True, timeout=60)
-        if proc.returncode != 0:
-            fail(f"could not inspect LC_RPATH of {ext}:\n{proc.stdout}")
-        rpaths: list[str] = []
-        lines = proc.stdout.splitlines()
-        for idx, ln in enumerate(lines):
-            if "cmd LC_RPATH" in ln:
-                for sub in lines[idx + 1 : idx + 6]:
-                    s = sub.strip()
-                    if s.startswith("path "):
-                        rpaths.append(s.split()[1])
-                        break
-        if "@loader_path" not in rpaths or "@loader_path/../../lib" not in rpaths:
-            fail(f"{ext} LC_RPATH must include @loader_path and @loader_path/../../lib (got {rpaths!r})")
-        bad_rpath = [e for e in rpaths if not e.startswith("@loader_path")]
-        if bad_rpath:
-            fail(f"{ext} LC_RPATH contains non-relocatable build path entries: {bad_rpath!r}")
+    _check_relocatable_rpath(ext, ["$ORIGIN", "$ORIGIN/../../lib"], ["@loader_path", "@loader_path/../../lib"])
 
     env = _clean_python_env([py_root])
     _verify_python_import_and_factory(sys.executable, env, py_root, "Python SDK")
@@ -562,7 +672,7 @@ def check_wheel(wheel_path: Path, examples: Path, work: Path, skip_run: bool, do
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--bundle", required=True, type=Path, help="path to the zzdds-<version>-<platform>.tar.gz bundle")
+    ap.add_argument("--bundle", required=True, type=Path, help="path to the zzdds-<version>-<platform>.{tar.gz,zip} bundle")
     ap.add_argument("--examples-dir", type=Path, default=REPO_ROOT / "examples",
                     help="path to the folded-in examples/ tree (default: <repo>/examples)")
     ap.add_argument("--configure-only", action="store_true",
@@ -599,11 +709,7 @@ def main() -> int:
 
     try:
         log(f"extracting {args.bundle.name} -> {extract_root}")
-        with tarfile.open(args.bundle) as tf:
-            if sys.version_info >= (3, 12):
-                tf.extractall(extract_root, filter="data")
-            else:
-                tf.extractall(extract_root)  # noqa: S202 -- our own release artifact
+        _extract_bundle(args.bundle, extract_root)
         prefix = find_prefix(extract_root)
         log(f"bundle prefix: {prefix}")
 
@@ -641,7 +747,7 @@ def main() -> int:
                 run_hello_world_pair(build, prefix, args.domain_base + i)
 
         if args.with_java:
-            check_java(prefix, args.examples_dir, args.skip_example_run, args.domain_base + 2)
+            check_java(prefix, args.examples_dir, work, args.skip_example_run, args.domain_base + 2)
 
         if args.with_python:
             check_python(prefix, args.examples_dir, work, args.skip_example_run, args.domain_base + 3)

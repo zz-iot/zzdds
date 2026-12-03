@@ -131,8 +131,12 @@ jobs:
             os: ubuntu-24.04-arm
           - name: macOS ARM64
             os: macos-latest
+          - name: macOS x86_64
+            os: macos-15-intel
           - name: Windows x86_64
             os: windows-latest
+          - name: Windows ARM64
+            os: windows-11-arm
 
     runs-on: ${{ matrix.os }}
     # No platform here has ever legitimately taken more than ~8 minutes; a
@@ -513,8 +517,10 @@ jobs:
         include:
           - name: linux-x86_64
             os: ubuntu-latest
+            zig_target: -Dtarget=x86_64-linux-gnu.2.28
           - name: macos-arm64
             os: macos-latest
+            zig_target: ""
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
 
@@ -546,7 +552,7 @@ jobs:
         run: python -m unittest discover -s scripts -p "test_build_python_wheel.py"
 
       - name: Build install tree (as package-libs)
-        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Doptimize=ReleaseSafe install
+        run: zig build ${{ matrix.zig_target }} -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Doptimize=ReleaseSafe install
 
       - name: Package
         run: |
@@ -562,6 +568,12 @@ jobs:
           [ "${{ runner.os }}" = "macOS" ] && args="--skip-example-run"
           wheels=(zzdds-*.whl)
           [ "${#wheels[@]}" -eq 1 ] || { echo "::error::expected 1 wheel, found ${#wheels[@]}: ${wheels[*]}"; exit 1; }
+          if [ "${{ matrix.name }}" = "linux-x86_64" ]; then
+            case "${wheels[0]}" in
+              *-manylinux_2_28_x86_64.whl) ;;
+              *) echo "::error::expected manylinux_2_28_x86_64 wheel, got ${wheels[0]}"; exit 1 ;;
+            esac
+          fi
           python scripts/verify_release_bundle.py --bundle "zzdds-ci-${{ matrix.name }}.tar.gz" \
             --with-java --with-python --wheel "${wheels[0]}" --require-pkg-config $args
 
