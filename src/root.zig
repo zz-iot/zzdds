@@ -59,6 +59,7 @@ pub const broker = struct {
     pub const bootstrap_driver = @import("broker/bootstrap_driver.zig");
     pub const established = @import("broker/established.zig");
     pub const origin_record = @import("broker/origin_record.zig");
+    pub const inventory = @import("broker/inventory.zig");
     pub const participant_client = @import("broker/participant_client.zig");
 };
 pub const protocol = @import("protocol/interface.zig");
@@ -197,6 +198,7 @@ test {
     _ = @import("broker/bootstrap_driver.zig");
     _ = @import("broker/established.zig");
     _ = @import("broker/origin_record.zig");
+    _ = @import("broker/inventory.zig");
     _ = @import("broker/participant_client.zig");
     _ = @import("security/interface.zig");
     _ = @import("security/noop.zig");
