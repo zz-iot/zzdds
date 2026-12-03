@@ -16,6 +16,7 @@
 const std = @import("std");
 const wire = @import("wire.zig");
 const record = @import("origin_record.zig");
+const introduction = @import("introduction.zig");
 
 const schema = wire.schema;
 pub const Key = record.Key;
@@ -45,7 +46,15 @@ pub const Identity = struct {
     }
 };
 
-/// The bounds this broker's receive limits gave the session.
+/// The domain the session was admitted to, which its participant's records
+/// keep naming (protocol.md "Domain scope checks at record boundaries").
+pub const Scope = struct {
+    domain_id: u32,
+    domain_tag: []const u8,
+};
+
+/// The bounds this broker's receive limits gave the session: an inventory's,
+/// and what its origin holds in the store, removals included.
 pub const Limits = struct {
     max_records: u32,
     max_record_bytes: u32,
@@ -146,7 +155,12 @@ pub const Store = struct {
 pub const Session = struct {
     alloc: std.mem.Allocator,
     identity: Identity,
+    scope: Scope,
     limits: Limits,
+    /// What the origin holds in the store: records, removals included, and
+    /// their bytes.
+    held_records: u64 = 0,
+    held_bytes: u64 = 0,
     /// The highest inventory generation begun.
     generation: u64 = 0,
     staging: ?Staging = null,
@@ -163,8 +177,17 @@ pub const Session = struct {
         received_bytes: u64 = 0,
     };
 
-    pub fn init(alloc: std.mem.Allocator, identity: Identity, limits: Limits) Session {
-        return .{ .alloc = alloc, .identity = identity, .limits = limits };
+    pub fn init(alloc: std.mem.Allocator, identity: Identity, scope: Scope, limits: Limits) Session {
+        return .{ .alloc = alloc, .identity = identity, .scope = scope, .limits = limits };
+    }
+
+    /// A record the origin may hold: its own, and, for its participant,
+    /// still in the admitted domain.
+    fn admits(self: *const Session, r: record.Record) bool {
+        if (!self.identity.owns(r.key)) return false;
+        if (r.key.kind != .participant or r.change != .upsert) return true;
+        introduction.checkScope(r.payload, self.scope.domain_id, self.scope.domain_tag) catch return false;
+        return true;
     }
 
     pub fn deinit(self: *Session) void {
@@ -234,7 +257,7 @@ pub const Session = struct {
         if (bytes.len > self.limits.max_record_bytes) return fail(self, request, generation, schema.ERROR_LIMIT);
         if (bytes.len > st.begin.total_record_bytes - st.received_bytes) return fail(self, request, generation, schema.ERROR_MALFORMED);
         const r = record.decode(bytes) catch return fail(self, request, generation, schema.ERROR_MALFORMED);
-        if (r.change != .upsert or !self.identity.owns(r.key)) return fail(self, request, generation, schema.ERROR_MALFORMED);
+        if (r.change != .upsert or !self.admits(r)) return fail(self, request, generation, schema.ERROR_MALFORMED);
         const copy = self.alloc.dupe(u8, bytes) catch return fail(self, request, generation, schema.ERROR_LIMIT);
         st.items[@intCast(index)] = copy;
         st.received += 1;
@@ -295,6 +318,8 @@ pub const Session = struct {
         }
         store.cut += 1;
         self.committed_generation = gen;
+        self.held_records = st.items.len;
+        self.held_bytes = st.received_bytes;
         return .{ .commit = .{ .related_request = request, .kind = .inventory, .store_cut = store.cut, .inventory_generation = gen } };
     }
 
@@ -310,7 +335,7 @@ pub const Session = struct {
                 return .{ .reject = .{ .related_request = req, .error_code = code, .recovery = recovery, .entity = rec.key, .revision = rec.revision } };
             }
         }.with;
-        if (!self.identity.owns(r.key)) return reject(request, r, schema.ERROR_MALFORMED, schema.RECOVERY_NEW_INVENTORY);
+        if (!self.admits(r)) return reject(request, r, schema.ERROR_MALFORMED, schema.RECOVERY_NEW_INVENTORY);
         // A participant is removed by CLOSE, not by a mutation.
         if (r.key.kind == .participant and r.change == .remove) return reject(request, r, schema.ERROR_MALFORMED, schema.RECOVERY_NEW_INVENTORY);
         const commit: Result = .{ .commit = .{ .related_request = request, .kind = .mutation, .store_cut = store.cut, .entity = r.key, .revision = r.revision } };
@@ -321,9 +346,14 @@ pub const Session = struct {
                 if (std.mem.eql(u8, e.bytes, bytes)) return commit;
                 return reject(request, r, schema.ERROR_REVISION_CONFLICT, schema.RECOVERY_NEW_INVENTORY);
             }
-        } else {
-            store.entries.ensureUnusedCapacity(store.alloc, 1) catch return reject(request, r, schema.ERROR_LIMIT, schema.RECOVERY_RETRY_SAME);
         }
+        // Within the origin's bounds, its removals counted: a fresh
+        // inventory, which leaves them out, makes room.
+        const records = self.held_records + @intFromBool(existing == null);
+        const held_bytes = self.held_bytes - (if (existing) |e| e.bytes.len else 0) + bytes.len;
+        if (records > self.limits.max_records or held_bytes > self.limits.max_inventory_bytes)
+            return reject(request, r, schema.ERROR_LIMIT, schema.RECOVERY_NEW_INVENTORY);
+        if (existing == null) store.entries.ensureUnusedCapacity(store.alloc, 1) catch return reject(request, r, schema.ERROR_LIMIT, schema.RECOVERY_RETRY_SAME);
         const copy = store.alloc.dupe(u8, bytes) catch return reject(request, r, schema.ERROR_LIMIT, schema.RECOVERY_RETRY_SAME);
         if (existing) |e| {
             store.alloc.free(e.bytes);
@@ -332,6 +362,8 @@ pub const Session = struct {
             store.entries.putAssumeCapacityNoClobber(r.key, .{ .revision = r.revision, .change = r.change, .bytes = copy });
         }
         store.cut += 1;
+        self.held_records = records;
+        self.held_bytes = held_bytes;
         var c = commit;
         c.commit.store_cut = store.cut;
         return c;
@@ -347,6 +379,7 @@ const PidTable = @import("../rtps/pid.zig").PidTable;
 const participant_guid: [16]u8 = .{ 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 0, 0, 1, 0xc1 };
 const incarnation: [16]u8 = @splat(0x2e);
 const test_identity: Identity = .{ .participant_guid = participant_guid, .incarnation = incarnation };
+const test_scope: Scope = .{ .domain_id = 0, .domain_tag = "" };
 const test_limits: Limits = .{ .max_records = 8, .max_record_bytes = 512, .max_inventory_bytes = 4096 };
 
 fn endpointGuid(n: u8, kind: u8) [16]u8 {
@@ -359,10 +392,10 @@ fn endpointGuid(n: u8, kind: u8) [16]u8 {
 /// An encoded record: a minimal full sample of `guid` at `revision`, or a
 /// bare removal.
 fn testRecord(kind: record.RecordKind, guid: [16]u8, revision: u64, change: record.ChangeKind, tag: u8) ![]u8 {
-    return testRecordOf(participant_guid, kind, guid, revision, change, tag);
+    return testRecordOf(participant_guid, kind, guid, revision, change, tag, 0);
 }
 
-fn testRecordOf(owner: [16]u8, kind: record.RecordKind, guid: [16]u8, revision: u64, change: record.ChangeKind, tag: u8) ![]u8 {
+fn testRecordOf(owner: [16]u8, kind: record.RecordKind, guid: [16]u8, revision: u64, change: record.ChangeKind, tag: u8, domain: u32) ![]u8 {
     var buf: [96]u8 = undefined;
     const v: origin.Version = .{ .incarnation = incarnation, .revision = revision };
     buf[0..4].* = .{ 0, 0x03, 0, 0 };
@@ -373,7 +406,9 @@ fn testRecordOf(owner: [16]u8, kind: record.RecordKind, guid: [16]u8, revision: 
     buf[24..52].* = v.encode(.little);
     // A vendor parameter whose value tells otherwise identical samples apart.
     buf[52..60].* = .{ 0x20, 0x80, 4, 0, tag, 0, 0, 0 };
-    buf[60..64].* = .{ 1, 0, 0, 0 };
+    buf[60..64].* = .{ 0x0f, 0, 4, 0 };
+    std.mem.writeInt(u32, buf[64..68], domain, .little);
+    buf[68..72].* = .{ 1, 0, 0, 0 };
     return record.encode(testing.allocator, .{
         .key = .{ .participant_guid = owner, .incarnation = incarnation, .kind = kind, .entity_guid = guid },
         .revision = revision,
@@ -382,7 +417,7 @@ fn testRecordOf(owner: [16]u8, kind: record.RecordKind, guid: [16]u8, revision: 
         .protocol_version = .{ 2, 5 },
         .vendor_id = .{ 1, 0x1b },
         .metadata = if (change == .upsert) &record.metadata_full_data else &record.metadata_empty,
-        .payload = if (change == .upsert) buf[0..64] else &.{},
+        .payload = if (change == .upsert) buf[0..72] else &.{},
     });
 }
 
@@ -392,7 +427,7 @@ const Rig = struct {
     records: std.ArrayList([]u8) = .empty,
 
     fn init() Rig {
-        return .{ .store = .init(testing.allocator), .session = .init(testing.allocator, test_identity, test_limits) };
+        return .{ .store = .init(testing.allocator), .session = .init(testing.allocator, test_identity, test_scope, test_limits) };
     }
 
     fn deinit(self: *Rig) void {
@@ -648,9 +683,9 @@ test "a replacement inventory cannot roll an entity back, and withdrawal drops o
 
     // Another origin in the same store.
     const og: [16]u8 = .{ 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 1, 0xc1 };
-    var other: Session = .init(testing.allocator, .{ .participant_guid = og, .incarnation = incarnation }, test_limits);
+    var other: Session = .init(testing.allocator, .{ .participant_guid = og, .incarnation = incarnation }, test_scope, test_limits);
     defer other.deinit();
-    const op = try testRecordOf(og, .participant, og, 1, .upsert, 0);
+    const op = try testRecordOf(og, .participant, og, 1, .upsert, 0, 0);
     defer testing.allocator.free(op);
     try testing.expectEqual(Result.none, other.onBegin(@splat(1), .{ .inventory_generation = 1, .local_cut = 1, .record_count = 1, .total_record_bytes = op.len }));
     try testing.expectEqual(Result.none, other.onRecord(@splat(2), 1, 0, op));
@@ -665,6 +700,55 @@ test "a replacement inventory cannot roll an entity back, and withdrawal drops o
     rig.store.withdraw(test_identity);
     try testing.expectEqual(cut + 1, rig.store.cut);
     try testing.expectEqual(@as(usize, 1), rig.store.countOf(.{ .participant_guid = og, .incarnation = incarnation }));
+}
+
+test "an origin's mutations stay within its limits, removals counted, until a fresh inventory makes room" {
+    var rig = Rig.init();
+    defer rig.deinit();
+    rig.session.limits.max_records = 3;
+    const p = try rig.make(.participant, participant_guid, 1, .upsert, 0);
+    _ = (try rig.inventory(1, &.{p})).commit;
+    // Two writers fill it; the first, removed, still holds its place.
+    _ = rig.session.onMutate(&rig.store, @splat(4), try rig.make(.writer, endpointGuid(1, 2), 2, .upsert, 0)).commit;
+    _ = rig.session.onMutate(&rig.store, @splat(5), try rig.make(.writer, endpointGuid(2, 2), 3, .upsert, 0)).commit;
+    _ = rig.session.onMutate(&rig.store, @splat(6), try rig.make(.writer, endpointGuid(1, 2), 4, .remove, 0)).commit;
+    const over = rig.session.onMutate(&rig.store, @splat(7), try rig.make(.writer, endpointGuid(3, 2), 5, .upsert, 0));
+    try expectReject(over, schema.ERROR_LIMIT);
+    try testing.expectEqual(schema.RECOVERY_NEW_INVENTORY, over.reject.recovery);
+    // Changing one it holds needs no room.
+    _ = rig.session.onMutate(&rig.store, @splat(8), try rig.make(.writer, endpointGuid(2, 2), 6, .upsert, 1)).commit;
+    // Nor more bytes than it may hold.
+    rig.session.limits.max_inventory_bytes = rig.session.held_bytes - 1;
+    try expectReject(rig.session.onMutate(&rig.store, @splat(9), try rig.make(.participant, participant_guid, 7, .upsert, 0)), schema.ERROR_LIMIT);
+    rig.session.limits.max_inventory_bytes = test_limits.max_inventory_bytes;
+
+    // Without the removal, the new writer fits.
+    const p8 = try rig.make(.participant, participant_guid, 8, .upsert, 0);
+    const w2 = try rig.make(.writer, endpointGuid(2, 2), 6, .upsert, 1);
+    _ = (try rig.inventory(2, &.{ p8, w2 })).commit;
+    try testing.expectEqual(@as(u64, 2), rig.session.held_records);
+    _ = rig.session.onMutate(&rig.store, @splat(10), try rig.make(.writer, endpointGuid(3, 2), 9, .upsert, 0)).commit;
+    try testing.expectEqual(@as(usize, 3), rig.store.countOf(test_identity));
+}
+
+test "a participant record naming another domain than the admitted one is refused" {
+    var rig = Rig.init();
+    defer rig.deinit();
+    const elsewhere = try testRecordOf(participant_guid, .participant, participant_guid, 1, .upsert, 0, 9);
+    defer testing.allocator.free(elsewhere);
+    const begin: schema.InventoryBegin = .{ .inventory_generation = 1, .local_cut = 1, .record_count = 1, .total_record_bytes = elsewhere.len };
+    try testing.expectEqual(Result.none, rig.session.onBegin(@splat(1), begin));
+    try expectReject(rig.session.onRecord(@splat(2), 1, 0, elsewhere), schema.ERROR_MALFORMED);
+
+    const p = try rig.make(.participant, participant_guid, 2, .upsert, 0);
+    _ = (try rig.inventory(2, &.{p})).commit;
+    const moved = try testRecordOf(participant_guid, .participant, participant_guid, 3, .upsert, 0, 9);
+    defer testing.allocator.free(moved);
+    try expectReject(rig.session.onMutate(&rig.store, @splat(4), moved), schema.ERROR_MALFORMED);
+    // Another tag, too.
+    rig.session.scope.domain_tag = "other";
+    try expectReject(rig.session.onMutate(&rig.store, @splat(5), try rig.make(.participant, participant_guid, 3, .upsert, 0)), schema.ERROR_MALFORMED);
+    try testing.expectEqualSlices(u8, p, rig.store.get((try record.decode(p)).key).?);
 }
 
 test "a commit that cannot reserve the store changes nothing" {

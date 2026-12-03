@@ -48,6 +48,10 @@ const origin_reply_capacity = 256;
 /// The most origin replies a session holds for a client that has not yet
 /// confirmed ACCEPT.
 const early_reply_limit = 8;
+/// A session's replies queued past its writer's room. A client that leaves
+/// more than these unacknowledged loses its session: the replies cannot be
+/// kept for it.
+const queued_reply_limit = 64;
 
 /// Fragments that keep established messages within the default UDP
 /// payload budget.
@@ -161,6 +165,9 @@ pub const ClientDriver = struct {
         /// Called in the driver's context at the end of each timer turn;
         /// `wake` brings one forward.
         on_turn: ?TurnHandler = null,
+        /// Frames each class queues past the writer's room, beyond an
+        /// inventory's: the broker's `maximum_records`, its BEGIN and END.
+        extra_queued: u32 = 0,
         seed: ?Seed = null,
     };
 
@@ -171,14 +178,22 @@ pub const ClientDriver = struct {
 
     pub const TurnHandler = struct {
         ctx: *anyopaque,
-        run: *const fn (ctx: *anyopaque) void,
+        /// Returns when it next needs a turn, on `now`'s clock, if ever.
+        run: *const fn (ctx: *anyopaque) ?u64,
     };
 
     /// Has the driver's context run a turn soon, `on_turn` included. From
-    /// any thread; nothing before `start`.
+    /// any thread; nothing before `start`. One that comes during a turn
+    /// brings the next forward.
     pub fn wake(self: *ClientDriver) void {
         if (!self.opened.load(.acquire)) return;
+        self.woken.store(true, .release);
         self.pump.bringForward(self.pump.now());
+    }
+
+    /// The driver's clock.
+    pub fn nowNs(self: *const ClientDriver) u64 {
+        return self.pump.now();
     }
 
     alloc: std.mem.Allocator,
@@ -196,6 +211,8 @@ pub const ClientDriver = struct {
     /// only after: until then it drops what the listened port delivers,
     /// which is not yet for it, since no request has left.
     opened: std.atomic.Value(bool) = .init(false),
+    /// Set by `wake`; taken by the turn that runs `on_turn`.
+    woken: std.atomic.Value(bool) = .init(false),
     local_prefix: GuidPrefix,
     /// Learned from the broker's first correlated message.
     broker_prefix: GuidPrefix = GuidPrefix.unknown,
@@ -294,8 +311,19 @@ pub const ClientDriver = struct {
             if (!self.openPath()) action = self.client.pathClosed(now);
         }
         self.act(action);
-        if (self.config.on_turn) |h| h.run(h.ctx);
-        self.pump.arm(self.client.nextDeadline());
+        // A wake from here on is not covered by this turn's `on_turn`.
+        self.woken.store(false, .release);
+        const wanted = if (self.config.on_turn) |h| h.run(h.ctx) else null;
+        var next = earlier(self.client.nextDeadline(), wanted);
+        // Arming here would replace what a wake since brought forward.
+        if (self.woken.load(.acquire)) next = now;
+        self.pump.arm(next);
+    }
+
+    fn earlier(a: ?u64, b: ?u64) ?u64 {
+        const x = a orelse return b;
+        const y = b orelse return x;
+        return @min(x, y);
     }
 
     /// The first attempt uses the channel `start` opened; each later one
@@ -408,6 +436,7 @@ pub const ClientDriver = struct {
             .max_receive_frame_bytes = self.config.admission.receive_limits.maximum_frame_bytes,
             .max_send_frame_bytes = session.broker_receive_limits.maximum_frame_bytes,
             .fragment_size = self.config.fragment_size,
+            .max_queued = session.broker_receive_limits.maximum_records +| 2 +| self.config.extra_queued,
             .on_frame = .{ .ctx = self, .run = onFrame },
         }) catch return;
         self.streams = streams;
@@ -651,6 +680,7 @@ pub const ServerDriver = struct {
             .max_receive_frame_bytes = self.config.admission.receive_limits.maximum_frame_bytes,
             .max_send_frame_bytes = reg.client_receive_limits.maximum_frame_bytes,
             .fragment_size = self.config.fragment_size,
+            .max_queued = queued_reply_limit,
             .on_frame = .{ .ctx = session, .run = onFrame },
         }) catch {
             _ = self.server.close(token);
@@ -661,6 +691,9 @@ pub const ServerDriver = struct {
         session.client_prefix = .{ .bytes = reg.participant_guid[0..12].* };
         const limits = self.config.admission.receive_limits;
         session.origin = .init(self.alloc, .{ .participant_guid = reg.participant_guid, .incarnation = reg.incarnation_id }, .{
+            .domain_id = self.config.admission.domain_id,
+            .domain_tag = self.config.admission.domain_tag,
+        }, .{
             .max_records = limits.maximum_records,
             .max_record_bytes = limits.maximum_record_bytes,
             .max_inventory_bytes = limits.maximum_inventory_bytes,
@@ -691,11 +724,19 @@ pub const ServerDriver = struct {
             _ = self.server.close(session.token);
             return;
         };
+        var lost = false;
         for (session.early.items) |f| {
-            session.streams.?.send(.control, f) catch {};
+            if (!lost) session.streams.?.send(.control, f) catch {
+                lost = true;
+            };
             self.alloc.free(f);
         }
         session.early.clearAndFree(self.alloc);
+        // A result the client would wait for, never coming.
+        if (lost) {
+            _ = self.server.close(session.token);
+            return;
+        }
         if (self.config.on_confirmed) |cb| cb.run(cb.ctx, session.token);
     }
 
@@ -741,7 +782,11 @@ pub const ServerDriver = struct {
         var buf: [origin_reply_capacity]u8 = undefined;
         const answer = self.writeOriginReply(&buf, result) orelse return;
         const reg = self.server.registration(session.token) orelse return;
-        if (reg.confirmed) return session.streams.?.send(.control, answer) catch {};
+        // Committed, and without its result the client would wait for it:
+        // the session goes, its records with it, rather than be left so.
+        if (reg.confirmed) return session.streams.?.send(.control, answer) catch {
+            _ = self.server.close(session.token);
+        };
         // Held until the client confirms; a client that sends more than
         // that before confirming is not one to keep.
         if (session.early.items.len >= early_reply_limit) {
@@ -1149,7 +1194,7 @@ test "a registration whose client never confirms ACCEPT retires at its deadline,
     try testing.expect(outcome.confirmed == null);
 }
 
-test "an admitted client's inventory commits at the broker, the reply held until ACCEPT is confirmed, and its records go with its session" {
+test "an admitted client's inventory commits at the broker, the reply held until ACCEPT is confirmed, and its records go with its session, lost when its replies cannot be kept" {
     const alloc = testing.allocator;
     const record = @import("origin_record.zig");
     const inventory = @import("inventory.zig");
@@ -1163,11 +1208,15 @@ test "an admitted client's inventory commits at the broker, the reply held until
     try udp.transport().attachBackend(mp.backend());
     // The client's CONTROL messages, its VIEW_REQUEST among them, are held
     // back while `block` is set.
+    // Later, its CONTROL reader's acknowledgements, while `block_acks` is.
     const Policy = struct {
         control_writer: ?[4]u8 = null,
         block: bool = true,
+        control_reader: ?[4]u8 = null,
+        block_acks: bool = false,
         fn drop(ctx: *anyopaque, _: *const Locator, msg: []const u8, _: u64) bool {
             const self: *const @This() = @ptrCast(@alignCast(ctx));
+            if (self.block_acks) if (self.control_reader) |id| if (std.mem.indexOf(u8, msg, &id) != null) return true;
             const id = self.control_writer orelse return false;
             return self.block and std.mem.indexOf(u8, msg, &id) != null;
         }
@@ -1200,6 +1249,22 @@ test "an admitted client's inventory commits at the broker, the reply held until
     };
     var answers: Answers = .{};
     defer answers.replies.deinit(alloc);
+    // Counts the client's turns; once `wake_inside`, wakes it from one.
+    const Turns = struct {
+        driver: ?*ClientDriver = null,
+        count: usize = 0,
+        wake_inside: bool = false,
+        fn run(ctx: *anyopaque) ?u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+            if (self.wake_inside) {
+                self.wake_inside = false;
+                self.driver.?.wake();
+            }
+            return null;
+        }
+    };
+    var turns: Turns = .{};
 
     const server_port: u16 = 7400 + 2 * 194 + 10;
     const client_port: u16 = 7400 + 2 * 195 + 10;
@@ -1221,9 +1286,11 @@ test "an admitted client's inventory commits at the broker, the reply held until
         .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
         .on_established = .{ .ctx = &outcome, .run = Outcome.accepted },
         .on_frame = .{ .ctx = &answers, .run = Answers.onFrame },
+        .on_turn = .{ .ctx = &turns, .run = Turns.run },
         .seed = @splat(8),
     });
     defer client.destroy();
+    turns.driver = client;
     try server.start();
     defer server.stop();
     try client.start();
@@ -1242,16 +1309,31 @@ test "an admitted client's inventory commits at the broker, the reply held until
     }
     _ = outcome.session orelse return error.NotEstablished;
 
+    // Established, the client has no deadline of its own: a wake from
+    // inside a turn still brings another.
+    for (0..5) |_| try mp.drive(10 * ms);
+    const before = turns.count;
+    turns.wake_inside = true;
+    client.wake();
+    for (0..20) |_| {
+        if (turns.count >= before + 2) break;
+        try mp.drive(10 * ms);
+    }
+    try testing.expectEqual(before + 2, turns.count);
+
     // A participant record, and later a writer's.
     const Sample = struct {
         fn make(owner: origin_store.Identity, kind: record.RecordKind, entity: [16]u8, revision: u64) ![]u8 {
-            var buf: [56]u8 = undefined;
+            var buf: [80]u8 = undefined;
             buf[0..4].* = .{ 0, 0x03, 0, 0 };
             std.mem.writeInt(u16, buf[4..6], if (kind == .participant) 0x0050 else 0x005a, .little);
             std.mem.writeInt(u16, buf[6..8], 16, .little);
             buf[8..24].* = entity;
             buf[24..52].* = (origin.Version{ .incarnation = owner.incarnation, .revision = revision }).encode(.little);
-            buf[52..56].* = .{ 1, 0, 0, 0 };
+            // The admitted domain: 7, "prod".
+            buf[52..60].* = .{ 0x0f, 0, 4, 0, 7, 0, 0, 0 };
+            buf[60..76].* = .{ 0x14, 0x40, 12, 0, 5, 0, 0, 0, 'p', 'r', 'o', 'd', 0, 0, 0, 0 };
+            buf[76..80].* = .{ 1, 0, 0, 0 };
             return record.encode(testing.allocator, .{
                 .key = .{ .participant_guid = owner.participant_guid, .incarnation = owner.incarnation, .kind = kind, .entity_guid = entity },
                 .revision = revision,
@@ -1270,7 +1352,7 @@ test "an admitted client's inventory commits at the broker, the reply held until
     items[0] = .{ .key = p_key, .revision = 1, .bytes = p_bytes };
     const cut: inventory.Cut = .{ .items = items, .total_bytes = p_bytes.len };
     defer cut.deinit(alloc);
-    var upload = origin_upload.Upload.init(alloc, @splat(0x3c), 4);
+    var upload = origin_upload.Upload.init(alloc, @splat(0x3c), 4, 4);
     defer upload.deinit();
     var frames: origin_upload.Frames = .empty;
     defer origin_upload.freeFrames(alloc, &frames);
@@ -1319,8 +1401,20 @@ test "an admitted client's inventory commits at the broker, the reply held until
     try testing.expectEqual(@as(u64, wire.schema.ERROR_MALFORMED), answers.replies.items[2][2]);
     try testing.expectEqual(@as(usize, 2), server.store.countOf(identity));
 
-    // Its session gone, its records go.
-    try testing.expect(server.server.close(token));
+    // Unacknowledged, the broker's replies fill its writer and its queue;
+    // the next it cannot keep closes the session, and its records go.
+    policy.control_reader = reg.client_endpoints[0].reader_guid[12..16].*;
+    policy.block_acks = true;
+    var sent: usize = 0;
+    while (server.server.registration(token) != null) {
+        if (mp.runtime.clock.nowNs() >= until + 20 * sec) return error.StillRegistered;
+        for (0..16) |_| {
+            client.streams.?.send(.state, try wire.writeEnvelope(&junk, .mutate, @splat(2), &.{}, wire.schema.InventoryEnd{})) catch break;
+            sent += 1;
+        }
+        try mp.drive(20 * ms);
+    }
+    try testing.expect(sent > queued_reply_limit);
     server.retireSessions();
     try testing.expectEqual(@as(usize, 0), server.store.countOf(identity));
 }

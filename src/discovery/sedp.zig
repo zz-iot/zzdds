@@ -367,6 +367,9 @@ const Announcements = struct {
     kind: CommittedEndpoint.Kind,
     /// Guarded by `mu`.
     observer: ?Observer = null,
+    /// Taken under `mu`, and held past it while the observer is told, so it
+    /// hears the changes in the order they committed.
+    observer_mu: Mutex = .{},
     /// Guarded by `mu`. Null until `start` makes it: slots are then
     /// reserved for what was prepared before.
     writer: ?*StatefulWriter = null,
@@ -403,6 +406,7 @@ const Announcements = struct {
         }
         self.endpoints.deinit(alloc);
         self.mu.deinit();
+        self.observer_mu.deinit();
     }
 
     /// Reserves a slot for each endpoint prepared without one.
@@ -501,15 +505,16 @@ const Announcements = struct {
             writer = self.writer;
             observer = self.observer;
             version = p.version;
+            if (observer != null) self.observer_mu.lock();
         }
-        // Held for the observer, past the writer's taking it.
-        const held = payload.retain();
-        defer held.release();
+        if (observer) |o| {
+            defer self.observer_mu.unlock();
+            o.committed(o.ctx, self.kind, kh, version, payload.bytes);
+        }
         // Not started: nothing is written, nor disposed later.
         if (writer) |w| {
             _ = w.writeReserved(.alive, RtpsTimestamp.now(), kh, kh, payload, first, &.{});
         } else payload.release();
-        if (observer) |o| o.committed(o.ctx, self.kind, kh, version, held.bytes);
     }
 
     fn retract(self: *Announcements, kh: [16]u8) void {
@@ -519,15 +524,18 @@ const Announcements = struct {
             self.mu.lock();
             defer self.mu.unlock();
             writer = self.writer;
-            observer = self.observer;
-            break :blk self.endpoints.fetchRemove(kh);
-        } orelse return;
+            const removed = self.endpoints.fetchRemove(kh) orelse return;
+            // Only what was committed is withdrawn.
+            if (removed.value.committed != null) observer = self.observer;
+            if (observer != null) self.observer_mu.lock();
+            break :blk removed;
+        };
         const p = kv.value;
-        // Only what was committed is withdrawn.
-        if (p.committed) |c| {
-            c.payload.release();
-            if (observer) |o| o.retracted(o.ctx, self.kind, kh, p.disposal.version);
+        if (observer) |o| {
+            defer self.observer_mu.unlock();
+            o.retracted(o.ctx, self.kind, kh, p.disposal.version);
         }
+        if (p.committed) |c| c.payload.release();
         if (p.payload) |pl| pl.release();
         if (p.staged) |st| st.release();
         if (p.staged_disposal) |sd| sd.payload.release();

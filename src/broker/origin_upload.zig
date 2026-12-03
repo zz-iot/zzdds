@@ -51,8 +51,11 @@ pub const State = enum {
 
 pub const Upload = struct {
     alloc: std.mem.Allocator,
-    /// The most changes held while the gate is closed.
+    /// The most changes held while the gate is closed, or while
+    /// `max_outstanding` MUTATEs await their results.
     max_held: usize,
+    /// The most MUTATEs sent at once whose results are awaited.
+    max_outstanding: usize,
     /// Request IDs: this prefix, then a counter.
     request_prefix: [8]u8,
     next_request: u64 = 1,
@@ -60,9 +63,10 @@ pub const Upload = struct {
     state: State = .idle,
     /// The current inventory's ORIGIN_END, which its COMMIT answers.
     end_request: schema.Id128 = @splat(0),
-    /// The revision each entity has in the current cut.
+    /// The revision the broker has, or will have, of each entity: the
+    /// current cut's, then each MUTATE's. A removal sent drops the entity.
     in_cut: std.AutoHashMapUnmanaged(Key, u64) = .empty,
-    /// Changes held while the gate is closed, by entity, each owned.
+    /// Changes held, by entity, in the order made, each owned.
     held: std.AutoArrayHashMapUnmanaged(Key, Held) = .empty,
     /// MUTATEs sent whose result is awaited.
     outstanding: std.AutoHashMapUnmanaged(schema.Id128, Sent) = .empty,
@@ -70,8 +74,9 @@ pub const Upload = struct {
     const Held = struct { revision: u64, change: record.ChangeKind, bytes: []u8 };
     const Sent = struct { key: Key, revision: u64 };
 
-    pub fn init(alloc: std.mem.Allocator, request_prefix: [8]u8, max_held: usize) Upload {
-        return .{ .alloc = alloc, .request_prefix = request_prefix, .max_held = max_held };
+    pub fn init(alloc: std.mem.Allocator, request_prefix: [8]u8, max_held: usize, max_outstanding: usize) Upload {
+        std.debug.assert(max_outstanding > 0);
+        return .{ .alloc = alloc, .request_prefix = request_prefix, .max_held = max_held, .max_outstanding = max_outstanding };
     }
 
     pub fn deinit(self: *Upload) void {
@@ -94,9 +99,11 @@ pub const Upload = struct {
         return id;
     }
 
-    /// Sends `cut` as the next inventory. Changes held from before it that
-    /// it already covers are dropped. Refused while a MUTATE awaits its
-    /// result: a replacement cut must not overlap an unresolved one.
+    /// Sends `cut` as the next inventory. It was taken after every change
+    /// given so far, so covers those held, which are dropped; a removal
+    /// held would be of an entity it no longer has. Refused while a MUTATE
+    /// awaits its result: a replacement cut must not overlap an unresolved
+    /// one.
     pub fn begin(self: *Upload, cut: *const inventory.Cut, out: *Frames) error{ OutOfMemory, FrameTooLarge, Busy }!void {
         if (self.outstanding.count() != 0) return error.Busy;
         var in_cut: std.AutoHashMapUnmanaged(Key, u64) = .empty;
@@ -136,27 +143,16 @@ pub const Upload = struct {
         self.generation = generation;
         self.end_request = end_request;
         self.state = .uploading;
-        var i: usize = 0;
-        while (i < self.held.count()) {
-            const h = self.held.values()[i];
-            const covered = if (in_cut.get(self.held.keys()[i])) |rev| h.revision <= rev else false;
-            if (covered) {
-                self.alloc.free(h.bytes);
-                self.held.swapRemoveAt(i);
-            } else i += 1;
-        }
+        self.dropHeld();
     }
 
-    /// A local change committed after the cut: sent as a MUTATE once the
-    /// gate is open, held until then. Past the bound of held changes, the
-    /// upload fails (`error.Overflow`) and drops them: a fresh cut covers
-    /// them.
+    /// A local change, committed after those given before: sent as a
+    /// MUTATE once the gate is open, and while fewer than `max_outstanding`
+    /// await their results; held until then. Past the bound of held
+    /// changes, the upload fails (`error.Overflow`) and drops them: a fresh
+    /// cut covers them.
     pub fn change(self: *Upload, c: Change, out: *Frames) error{ OutOfMemory, FrameTooLarge, Overflow }!void {
-        switch (self.state) {
-            .committed => return self.mutate(c.key, c.revision, c.bytes, out),
-            .failed => return,
-            .idle, .uploading => {},
-        }
+        if (self.state == .failed) return;
         if (self.held.getPtr(c.key)) |h| {
             if (c.revision <= h.revision) return;
             // Created after the cut and removed before the gate opened:
@@ -171,8 +167,11 @@ pub const Upload = struct {
             h.* = .{ .revision = c.revision, .change = c.change, .bytes = copy };
             return;
         }
+        // What the broker has already, or a removal of what it never had.
         if (self.in_cut.get(c.key)) |rev| if (c.revision <= rev) return;
         if (c.change == .remove and !self.in_cut.contains(c.key)) return;
+        if (self.state == .committed and self.held.count() == 0 and self.outstanding.count() < self.max_outstanding)
+            return self.mutate(c.key, c.revision, c.change, c.bytes, out);
         if (self.held.count() >= self.max_held) {
             self.fail();
             return error.Overflow;
@@ -182,19 +181,44 @@ pub const Upload = struct {
         try self.held.put(self.alloc, c.key, .{ .revision = c.revision, .change = c.change, .bytes = copy });
     }
 
-    fn mutate(self: *Upload, key: Key, revision: u64, bytes: []const u8, out: *Frames) error{ OutOfMemory, FrameTooLarge }!void {
+    fn mutate(self: *Upload, key: Key, revision: u64, change_kind: record.ChangeKind, bytes: []const u8, out: *Frames) error{ OutOfMemory, FrameTooLarge }!void {
         try out.ensureUnusedCapacity(self.alloc, 1);
         try self.outstanding.ensureUnusedCapacity(self.alloc, 1);
+        try self.in_cut.ensureUnusedCapacity(self.alloc, 1);
         var len: [4]u8 = undefined;
         std.mem.writeInt(u32, &len, @intCast(bytes.len), .little);
         const id = self.request();
         out.appendAssumeCapacity(try wire.allocEnvelope(self.alloc, .mutate, id, &.{ &len, bytes }));
         self.outstanding.putAssumeCapacityNoClobber(id, .{ .key = key, .revision = revision });
+        switch (change_kind) {
+            .upsert => self.in_cut.putAssumeCapacity(key, revision),
+            .remove => _ = self.in_cut.remove(key),
+        }
     }
 
-    fn fail(self: *Upload) void {
+    /// Sends what is held, oldest first, while there is room.
+    fn release(self: *Upload, out: *Frames) error{ OutOfMemory, FrameTooLarge }!void {
+        while (self.held.count() != 0 and self.outstanding.count() < self.max_outstanding) {
+            const k = self.held.keys()[0];
+            const h = self.held.values()[0];
+            try self.mutate(k, h.revision, h.change, h.bytes, out);
+            self.alloc.free(h.bytes);
+            self.held.orderedRemoveAt(0);
+        }
+    }
+
+    /// Stops: nothing more is sent until a fresh cut. MUTATEs outstanding
+    /// still resolve.
+    pub fn fail(self: *Upload) void {
         self.state = .failed;
         self.dropHeld();
+    }
+
+    /// What was sent may never have reached the broker: no result is
+    /// awaited, and nothing more is sent until a fresh cut.
+    pub fn abandon(self: *Upload) void {
+        self.fail();
+        self.outstanding.clearRetainingCapacity();
     }
 
     /// A COMMIT. The current inventory's opens the gate and sends what was
@@ -205,16 +229,13 @@ pub const Upload = struct {
                 if (self.state != .uploading or reply.inventory_generation != self.generation or
                     !std.mem.eql(u8, &reply.related_request, &self.end_request)) return;
                 self.state = .committed;
-                // In the order they were made.
-                const keys = self.held.keys();
-                const values = self.held.values();
-                for (keys, values) |k, h| try self.mutate(k, h.revision, h.bytes, out);
-                self.dropHeld();
+                try self.release(out);
             },
             schema.COMMIT_MUTATION => {
                 const sent = self.outstanding.get(reply.related_request) orelse return;
                 if (sent.revision != reply.origin_revision) return;
                 _ = self.outstanding.remove(reply.related_request);
+                if (self.state == .committed) try self.release(out);
             },
             else => {},
         }
@@ -266,7 +287,9 @@ const Made = struct {
         std.mem.writeInt(u16, buf[6..8], 16, .little);
         buf[8..24].* = guid;
         buf[24..52].* = (origin.Version{ .incarnation = incarnation, .revision = revision }).encode(.little);
-        buf[52..56].* = .{ 1, 0, 0, 0 };
+        // Domain 0, as the test broker admitted.
+        buf[52..60].* = .{ 0x0f, 0, 4, 0, 0, 0, 0, 0 };
+        buf[60..64].* = .{ 1, 0, 0, 0 };
         const key: Key = .{ .participant_guid = participant_guid, .incarnation = incarnation, .kind = kind, .entity_guid = guid };
         const bytes = try record.encode(testing.allocator, .{
             .key = key,
@@ -276,7 +299,7 @@ const Made = struct {
             .protocol_version = .{ 2, 5 },
             .vendor_id = .{ 1, 0x1b },
             .metadata = if (kind_of_change == .upsert) &record.metadata_full_data else &record.metadata_empty,
-            .payload = if (kind_of_change == .upsert) buf[0..56] else &.{},
+            .payload = if (kind_of_change == .upsert) buf[0..64] else &.{},
         });
         try self.list.append(testing.allocator, bytes);
         return .{ .key = key, .revision = revision, .change = kind_of_change, .bytes = bytes };
@@ -303,7 +326,7 @@ const Broker = struct {
     fn init() Broker {
         return .{
             .store = .init(testing.allocator),
-            .session = .init(testing.allocator, .{ .participant_guid = participant_guid, .incarnation = incarnation }, .{ .max_records = 16, .max_record_bytes = 1024, .max_inventory_bytes = 16384 }),
+            .session = .init(testing.allocator, .{ .participant_guid = participant_guid, .incarnation = incarnation }, .{ .domain_id = 0, .domain_tag = "" }, .{ .max_records = 16, .max_record_bytes = 1024, .max_inventory_bytes = 16384 }),
         };
     }
 
@@ -362,7 +385,7 @@ test "an inventory upload commits at the broker, and only its COMMIT releases th
     defer made.deinit();
     var broker = Broker.init();
     defer broker.deinit();
-    var up = Upload.init(testing.allocator, @splat(0xab), 8);
+    var up = Upload.init(testing.allocator, @splat(0xab), 8, 4);
     defer up.deinit();
     var frames: Frames = .empty;
     defer freeFrames(testing.allocator, &frames);
@@ -427,10 +450,10 @@ test "an inventory upload commits at the broker, and only its COMMIT releases th
     try testing.expectEqualSlices(u8, r7.bytes, broker.store.get(r7.key).?);
 }
 
-test "held changes coalesce: the newest revision wins, and an endpoint born and gone after the cut is never sent" {
+test "held changes coalesce: the newest revision wins, and an endpoint born and gone after the cut is never sent; a fresh cut covers all held" {
     var made: Made = .{};
     defer made.deinit();
-    var up = Upload.init(testing.allocator, @splat(1), 8);
+    var up = Upload.init(testing.allocator, @splat(1), 8, 4);
     defer up.deinit();
     var frames: Frames = .empty;
     defer freeFrames(testing.allocator, &frames);
@@ -439,12 +462,12 @@ test "held changes coalesce: the newest revision wins, and an endpoint born and 
     const w2 = try made.change(.writer, endpointGuid(1, 2), 2, .upsert);
     const cut = try made.cut(&.{ p, w2 });
     defer cut.deinit(testing.allocator);
-    // Before any cut, changes are held too.
+    // Before any cut, changes are held too; the cut, taken after them,
+    // covers them, even an entity it no longer has.
     try up.change(try made.change(.writer, endpointGuid(9, 2), 1, .upsert), &frames);
     try testing.expectEqual(@as(usize, 1), up.held.count());
     try up.begin(&cut, &frames);
-    // ... and kept when the cut does not cover them.
-    try testing.expectEqual(@as(usize, 1), up.held.count());
+    try testing.expectEqual(@as(usize, 0), up.held.count());
 
     // Covered by the cut, or older than what is held: nothing.
     try up.change(w2, &frames);
@@ -464,21 +487,72 @@ test "held changes coalesce: the newest revision wins, and an endpoint born and 
     try up.change(try made.change(.reader, endpointGuid(3, 7), 7, .remove), &frames);
     try testing.expect(!up.held.contains(r3.key));
     try up.change(try made.change(.reader, endpointGuid(4, 7), 8, .remove), &frames);
-    try testing.expectEqual(@as(usize, 2), up.held.count());
+    try testing.expectEqual(@as(usize, 1), up.held.count());
 
-    // A newer cut drops what it covers.
-    const w9 = try made.change(.writer, endpointGuid(9, 2), 1, .upsert);
-    const next = try made.cut(&.{ p, w9 });
+    const next = try made.cut(&.{p});
     defer next.deinit(testing.allocator);
     try up.begin(&next, &frames);
-    try testing.expectEqual(@as(usize, 1), up.held.count());
-    try testing.expect(up.held.contains(w2.key));
+    try testing.expectEqual(@as(usize, 0), up.held.count());
+}
+
+test "past max_outstanding MUTATEs, changes wait for results; an abandoned upload awaits none" {
+    var made: Made = .{};
+    defer made.deinit();
+    var broker = Broker.init();
+    defer broker.deinit();
+    var up = Upload.init(testing.allocator, @splat(5), 8, 2);
+    defer up.deinit();
+    var frames: Frames = .empty;
+    defer freeFrames(testing.allocator, &frames);
+    var replies: std.ArrayList(origin_store.Result) = .empty;
+    defer replies.deinit(testing.allocator);
+    const p = try made.change(.participant, participant_guid, 1, .upsert);
+    const cut = try made.cut(&.{p});
+    defer cut.deinit(testing.allocator);
+    try up.begin(&cut, &frames);
+    try broker.deliver(frames.items, &replies);
+    try up.onCommit(commitReply(replies.items[0].commit), &frames);
+    freeFrames(testing.allocator, &frames);
+    frames = .empty;
+    replies.clearRetainingCapacity();
+
+    // Two go; the third, and the first's removal, wait.
+    const w1 = try made.change(.writer, endpointGuid(1, 2), 2, .upsert);
+    try up.change(w1, &frames);
+    try up.change(try made.change(.writer, endpointGuid(2, 2), 3, .upsert), &frames);
+    const w3 = try made.change(.writer, endpointGuid(3, 2), 4, .upsert);
+    try up.change(w3, &frames);
+    const gone = try made.change(.writer, endpointGuid(1, 2), 5, .remove);
+    try up.change(gone, &frames);
+    try testing.expectEqual(@as(usize, 2), frames.items.len);
+    try testing.expectEqual(@as(usize, 2), up.held.count());
+    // Each result lets the next go, in the order made.
+    try broker.deliver(frames.items, &replies);
+    try up.onCommit(commitReply(replies.items[0].commit), &frames);
+    try testing.expectEqual(@as(usize, 3), frames.items.len);
+    try up.onCommit(commitReply(replies.items[1].commit), &frames);
+    try testing.expectEqual(@as(usize, 4), frames.items.len);
+    try testing.expectEqual(@as(usize, 0), up.held.count());
+    replies.clearRetainingCapacity();
+    try broker.deliver(frames.items[2..], &replies);
+    for (replies.items) |r| try up.onCommit(commitReply(r.commit), &frames);
+    try testing.expect(up.settled());
+    // The writer sent by MUTATE, then removed, is gone at the broker.
+    try testing.expectEqualSlices(u8, gone.bytes, broker.store.get(gone.key).?);
+    try testing.expectEqualSlices(u8, w3.bytes, broker.store.get(w3.key).?);
+
+    // Abandoned with a MUTATE outstanding: a fresh cut need not wait.
+    try up.change(try made.change(.writer, endpointGuid(4, 2), 6, .upsert), &frames);
+    try testing.expectError(error.Busy, up.begin(&cut, &frames));
+    up.abandon();
+    try testing.expectEqual(State.failed, up.state);
+    try up.begin(&cut, &frames);
 }
 
 test "a REJECT or too many held changes fails the upload; a replacement waits for outstanding MUTATEs" {
     var made: Made = .{};
     defer made.deinit();
-    var up = Upload.init(testing.allocator, @splat(2), 2);
+    var up = Upload.init(testing.allocator, @splat(2), 2, 4);
     defer up.deinit();
     var frames: Frames = .empty;
     defer freeFrames(testing.allocator, &frames);
@@ -529,7 +603,7 @@ test "frames carry the generated layouts; an allocation failure sends nothing" {
     const w = try made.change(.writer, endpointGuid(1, 2), 2, .upsert);
     const cut = try made.cut(&.{ p, w });
     defer cut.deinit(testing.allocator);
-    var up = Upload.init(testing.allocator, @splat(3), 4);
+    var up = Upload.init(testing.allocator, @splat(3), 4, 4);
     defer up.deinit();
     var frames: Frames = .empty;
     defer freeFrames(testing.allocator, &frames);
@@ -552,7 +626,7 @@ test "frames carry the generated layouts; an allocation failure sends nothing" {
     // Out of memory partway, nothing is left behind and nothing changes.
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(a: std.mem.Allocator, c: *const inventory.Cut) !void {
-            var u = Upload.init(a, @splat(4), 4);
+            var u = Upload.init(a, @splat(4), 4, 4);
             defer u.deinit();
             var fs: Frames = .empty;
             defer freeFrames(a, &fs);

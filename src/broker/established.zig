@@ -78,9 +78,11 @@ pub const Config = struct {
     max_send_frame_bytes: u32,
     /// Frames larger than this go as fragments.
     fragment_size: u16,
-    /// Frames each writer keeps until the peer acknowledges them; `send`
-    /// past it fails.
+    /// Frames each writer keeps until the peer acknowledges them.
     max_unacknowledged: u32 = 64,
+    /// Frames each class queues past `max_unacknowledged`, sent in order as
+    /// the peer's acknowledgements make room; `send` past both fails.
+    max_queued: u32 = 0,
     on_frame: FrameHandler,
 };
 
@@ -99,6 +101,8 @@ pub const Streams = struct {
     delivered: std.ArrayListUnmanaged(Delivered) = .empty,
     /// Per class, whether `startOutput` matched the writer.
     matched: [2]bool = .{ false, false },
+    /// Per class, frames past the writer's room, owned, oldest first.
+    queued: [2]std.ArrayListUnmanaged([]u8) = .{ .empty, .empty },
 
     const Delivered = struct { class: Class, bytes: []u8 };
 
@@ -203,15 +207,48 @@ pub const Streams = struct {
         for (self.readers) |r| r.deinit();
         self.dropDelivered();
         self.delivered.deinit(self.alloc);
+        for (&self.queued) |*q| {
+            for (q.items) |f| self.alloc.free(f);
+            q.deinit(self.alloc);
+        }
         self.alloc.destroy(self);
     }
 
     /// Queues `frame` on `class`'s writer, which sends it and repairs it
-    /// until the peer acknowledges it, once output has started. Out of
-    /// resources while `max_unacknowledged` frames are unacknowledged.
+    /// until the peer acknowledges it, once output has started. Past
+    /// `max_unacknowledged` unacknowledged frames, it waits, copied, behind
+    /// those already waiting; out of resources past `max_queued` of them.
     pub fn send(self: *Streams, class: Class, frame: []const u8) SendError!void {
-        if (!self.matched[@backingInt(class)]) return error.NotStarted;
+        const k = @backingInt(class);
+        if (!self.matched[k]) return error.NotStarted;
         if (frame.len > self.config.max_send_frame_bytes) return error.FrameTooLarge;
+        const q = &self.queued[k];
+        if (q.items.len == 0) {
+            if (self.write(class, frame)) |_| return else |e| if (e != error.OutOfResources) return e;
+        }
+        if (q.items.len >= self.config.max_queued) return error.OutOfResources;
+        try q.ensureUnusedCapacity(self.alloc, 1);
+        q.appendAssumeCapacity(try self.alloc.dupe(u8, frame));
+    }
+
+    /// Sends what waits, in order, while the writers have room.
+    fn sendQueued(self: *Streams) void {
+        for (&self.queued, 0..) |*q, k| {
+            var sent: usize = 0;
+            while (sent < q.items.len) : (sent += 1) {
+                self.write(@fromBackingInt(@intCast(k)), q.items[sent]) catch |e| {
+                    // Waits for more room; anything else loses it, as a
+                    // refused `send` would have.
+                    if (e == error.OutOfResources) break;
+                    continue;
+                };
+            }
+            for (q.items[0..sent]) |f| self.alloc.free(f);
+            q.replaceRangeAssumeCapacity(0, sent, &.{});
+        }
+    }
+
+    fn write(self: *Streams, class: Class, frame: []const u8) SendError!void {
         const w = self.writers[@backingInt(class)];
         var adm: writer_sm.WriteAdmission = .{ .instance = history_mod.INSTANCE_HANDLE_NIL };
         w.admitWrite(&adm, false, null) catch |e| return switch (e) {
@@ -230,8 +267,9 @@ pub const Streams = struct {
     pub fn onMessage(self: *Streams, data: []const u8) void {
         var it = parser.MessageIterator.init(data) catch return;
         // What reached the readers before a malformed submessage is still
-        // handed over.
+        // handed over, after what waited for the acknowledgements in it.
         defer self.handOver();
+        defer self.sendQueued();
         var sender = it.header.guid_prefix;
         var vendor = it.header.vendor_id;
         var addressed = true;
@@ -515,7 +553,7 @@ const Harness = struct {
     }
 
     /// Side 0 is the client, side 1 the broker.
-    fn open(self: *Harness, side: u1, overrides: struct { fragment_size: u16 = 1148, max_unacknowledged: u32 = 64, max_send: u32 = 4096 }) !*Streams {
+    fn open(self: *Harness, side: u1, overrides: struct { fragment_size: u16 = 1148, max_unacknowledged: u32 = 64, max_queued: u32 = 0, max_send: u32 = 4096 }) !*Streams {
         const mine = if (side == 0) pairs(client_prefix, 1) else pairs(broker_prefix, 1);
         const theirs = if (side == 0) pairs(broker_prefix, 1) else pairs(client_prefix, 1);
         const s = try Streams.create(testing.allocator, self.link.sides[side].transport(), &self.runtime, .{
@@ -527,6 +565,7 @@ const Harness = struct {
             .max_send_frame_bytes = overrides.max_send,
             .fragment_size = overrides.fragment_size,
             .max_unacknowledged = overrides.max_unacknowledged,
+            .max_queued = overrides.max_queued,
             .on_frame = self.received[side].handler(),
         });
         self.link.streams[side] = s;
@@ -687,6 +726,31 @@ test "a frame past the peer's limit, or past the unacknowledged bound, is refuse
     try h.run(writer_sm.StatefulWriter.HB_INTERVAL_NS * 3);
     try testing.expectEqual(@as(usize, 3), h.received[1].frames.items.len);
     try client.send(.control, try testFrame(&buf, 5, 0));
+}
+
+test "frames past the unacknowledged bound wait, in order, for acknowledgements, up to the queue's bound" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    const client = try h.open(0, .{ .max_unacknowledged = 2, .max_queued = 2 });
+    _ = try h.open(1, .{});
+    try client.startOutput();
+    var buf: [512]u8 = undefined;
+    h.link.drop = struct {
+        fn all(_: *Link, _: u1, _: []const u8) bool {
+            return true;
+        }
+    }.all;
+    for (1..5) |id| try client.send(.control, try testFrame(&buf, @intCast(id), 0));
+    try testing.expectEqual(@as(usize, 2), client.queued[0].items.len);
+    try testing.expectError(error.OutOfResources, client.send(.control, try testFrame(&buf, 5, 0)));
+
+    h.link.drop = null;
+    try h.run(writer_sm.StatefulWriter.HB_INTERVAL_NS * 6);
+    try testing.expectEqual(@as(usize, 0), client.queued[0].items.len);
+    const got = h.received[1].frames.items;
+    try testing.expectEqual(@as(usize, 4), got.len);
+    for (got, 1..) |f, id| try testing.expectEqual(@as(u8, @intCast(id)), f.request_id[0]);
 }
 
 test "only the peer's messages to this side's endpoints are taken, and only frames are handed over" {

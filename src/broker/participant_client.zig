@@ -61,6 +61,10 @@ pub fn capabilityParameter(buf: *[capability_parameter_capacity]u8) []const u8 {
 /// The most local changes a client holds: queued for its context, or held
 /// there until the inventory commits. Past that, a fresh cut covers them.
 pub const max_held_changes = 256;
+/// The most MUTATEs awaiting their results at once.
+pub const max_outstanding_mutations = 32;
+const min_retry_delay_ns = 250 * std.time.ns_per_ms;
+const max_retry_delay_ns = 5 * std.time.ns_per_s;
 
 pub const Client = struct {
     alloc: std.mem.Allocator,
@@ -82,6 +86,10 @@ pub const Client = struct {
     queue: std.ArrayList(origin_upload.Change) = .empty,
     /// More changes came than `queue` holds: the next cut covers them.
     queue_overflowed: bool = false,
+    /// In the driver's context: when a failed upload is next retried with a
+    /// fresh cut, and the delay after that.
+    retry_at: ?u64 = null,
+    retry_delay_ns: u64 = 0,
 
     /// Where the client takes its inventory cuts from: the participant's
     /// committed state.
@@ -154,7 +162,7 @@ pub const Client = struct {
             .source = params.source,
             .participant_guid = participant_guid,
             .incarnation = params.incarnation,
-            .upload = .init(alloc, request_prefix, max_held_changes),
+            .upload = .init(alloc, request_prefix, max_held_changes, max_outstanding_mutations),
         };
         errdefer self.upload.deinit();
         const transport: tr.Transport = switch (address.transport) {
@@ -207,6 +215,7 @@ pub const Client = struct {
             .on_established = .{ .ctx = self, .run = onEstablished },
             .on_frame = .{ .ctx = self, .run = onFrame },
             .on_turn = .{ .ctx = self, .run = onTurn },
+            .extra_queued = max_outstanding_mutations,
             .seed = params.seed,
         });
         return self;
@@ -293,17 +302,26 @@ pub const Client = struct {
         log_mod.dcps.info("participant: admitted by the broker", .{});
         self.drain();
         self.uploadCut();
+        self.settle();
     }
 
-    /// In the driver's context: the queued changes go to the upload.
-    fn onTurn(ctx: *anyopaque) void {
+    /// In the driver's context: the queued changes go to the upload, and a
+    /// failed one is retried once due. Returns when it is next due.
+    fn onTurn(ctx: *anyopaque) ?u64 {
         const self: *Client = @ptrCast(@alignCast(ctx));
-        if (self.broker_limits == null) return;
+        if (self.broker_limits == null) return null;
         self.drain();
+        if (self.retry_at) |at| if (self.driver.nowNs() >= at) {
+            self.retry_at = null;
+            self.uploadCut();
+        };
+        self.settle();
+        return self.retry_at;
     }
 
     /// Moves the queued changes to the upload, which sends or holds them;
-    /// on overflow, a fresh cut covers them.
+    /// changes lost, to overflow here or there, fail it, for a fresh cut to
+    /// cover them.
     fn drain(self: *Client) void {
         var queue: std.ArrayList(origin_upload.Change) = .empty;
         var overflowed = false;
@@ -325,42 +343,42 @@ pub const Client = struct {
             break;
         };
         self.send(frames.items);
-        if (overflowed) self.recover();
+        if (overflowed) self.upload.fail();
     }
 
-    /// Local changes were lost: a fresh cut covers them, once no MUTATE
-    /// awaits its result.
-    fn recover(self: *Client) void {
-        if (self.upload.outstanding.count() != 0) {
-            // The last result recovers it.
-            self.upload.state = .failed;
-            return;
-        }
-        self.uploadCut();
+    /// A failed upload with no result awaited is retried after a delay
+    /// that grows with each failure in a row.
+    fn settle(self: *Client) void {
+        if (self.upload.state != .failed or self.upload.outstanding.count() != 0 or self.retry_at != null) return;
+        self.retry_at = self.driver.nowNs() +| self.retry_delay_ns;
+        self.retry_delay_ns = std.math.clamp(self.retry_delay_ns *| 2, min_retry_delay_ns, max_retry_delay_ns);
     }
 
     /// Sends the participant's current committed state as an inventory.
     fn uploadCut(self: *Client) void {
         const limits = self.broker_limits orelse return;
         const cut = self.source.cut(self.source.ctx, self.alloc) catch |err| {
-            log_mod.dcps.warn("participant: cannot take its broker inventory ({s})", .{@errorName(err)});
-            self.upload.state = .failed;
+            self.failCut("participant: cannot take its broker inventory ({s})", .{@errorName(err)});
             return;
         };
         defer cut.deinit(self.alloc);
         if (!fits(&cut, limits)) {
-            log_mod.dcps.warn("participant: its broker inventory of {d} records ({d} bytes) exceeds the broker's limits", .{ cut.items.len, cut.total_bytes });
-            self.upload.state = .failed;
+            self.failCut("participant: its broker inventory of {d} records ({d} bytes) exceeds the broker's limits", .{ cut.items.len, cut.total_bytes });
             return;
         }
         var frames: origin_upload.Frames = .empty;
         defer origin_upload.freeFrames(self.alloc, &frames);
         self.upload.begin(&cut, &frames) catch |err| {
-            log_mod.dcps.warn("participant: cannot send its broker inventory ({s})", .{@errorName(err)});
-            self.upload.state = .failed;
+            self.failCut("participant: cannot send its broker inventory ({s})", .{@errorName(err)});
             return;
         };
         self.send(frames.items);
+    }
+
+    /// Logged once in a row of failures.
+    fn failCut(self: *Client, comptime fmt: []const u8, args: anytype) void {
+        if (self.retry_delay_ns == 0) log_mod.dcps.warn(fmt, args);
+        self.upload.fail();
     }
 
     fn fits(cut: *const inventory.Cut, limits: schema.ReceiveLimits) bool {
@@ -369,12 +387,14 @@ pub const Client = struct {
         return true;
     }
 
-    /// On STATE. A frame the stream refuses leaves the broker without what
-    /// follows, which its COMMIT, never coming, shows.
+    /// On STATE, which queues what its writer has no room for. A frame it
+    /// refuses all the same leaves the broker without what follows: the
+    /// upload awaits no result for it, and starts over.
     fn send(self: *Client, frames: []const []u8) void {
         const streams = self.driver.streams orelse return;
         for (frames) |f| streams.send(.state, f) catch |err| {
-            log_mod.dcps.warn("participant: cannot send to the broker ({s})", .{@errorName(err)});
+            if (self.retry_delay_ns == 0) log_mod.dcps.warn("participant: cannot send to the broker ({s})", .{@errorName(err)});
+            self.upload.abandon();
             return;
         };
     }
@@ -396,28 +416,23 @@ pub const Client = struct {
                     .store_cut = v.store_cut,
                     .inventory_generation = v.inventory_generation,
                     .origin_revision = v.origin_revision,
-                }, &frames) catch {
-                    self.upload.state = .failed;
-                };
+                }, &frames) catch self.upload.fail();
+                if (v.commit_kind == schema.COMMIT_INVENTORY and self.upload.state == .committed) self.retry_delay_ns = 0;
             },
             .reject => {
                 var v: schema.RejectReply.View = .{};
                 env.decodeBody(schema.RejectReply, &v, std.mem.Allocator.failing) catch return;
                 const was_failed = self.upload.state == .failed;
-                const mutation = self.upload.outstanding.contains(v.failure.related_request);
                 self.upload.onReject(v.failure.related_request, v.inventory_generation);
-                if (self.upload.state == .failed and !was_failed)
-                    log_mod.dcps.warn("participant: the broker refused its origin state (error {d})", .{v.failure.error_code});
-                // A refused mutation is repaired by a fresh inventory; a
-                // refused inventory is not retried on this session, which
-                // would refuse it again.
-                if (!mutation) return;
+                if (self.upload.state == .failed and !was_failed and self.retry_delay_ns == 0)
+                    log_mod.dcps.warn("participant: the broker refused its origin state (error {d}); retrying with a fresh inventory", .{v.failure.error_code});
             },
             else => return,
         }
         self.send(frames.items);
-        // Failed locally, and now nothing awaits a result: start over.
-        if (self.upload.state == .failed and self.upload.outstanding.count() == 0) self.uploadCut();
+        // Not in a turn: one runs the retry when due.
+        self.settle();
+        if (self.retry_at != null) self.driver.wake();
     }
 };
 
