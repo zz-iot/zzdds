@@ -9,6 +9,7 @@ if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
     _here = os.path.dirname(os.path.abspath(__file__))
     _seen_dirs: set[str] = set()
     for _cand in (
+        _here,
         os.path.normpath(os.path.join(_here, "..", "..", "bin")),
         os.path.normpath(os.path.join(_here, "..", "..", "lib")),
         *os.environ.get("PATH", "").split(os.pathsep),

@@ -307,6 +307,247 @@ def check_java(prefix: Path, examples: Path, skip_run: bool, domain: int) -> Non
     log("Java SDK: relocated generator, sources, codec classpath and JNI checked")
 
 
+def _clean_python_env(extra_pythonpath: list[Path] | None = None) -> dict[str, str]:
+    """Build an environment stripped of build-tree and loader overrides so
+    relocated RPATH / @loader_path / os.add_dll_directory are genuinely exercised."""
+    env = os.environ.copy()
+    for var in ("PYTHONPATH", "ZZDDS_ZIG_OUT", "ZIDL_EXECUTABLE", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+        env.pop(var, None)
+    if extra_pythonpath:
+        env["PYTHONPATH"] = os.pathsep.join(str(p) for p in extra_pythonpath)
+    return env
+
+
+def _run_python_hello_world_pair(
+    py_exe: str,
+    example_dir: Path,
+    env: dict[str, str],
+    domain: int,
+    label: str,
+) -> None:
+    sub = subprocess.Popen(
+        [py_exe, str(example_dir / "subscriber.py"), "--domain", str(domain)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=env,
+    )
+    time.sleep(0.5)
+    pub = subprocess.Popen(
+        [py_exe, str(example_dir / "publisher.py"), "--domain", str(domain)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=env,
+    )
+    deadline = time.monotonic() + 60
+    outs: dict[str, str] = {}
+    for name, proc in (("pub", pub), ("sub", sub)):
+        remaining = max(1.0, deadline - time.monotonic())
+        try:
+            outs[name], _ = proc.communicate(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            outs[name], _ = proc.communicate()
+            fail(f"{label} hello_world {name} (domain {domain}) timed out:\n{outs[name]}")
+    markers = {"pub": "Publisher: done.", "sub": "Subscriber: received all 10 samples in order."}
+    for name, proc in (("pub", pub), ("sub", sub)):
+        if proc.returncode != 0:
+            fail(f"{label} hello_world {name} (domain {domain}) exited {proc.returncode}:\n{outs[name]}")
+        if markers[name] not in outs[name]:
+            fail(f"{label} hello_world {name} (domain {domain}) missing marker {markers[name]!r}:\n{outs[name]}")
+    log(f"{label}: hello_world pair (domain {domain}) exchanged 10 samples and exited cleanly")
+
+
+def _verify_python_import_and_factory(py_exe: str, env: dict[str, str], expected_root: Path, label: str) -> None:
+    code = (
+        "import pathlib, zzdds, zidl_cdr\n"
+        "from zzdds import DDS, ext, runtime\n"
+        "pkg = pathlib.Path(zzdds.__file__).resolve()\n"
+        "print(f'zzdds={pkg}')\n"
+        "f = ext.DomainParticipantFactory.create()\n"
+        "assert f is not None, 'DomainParticipantFactory.create() returned None'\n"
+        "assert f.destroy() == DDS.RETCODE_OK, 'factory.destroy() failed'\n"
+    )
+    proc = subprocess.run(
+        [py_exe, "-c", code],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        fail(f"{label}: Python import/factory smoke check failed:\n{proc.stdout}")
+    out_line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("zzdds=")), "")
+    loaded_path = Path(out_line.split("=", 1)[1]).resolve() if out_line else None
+    if loaded_path is None or expected_root.resolve() not in loaded_path.parents:
+        fail(f"{label}: expected zzdds to load from {expected_root}, got {loaded_path!r}\n{proc.stdout}")
+
+
+def check_python(prefix: Path, examples: Path, work: Path, skip_run: bool, domain: int) -> None:
+    py_root = prefix / "python"
+    required = [
+        "zzdds/__init__.py",
+        "zzdds/dcps.py",
+        "zzdds/zzdds.py",
+        "zzdds/runtime.py",
+        "zzdds/py.typed",
+        "zzdds/_zzdds_py.pyi",
+        "zzdds/_zidl_cli.py",
+        "zidl_cdr/__init__.py",
+        "zidl_cdr/py.typed",
+    ]
+    missing = [rel for rel in required if not (py_root / rel).is_file()]
+    if missing:
+        fail("Python SDK missing required files:\n  " + "\n  ".join(missing))
+
+    ext_candidates = [py_root / "zzdds/_zzdds_py.abi3.so", py_root / "zzdds/_zzdds_py.pyd"]
+    ext = next((p for p in ext_candidates if p.is_file()), None)
+    if ext is None:
+        fail("Python SDK has no compiled _zzdds_py abi3 extension")
+
+    if sys.platform.startswith("linux") and shutil.which("readelf"):
+        proc = run(["readelf", "-d", str(ext)], capture=True, timeout=60)
+        if proc.returncode != 0:
+            fail(f"could not inspect RUNPATH of {ext}:\n{proc.stdout}")
+        rpath_entries: list[str] = []
+        for ln in proc.stdout.splitlines():
+            if "(RUNPATH)" in ln or "(RPATH)" in ln:
+                lb = ln.find("[")
+                rb = ln.rfind("]")
+                if lb != -1 and rb > lb:
+                    rpath_entries.extend(ln[lb + 1 : rb].split(":"))
+        if "$ORIGIN" not in rpath_entries or "$ORIGIN/../../lib" not in rpath_entries:
+            fail(f"{ext} RUNPATH must include exact entries $ORIGIN and $ORIGIN/../../lib (got {rpath_entries!r})")
+        bad_rpath = [e for e in rpath_entries if not e.startswith("$ORIGIN")]
+        if bad_rpath:
+            fail(f"{ext} RUNPATH contains non-relocatable build path entries: {bad_rpath!r}")
+    elif sys.platform == "darwin" and shutil.which("otool"):
+        proc = run(["otool", "-l", str(ext)], capture=True, timeout=60)
+        if proc.returncode != 0:
+            fail(f"could not inspect LC_RPATH of {ext}:\n{proc.stdout}")
+        rpaths: list[str] = []
+        lines = proc.stdout.splitlines()
+        for idx, ln in enumerate(lines):
+            if "cmd LC_RPATH" in ln:
+                for sub in lines[idx + 1 : idx + 6]:
+                    s = sub.strip()
+                    if s.startswith("path "):
+                        rpaths.append(s.split()[1])
+                        break
+        if "@loader_path" not in rpaths or "@loader_path/../../lib" not in rpaths:
+            fail(f"{ext} LC_RPATH must include @loader_path and @loader_path/../../lib (got {rpaths!r})")
+        bad_rpath = [e for e in rpaths if not e.startswith("@loader_path")]
+        if bad_rpath:
+            fail(f"{ext} LC_RPATH contains non-relocatable build path entries: {bad_rpath!r}")
+
+    env = _clean_python_env([py_root])
+    _verify_python_import_and_factory(sys.executable, env, py_root, "Python SDK")
+
+    example_copy = work / "python_hello_world"
+    shutil.copytree(examples / "python/hello_world", example_copy, ignore=shutil.ignore_patterns("build", "__pycache__"))
+    gen_dir = example_copy / "build" / "gen"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    zidl = prefix / "bin" / ("zidl.exe" if (prefix / "bin/zidl.exe").is_file() else "zidl")
+    proc = run(
+        [str(zidl), "-b", "python", "--generate-zzdds-wrappers", "-o", str(gen_dir), str(example_copy / "idl/hello_world.idl")],
+        capture=True,
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        fail(f"relocated zidl failed to generate Python hello_world:\n{proc.stdout}")
+
+    gen_check = subprocess.run(
+        [sys.executable, "-c", "import hello_world; assert hasattr(hello_world, 'HelloWorldDataWriter')"],
+        env=_clean_python_env([py_root, gen_dir]),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60,
+    )
+    if gen_check.returncode != 0:
+        fail(f"generated Python hello_world module failed to import:\n{gen_check.stdout}")
+
+    if not skip_run:
+        _run_python_hello_world_pair(sys.executable, example_copy, env, domain, "Python SDK")
+    else:
+        log("Python SDK: --skip-example-run set; import, factory, and codegen checked")
+
+
+def check_wheel(wheel_path: Path, examples: Path, work: Path, skip_run: bool, domain: int) -> None:
+    if not wheel_path.is_file():
+        fail(f"wheel not found: {wheel_path}")
+
+    venv_dir = work / "wheel_venv"
+    venv_proc = run([sys.executable, "-m", "venv", str(venv_dir)], capture=True, timeout=120)
+    use_host_pip = False
+    if venv_proc.returncode != 0:
+        # Debian/Ubuntu minimal installs may omit ensurepip while still having system pip.
+        shutil.rmtree(venv_dir, ignore_errors=True)
+        venv_proc = run([sys.executable, "-m", "venv", "--without-pip", str(venv_dir)], capture=True, timeout=120)
+        if venv_proc.returncode != 0:
+            fail(f"could not create verification venv:\n{venv_proc.stdout}")
+        use_host_pip = True
+
+    bin_dir = venv_dir / ("Scripts" if sys.platform == "win32" else "bin")
+    venv_python = bin_dir / ("python.exe" if sys.platform == "win32" else "python")
+    if use_host_pip:
+        install_cmd = [
+            sys.executable, "-m", "pip", "install",
+            "--python", str(venv_python),
+            "--no-deps", "--no-index", "--force-reinstall",
+            str(wheel_path.resolve()),
+        ]
+    else:
+        install_cmd = [
+            str(venv_python), "-m", "pip", "install",
+            "--no-deps", "--no-index", "--force-reinstall",
+            str(wheel_path.resolve()),
+        ]
+    inst = run(install_cmd, capture=True, timeout=180)
+    if inst.returncode != 0:
+        fail(f"pip install of {wheel_path.name} failed:\n{inst.stdout}")
+
+    env = _clean_python_env()
+    _verify_python_import_and_factory(str(venv_python), env, venv_dir, f"wheel ({wheel_path.name})")
+
+    zidl_cli = bin_dir / ("zidl.exe" if sys.platform == "win32" else "zidl")
+    if not zidl_cli.is_file():
+        fail(f"wheel did not install zidl console script at {zidl_cli}")
+    ver = run([str(zidl_cli), "--version"], capture=True, timeout=60)
+    if ver.returncode != 0:
+        fail(f"wheel zidl --version exited {ver.returncode}:\n{ver.stdout}")
+
+    example_copy = work / "wheel_hello_world"
+    shutil.copytree(examples / "python/hello_world", example_copy, ignore=shutil.ignore_patterns("build", "__pycache__"))
+    gen_dir = example_copy / "build" / "gen"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    gen = run(
+        [str(zidl_cli), "-b", "python", "--generate-zzdds-wrappers", "-o", str(gen_dir), str(example_copy / "idl/hello_world.idl")],
+        capture=True,
+        timeout=120,
+    )
+    if gen.returncode != 0:
+        fail(f"wheel zidl failed to generate hello_world:\n{gen.stdout}")
+
+    gen_check = subprocess.run(
+        [str(venv_python), "-c", "import hello_world; assert hasattr(hello_world, 'HelloWorldDataWriter')"],
+        env=_clean_python_env([gen_dir]),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60,
+    )
+    if gen_check.returncode != 0:
+        fail(f"wheel generated hello_world failed to import:\n{gen_check.stdout}")
+
+    if not skip_run:
+        _run_python_hello_world_pair(str(venv_python), example_copy, env, domain, f"wheel ({wheel_path.name})")
+    else:
+        log(f"wheel ({wheel_path.name}): --skip-example-run set; install, import, factory, and zidl CLI checked")
+
+
 # ── driver ─────────────────────────────────────────────────────────────────
 
 def main() -> int:
@@ -326,6 +567,8 @@ def main() -> int:
                     help="comma-separated hello_world ports to build against the bundle "
                          "(default 'c,cpp'; the useful narrower value is 'c').")
     ap.add_argument("--with-java", action="store_true", help="compile/run Java hello_world using the relocated Java SDK (JDK required)")
+    ap.add_argument("--with-python", action="store_true", help="verify relocated Python SDK (structure, import, codegen, and hello_world)")
+    ap.add_argument("--wheel", type=Path, default=None, help="path to a built zzdds .whl to install and verify in a clean venv")
     ap.add_argument("--require-pkg-config", action="store_true",
                     help="fail, rather than skip the pkg-config check, where pkg-config or a C compiler "
                          "is missing (it is always skipped on Windows)")
@@ -389,6 +632,12 @@ def main() -> int:
 
         if args.with_java:
             check_java(prefix, args.examples_dir, args.skip_example_run, args.domain_base + 2)
+
+        if args.with_python:
+            check_python(prefix, args.examples_dir, work, args.skip_example_run, args.domain_base + 3)
+
+        if args.wheel is not None:
+            check_wheel(args.wheel, args.examples_dir, work, args.skip_example_run, args.domain_base + 4)
 
         check_pkgconfig(prefix, work, args.require_pkg_config)
 

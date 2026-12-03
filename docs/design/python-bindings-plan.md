@@ -276,14 +276,15 @@ both Python↔Python and cross-binding (Python↔Zig/C/C++/Java) pairs:
    and all 9 scenarios under `integration-tests/python/`, wire Python into the
    cross-binding interop harnesses, and pass `examples/run_all.py --strict` and
    `integration-tests/run_all.py --strict` across Python↔Zig/C/C++/Java pairs.
-5. **Packaging, typing stubs, and release verification (in `zzdds` + `zidl`).**
-   Add `pyproject.toml` / `abi3` wheel packaging for Linux (x86_64/aarch64),
-   macOS (arm64), and Windows (x64), `.pyi` typing stubs, and relocated-bundle
-   consume checks in `scripts/verify_release_bundle.py` proving a Python user
-   can generate topic `.py` files and run pub/sub using only prebuilt artifacts
-   (no Zig or C compiler).
+5. **Packaging, typing stubs, and release verification (in `zzdds`).**
+   Implemented via PEP 561 `py.typed` markers + `python_runtime/_zzdds_py.pyi`
+   typing stubs, stdlib-only `cp311-abi3` wheel packaging
+   (`scripts/build_python_wheel.py`, bundling `zzdds`, `zidl_cdr`, `libzzdds`,
+   and the `zidl` CLI for Linux x86_64/aarch64, macOS arm64, and Windows x64),
+   and relocated tarball + clean-venv wheel verification in
+   `scripts/verify_release_bundle.py`, `.github/workflows/ci.yml`, and
+   `.github/workflows/release.yml`.
 
-The next concrete task is **step 1** (`packages/zidl-cdr-python/` + minimal
-`src/backend/python.zig` in `zidl`). `asyncio` external-loop integration,
-native `_zidl_cdr` codec acceleration, and PyPI publication are separate later
+All 5 steps are now implemented. `asyncio` external-loop integration, native
+`_zidl_cdr` codec acceleration, and PyPI publication remain separate later
 decisions.
