@@ -118,6 +118,11 @@ pub const RtpsProtocolWriter = struct {
         self.writer.setLifespan(ls);
     }
 
+    /// See `StatefulWriter.setLender`. Call before any write or match.
+    pub fn setLender(self: *Self, l: history_mod.Lender) void {
+        self.writer.setLender(l);
+    }
+
     /// See `StatefulWriter.drop_acked`. Call before any reader matches.
     pub fn setDropAcked(self: *Self, drop: bool) void {
         self.writer.drop_acked = drop;
@@ -278,7 +283,7 @@ pub const RtpsProtocolWriter = struct {
         return self.writer.writeAdmitted(adm, kind, source_timestamp, key_hash, payload);
     }
 
-    fn vtLoanPayload(ctx: *anyopaque, size: usize) error{OutOfMemory}!history_mod.PayloadLoan {
+    fn vtLoanPayload(ctx: *anyopaque, size: usize) error{ OutOfMemory, OutOfResources }!history_mod.PayloadLoan {
         const self: *Self = @ptrCast(@alignCast(ctx));
         return self.writer.loanPayload(size);
     }

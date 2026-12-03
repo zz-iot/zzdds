@@ -364,7 +364,7 @@ pub const ProtocolWriter = struct {
 
         /// A buffer to serialize a payload into, in place, then hand to
         /// write_admitted as a loan, or to return_payload.
-        loan_payload: *const fn (ctx: *anyopaque, size: usize) error{OutOfMemory}!PayloadLoan,
+        loan_payload: *const fn (ctx: *anyopaque, size: usize) error{ OutOfMemory, OutOfResources }!PayloadLoan,
 
         /// Frees a loan_payload buffer never written.
         return_payload: *const fn (ctx: *anyopaque, buf: PayloadLoan) void,
@@ -552,7 +552,7 @@ pub const ProtocolWriter = struct {
         return self.vtable.write_admitted(self.ctx, adm, kind, source_timestamp, key_hash, payload);
     }
 
-    pub fn loanPayload(self: ProtocolWriter, size: usize) error{OutOfMemory}!PayloadLoan {
+    pub fn loanPayload(self: ProtocolWriter, size: usize) error{ OutOfMemory, OutOfResources }!PayloadLoan {
         return self.vtable.loan_payload(self.ctx, size);
     }
 

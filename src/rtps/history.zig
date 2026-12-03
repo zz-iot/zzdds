@@ -24,6 +24,7 @@ const payload_mod = @import("payload.zig");
 
 pub const PayloadRef = payload_mod.PayloadRef;
 pub const PayloadOwner = payload_mod.Owner;
+pub const Lender = payload_mod.Lender;
 pub const Guid = guid_mod.Guid;
 pub const SequenceNumber = sn_mod.SequenceNumber;
 pub const RtpsTimestamp = time_mod.RtpsTimestamp;
@@ -191,6 +192,9 @@ pub const HistoryCache = struct {
     /// Writer-side: changes `reserve` has made room for that are not yet
     /// added. `changes` always has capacity for them on top of its items.
     reserved: usize = 0,
+    /// Writer-side: the participant's shared-memory segment, which holds
+    /// the payloads it takes instead of the heap. Set by the writer.
+    lender: ?Lender = null,
 
     const Self = @This();
 
@@ -218,12 +222,14 @@ pub const HistoryCache = struct {
     /// A buffer to serialize a payload into, in place, for
     /// `addLoanedWriterChange` to adopt, or `returnPayload` to free. Needs no
     /// lock: it only allocates.
-    pub fn loanPayload(self: *const Self, size: usize) error{OutOfMemory}!PayloadLoan {
+    pub fn loanPayload(self: *const Self, size: usize) Lender.LoanError!PayloadLoan {
+        if (self.lender) |l| if (try l.loan(size)) |chunk| return chunk[0..size];
         return self.alloc.alignedAlloc(u8, payload_loan_alignment, size);
     }
 
     /// Frees a `loanPayload` buffer never added. Needs no lock.
     pub fn returnPayload(self: *const Self, buf: PayloadLoan) void {
+        if (self.lender) |l| if (l.unloan(buf)) return;
         self.alloc.free(buf);
     }
 
@@ -249,7 +255,8 @@ pub const HistoryCache = struct {
         key_hash: [16]u8,
         data: []const u8,
     ) !SequenceNumber {
-        const p = try PayloadRef.copy(self.alloc, data);
+        // Into a chunk when the segment takes one that size.
+        const p = (if (self.lender) |l| try l.copy(data) else null) orelse try PayloadRef.copy(self.alloc, data);
         errdefer p.release();
         // Before the trim, so a failure leaves the instance's last change.
         try self.changes.ensureTotalCapacity(self.alloc, self.changes.items.len + self.reserved + 1);
@@ -272,6 +279,11 @@ pub const HistoryCache = struct {
         used_len: usize,
     ) !SequenceNumber {
         std.debug.assert(used_len <= buf.len);
+        if (self.lender) |l| if (try l.adopt(buf, used_len)) |p| {
+            errdefer p.release();
+            try self.changes.ensureTotalCapacity(self.alloc, self.changes.items.len + self.reserved + 1);
+            return self.addOwnedLocked(kind, writer_guid, source_timestamp, instance_handle, key_hash, p);
+        };
         const kept: []u8 = if (used_len < buf.len and self.alloc.resize(buf, used_len)) buf[0..used_len] else buf;
         const p = PayloadRef.adopt(self.alloc, kept, payload_loan_alignment, used_len) catch |err| {
             self.alloc.rawFree(kept, payload_loan_alignment, @returnAddress());

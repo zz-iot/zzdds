@@ -1427,6 +1427,12 @@ pub const DomainParticipantImpl = struct {
             .lanes = cfg.lanes,
             .lane_bytes = cfg.lane_bytes,
             .sweep_interval_ms = cfg.sweep_interval_ms,
+            .payloads = .{
+                .payloads = cfg.payloads,
+                .inline_below = cfg.inline_below,
+                .segment = .{ .extent_bytes = cfg.segment_extent_bytes, .max_bytes = cfg.segment_max_bytes, .readers = cfg.readers },
+                .reader_quota_bytes = cfg.reader_quota_bytes,
+            },
         }) catch |err| {
             log_mod.dcps.warn("participant: no shared-memory inbox ({s}); running without it", .{@errorName(err)});
             return null;
@@ -2559,6 +2565,9 @@ pub const DomainParticipantImpl = struct {
         // be registered before this writer is created — the same ordering
         // constraint readers already have for key_hash_fn.
         adapter.setKeyed(registered_keyed orelse false);
+        // Large payloads from the participant's shared-memory segment, lent
+        // to same-host readers by reference.
+        if (self.owned_shmem_transport) |s| if (s.payloads) |p| if (p.segment != null) adapter.setLender(p.lender());
 
         const pw = adapter.toProtocolWriter();
 
