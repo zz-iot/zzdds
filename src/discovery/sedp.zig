@@ -1073,7 +1073,7 @@ pub const SedpEndpoints = struct {
                                             guidFromDisposalPayload(d.serialized_payload);
                                         // A zzdds participant's disposal with a malformed
                                         // origin version is not applied.
-                                        const ep_guid = if (self.originOf(src_prefix, iqos.params, d.flags & 1 != 0)) |_| decoded else |_| blk: {
+                                        const ep_guid = if (self.originOf(src_prefix, iqos.raw, d.flags & 1 != 0)) |_| decoded else |_| blk: {
                                             log.sedp.warn("sedp: dropped an endpoint disposal with a malformed origin version", .{});
                                             break :blk null;
                                         };
@@ -1285,14 +1285,15 @@ pub const SedpEndpoints = struct {
     };
 
     /// The origin version of an endpoint announced or disposed by the
-    /// participant with `prefix`, from its PL_CDR or inline QoS parameters:
-    /// read only from a zzdds participant.
+    /// participant with `prefix`, from its retained PL_CDR parameters or its
+    /// whole inline QoS ParameterList: read only from a zzdds participant.
     fn originOf(self: *Self, prefix: GuidPrefix, params: anytype, little_endian: bool) error{InvalidOriginVersion}!?origin.Version {
         self.participant_locs_mu.lock();
         const zzdds = if (self.participant_locs.get(prefix)) |pl| pl.zzdds else false;
         self.participant_locs_mu.unlock();
         if (!zzdds) return null;
-        return origin.find(params, if (little_endian) .little else .big);
+        const endian: std.builtin.Endian = if (little_endian) .little else .big;
+        return if (@TypeOf(params) == []const u8) origin.findInList(params, endian) else origin.find(params, endian);
     }
 
     /// RTPS spec: when endpoint data omits explicit locators, fall back to the
@@ -1827,9 +1828,22 @@ test "a zzdds participant's endpoint disposal is applied only with a well-formed
     const g: Guid = .{ .prefix = peer, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } };
     const payload = try encodeEndpointDisposalPayload(alloc, g);
     defer alloc.free(payload);
+    // More parameters than the parsed inline QoS view holds: the version is
+    // read from the whole list.
+    const filler: [160]u8 = blk: {
+        var f: [160]u8 = undefined;
+        for (0..40) |i| f[4 * i ..][0..4].* = .{ 0x10, 0x80, 0, 0 };
+        break :blk f;
+    };
+    const once_then_late = once ++ filler ++ once;
+    const late_zero = filler ++ zero;
+    const late_once = filler ++ once;
     const cases = [_]struct { params: []const u8, applied: bool }{
         .{ .params = &twice, .applied = false },
         .{ .params = &zero, .applied = false },
+        .{ .params = &once_then_late, .applied = false },
+        .{ .params = &late_zero, .applied = false },
+        .{ .params = &late_once, .applied = true },
         .{ .params = &once, .applied = true },
         .{ .params = &.{}, .applied = true },
     };

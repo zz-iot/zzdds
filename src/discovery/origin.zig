@@ -66,6 +66,32 @@ pub const Clock = struct {
     }
 };
 
+/// The origin version in `list`, a whole ParameterList in `endian` order
+/// through its sentinel, as an inline QoS arrives: null when absent or when
+/// there is no list. More than one, a malformed one, or a malformed list is
+/// an error, as with `find`.
+pub fn findInList(list: []const u8, endian: std.builtin.Endian) error{InvalidOriginVersion}!?Version {
+    if (list.len == 0) return null;
+    var found: ?Version = null;
+    var at: usize = 0;
+    while (list.len - at >= 4) {
+        const id = std.mem.readInt(u16, list[at..][0..2], endian);
+        const len = std.mem.readInt(u16, list[at + 2 ..][0..2], endian);
+        at += 4;
+        if (id == sentinel) return found;
+        if (len > list.len - at) return error.InvalidOriginVersion;
+        if (id == pid) {
+            if (found != null) return error.InvalidOriginVersion;
+            found = try Version.decode(list[at..][0..len], endian);
+        }
+        at = std.mem.alignForward(usize, at + len, 4);
+        if (at > list.len) return error.InvalidOriginVersion;
+    }
+    return error.InvalidOriginVersion;
+}
+
+const sentinel: u16 = 0x0001;
+
 /// The origin version among retained unknown parameters, whose values are in
 /// `endian` order: null when absent. More than one, or a malformed one, is
 /// an error: the announcement claims the extension and breaks it.
@@ -121,4 +147,23 @@ test "a clock hands out increasing revisions under one incarnation" {
     try testing.expectEqual(@as(u64, 1), a.revision);
     try testing.expect(b.revision > a.revision);
     try testing.expectEqualSlices(u8, &a.incarnation, &b.incarnation);
+}
+
+test "findInList: a whole inline list, read through its sentinel" {
+    const v: Version = .{ .incarnation = @splat(4), .revision = 5 };
+    const end_le = [_]u8{ 1, 0, 0, 0 };
+    const end_be = [_]u8{ 0, 1, 0, 0 };
+    // A three-byte parameter is padded to four before the next.
+    const odd = [_]u8{ 0x10, 0x80, 3, 0, 9, 9, 9, 0 };
+    try std.testing.expectEqual(@as(?Version, null), try findInList(&.{}, .little));
+    try std.testing.expectEqual(@as(?Version, null), try findInList(&(odd ++ end_le), .little));
+    try std.testing.expectEqual(@as(?Version, v), try findInList(&(odd ++ v.encode(.little) ++ end_le), .little));
+    try std.testing.expectEqual(@as(?Version, v), try findInList(&(v.encode(.big) ++ end_be), .big));
+    for ([_][]const u8{
+        &(v.encode(.little) ++ v.encode(.little) ++ end_le), // repeated
+        &v.encode(.little), // no sentinel
+        &(v.encode(.little) ++ [_]u8{ 1, 0 }), // a cut sentinel
+        &[_]u8{ 0x10, 0x80, 8, 0, 1, 2, 3, 4 }, // past the end
+        &[_]u8{ 0x10, 0x80, 3, 0, 1, 2, 3 }, // padding past the end
+    }) |list| try std.testing.expectError(error.InvalidOriginVersion, findInList(list, .little));
 }
