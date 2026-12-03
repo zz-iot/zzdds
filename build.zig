@@ -303,6 +303,7 @@ pub fn build(b: *std.Build) void {
     const cpp_binding = b.option(bool, "cpp-binding", "Generate C++ language binding (implies -Dc-binding)") orelse false;
     const java_binding = b.option(bool, "java-binding", "Generate Java language binding") orelse false;
     const python_binding = b.option(bool, "python-binding", "Generate Python 3.11+ abi3 language binding") orelse false;
+    const package_version = b.option([]const u8, "release-version", "Override version embedded in built SDK artifacts (defaults to build.zig.zon)") orelse zzdds_version;
     // const dotnet_binding = b.option(bool, "dotnet-binding", ...) orelse false;  // TODO
     // const rust_binding   = b.option(bool, "rust-binding",   ...) orelse false;  // TODO
 
@@ -1338,7 +1339,7 @@ pub fn build(b: *std.Build) void {
             \\Libs: -L${{libdir}} -lzzdds
             \\Cflags: -I${{includedir}}
             \\
-        , .{zzdds_version});
+        , .{package_version});
         const pc_wf = b.addWriteFiles();
         const pc_lp = pc_wf.add("zzdds.pc", pc_content);
         const install_pc = b.addInstallFileWithDir(pc_lp, .{ .custom = "lib/pkgconfig" }, "zzdds.pc");
@@ -1429,7 +1430,7 @@ pub fn build(b: *std.Build) void {
             \\unset(_ZZDDS_DIR)
             \\unset(_ZZDDS_PREFIX)
             \\
-        , .{ zidl_exe.out_filename, zzdds_version });
+        , .{ zidl_exe.out_filename, package_version });
         const cmake_wf = b.addWriteFiles();
         const cmake_lp = cmake_wf.add("zzdds-config.cmake", cmake_cfg_content);
         const install_cmake = b.addInstallFileWithDir(cmake_lp, .{ .custom = "lib/cmake/ZZDDS" }, "zzdds-config.cmake");
@@ -1695,6 +1696,7 @@ pub fn build(b: *std.Build) void {
                         build_java_jar.addArg("--zidl-cdr-jar");
                         build_java_jar.addFileArg(runtime_jar.jar);
                     }
+                    build_java_jar.addArgs(&.{ "--version", package_version });
                     build_java_jar.addArg("--output");
                     const zzdds_jar = build_java_jar.addOutputFileArg("zzdds.jar");
                     const install_zzdds_jar = b.addInstallFileWithDir(
