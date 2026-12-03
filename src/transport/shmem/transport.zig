@@ -24,6 +24,7 @@ const Mutex = @import("../../util/mutex.zig").Mutex;
 const log = @import("../../log.zig");
 const platform = @import("platform.zig");
 const inbox_mod = @import("inbox.zig");
+const payloads_mod = @import("payloads.zig");
 
 const Locator = iface.Locator;
 const Transport = iface.Transport;
@@ -48,6 +49,10 @@ pub const Options = struct {
     /// How often to sweep up after crashed participants, and to forget
     /// refused peers that have since died. 0: only when created.
     sweep_interval_ms: u32 = 10_000,
+    /// Payloads by reference (docs/design/shmem-payload-segments.md): taken
+    /// as a reader, and lent from its own segment when `payloads.payloads`
+    /// is set. Null: neither, and the transport carries messages only.
+    payloads: ?payloads_mod.Options = null,
 };
 
 /// Records the inbox hands on per unit of its service's budget. A consumer
@@ -71,6 +76,9 @@ pub const ShmemTransport = struct {
     mapping: platform.Mapping,
     listener: platform.Listener,
     sweep_interval_ns: i64,
+    /// Its own references and holds: counted, so it may outlive the
+    /// transport, and with it the lock file.
+    payloads: ?*payloads_mod.Payloads = null,
 
     /// Guards the fields that follow, up to `source`.
     mu: Mutex = .{},
@@ -142,6 +150,8 @@ pub const ShmemTransport = struct {
         }
         const listener = try platform.Listener.open(&dir, key, @intCast(@min(config.lanes + 8, 4096)));
         errdefer listener.close(&dir);
+        const payloads: ?*payloads_mod.Payloads = if (options.payloads) |o| try payloads_mod.Payloads.create(alloc, &dir, key, o) else null;
+        errdefer if (payloads) |p| p.release();
         const self = try alloc.create(Self);
         self.* = .{
             .alloc = alloc,
@@ -152,6 +162,7 @@ pub const ShmemTransport = struct {
             .mapping = mapping,
             .listener = listener,
             .sweep_interval_ns = @as(i64, options.sweep_interval_ms) * std.time.ns_per_ms,
+            .payloads = payloads,
             .consumer = .init(inbox_mod.Inbox.format(mapping.bytes, config)),
         };
         return self;
@@ -191,7 +202,8 @@ pub const ShmemTransport = struct {
         platform.removeObject(&self.dir, self.key, .inbox);
         self.mapping.unmap();
         // Last: a sweep that finds the lock gone finds nothing else either.
-        self.lock.release(&self.dir);
+        // Payloads release it once nothing holds them.
+        if (self.payloads) |p| p.close(self.lock) else self.lock.release(&self.dir);
         self.room_mu.deinit();
         self.mu.deinit();
         self.alloc.destroy(self);
@@ -322,6 +334,10 @@ pub const ShmemTransport = struct {
     /// transport.
     fn peerHungUp(self: *Self, peer: *Peer) void {
         self.backend.?.unregister(&peer.source);
+        // A reader that left or died, whose accounting in this
+        // participant's segment is reset if it is dead. Without `mu`: it
+        // probes the file system.
+        if (self.payloads) |p| p.readerHungUp(peer.key);
         self.mu.lock();
         defer self.mu.unlock();
         const mine = if (self.peers.get(peer.key)) |p| p == peer else false;
@@ -614,6 +630,7 @@ pub const ShmemTransport = struct {
     pub fn sweepNow(self: *Self) void {
         _ = platform.sweep(&self.dir, self.key);
         self.reclaimLanes();
+        if (self.payloads) |p| p.sweep(Reached{ .t = self });
         const keys = blk: {
             self.mu.lock();
             defer self.mu.unlock();
@@ -724,6 +741,17 @@ const vtable: Transport.Vtable = .{
 };
 
 /// A producer's connection to this participant's doorbell.
+/// Which reader participants a transport reaches, for its payloads' sweep.
+const Reached = struct {
+    t: *ShmemTransport,
+
+    pub fn has(self: Reached, key: Key) bool {
+        self.t.mu.lock();
+        defer self.t.mu.unlock();
+        return self.t.peers.contains(key);
+    }
+};
+
 const Incoming = struct {
     transport: *ShmemTransport,
     fd: posix.socket_t,
