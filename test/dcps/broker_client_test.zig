@@ -56,14 +56,24 @@ fn serverSample(alloc: std.mem.Allocator, domain: u32) ![]u8 {
 
 const Admitted = struct {
     count: std.atomic.Value(u32) = .init(0),
+    confirmed: std.atomic.Value(u32) = .init(0),
 
     fn run(ctx: *anyopaque, _: broker.server_admission.Token) void {
         const self: *Admitted = @ptrCast(@alignCast(ctx));
         _ = self.count.fetchAdd(1, .release);
     }
+
+    fn confirm(ctx: *anyopaque, _: broker.server_admission.Token) void {
+        const self: *Admitted = @ptrCast(@alignCast(ctx));
+        _ = self.confirmed.fetchAdd(1, .release);
+    }
+
+    fn wasConfirmed(self: *Admitted) bool {
+        return self.confirmed.load(.acquire) != 0;
+    }
 };
 
-test "a participant with the broker beside SPDP is admitted by the broker over UDP, and does not discover it as a peer" {
+test "a participant with the broker beside SPDP is admitted by the broker over UDP, confirms it, and does not discover it as a peer" {
     if (!ManualPoll.supported) return error.SkipZigTest;
     const alloc = testing.allocator;
     const domain = test_domain.get();
@@ -116,6 +126,7 @@ test "a participant with the broker beside SPDP is admitted by the broker over U
         .local = Locator.udp4(.{ 0, 0, 0, 0 }, broker_port),
         .transport_kind = .udp,
         .on_admitted = .{ .ctx = &admitted, .run = Admitted.run },
+        .on_confirmed = .{ .ctx = &admitted, .run = Admitted.confirm },
     });
     defer server.destroy();
     try server.start();
@@ -123,6 +134,8 @@ test "a participant with the broker beside SPDP is admitted by the broker over U
 
     try driveUntil(&mp, client, established);
     try testing.expectEqual(@as(u32, 1), admitted.count.load(.acquire));
+    // Its VIEW_REQUEST on the session's CONTROL stream confirms ACCEPT.
+    try driveUntil(&mp, &admitted, Admitted.wasConfirmed);
 
     // The broker's offer reached SPDP on the same port, as a service
     // introduction, not a participant. An ordinary announcement sent to
@@ -236,6 +249,7 @@ fn admitOver(path: Path, participant_id: u16) !void {
         },
         .transport_kind = if (path == .udp6) .udp else .tcp,
         .on_admitted = .{ .ctx = &admitted, .run = Admitted.run },
+        .on_confirmed = .{ .ctx = &admitted, .run = Admitted.confirm },
     });
     defer server.destroy();
     try server.start();
@@ -243,11 +257,13 @@ fn admitOver(path: Path, participant_id: u16) !void {
 
     try driveUntil(&mp, client, established);
     try testing.expectEqual(@as(u32, 1), admitted.count.load(.acquire));
+    // Its VIEW_REQUEST on the session's CONTROL stream confirms ACCEPT.
+    try driveUntil(&mp, &admitted, Admitted.wasConfirmed);
     // A TCP client has a transport of its own, apart from user data.
     try testing.expectEqual(path != .udp6, client.tcp != null);
 }
 
-test "a participant with the broker at a TCP address is admitted over a connection of its own" {
+test "a participant with the broker at a TCP address is admitted and confirms it over a connection of its own" {
     try admitOver(.tcp4, 3);
 }
 
