@@ -2142,6 +2142,7 @@ const Stalled = struct {
             switch (try t.sendGather(&self.to, &parts)) {
                 .completed => try self.record(&parts),
                 .would_block => return error.BlockedWithoutTail,
+                .dropped => return error.TcpDropped,
             }
             if (self.conn.tail.len > 0) return i + 1;
         }

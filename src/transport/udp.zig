@@ -1360,7 +1360,7 @@ pub const UdpTransport = struct {
     fn vtSend(ctx: *anyopaque, loc: *const Locator, data: []const u8) anyerror!void {
         const iov = [_]IoVec{.{ .base = data.ptr, .len = data.len }};
         switch (try vtSendGather(ctx, loc, &iov)) {
-            .completed => {},
+            .completed, .dropped => {},
             .would_block => return error.WouldBlock,
         }
     }
@@ -1496,7 +1496,7 @@ pub const UdpTransport = struct {
                             for (snap.ifaces) |iface_ip| {
                                 sockOpt(fd, posix.IPPROTO.IP, @as(u32, @bitCast(IP_MULTICAST_IF)), &iface_ip) catch continue;
                                 switch (self.sendMsg(fd, iovecs, @ptrCast(&dest), @sizeOf(posix.sockaddr.in)) catch continue) {
-                                    .completed => any_sent = true,
+                                    .completed, .dropped => any_sent = true,
                                     .would_block => any_blocked = true,
                                 }
                             }

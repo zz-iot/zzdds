@@ -272,7 +272,8 @@ pub const ShmemTransport = struct {
 
     /// Copies the message into the peer's lane. A full lane drops it, as a
     /// full socket buffer at a UDP reader drops a datagram, and a reliable
-    /// writer repairs it: it is never `would_block`.
+    /// writer repairs it: it is never `would_block`. A message dropped so,
+    /// or to a peer gone or never reached, is `dropped`.
     fn vtSendGather(ctx: *anyopaque, loc: *const Locator, iovecs: []const IoVec) anyerror!SendOutcome {
         const self = of(ctx);
         const s = switch (loc.*) {
@@ -288,15 +289,18 @@ pub const ShmemTransport = struct {
         } orelse {
             // Never reached, or its owner has hung up: lost, as a datagram
             // to a participant that is gone.
-            return .completed;
+            return .dropped;
         };
         defer peer.release();
         peer.send_mu.lock();
         defer peer.send_mu.unlock();
-        if (peer.gone) return .completed;
+        if (peer.gone) return .dropped;
         switch (try peer.producer.publish(iovecs)) {
             .published => {},
-            .full => _ = self.full.fetchAdd(1, .monotonic),
+            .full => {
+                _ = self.full.fetchAdd(1, .monotonic);
+                return .dropped;
+            },
             .ring => {
                 _ = self.rings.fetchAdd(1, .monotonic);
                 // A ring that would block isn't needed: bytes already wait
@@ -1120,7 +1124,8 @@ test "a full lane drops what doesn't fit, and the send still completes" {
     var big: [inbox_mod.max_message]u8 = undefined;
     for (0..5) |i| {
         @memset(&big, @intCast(i));
-        try sendTo(b, a, &big);
+        const outcome = try b.transport().sendGather(&a.locator(), &.{piece(&big)});
+        try testing.expectEqual(if (i < 3) SendOutcome.completed else SendOutcome.dropped, outcome);
     }
     try testing.expectEqual(@as(u32, 2), b.full.load(.monotonic));
     try host.driveUntil(&r, Recorder.has(3));
@@ -1205,7 +1210,7 @@ test "a consumer that leaves is forgotten, and sends to it are lost" {
     try testing.expect(b.transport().canReach(&to_a));
     a.deinit();
     try host.driveUntil(b, noPeers);
-    try testing.expectEqual(SendOutcome.completed, try b.transport().sendGather(&to_a, &.{piece("anyone?")}));
+    try testing.expectEqual(SendOutcome.dropped, try b.transport().sendGather(&to_a, &.{piece("anyone?")}));
     try testing.expectEqual(@as(u32, 0), b.full.load(.monotonic));
     try testing.expect(!b.transport().canReach(&to_a));
 }

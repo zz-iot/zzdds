@@ -135,7 +135,8 @@ fn sendDataIovecs(transport: Transport, locs: []const Locator, iovecs: []const I
             continue;
         };
         switch (outcome) {
-            .completed => took = true,
+            // Lost at the reader: as a datagram sent and then dropped.
+            .completed, .dropped => took = true,
             .would_block => blocked = true,
         }
     }
