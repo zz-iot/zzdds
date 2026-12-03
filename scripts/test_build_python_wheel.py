@@ -58,11 +58,18 @@ class PlatformTagTests(unittest.TestCase):
         self.assertEqual(tag, "linux_aarch64")
 
     def test_macos_minos_detection(self) -> None:
-        otool_out = "cmd LC_BUILD_VERSION\n    platform 1\n    minos 14.0\n    sdk 15.2\n"
+        otool_out = "cmd LC_BUILD_VERSION\n    platform 1\n    minos 26.7\n    sdk 26.7\n"
         proc = mock.MagicMock(returncode=0, stdout=otool_out)
         with mock.patch("shutil.which", return_value="/usr/bin/otool"), mock.patch("subprocess.run", return_value=proc):
             tag = bpw.detect_platform_tag([Path("libzzdds.dylib")], sys_platform="darwin", machine="arm64")
-        self.assertEqual(tag, "macosx_14_0_arm64")
+        self.assertEqual(tag, "macosx_26_0_arm64")
+
+    def test_macos_10_x_keeps_minor_version(self) -> None:
+        otool_out = "cmd LC_BUILD_VERSION\n    platform 1\n    minos 10.15\n    sdk 10.15\n"
+        proc = mock.MagicMock(returncode=0, stdout=otool_out)
+        with mock.patch("shutil.which", return_value="/usr/bin/otool"), mock.patch("subprocess.run", return_value=proc):
+            tag = bpw.detect_platform_tag([Path("libzzdds.dylib")], sys_platform="darwin", machine="x86_64")
+        self.assertEqual(tag, "macosx_10_15_x86_64")
 
 
 class BuildWheelTests(unittest.TestCase):

@@ -158,7 +158,10 @@ def _detect_macos_platform_tag(binaries: list[Path], machine: str | None = None)
             cand = (int(maj_s), int(min_s))
             if cand > max_ver:
                 max_ver = cand
-    return f"macosx_{max_ver[0]}_{max_ver[1]}_{arch}"
+    # PEP 425 / packaging.tags only generates macosx_<major>_0_<arch> for macOS 11+
+    # (non-zero minor versions like macosx_26_7_arm64 are rejected by pip).
+    minor = 0 if max_ver[0] >= 11 else max_ver[1]
+    return f"macosx_{max_ver[0]}_{minor}_{arch}"
 
 
 def detect_platform_tag(binaries: list[Path], sys_platform: str | None = None, machine: str | None = None) -> str:
