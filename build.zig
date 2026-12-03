@@ -1789,6 +1789,9 @@ pub fn build(b: *std.Build) void {
         const install_ext_py = b.addInstallFileWithDir(gen_zzdds_ext_py_dir.path(b, "zzdds.py"), .{ .custom = "python/zzdds" }, "zzdds.py");
         const install_init_py = b.addInstallFileWithDir(b.path("python_runtime/__init__.py"), .{ .custom = "python/zzdds" }, "__init__.py");
         const install_rt_py = b.addInstallFileWithDir(b.path("python_runtime/runtime.py"), .{ .custom = "python/zzdds" }, "runtime.py");
+        const install_py_typed = b.addInstallFileWithDir(b.path("python_runtime/py.typed"), .{ .custom = "python/zzdds" }, "py.typed");
+        const install_pyi = b.addInstallFileWithDir(b.path("python_runtime/_zzdds_py.pyi"), .{ .custom = "python/zzdds" }, "_zzdds_py.pyi");
+        const install_zidl_cli = b.addInstallFileWithDir(b.path("python_runtime/_zidl_cli.py"), .{ .custom = "python/zzdds" }, "_zidl_cli.py");
         const install_zidl_cdr_py = b.addInstallDirectory(.{
             .source_dir = zidl_dep.path("packages/zidl-cdr-python/src/zidl_cdr"),
             .install_dir = .{ .custom = "python" },
@@ -1798,6 +1801,9 @@ pub fn build(b: *std.Build) void {
         b.getInstallStep().dependOn(&install_ext_py.step);
         b.getInstallStep().dependOn(&install_init_py.step);
         b.getInstallStep().dependOn(&install_rt_py.step);
+        b.getInstallStep().dependOn(&install_py_typed.step);
+        b.getInstallStep().dependOn(&install_pyi.step);
+        b.getInstallStep().dependOn(&install_zidl_cli.step);
         b.getInstallStep().dependOn(&install_zidl_cdr_py.step);
 
         const maybe_python = b.findProgram(.{ .names = &.{ "python3", "python" } });
@@ -1834,14 +1840,22 @@ pub fn build(b: *std.Build) void {
                 zzdds_py_mod.addIncludePath(b.path("include"));
                 zzdds_py_mod.addIncludePath(zidl_dep.path("packages/zidl-cdr/include"));
                 zzdds_py_mod.addIncludePath(.{ .cwd_relative = py_inc });
-                zzdds_py_mod.linkLibrary(zzdds_lib_for_reuse.?);
-                if (py_win_lib) |win_lib| {
-                    zzdds_py_mod.addObjectFile(.{ .cwd_relative = win_lib });
-                }
                 if (target.result.os.tag == .linux) {
+                    zzdds_py_mod.addRPathSpecial("$ORIGIN");
                     zzdds_py_mod.addRPathSpecial("$ORIGIN/../../lib");
                 } else if (target.result.os.tag == .macos) {
+                    zzdds_py_mod.addRPathSpecial("@loader_path");
                     zzdds_py_mod.addRPathSpecial("@loader_path/../../lib");
+                }
+                if (target.result.os.tag == .windows) {
+                    zzdds_py_mod.linkLibrary(zzdds_lib_for_reuse.?);
+                } else {
+                    // Link libzzdds by file path so Zig does not inject a build-cache
+                    // .zig-cache/o/... entry into RUNPATH/LC_RPATH ahead of $ORIGIN.
+                    zzdds_py_mod.addObjectFile(zzdds_lib_for_reuse.?.getEmittedBin());
+                }
+                if (py_win_lib) |win_lib| {
+                    zzdds_py_mod.addObjectFile(.{ .cwd_relative = win_lib });
                 }
                 const zzdds_py_lib = b.addLibrary(.{
                     .name = "_zzdds_py",

@@ -140,8 +140,8 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: zig build test -Dtarget=x86_64-linux-musl
 
-      # Exercise the generated C/C++/Java bindings on every release platform.
-      - name: Install Python (Java codec runtime build)
+      # Exercise the generated C/C++/Java/Python bindings on every release platform.
+      - name: Install Python (Python binding + Java codec runtime build)
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -152,18 +152,17 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: C/C++/Java binding smoke tests
+      - name: C/C++/Java/Python binding smoke tests
         shell: bash
-        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Djava-binding=true 2>&1 | tee "$RUNNER_TEMP/binding-smoke.log"
+        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true 2>&1 | tee "$RUNNER_TEMP/binding-smoke.log"
 
-      # build.zig downgrades missing JDK/JNI headers or javac to a
-      # std.log.warn + skip rather than a build failure -- without this
-      # check a broken setup-java wiring would silently pass instead of
-      # actually testing the Java binding.
+      # build.zig downgrades missing JDK/JNI headers, javac, or Python headers/libs
+      # to a std.log.warn + skip rather than a build failure -- without this check
+      # a broken toolchain wiring would silently pass instead of actually testing.
       - name: Verify no binding was silently skipped
         shell: bash
         run: |
-          if grep -qE "jni\.h not found|javac not found" "$RUNNER_TEMP/binding-smoke.log"; then
+          if grep -qE "jni\.h not found|javac not found|Python\.h not found|python3\.lib not found" "$RUNNER_TEMP/binding-smoke.log"; then
             echo "::error::A binding was silently skipped instead of tested — see build.zig's std.log.warn fallbacks"
             exit 1
           fi
@@ -317,7 +316,7 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Install Python (Java runtime and bundle verification)
+      - name: Install Python (Python binding, wheel build, and bundle verification)
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -325,8 +324,8 @@ jobs:
       # --summary all leaves a full step tree in the log -- cheap, and it made
       # the "verify" false-negative below (a shell bug, not a build bug)
       # obvious once package-libs finally ran for real.
-      - name: Build install tree (C + C++ + Java bindings)
-        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Doptimize=ReleaseSafe install --summary all
+      - name: Build install tree (C + C++ + Java + Python bindings)
+        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Doptimize=ReleaseSafe install --summary all
 
       - name: Verify install tree is complete
         shell: bash
@@ -347,8 +346,15 @@ jobs:
             if [ -f "$cand" ]; then shlib="$cand"; break; fi
           done
           [ -n "$shlib" ] || { echo "::error::no dynamic libzzdds found under zig-out/"; fail=1; }
+          pyext=
+          for cand in zig-out/python/zzdds/_zzdds_py.abi3.so zig-out/python/zzdds/_zzdds_py.pyd; do
+            if [ -f "$cand" ]; then pyext="$cand"; break; fi
+          done
+          [ -n "$pyext" ] || { echo "::error::no compiled _zzdds_py abi3 extension found under zig-out/python/zzdds/"; fail=1; }
           for f in zig-out/include/dcps.h zig-out/include/zzdds.h zig-out/include/zidl_cdr.h \
-                   zig-out/lib/pkgconfig/zzdds.pc zig-out/lib/cmake/ZZDDS/zzdds-config.cmake; do
+                   zig-out/lib/pkgconfig/zzdds.pc zig-out/lib/cmake/ZZDDS/zzdds-config.cmake \
+                   zig-out/python/zzdds/__init__.py zig-out/python/zzdds/py.typed \
+                   zig-out/python/zzdds/_zzdds_py.pyi zig-out/python/zidl_cdr/__init__.py; do
             [ -f "$f" ] || { echo "::error::missing $f"; fail=1; }
           done
           # The bundle is renamed and extracted elsewhere, so zzdds.pc must be
@@ -368,15 +374,17 @@ jobs:
           dir="zzdds-${{ needs.prepare.outputs.full_version }}-${{ matrix.name }}"
           mv zig-out "$dir"
           tar -czf "${dir}.tar.gz" "$dir"
+          python scripts/build_python_wheel.py --prefix "$dir" --version "${{ needs.prepare.outputs.full_version }}" --out-dir .
 
       # Extract the tarball we just made into an unrelated directory and prove a
       # downstream project can consume it from there. Linux: full path --
       # find_package + pkg-config, build examples/{c,cpp}/hello_world, run a
-      # pub/sub pair. macOS: same but --skip-example-run (the hello_world pair
-      # needs live UDP discovery, flaky on hosted macOS; cmake_consumer still
-      # links + runs against libzzdds.dylib, so install-name relocatability is
-      # still covered). Windows: full path, consumers built with MSVC; the
-      # hello_world pair loads zzdds.dll from the relocated bin/ via PATH.
+      # pub/sub pair, plus relocated Java/Python SDK + wheel verification.
+      # macOS: same but --skip-example-run (live UDP discovery is flaky on
+      # hosted macOS; cmake_consumer + Python import/factory still load
+      # libzzdds.dylib, so install-name relocatability is still covered).
+      # Windows: full path, consumers built with MSVC; the hello_world pairs
+      # load zzdds.dll from the relocated bin/ or site-packages/zzdds/.
       - name: Allow inbound UDP (Windows)
         if: runner.os == 'Windows'
         run: netsh advfirewall firewall add rule name="zzdds-test-udp" protocol=UDP dir=in action=allow
@@ -387,15 +395,19 @@ jobs:
         run: |
           set -euo pipefail
           tarball="zzdds-${{ needs.prepare.outputs.full_version }}-${{ matrix.name }}.tar.gz"
+          wheels=(zzdds-*.whl)
+          [ "${#wheels[@]}" -eq 1 ] || { echo "::error::expected 1 wheel, found ${#wheels[@]}: ${wheels[*]}"; exit 1; }
           args=""
           [ "${{ runner.os }}" = "macOS" ] && args="--skip-example-run"
-          python scripts/verify_release_bundle.py --bundle "$tarball" --with-java $args
+          python scripts/verify_release_bundle.py --bundle "$tarball" --with-java --with-python --wheel "${wheels[0]}" $args
 
       - name: Upload bundle
         uses: actions/upload-artifact@v4
         with:
           name: libbundle-${{ matrix.name }}
-          path: "*.tar.gz"
+          path: |
+            *.tar.gz
+            *.whl
           retention-days: 7
 
   # ── Version bump, tag, and GitHub release ─────────────────────────────────
@@ -514,13 +526,19 @@ jobs:
           zig fetch --save https://github.com/${{ github.repository }}/archive/refs/tags/${TAG}.tar.gz
           \`\`\`
 
-          ## Prebuilt C/C++ library bundles
+          ## Prebuilt C/C++/Java/Python library bundles
           \`zzdds-<version>-<platform>.tar.gz\` below each unpack to a
           relocatable install prefix (\`include/\`, \`lib/\` with pkg-config +
-          CMake package files). Point \`CMAKE_PREFIX_PATH\` at the unpacked
-          directory, or \`PKG_CONFIG_PATH\` at its \`lib/pkgconfig\`
-          subdirectory." \
-            dist/*.tar.gz
+          CMake package files, \`java/\`, \`python/\`, and \`bin/zidl\`). Point
+          \`CMAKE_PREFIX_PATH\` at the unpacked directory, \`PKG_CONFIG_PATH\` at
+          its \`lib/pkgconfig\` subdirectory, or \`PYTHONPATH\` at its \`python/\`
+          subdirectory.
+
+          ## Prebuilt Python wheels (Python 3.11+ abi3)
+          \`zzdds-<version>-cp311-abi3-<platform>.whl\` below are self-contained
+          wheels bundling \`zzdds\`, \`zidl_cdr\`, \`libzzdds\`, PEP 561 typing
+          stubs, and the \`zidl\` CLI (\`pip install <wheel>\`)." \
+            dist/*.tar.gz dist/*.whl
 
       - name: Bump to post-release dev version
         env:

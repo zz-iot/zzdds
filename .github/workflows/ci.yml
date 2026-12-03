@@ -542,6 +542,9 @@ jobs:
         if: runner.os == 'macOS'
         run: command -v pkg-config || brew install pkgconf
 
+      - name: Test Python wheel builder
+        run: python -m unittest discover -s scripts -p "test_build_python_wheel.py"
+
       - name: Build install tree (as package-libs)
         run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Doptimize=ReleaseSafe install
 
@@ -550,14 +553,17 @@ jobs:
           set -euo pipefail
           mv zig-out "zzdds-ci-${{ matrix.name }}"
           tar -czf "zzdds-ci-${{ matrix.name }}.tar.gz" "zzdds-ci-${{ matrix.name }}"
+          python scripts/build_python_wheel.py --prefix "zzdds-ci-${{ matrix.name }}" --out-dir .
 
       - name: Verify bundle is consumable
         run: |
           set -euo pipefail
           args=""
           [ "${{ runner.os }}" = "macOS" ] && args="--skip-example-run"
+          wheels=(zzdds-*.whl)
+          [ "${#wheels[@]}" -eq 1 ] || { echo "::error::expected 1 wheel, found ${#wheels[@]}: ${wheels[*]}"; exit 1; }
           python scripts/verify_release_bundle.py --bundle "zzdds-ci-${{ matrix.name }}.tar.gz" \
-            --with-java --require-pkg-config $args
+            --with-java --with-python --wheel "${wheels[0]}" --require-pkg-config $args
 
   # ── integration tests ────────────────────────────────────────────────────
   #
