@@ -2021,6 +2021,57 @@ test "local announcements hold what each announce committed, with its version, u
     try std.testing.expectError(error.OutOfMemory, la.committed(failing.allocator()));
 }
 
+test "the observer hears each committed announcement and each retraction of a committed endpoint, with their versions" {
+    const alloc = std.testing.allocator;
+    const prefix: GuidPrefix = .{ .bytes = @splat(0x67) };
+    const pg: Guid = .{ .prefix = prefix, .entity_id = EntityIds.participant };
+    const wg: Guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } };
+    const rg: Guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 2 }, .entity_kind = 0x07 } };
+    const v = struct {
+        fn of(revision: u64) origin.Version {
+            return .{ .incarnation = @splat(0x6e), .revision = revision };
+        }
+    };
+    const Heard = struct {
+        log: [8]struct { CommittedEndpoint.Kind, [16]u8, u64, bool } = undefined,
+        n: usize = 0,
+        sample_len: usize = 0,
+        fn committed(ctx: *anyopaque, kind: CommittedEndpoint.Kind, guid: [16]u8, version: ?origin.Version, sample: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.log[self.n] = .{ kind, guid, version.?.revision, true };
+            self.n += 1;
+            self.sample_len = sample.len;
+        }
+        fn retracted(ctx: *anyopaque, kind: CommittedEndpoint.Kind, guid: [16]u8, removal: ?origin.Version) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.log[self.n] = .{ kind, guid, removal.?.revision, false };
+            self.n += 1;
+        }
+    };
+    var heard: Heard = .{};
+    var la: LocalAnnouncements = .{};
+    defer la.deinit(alloc);
+    la.setObserver(.{ .ctx = &heard, .committed = Heard.committed, .retracted = Heard.retracted });
+    const w_ann: WriterAnnouncement = .{ .guid = wg, .participant_guid = pg, .topic_name = "T", .type_name = "Ty", .qos = .{}, .type_object = &.{}, .type_info_cdr = &.{}, .origin = v.of(1), .removal_origin = v.of(2) };
+    const r_ann: ReaderAnnouncement = .{ .guid = rg, .participant_guid = pg, .topic_name = "T", .type_name = "Ty", .qos = .{}, .type_info_cdr = &.{}, .origin = v.of(3), .removal_origin = v.of(4) };
+    try la.prepareWriter(alloc, &w_ann);
+    try std.testing.expectEqual(@as(usize, 0), heard.n);
+    la.announceWriter(wg);
+    try la.prepareReader(alloc, &r_ann);
+    // Retracted before it committed: nothing was advertised, nothing heard.
+    la.retractReader(rg);
+    la.retractWriter(wg);
+    try std.testing.expectEqual(@as(usize, 2), heard.n);
+    try std.testing.expectEqual(.{ CommittedEndpoint.Kind.writer, guidToKeyHash(wg), @as(u64, 1), true }, heard.log[0]);
+    try std.testing.expectEqual(.{ CommittedEndpoint.Kind.writer, guidToKeyHash(wg), @as(u64, 2), false }, heard.log[1]);
+    try std.testing.expect(heard.sample_len > 0);
+    // Stopped, nothing more is heard.
+    la.setObserver(null);
+    try la.prepareReader(alloc, &r_ann);
+    la.announceReader(rg);
+    try std.testing.expectEqual(@as(usize, 2), heard.n);
+}
+
 test "an endpoint's disposal carries the removal version of what it last adopted" {
     const alloc = std.testing.allocator;
     const v = struct {
