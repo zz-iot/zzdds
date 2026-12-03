@@ -170,25 +170,26 @@ const Held = struct {
         return (broker.origin_record.decode(bytes) catch return null).revision;
     }
 
-    fn writer(self: Held) ?broker.origin_record.Record {
+    /// How many of its writers' records are of `change`.
+    fn writers(self: Held, change: broker.origin_record.ChangeKind) usize {
+        var n: usize = 0;
         var it = self.server.store.entries.iterator();
         while (it.next()) |e| {
             if (e.key_ptr.kind != .writer or !std.mem.eql(u8, &e.key_ptr.participant_guid, &self.identity.participant_guid)) continue;
-            return broker.origin_record.decode(e.value_ptr.bytes) catch null;
+            const r = broker.origin_record.decode(e.value_ptr.bytes) catch continue;
+            if (r.change == change) n += 1;
         }
-        return null;
+        return n;
     }
 
     fn hasParticipant(self: Held) bool {
         return self.participantRevision() != null;
     }
     fn hasWriter(self: Held) bool {
-        const w = self.writer() orelse return false;
-        return w.change == .upsert;
+        return self.writers(.upsert) == 1;
     }
     fn writerRemoved(self: Held) bool {
-        const w = self.writer() orelse return false;
-        return w.change == .remove;
+        return self.writers(.upsert) == 0 and self.writers(.remove) == 1;
     }
 };
 
@@ -279,7 +280,7 @@ test "an admitted participant's inventory reaches the broker's store, and its en
     const late = publisher.create_datawriter(topic, .{}, null, 0);
     try testing.expect(late.ptr != nil.NIL_PTR);
     try driveUntil(&mp, held, Held.hasWriter);
-    try testing.expect(p.broker_client.?.upload.settled() or p.broker_client.?.upload.outstanding.count() > 0);
+    try testing.expectEqual(@as(usize, 1), held.writers(.remove));
 }
 
 fn serverAdmission(domain: u32, sample: []const u8) @FieldType(ServerDriver.Config, "admission") {
