@@ -304,6 +304,11 @@ pub const WriteLimits = write_admission.WriteLimits;
 pub const WriteAdmission = write_admission.WriteAdmission;
 
 pub const ReaderProxy = struct {
+    pub const Repair = struct {
+        at_ns: i64,
+        sns: msg.submessage.SequenceNumberSet,
+    };
+
     guid: Guid,
     unicast_locators: std.ArrayListUnmanaged(Locator),
     multicast_locators: std.ArrayListUnmanaged(Locator),
@@ -396,6 +401,13 @@ pub const ReaderProxy = struct {
     /// generation 0, so this stays 0 and is never acted on for them. Checked
     /// periodically from the heartbeat thread — see checkConnectionGenerations.
     last_seen_connection_generation: u32 = 0,
+    /// The SNs the last ACKNACK from this reader drew a repair of, and when.
+    /// A NACK of one of them again within `NACK_SUPPRESSION_NS`, before the
+    /// reader acknowledges anything more, is not answered (RTPS 2.5 §8.4.7.1
+    /// nackSuppressionDuration): the reader hears
+    /// the periodic HEARTBEAT and NACKs again. Without it, a sample lost on
+    /// every send would draw a repair, a HEARTBEAT and a NACK each round trip.
+    last_repair: ?Repair = null,
     /// Set when replayHistoryToProxyUnlocked's BEST_EFFORT branch couldn't
     /// build its unlocked-send snapshot (OOM) and had to stop the history
     /// replay -- this proxy's only history-delivery path, since BEST_EFFORT
@@ -691,6 +703,10 @@ pub const StatefulWriter = struct {
     /// Interval between periodic HEARTBEAT probes.
     const HB_INTERVAL_MS: u64 = 200;
     pub const HB_INTERVAL_NS: i64 = HB_INTERVAL_MS * std.time.ns_per_ms;
+    /// How long a repair to a reader stands before the same SNs are repaired
+    /// to it again: one heartbeat period, so a sample lost on every send is
+    /// repaired about once per period.
+    pub const NACK_SUPPRESSION_NS: i64 = HB_INTERVAL_NS;
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -2444,6 +2460,9 @@ pub const StatefulWriter = struct {
                     if (diff <= 0) continue; // stale or duplicate
                 }
             }
+            // A reader that acknowledged more is no longer stuck where the
+            // last repair found it.
+            if (highest_sn > rp.highest_acked_sn) rp.last_repair = null;
             rp.highest_acked_sn = @max(rp.highest_acked_sn, highest_sn);
             self.ack_cond.broadcast();
             self.settleAckWaitsLocked();
@@ -2499,6 +2518,16 @@ pub const StatefulWriter = struct {
             if (locs.len == 0) break; // probe already cleared above; no locators to retransmit to
 
             var retransmit_count: usize = 0;
+            // NACKed SNs this ACKNACK does not repair, as repaired too soon.
+            var suppressed_count: usize = 0;
+            const now_ns = if (self.runtime) |rt| rt.clock.nowNs() else time_mod.monotonicClock().nowNs();
+            // While live data is suppressed, duplicate NACKs are repaired on
+            // purpose (see above).
+            const recent: ?msg.submessage.SequenceNumberSet = if (rp.last_repair) |r|
+                if (!rp.suppress_live_data and now_ns -| r.at_ns < NACK_SUPPRESSION_NS) r.sns else null
+            else
+                null;
+            var repaired = msg.submessage.SequenceNumberSet{ .base = nack_set.base, .num_bits = nack_set.num_bits, .bitmap = std.mem.zeroes([8]u32) };
 
             // Helper: retransmit one change to this proxy (fragmented or not).
             //
@@ -2581,6 +2610,13 @@ pub const StatefulWriter = struct {
                     if (sn < rp.start_sn) continue;
                     // Don't retransmit changes that are still inside a coherent window.
                     if (self.isCoherentPendingSn(sn)) continue;
+                    if (recent) |r| if (r.contains(sn)) {
+                        suppressed_count += 1;
+                        // Still suppressed after this repair, until its own
+                        // time is up.
+                        repaired.set(sn);
+                        continue;
+                    };
                     const ch = self.cache.getChange(sn) orelse {
                         // Not a cached sample: resend it if it is a retained end
                         // marker, else GAP it so the reader stops asking.
@@ -2600,17 +2636,28 @@ pub const StatefulWriter = struct {
                                     sendIovecs(self.transport, &loc, eg.iovecs()) catch {};
                             }
                             retransmit_count += 1;
+                            repaired.set(sn);
                         }
                         continue;
                     };
                     retransmitChange(self, rp, ch, &scratch, &bitmap_frag_budget);
                     retransmit_count += 1;
+                    repaired.set(sn);
                 }
             }
+            // A repair that left some SNs suppressed keeps their time: they
+            // are not held back longer, and what it repaired now is
+            // repaired again at most once before its own period ends.
+            if (retransmit_count > 0) rp.last_repair = .{
+                .at_ns = if (suppressed_count > 0) rp.last_repair.?.at_ns else now_ns,
+                .sns = repaired,
+            };
 
             // A non-final ACKNACK asks for a HEARTBEAT (§8.3.7.1.2 FinalFlag):
-            // send one so the reader can NACK what it lacks by SN.
-            if (!is_final) {
+            // send one so the reader can NACK what it lacks by SN. Not when
+            // all it NACKed was repaired too recently: that HEARTBEAT would
+            // draw the same NACK at once.
+            if (!is_final and !(suppressed_count > 0 and retransmit_count == 0)) {
                 // While suppress_live_data, the HB is capped at
                 // history_floor_sn, and sent only if there is history left at
                 // the base: announcing the live range would prompt the reader

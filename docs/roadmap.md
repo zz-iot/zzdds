@@ -68,7 +68,8 @@ Forward-looking only: known gaps, planned features, and open design questions.
   cross-proxy multicast fan-out grouping (send once for N readers sharing a multicast
   group; needs a writer-level view across the matched-proxy set; migration target
   `src/rtps/protocol_adapters.zig`); NACK-aggregation / delayed-response repair batching
-  (`nack_response_delay` / `nack_suppression_duration` don't exist yet).
+  (`nack_response_delay` doesn't exist yet; a fixed one-heartbeat
+  `nack_suppression_duration` does, per reader proxy: `StatefulWriter.NACK_SUPPRESSION_NS`).
   `StatelessWriter.sendAll()` is intentionally not covered by the per-proxy design.
 - **Transport dispatch-snapshot 64-handlers-per-port hard cap** — revisit before the
   factory pattern makes spinning up many participants easy. A small-vector inline-then-heap
