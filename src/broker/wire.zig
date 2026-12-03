@@ -197,6 +197,31 @@ pub fn writeEnvelope(out: []u8, operation: Operation, request_id: schema.Id128, 
     return finishFrame(out, operation, fixed + w.len);
 }
 
+/// An established `operation` Frame, allocated: the final `Envelope`
+/// (`request_id`, no required features) around a body given as the
+/// concatenation of `parts`, the operation's final encoding aligned from its
+/// own first byte. For bodies whose generated types are too large to build,
+/// such as records.
+pub fn allocEnvelope(alloc: std.mem.Allocator, operation: Operation, request_id: schema.Id128, parts: []const []const u8) error{ OutOfMemory, FrameTooLarge }![]u8 {
+    std.debug.assert(operation.mapping() == .established);
+    var body_len: usize = 0;
+    for (parts) |p| body_len += p.len;
+    const fixed = 16 + 4 + 4;
+    if (body_len > max_body_len - fixed) return error.FrameTooLarge;
+    const n = fixed + body_len;
+    const out = try alloc.alloc(u8, try frameLen(n));
+    const env = out[header_len..];
+    env[0..16].* = request_id;
+    std.mem.writeInt(u32, env[16..20], 0, .little);
+    std.mem.writeInt(u32, env[20..24], @intCast(body_len), .little);
+    var at: usize = fixed;
+    for (parts) |p| {
+        @memcpy(env[at..][0..p.len], p);
+        at += p.len;
+    }
+    return finishFrame(out, operation, n) catch unreachable;
+}
+
 // Decoding adds to the generated decoders' errors `error.WrongOperation`
 // (the Frame's operation has the other body mapping) and
 // `error.TrailingBytes` (a body not consumed exactly).
