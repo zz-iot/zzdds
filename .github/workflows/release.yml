@@ -351,7 +351,8 @@ jobs:
       # the "verify" false-negative below (a shell bug, not a build bug)
       # obvious once package-libs finally ran for real.
       - name: Build install tree (C + C++ + Java + Python bindings)
-        run: zig build ${{ matrix.zig_target }} -Drelease-version=${{ needs.prepare.outputs.full_version }} -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Doptimize=ReleaseSafe install --summary all
+        shell: bash
+        run: zig build ${{ matrix.zig_target }} "-Drelease-version=${{ needs.prepare.outputs.full_version }}" -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Doptimize=ReleaseSafe install --summary all
 
       - name: Verify install tree is complete
         shell: bash
