@@ -67,6 +67,39 @@ fn findPythonIncludeDir(b: *std.Build, python_path: []const u8) ?[]const u8 {
     return inc;
 }
 
+const PythonMultiarchPyconfig = struct {
+    rel_path: []const u8,
+    abs_path: []const u8,
+};
+
+/// On Debian/Ubuntu multiarch Python installations, `/usr/include/pythonX.Y/pyconfig.h`
+/// forwards to `<multiarch>/pythonX.Y/pyconfig.h`. When cross-version building for an
+/// older glibc (e.g. `-Dtarget=x86_64-linux-gnu.2.28`), Zig omits host `/usr/include`
+/// so Zig's bundled glibc headers stay in effect; stage only that single `pyconfig.h`
+/// into an isolated include dir so `#include <x86_64-linux-gnu/pythonX.Y/pyconfig.h>`
+/// resolves without exposing host glibc headers.
+fn findPythonMultiarchPyconfig(b: *std.Build, python_path: []const u8) ?PythonMultiarchPyconfig {
+    var code: u8 = 0;
+    const out = b.runAllowFail(
+        &.{
+            python_path,
+            "-B",
+            "-c",
+            "import os, sysconfig; inc = sysconfig.get_path('include') or ''; ma = sysconfig.get_config_var('MULTIARCH') or ''; ver = os.path.basename(inc); rel = f'{ma}/{ver}/pyconfig.h' if (ma and ver) else ''; cand = os.path.join(os.path.dirname(inc), rel) if rel else ''; print(f'{rel}\\n{cand}' if (cand and os.path.isfile(cand)) else '')",
+        },
+        &code,
+        .ignore,
+    ) catch return null;
+    if (code != 0) return null;
+    const trimmed = std.mem.trim(u8, out, " \r\n\t");
+    if (trimmed.len == 0) return null;
+    var it = std.mem.splitScalar(u8, trimmed, '\n');
+    const rel = std.mem.trim(u8, it.next() orelse return null, " \r\n\t");
+    const abs = std.mem.trim(u8, it.next() orelse return null, " \r\n\t");
+    if (rel.len == 0 or abs.len == 0) return null;
+    return .{ .rel_path = rel, .abs_path = abs };
+}
+
 fn findPythonWindowsLib(b: *std.Build, python_path: []const u8) ?[]const u8 {
     var code: u8 = 0;
     const out = b.runAllowFail(
@@ -270,6 +303,7 @@ pub fn build(b: *std.Build) void {
     const cpp_binding = b.option(bool, "cpp-binding", "Generate C++ language binding (implies -Dc-binding)") orelse false;
     const java_binding = b.option(bool, "java-binding", "Generate Java language binding") orelse false;
     const python_binding = b.option(bool, "python-binding", "Generate Python 3.11+ abi3 language binding") orelse false;
+    const package_version = b.option([]const u8, "release-version", "Override version embedded in built SDK artifacts (defaults to build.zig.zon)") orelse zzdds_version;
     // const dotnet_binding = b.option(bool, "dotnet-binding", ...) orelse false;  // TODO
     // const rust_binding   = b.option(bool, "rust-binding",   ...) orelse false;  // TODO
 
@@ -1305,7 +1339,7 @@ pub fn build(b: *std.Build) void {
             \\Libs: -L${{libdir}} -lzzdds
             \\Cflags: -I${{includedir}}
             \\
-        , .{zzdds_version});
+        , .{package_version});
         const pc_wf = b.addWriteFiles();
         const pc_lp = pc_wf.add("zzdds.pc", pc_content);
         const install_pc = b.addInstallFileWithDir(pc_lp, .{ .custom = "lib/pkgconfig" }, "zzdds.pc");
@@ -1396,7 +1430,7 @@ pub fn build(b: *std.Build) void {
             \\unset(_ZZDDS_DIR)
             \\unset(_ZZDDS_PREFIX)
             \\
-        , .{ zidl_exe.out_filename, zzdds_version });
+        , .{ zidl_exe.out_filename, package_version });
         const cmake_wf = b.addWriteFiles();
         const cmake_lp = cmake_wf.add("zzdds-config.cmake", cmake_cfg_content);
         const install_cmake = b.addInstallFileWithDir(cmake_lp, .{ .custom = "lib/cmake/ZZDDS" }, "zzdds-config.cmake");
@@ -1621,7 +1655,19 @@ pub fn build(b: *std.Build) void {
             zzdds_jni_mod.addIncludePath(zidl_dep.path("packages/zidl-cdr/include"));
             zzdds_jni_mod.addIncludePath(.{ .cwd_relative = jni_inc.base });
             zzdds_jni_mod.addIncludePath(.{ .cwd_relative = jni_inc.platform });
-            zzdds_jni_mod.linkLibrary(zzdds_lib_for_reuse.?);
+            if (target.result.os.tag == .linux) {
+                zzdds_jni_mod.addRPathSpecial("$ORIGIN");
+            } else if (target.result.os.tag == .macos) {
+                zzdds_jni_mod.addRPathSpecial("@loader_path");
+            }
+            if (target.result.os.tag == .windows) {
+                zzdds_jni_mod.linkLibrary(zzdds_lib_for_reuse.?);
+            } else {
+                // Link libzzdds by file path so Zig does not bake .zig-cache/o/...
+                // into libzzdds_jni's RUNPATH/LC_RPATH; both libraries install side
+                // by side in lib/, so $ORIGIN / @loader_path resolves relocatably.
+                zzdds_jni_mod.addObjectFile(zzdds_lib_for_reuse.?.getEmittedBin());
+            }
             // The JNI glue allocates through zidl_cdr_alloc
             // (--java-jni-cdr-allocator), which libzzdds exports, so the glue
             // shares the library's process-wide allocator.
@@ -1633,11 +1679,33 @@ pub fn build(b: *std.Build) void {
             const install_zzdds_jni_lib = b.addInstallArtifact(zzdds_jni_lib, .{});
             b.getInstallStep().dependOn(&install_zzdds_jni_lib.step);
 
-            // Java binding smoke test — see JavaSmoke.java's own doc comment
-            // for why this one is a real end-to-end run (two participants,
-            // real discovery, a firing listener) rather than the shallow
-            // CDR-only check the other languages' smoke tests do.
+            // Java binding smoke test + prebuilt share/java/zzdds.jar — see
+            // JavaSmoke.java's own doc comment for why the smoke test runs end-to-end.
             if (b.findProgram(.{ .names = &.{"javac"} })) |javac| {
+                if (b.findProgram(.{ .names = &.{ "python3", "python" } })) |py_for_jar| {
+                    const build_java_jar = b.addSystemCommand(&.{py_for_jar});
+                    build_java_jar.addFileArg(b.path("scripts/build_java_sdk_jar.py"));
+                    build_java_jar.addArgs(&.{ "--javac", javac });
+                    build_java_jar.addArg("--dcps-dir");
+                    build_java_jar.addDirectoryArg(gen_java_dir);
+                    build_java_jar.addArg("--ext-dir");
+                    build_java_jar.addDirectoryArg(gen_zzdds_ext_java_dir);
+                    build_java_jar.addArg("--runtime-src");
+                    build_java_jar.addFileArg(b.path("java_runtime/ZzddsRuntime.java"));
+                    if (java_cdr) |runtime_jar| {
+                        build_java_jar.addArg("--zidl-cdr-jar");
+                        build_java_jar.addFileArg(runtime_jar.jar);
+                    }
+                    build_java_jar.addArgs(&.{ "--version", package_version });
+                    build_java_jar.addArg("--output");
+                    const zzdds_jar = build_java_jar.addOutputFileArg("zzdds.jar");
+                    const install_zzdds_jar = b.addInstallFileWithDir(
+                        zzdds_jar,
+                        .{ .custom = "share/java" },
+                        "zzdds.jar",
+                    );
+                    b.getInstallStep().dependOn(&install_zzdds_jar.step);
+                }
                 const gen_smoke_java = b.addRunArtifact(zidl_exe);
                 gen_smoke_java.addArgs(&.{ "-b", "java", "--generate-zzdds-wrappers", "--java-import-package", "DDS=io.zzdds.dcps", "-o" });
                 const gen_smoke_java_dir = gen_smoke_java.addOutputDirectoryArg("zzdds-java-binding-smoke");
@@ -1840,6 +1908,13 @@ pub fn build(b: *std.Build) void {
                 zzdds_py_mod.addIncludePath(b.path("include"));
                 zzdds_py_mod.addIncludePath(zidl_dep.path("packages/zidl-cdr/include"));
                 zzdds_py_mod.addIncludePath(.{ .cwd_relative = py_inc });
+                if (target.result.os.tag == .linux) {
+                    if (findPythonMultiarchPyconfig(b, maybe_python.?)) |ma_cfg| {
+                        const ma_wf = b.addWriteFiles();
+                        _ = ma_wf.addCopyFile(.{ .cwd_relative = ma_cfg.abs_path }, ma_cfg.rel_path);
+                        zzdds_py_mod.addIncludePath(ma_wf.getDirectory());
+                    }
+                }
                 if (target.result.os.tag == .linux) {
                     zzdds_py_mod.addRPathSpecial("$ORIGIN");
                     zzdds_py_mod.addRPathSpecial("$ORIGIN/../../lib");

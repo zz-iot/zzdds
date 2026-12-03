@@ -1383,17 +1383,21 @@ release notes).
    pair). Self-interop through dds-rtps on Windows is deliberately not planned: its Python
    harness is POSIX-only (`pexpect.spawnu`, `fork`, SIGINT), and porting it upstream buys
    little over that coverage.
-2. **No Intel macOS coverage** — `macos-latest` is Apple Silicon only.
-3. **musl coverage is x86_64-only, and there is no static-`libzzdds` bundle** — the new lane
+2. **musl coverage is x86_64-only, and there is no static-`libzzdds` bundle** — the new lane
    (see *Landed*) cross-builds and runs `x86_64-linux-musl`; `aarch64-linux-musl` would need
    qemu to execute. Separately, `build.zig` still only builds `libzzdds` as a shared library
    (`.linkage = .dynamic`, no `-Dlinkage` option), so there's no static-archive/musl variant
-   in `package-libs`' bundle set — deferred until a concrete consumer asks for one.
-4. **`zzdds.pc` on Windows is unverified** — the CMake path is covered there (see *Landed*,
+   in `package-libs`' bundle set — deferred until a concrete consumer asks for one. (Note:
+   Linux glibc release bundles and `manylinux_2_28` wheels now target `glibc 2.28`, Intel
+   macOS `macos-15-intel` and Windows ARM64 `windows-11-arm` are covered in CI and releases,
+   Windows bundles ship as `.zip`, Java ships `share/java/zzdds.jar` + standalone
+   `zzdds-<version>.jar` with `$ORIGIN`/`@loader_path` JNI RPATH, and releases include
+   `SHA256SUMS.txt`.)
+3. **`zzdds.pc` on Windows is unverified** — the CMake path is covered there (see *Landed*,
    2026-10-30), but the `-l`-style `zzdds.pc` has not been linked with a MinGW/clang
    toolchain against `lib/zzdds.lib`; `verify_release_bundle.py` runs that step only where
    `pkg-config` and a `cc` are on PATH. MSVC consumers do not use pkg-config.
-5. **Valgrind has no viable non-Linux equivalent** — treat as Linux-only unless a specific
+4. **Valgrind has no viable non-Linux equivalent** — treat as Linux-only unless a specific
    non-Linux memory bug motivates revisiting.
 
 ---

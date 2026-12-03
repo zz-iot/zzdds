@@ -83,8 +83,12 @@ jobs:
             os: ubuntu-24.04-arm
           - name: macOS ARM64
             os: macos-latest
+          - name: macOS x86_64
+            os: macos-15-intel
           - name: Windows x86_64
             os: windows-latest
+          - name: Windows ARM64
+            os: windows-11-arm
 
     runs-on: ${{ matrix.os }}
 
@@ -294,12 +298,34 @@ jobs:
         include:
           - name: linux-x86_64
             os: ubuntu-latest
+            zig_target: -Dtarget=x86_64-linux-gnu.2.28
+            archive: tar.gz
+            export_jar: true
           - name: linux-arm64
             os: ubuntu-24.04-arm
+            zig_target: -Dtarget=aarch64-linux-gnu.2.28
+            archive: tar.gz
+            export_jar: false
           - name: macos-arm64
             os: macos-latest
+            zig_target: ""
+            archive: tar.gz
+            export_jar: false
+          - name: macos-x86_64
+            os: macos-15-intel
+            zig_target: ""
+            archive: tar.gz
+            export_jar: false
           - name: windows-x86_64
             os: windows-latest
+            zig_target: ""
+            archive: zip
+            export_jar: false
+          - name: windows-arm64
+            os: windows-11-arm
+            zig_target: ""
+            archive: zip
+            export_jar: false
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -325,7 +351,8 @@ jobs:
       # the "verify" false-negative below (a shell bug, not a build bug)
       # obvious once package-libs finally ran for real.
       - name: Build install tree (C + C++ + Java + Python bindings)
-        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Doptimize=ReleaseSafe install --summary all
+        shell: bash
+        run: zig build ${{ matrix.zig_target }} "-Drelease-version=${{ needs.prepare.outputs.full_version }}" -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Doptimize=ReleaseSafe install --summary all
 
       - name: Verify install tree is complete
         shell: bash
@@ -353,6 +380,7 @@ jobs:
           [ -n "$pyext" ] || { echo "::error::no compiled _zzdds_py abi3 extension found under zig-out/python/zzdds/"; fail=1; }
           for f in zig-out/include/dcps.h zig-out/include/zzdds.h zig-out/include/zidl_cdr.h \
                    zig-out/lib/pkgconfig/zzdds.pc zig-out/lib/cmake/ZZDDS/zzdds-config.cmake \
+                   zig-out/share/java/zzdds.jar \
                    zig-out/python/zzdds/__init__.py zig-out/python/zzdds/py.typed \
                    zig-out/python/zzdds/_zzdds_py.pyi zig-out/python/zidl_cdr/__init__.py; do
             [ -f "$f" ] || { echo "::error::missing $f"; fail=1; }
@@ -373,16 +401,30 @@ jobs:
           set -euo pipefail
           dir="zzdds-${{ needs.prepare.outputs.full_version }}-${{ matrix.name }}"
           mv zig-out "$dir"
-          tar -czf "${dir}.tar.gz" "$dir"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            python -c '
+          import pathlib, sys, zipfile
+          root = pathlib.Path(sys.argv[1])
+          with zipfile.ZipFile(f"{root}.zip", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for p in sorted(root.rglob("*")):
+                  if p.is_file():
+                      zf.write(p, p.as_posix())
+          ' "$dir"
+          else
+            tar -czf "${dir}.tar.gz" "$dir"
+          fi
           python scripts/build_python_wheel.py --prefix "$dir" --version "${{ needs.prepare.outputs.full_version }}" --out-dir .
+          if [ "${{ matrix.export_jar }}" = "true" ]; then
+            cp "${dir}/share/java/zzdds.jar" "zzdds-${{ needs.prepare.outputs.full_version }}.jar"
+          fi
 
-      # Extract the tarball we just made into an unrelated directory and prove a
+      # Extract the archive we just made into an unrelated directory and prove a
       # downstream project can consume it from there. Linux: full path --
       # find_package + pkg-config, build examples/{c,cpp}/hello_world, run a
       # pub/sub pair, plus relocated Java/Python SDK + wheel verification.
       # macOS: same but --skip-example-run (live UDP discovery is flaky on
-      # hosted macOS; cmake_consumer + Python import/factory still load
-      # libzzdds.dylib, so install-name relocatability is still covered).
+      # hosted macOS; cmake_consumer + Java JarSmoke + Python import/factory still
+      # load libzzdds.dylib, so install-name relocatability is still covered).
       # Windows: full path, consumers built with MSVC; the hello_world pairs
       # load zzdds.dll from the relocated bin/ or site-packages/zzdds/.
       - name: Allow inbound UDP (Windows)
@@ -394,12 +436,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tarball="zzdds-${{ needs.prepare.outputs.full_version }}-${{ matrix.name }}.tar.gz"
+          bundle="zzdds-${{ needs.prepare.outputs.full_version }}-${{ matrix.name }}.${{ matrix.archive }}"
           wheels=(zzdds-*.whl)
           [ "${#wheels[@]}" -eq 1 ] || { echo "::error::expected 1 wheel, found ${#wheels[@]}: ${wheels[*]}"; exit 1; }
+          if [[ "${{ matrix.name }}" == linux-* ]]; then
+            case "${wheels[0]}" in
+              *-manylinux_2_28_*.whl) ;;
+              *) echo "::error::expected manylinux_2_28 wheel on ${{ matrix.name }}, got ${wheels[0]}"; exit 1 ;;
+            esac
+          fi
           args=""
           [ "${{ runner.os }}" = "macOS" ] && args="--skip-example-run"
-          python scripts/verify_release_bundle.py --bundle "$tarball" --with-java --with-python --wheel "${wheels[0]}" $args
+          python scripts/verify_release_bundle.py --bundle "$bundle" --with-java --with-python --wheel "${wheels[0]}" $args
 
       - name: Upload bundle
         uses: actions/upload-artifact@v4
@@ -407,7 +455,9 @@ jobs:
           name: libbundle-${{ matrix.name }}
           path: |
             *.tar.gz
+            *.zip
             *.whl
+            zzdds-*.jar
           retention-days: 7
 
   # ── Version bump, tag, and GitHub release ─────────────────────────────────
@@ -429,6 +479,12 @@ jobs:
           pattern: libbundle-*
           path: dist
           merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.zip *.whl *.jar | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Bump version in build.zig.zon
         env:
@@ -527,18 +583,28 @@ jobs:
           \`\`\`
 
           ## Prebuilt C/C++/Java/Python library bundles
-          \`zzdds-<version>-<platform>.tar.gz\` below each unpack to a
-          relocatable install prefix (\`include/\`, \`lib/\` with pkg-config +
-          CMake package files, \`java/\`, \`python/\`, and \`bin/zidl\`). Point
-          \`CMAKE_PREFIX_PATH\` at the unpacked directory, \`PKG_CONFIG_PATH\` at
-          its \`lib/pkgconfig\` subdirectory, or \`PYTHONPATH\` at its \`python/\`
-          subdirectory.
+          \`zzdds-<version>-<platform>.tar.gz\` (Linux glibc 2.28+, macOS arm64/x86_64)
+          and \`zzdds-<version>-<platform>.zip\` (Windows x64/arm64) below each unpack
+          to a relocatable install prefix (\`include/\`, \`lib/\` with pkg-config +
+          CMake package files, \`share/java/zzdds.jar\`, \`java/\`, \`python/\`, and
+          \`bin/zidl\`). Point \`CMAKE_PREFIX_PATH\` at the unpacked directory,
+          \`PKG_CONFIG_PATH\` at its \`lib/pkgconfig\` subdirectory, or \`PYTHONPATH\`
+          at its \`python/\` subdirectory.
+
+          ## Prebuilt Java SDK JAR
+          \`zzdds-<version>.jar\` below contains the compiled Java 8+ DCPS/extension
+          binding classes (pair with \`zidl-cdr-java.jar\` and the platform native
+          libraries \`libzzdds\` + \`libzzdds_jni\` from the matching bundle).
 
           ## Prebuilt Python wheels (Python 3.11+ abi3)
           \`zzdds-<version>-cp311-abi3-<platform>.whl\` below are self-contained
-          wheels bundling \`zzdds\`, \`zidl_cdr\`, \`libzzdds\`, PEP 561 typing
-          stubs, and the \`zidl\` CLI (\`pip install <wheel>\`)." \
-            dist/*.tar.gz dist/*.whl
+          wheels (Linux \`manylinux_2_28\` x86_64/aarch64, macOS arm64/x86_64,
+          Windows amd64/arm64) bundling \`zzdds\`, \`zidl_cdr\`, \`libzzdds\`, PEP 561
+          typing stubs, and the \`zidl\` CLI (\`pip install <wheel>\`).
+
+          ## Checksums
+          \`SHA256SUMS.txt\` lists SHA-256 digests for all release assets." \
+            dist/*.tar.gz dist/*.zip dist/*.whl dist/*.jar dist/SHA256SUMS.txt
 
       - name: Bump to post-release dev version
         env:

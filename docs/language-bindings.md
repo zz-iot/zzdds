@@ -24,7 +24,7 @@ registry. Users install this; they never run `--generate-interfaces` themselves.
 Generated source is **not** checked in to the repository. It is produced as
 part of the release/publish pipeline. The packages live in the zzdds repository
 (or a dedicated bindings repo); the zidl repository owns only the CDR companion
-libraries (`zidl-bindings`, `zidl-cdr`, `zidl-cdr-java`). Rust crate names
+libraries (`zidl-bindings`, `zidl-cdr`, `zidl-cdr-java`, `zidl-cdr-python`). Rust crate names
 remain proposals.
 
 **2. CDR companion library** — provides the serialization primitives that
@@ -191,27 +191,39 @@ installed via per-language flags:
 
 ```
 zig build -Dc-binding=true      # dcps.h + zidl_cdr.h → zig-out/include/
-                                 # libzzdds.so         → zig-out/lib/
+                                # libzzdds.so         → zig-out/lib/
 zig build -Dcpp-binding=true    # implies -Dc-binding; also dcps.hpp
 zig build -Djava-binding=true   # Java sources + dcps_jni.c → zig-out/java/
-                                 # libzzdds_jni.so           → zig-out/lib/
-zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Djava-binding=true
-                                # compile/run Zig, C, C++, and Java generated wrapper smoke tests
+                                # zzdds.jar + zidl-cdr-java.jar → zig-out/share/java/
+                                # libzzdds_jni.so           → zig-out/lib/
+zig build -Dpython-binding=true # Python package + _zzdds_py abi3 ext → zig-out/python/
+                                # py.typed + _zzdds_py.pyi + zidl_cdr → zig-out/python/
+zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true
+                                # compile/run Zig, C, C++, Java, and Python generated wrapper smoke tests
 ```
 
 `-Djava-binding=true` implies the C-ABI prerequisite (needed for the JNI
 bridge to link against `libzzdds`). It requires a JDK (`JAVA_HOME` pointing at
-one, for `jni.h`) and additionally generates entity Java classes
-(`*Impl.java`), the JNI bridge (`dcps_jni.c`, compiled into
-`libzzdds_jni.so`), and the hand-written `io.zzdds.runtime.ZzddsRuntime`
+one, for `jni.h`) and generates entity Java classes (`*Impl.java`), a prebuilt
+Java 8+ SDK JAR (`zig-out/share/java/zzdds.jar`), the JNI bridge (`dcps_jni.c`,
+compiled into `libzzdds_jni.so`/`.dylib`/`zzdds_jni.dll` with `$ORIGIN`/
+`@loader_path` RPATH), and the hand-written `io.zzdds.runtime.ZzddsRuntime`
 native runtime shim used by `--generate-zzdds-wrappers` typed DataWriter/
-DataReader classes. See `zzdds-java-example/` for a full two-process
-end-to-end example.
+DataReader classes.
 
-Zig is always built (it is the runtime, not a binding). Python and .NET
-flags are not yet implemented; they will also set the C-ABI prerequisite when
-they arrive. Rust is a separate [design proposal](design/rust-bindings-plan.md);
-the old pure/zig-ffi mode list is superseded.
+`-Dpython-binding=true` likewise implies the C-ABI prerequisite. It requires
+Python 3.11+ development headers (`Python.h`, plus `python3.lib` on Windows)
+and installs the `zzdds` package (`dcps.py`, `zzdds.py`, `runtime.py`,
+`_zzdds_py.abi3.so`/`.pyd`, `py.typed`, `_zzdds_py.pyi`) alongside `zidl_cdr`
+under `zig-out/python/`. Self-contained `cp311-abi3` wheels (bundling `zzdds`,
+`zidl_cdr`, `libzzdds`, typing stubs, and the `zidl` CLI) are built with
+`scripts/build_python_wheel.py` and attached to GitHub releases alongside the
+per-platform bundles and `zzdds-<version>.jar`.
+
+Zig is always built (it is the runtime, not a binding). The `.NET` flag is not
+yet implemented; it will also set the C-ABI prerequisite when it arrives. Rust
+is a separate [design proposal](design/rust-bindings-plan.md); the old
+pure/zig-ffi mode list is superseded.
 
 ---
 
