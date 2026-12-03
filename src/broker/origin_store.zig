@@ -18,7 +18,7 @@ const wire = @import("wire.zig");
 const record = @import("origin_record.zig");
 
 const schema = wire.schema;
-const Key = record.Key;
+pub const Key = record.Key;
 
 /// The origin a session admitted: its participant and incarnation.
 pub const Identity = struct {

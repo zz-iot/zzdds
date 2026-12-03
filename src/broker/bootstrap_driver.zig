@@ -19,6 +19,7 @@ const client_admission = @import("client_admission.zig");
 const server_admission = @import("server_admission.zig");
 const bootstrap = @import("bootstrap_rtps.zig");
 const established = @import("established.zig");
+const origin_store = @import("origin_store.zig");
 const parser = @import("../rtps/message/parser.zig");
 const tr = @import("../transport/interface.zig");
 const QueuedReceive = @import("../transport/queued_receive.zig").QueuedReceive;
@@ -42,6 +43,11 @@ pub const Seed = [std.Random.DefaultCsprng.secret_seed_length]u8;
 const pending_limit: u32 = 64;
 const request_parameter_capacity = 64;
 const view_request_capacity = 256;
+/// Fits a COMMIT or REJECT Frame.
+const origin_reply_capacity = 256;
+/// The most origin replies a session holds for a client that has not yet
+/// confirmed ACCEPT.
+const early_reply_limit = 8;
 
 /// Fragments that keep established messages within the default UDP
 /// payload budget.
@@ -122,6 +128,10 @@ fn seeded(seed: ?Seed) std.Random.DefaultCsprng {
     var s: Seed = undefined;
     if (seed) |given| s = given else guid_gen.fillOsRandom(&s);
     return .init(s);
+}
+
+fn entityKey(k: origin_store.Key) wire.schema.EntityKey {
+    return .{ .participant_guid = k.participant_guid, .incarnation_id = k.incarnation, .record_kind = @backingInt(k.kind), .entity_guid = k.entity_guid };
 }
 
 // ── Client ───────────────────────────────────────────────────────────────
@@ -460,6 +470,8 @@ pub const ServerDriver = struct {
     /// One per registration the server can hold: its streams, while the
     /// server holds it.
     sessions: []Session,
+    /// Every session's committed origin records.
+    store: origin_store.Store,
 
     const Session = struct {
         driver: *ServerDriver = undefined,
@@ -467,6 +479,11 @@ pub const ServerDriver = struct {
         token: server_admission.Token = undefined,
         path: server_admission.Path = undefined,
         client_prefix: GuidPrefix = undefined,
+        /// The registration's inventory and mutations, with its streams.
+        origin: ?origin_store.Session = null,
+        /// Origin replies made before the client confirmed ACCEPT, which
+        /// starts the broker's output: sent once it has. Each owned.
+        early: std.ArrayList([]u8) = .empty,
     };
 
     pub const CreateError = server_admission.InitError || bootstrap.WriteError;
@@ -498,6 +515,7 @@ pub const ServerDriver = struct {
             .local_prefix = undefined,
             .out = out,
             .sessions = sessions,
+            .store = .init(alloc),
         };
         self.config.admission.server_sample = sample;
         self.config.admission.reply_overhead_bytes = bootstrap.introduction_overhead;
@@ -524,6 +542,7 @@ pub const ServerDriver = struct {
     }
 
     pub fn destroy(self: *ServerDriver) void {
+        self.store.deinit();
         self.alloc.free(self.sessions);
         self.server.deinit();
         self.alloc.free(self.out);
@@ -624,17 +643,27 @@ pub const ServerDriver = struct {
         session.token = token;
         session.path = path;
         session.client_prefix = .{ .bytes = reg.participant_guid[0..12].* };
+        const limits = self.config.admission.receive_limits;
+        session.origin = .init(self.alloc, .{ .participant_guid = reg.participant_guid, .incarnation = reg.incarnation_id }, .{
+            .max_records = limits.maximum_records,
+            .max_record_bytes = limits.maximum_record_bytes,
+            .max_inventory_bytes = limits.maximum_inventory_bytes,
+        });
         return true;
     }
 
     /// An established frame from a session's client. The first valid
-    /// VIEW_REQUEST on CONTROL confirms its registration; nothing else is
-    /// acted on yet.
+    /// VIEW_REQUEST on CONTROL confirms its registration; origin operations
+    /// on STATE go to its inventory and the store.
     fn onFrame(ctx: *anyopaque, class: established.Class, frame: wire.Frame) void {
         const session: *Session = @ptrCast(@alignCast(ctx));
         const self = session.driver;
         if (self.config.on_frame) |h| h.run(h.ctx, session.token, class, frame);
-        if (class != .control or frame.operation != .view_request) return;
+        if (class == .state) switch (frame.operation) {
+            .origin_begin, .origin_record, .origin_end, .mutate => return self.onOrigin(session, frame),
+            else => return,
+        };
+        if (frame.operation != .view_request) return;
         const reg = self.server.registration(session.token) orelse return;
         if (reg.confirmed) return;
         const env = wire.decodeEnvelope(frame) catch return;
@@ -646,7 +675,100 @@ pub const ServerDriver = struct {
             _ = self.server.close(session.token);
             return;
         };
+        for (session.early.items) |f| {
+            session.streams.?.send(.control, f) catch {};
+            self.alloc.free(f);
+        }
+        session.early.clearAndFree(self.alloc);
         if (self.config.on_confirmed) |cb| cb.run(cb.ctx, session.token);
+    }
+
+    /// An origin operation from `session`'s client: its result, if it has
+    /// one, goes back as COMMIT or REJECT on CONTROL. A body that does not
+    /// decode is rejected; an Envelope that does not, ignored.
+    fn onOrigin(self: *ServerDriver, session: *Session, frame: wire.Frame) void {
+        const o = &(session.origin orelse return);
+        const env = wire.decodeEnvelope(frame) catch return;
+        const malformed: origin_store.Result = .{ .reject = .{
+            .related_request = env.request_id,
+            .error_code = wire.schema.ERROR_MALFORMED,
+            .recovery = wire.schema.RECOVERY_NEW_INVENTORY,
+        } };
+        const result: origin_store.Result = switch (frame.operation) {
+            .origin_begin => blk: {
+                var v: wire.schema.InventoryBegin.View = .{};
+                env.decodeBody(wire.schema.InventoryBegin, &v, std.mem.Allocator.failing) catch break :blk malformed;
+                break :blk o.onBegin(env.request_id, .{
+                    .inventory_generation = v.inventory_generation,
+                    .local_cut = v.local_cut,
+                    .record_count = v.record_count,
+                    .total_record_bytes = v.total_record_bytes,
+                });
+            },
+            .origin_record => blk: {
+                var v: wire.schema.InventoryRecord.View = .{};
+                env.decodeBody(wire.schema.InventoryRecord, &v, std.mem.Allocator.failing) catch break :blk malformed;
+                break :blk o.onRecord(env.request_id, v.inventory_generation, v.item.item_index, v.item.record_bytes.bytes);
+            },
+            .origin_end => blk: {
+                var v: wire.schema.InventoryEnd.View = .{};
+                env.decodeBody(wire.schema.InventoryEnd, &v, std.mem.Allocator.failing) catch break :blk malformed;
+                break :blk o.onEnd(&self.store, env.request_id, .{ .inventory_generation = v.inventory_generation, .record_count = v.record_count });
+            },
+            .mutate => blk: {
+                var v: wire.schema.Mutation.View = .{};
+                env.decodeBody(wire.schema.Mutation, &v, std.mem.Allocator.failing) catch break :blk malformed;
+                break :blk o.onMutate(&self.store, env.request_id, v.record_bytes.bytes);
+            },
+            else => unreachable,
+        };
+        var buf: [origin_reply_capacity]u8 = undefined;
+        const answer = self.writeOriginReply(&buf, result) orelse return;
+        const reg = self.server.registration(session.token) orelse return;
+        if (reg.confirmed) return session.streams.?.send(.control, answer) catch {};
+        // Held until the client confirms; a client that sends more than
+        // that before confirming is not one to keep.
+        if (session.early.items.len >= early_reply_limit) {
+            _ = self.server.close(session.token);
+            return;
+        }
+        const copy = self.alloc.dupe(u8, answer) catch {
+            _ = self.server.close(session.token);
+            return;
+        };
+        session.early.append(self.alloc, copy) catch {
+            self.alloc.free(copy);
+            _ = self.server.close(session.token);
+        };
+    }
+
+    fn writeOriginReply(self: *ServerDriver, buf: []u8, result: origin_store.Result) ?[]u8 {
+        var request_id: wire.schema.Id128 = undefined;
+        self.prng.random().bytes(&request_id);
+        return switch (result) {
+            .none => null,
+            .commit => |c| wire.writeEnvelope(buf, .commit, request_id, &.{}, wire.schema.CommitReply{
+                .related_request = c.related_request,
+                .commit_kind = switch (c.kind) {
+                    .inventory => wire.schema.COMMIT_INVENTORY,
+                    .mutation => wire.schema.COMMIT_MUTATION,
+                },
+                .store_cut = c.store_cut,
+                .inventory_generation = c.inventory_generation,
+                .entity = if (c.entity) |k| entityKey(k) else .{},
+                .origin_revision = c.revision,
+            }) catch unreachable,
+            .reject => |r| wire.writeEnvelope(buf, .reject, request_id, &.{}, wire.schema.RejectReply{
+                .failure = .{
+                    .error_code = r.error_code,
+                    .recovery_action = r.recovery,
+                    .related_request = r.related_request,
+                    .affected_entity = if (r.entity) |k| entityKey(k) else null,
+                    .affected_revision = if (r.entity != null) r.revision else null,
+                },
+                .inventory_generation = r.inventory_generation,
+            }) catch unreachable,
+        };
     }
 
     /// Drops the streams of each registration the server no longer holds:
@@ -657,9 +779,18 @@ pub const ServerDriver = struct {
         }
     }
 
+    /// Drops a session's streams, and its origin's records with it.
     fn dropSession(session: *Session) void {
         if (session.streams) |s| s.destroy();
         session.streams = null;
+        const self = session.driver;
+        if (session.origin) |*o| {
+            self.store.withdraw(o.identity);
+            o.deinit();
+            session.origin = null;
+        }
+        for (session.early.items) |f| self.alloc.free(f);
+        session.early.clearAndFree(self.alloc);
     }
 
     fn reply(self: *ServerDriver, r: server_admission.Reply, to: GuidPrefix, path: server_admission.Path, from: Locator, channel: Channel) void {
@@ -1000,6 +1131,187 @@ test "a registration whose client never confirms ACCEPT retires at its deadline,
     try testing.expect(lossy.dropped.load(.monotonic) > 0);
     try testing.expectEqual(@as(usize, 0), sessionCount(server));
     try testing.expect(outcome.confirmed == null);
+}
+
+test "an admitted client's inventory commits at the broker, the reply held until ACCEPT is confirmed, and its records go with its session" {
+    const alloc = testing.allocator;
+    const record = @import("origin_record.zig");
+    const inventory = @import("inventory.zig");
+    const origin_upload = @import("origin_upload.zig");
+    const origin = @import("../discovery/origin.zig");
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 194, .ipv6_enabled = false }, 0, null);
+    defer udp.deinit();
+    try udp.transport().attachBackend(mp.backend());
+    // The client's CONTROL messages, its VIEW_REQUEST among them, are held
+    // back while `block` is set.
+    const Policy = struct {
+        control_writer: ?[4]u8 = null,
+        block: bool = true,
+        fn drop(ctx: *anyopaque, _: *const Locator, msg: []const u8, _: u64) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            const id = self.control_writer orelse return false;
+            return self.block and std.mem.indexOf(u8, msg, &id) != null;
+        }
+    };
+    var policy: Policy = .{};
+    const lossy = try LossyTransport.init(alloc, udp.transport(), .{ .ctx = &policy, .should_drop = Policy.drop });
+    defer lossy.deinit(alloc);
+    // What the broker answers.
+    const Answers = struct {
+        replies: std.ArrayList(struct { wire.Operation, wire.schema.CommitReply, u64 }) = .empty,
+        fn onFrame(ctx: *anyopaque, class: established.Class, frame: wire.Frame) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (class != .control) return;
+            const env = wire.decodeEnvelope(frame) catch return;
+            switch (frame.operation) {
+                .commit => {
+                    var v: wire.schema.CommitReply.View = .{};
+                    env.decodeBody(wire.schema.CommitReply, &v, std.mem.Allocator.failing) catch return;
+                    const c: wire.schema.CommitReply = .{ .related_request = v.related_request, .commit_kind = v.commit_kind, .store_cut = v.store_cut, .inventory_generation = v.inventory_generation, .origin_revision = v.origin_revision };
+                    self.replies.append(testing.allocator, .{ .commit, c, 0 }) catch {};
+                },
+                .reject => {
+                    var v: wire.schema.RejectReply.View = .{};
+                    env.decodeBody(wire.schema.RejectReply, &v, std.mem.Allocator.failing) catch return;
+                    self.replies.append(testing.allocator, .{ .reject, .{ .related_request = v.failure.related_request }, v.failure.error_code }) catch {};
+                },
+                else => {},
+            }
+        }
+    };
+    var answers: Answers = .{};
+    defer answers.replies.deinit(alloc);
+
+    const server_port: u16 = 7400 + 2 * 194 + 10;
+    const client_port: u16 = 7400 + 2 * 195 + 10;
+    var outcome: Outcome = .{};
+    var server_config = serverAdmission();
+    server_config.receive_limits = .{ .maximum_frame_bytes = 8192, .maximum_records = 4, .maximum_record_bytes = 1024, .maximum_inventory_bytes = 4096 };
+    const server = try ServerDriver.create(alloc, udp.transport(), &mp.runtime, .{
+        .admission = server_config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, server_port),
+        .transport_kind = .udp,
+        .on_admitted = .{ .ctx = &outcome, .run = Outcome.admitted },
+        .on_confirmed = .{ .ctx = &outcome, .run = Outcome.confirm },
+        .seed = @splat(7),
+    });
+    defer server.destroy();
+    const client = try ClientDriver.create(alloc, lossy.transport(), &mp.runtime, .{
+        .admission = clientAdmission(.udp),
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, client_port),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
+        .on_established = .{ .ctx = &outcome, .run = Outcome.accepted },
+        .on_frame = .{ .ctx = &answers, .run = Answers.onFrame },
+        .seed = @splat(8),
+    });
+    defer client.destroy();
+    try server.start();
+    defer server.stop();
+    try client.start();
+    defer client.stop();
+    for (0..100) |_| {
+        if (outcome.token != null) break;
+        try mp.drive(100 * ms);
+    }
+    const token = outcome.token orelse return error.NotAdmitted;
+    const reg = server.server.registration(token).?;
+    const identity: origin_store.Identity = .{ .participant_guid = reg.participant_guid, .incarnation = reg.incarnation_id };
+    policy.control_writer = reg.client_endpoints[0].writer_guid[12..16].*;
+    for (0..100) |_| {
+        if (outcome.session != null) break;
+        try mp.drive(100 * ms);
+    }
+    _ = outcome.session orelse return error.NotEstablished;
+
+    // A participant record, and later a writer's.
+    const Sample = struct {
+        fn make(owner: origin_store.Identity, kind: record.RecordKind, entity: [16]u8, revision: u64) ![]u8 {
+            var buf: [56]u8 = undefined;
+            buf[0..4].* = .{ 0, 0x03, 0, 0 };
+            std.mem.writeInt(u16, buf[4..6], if (kind == .participant) 0x0050 else 0x005a, .little);
+            std.mem.writeInt(u16, buf[6..8], 16, .little);
+            buf[8..24].* = entity;
+            buf[24..52].* = (origin.Version{ .incarnation = owner.incarnation, .revision = revision }).encode(.little);
+            buf[52..56].* = .{ 1, 0, 0, 0 };
+            return record.encode(testing.allocator, .{
+                .key = .{ .participant_guid = owner.participant_guid, .incarnation = owner.incarnation, .kind = kind, .entity_guid = entity },
+                .revision = revision,
+                .change = .upsert,
+                .encoding = .pl_cdr_le,
+                .protocol_version = .{ 2, 5 },
+                .vendor_id = .{ 1, 0x1b },
+                .metadata = &record.metadata_full_data,
+                .payload = &buf,
+            });
+        }
+    };
+    const p_bytes = try Sample.make(identity, .participant, identity.participant_guid, 1);
+    const p_key = (try record.decode(p_bytes)).key;
+    const items = try alloc.alloc(inventory.Item, 1);
+    items[0] = .{ .key = p_key, .revision = 1, .bytes = p_bytes };
+    const cut: inventory.Cut = .{ .items = items, .total_bytes = p_bytes.len };
+    defer cut.deinit(alloc);
+    var upload = origin_upload.Upload.init(alloc, @splat(0x3c), 4);
+    defer upload.deinit();
+    var frames: origin_upload.Frames = .empty;
+    defer origin_upload.freeFrames(alloc, &frames);
+    try upload.begin(&cut, &frames);
+    for (frames.items) |f| try client.streams.?.send(.state, f);
+
+    // Committed while ACCEPT is unconfirmed; the COMMIT waits for it.
+    const until = mp.runtime.clock.nowNs() + 10 * sec;
+    while (server.store.countOf(identity) == 0) {
+        if (mp.runtime.clock.nowNs() >= until) return error.NotCommitted;
+        try mp.drive(100 * ms);
+    }
+    try testing.expect(outcome.confirmed == null);
+    const session = for (server.sessions) |*sn| {
+        if (sn.streams != null) break sn;
+    } else return error.NoSession;
+    try testing.expectEqual(@as(usize, 1), session.early.items.len);
+    policy.block = false;
+    while (answers.replies.items.len == 0) {
+        if (mp.runtime.clock.nowNs() >= until) return error.NoReply;
+        try mp.drive(100 * ms);
+    }
+    try testing.expect(outcome.confirmed != null);
+    try testing.expectEqual(@as(usize, 0), session.early.items.len);
+    try testing.expectEqual(wire.Operation.commit, answers.replies.items[0][0]);
+    freeFramesInPlace(alloc, &frames);
+    try upload.onCommit(answers.replies.items[0][1], &frames);
+    try testing.expectEqual(origin_upload.State.committed, upload.state);
+
+    // Then a MUTATE, and a malformed one.
+    var wguid = identity.participant_guid;
+    wguid[12..16].* = .{ 0, 0, 1, 2 };
+    const w_bytes = try Sample.make(identity, .writer, wguid, 2);
+    defer alloc.free(w_bytes);
+    try upload.change(.{ .key = (try record.decode(w_bytes)).key, .revision = 2, .change = .upsert, .bytes = w_bytes }, &frames);
+    for (frames.items) |f| try client.streams.?.send(.state, f);
+    var junk: [64]u8 = undefined;
+    try client.streams.?.send(.state, try wire.writeEnvelope(&junk, .mutate, @splat(1), &.{}, wire.schema.InventoryEnd{}));
+    while (answers.replies.items.len < 3) {
+        if (mp.runtime.clock.nowNs() >= until) return error.NoReply;
+        try mp.drive(100 * ms);
+    }
+    try testing.expectEqual(wire.Operation.commit, answers.replies.items[1][0]);
+    try testing.expectEqual(@as(u64, 2), answers.replies.items[1][1].origin_revision);
+    try testing.expectEqual(wire.Operation.reject, answers.replies.items[2][0]);
+    try testing.expectEqual(@as(u64, wire.schema.ERROR_MALFORMED), answers.replies.items[2][2]);
+    try testing.expectEqual(@as(usize, 2), server.store.countOf(identity));
+
+    // Its session gone, its records go.
+    try testing.expect(server.server.close(token));
+    server.retireSessions();
+    try testing.expectEqual(@as(usize, 0), server.store.countOf(identity));
+}
+
+fn freeFramesInPlace(alloc: std.mem.Allocator, frames: *@import("origin_upload.zig").Frames) void {
+    for (frames.items) |f| alloc.free(f);
+    frames.clearRetainingCapacity();
 }
 
 test "a registration that expires in the receive admitting another gives its streams up first" {
