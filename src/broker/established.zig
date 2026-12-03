@@ -128,7 +128,7 @@ pub const Streams = struct {
             self.readers[k].deinit();
         };
         for (0..2) |k| {
-            const class: Class = @enumFromInt(k);
+            const class: Class = @fromBackingInt(@intCast(k));
             std.debug.assert(config.local[k].channel_class == class.code());
             std.debug.assert(config.remote[k].channel_class == class.code());
             self.sinks[k] = .{ .streams = self, .class = class };
@@ -206,9 +206,9 @@ pub const Streams = struct {
     /// until the peer acknowledges it, once output has started. Out of
     /// resources while `max_unacknowledged` frames are unacknowledged.
     pub fn send(self: *Streams, class: Class, frame: []const u8) SendError!void {
-        if (!self.matched[@intFromEnum(class)]) return error.NotStarted;
+        if (!self.matched[@backingInt(class)]) return error.NotStarted;
         if (frame.len > self.config.max_send_frame_bytes) return error.FrameTooLarge;
-        const w = self.writers[@intFromEnum(class)];
+        const w = self.writers[@backingInt(class)];
         var adm: writer_sm.WriteAdmission = .{ .instance = history_mod.INSTANCE_HANDLE_NIL };
         w.admitWrite(&adm, false, null) catch |e| return switch (e) {
             error.Timeout => unreachable,

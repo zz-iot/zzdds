@@ -71,13 +71,30 @@ const Pump = struct {
         return @intCast(@max(self.runtime.clock.nowNs(), 0));
     }
 
+    /// From the timer's own turn, or before it first fires: the timer
+    /// fires at `deadline`, or not at all.
     fn arm(self: *Pump, deadline: ?u64) void {
         self.mu.lock();
         defer self.mu.unlock();
         if (self.stopping) return;
         if (deadline) |d| {
-            _ = self.runtime.armTimer(&self.timer, @intCast(@min(d, std.math.maxInt(i64))));
+            _ = self.runtime.armTimer(&self.timer, clamp(d));
         } else self.runtime.cancelTimer(&self.timer);
+    }
+
+    /// From any other turn: the timer fires by `deadline`, perhaps earlier,
+    /// when the owner polls and arms it exactly. Re-arming would make a fire
+    /// already queued stale, so a deadline already due would never run while
+    /// messages kept arriving, each turn re-arming it.
+    fn bringForward(self: *Pump, deadline: ?u64) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.stopping) return;
+        if (deadline) |d| _ = self.runtime.armTimerNoLater(&self.timer, clamp(d));
+    }
+
+    fn clamp(deadline: u64) i64 {
+        return @intCast(@min(deadline, std.math.maxInt(i64)));
     }
 
     /// After the transport stops delivering: no turn runs once it returns.
@@ -252,6 +269,7 @@ pub const ClientDriver = struct {
             if (!self.openPath()) action = self.client.pathClosed(now);
         }
         self.act(action);
+        self.pump.arm(self.client.nextDeadline());
     }
 
     /// The first attempt uses the channel `start` opened; each later one
@@ -294,7 +312,7 @@ pub const ClientDriver = struct {
             return;
         }
         self.pathLost();
-        self.pump.arm(self.client.nextDeadline());
+        self.pump.bringForward(self.client.nextDeadline());
     }
 
     fn onReceive(ctx: *anyopaque, data: []const u8, from: Locator, channel: Channel) void {
@@ -320,6 +338,7 @@ pub const ClientDriver = struct {
             }
         }
         if (self.streams) |s| s.onMessage(data);
+        self.pump.bringForward(self.client.nextDeadline());
     }
 
     /// Only the broker's replies, on the path the request took.
@@ -347,7 +366,6 @@ pub const ClientDriver = struct {
                 if (self.config.on_established) |cb| cb.run(cb.ctx, self.client.session());
             },
         }
-        self.pump.arm(self.client.nextDeadline());
     }
 
     /// Installs the session's streams on the admission's channel and
@@ -543,7 +561,7 @@ pub const ServerDriver = struct {
         const self: *ServerDriver = @ptrCast(@alignCast(ctx));
         self.server.pathClosed(self.config.transport_kind, pathGeneration(channel));
         self.retireSessions();
-        self.pump.arm(self.server.nextDeadline());
+        self.pump.bringForward(self.server.nextDeadline());
     }
 
     fn onReceive(ctx: *anyopaque, data: []const u8, from: Locator, channel: Channel) void {
@@ -566,7 +584,7 @@ pub const ServerDriver = struct {
         }
         if (self.sessionOn(&path, data)) |session| session.streams.?.onMessage(data);
         self.retireSessions();
-        self.pump.arm(self.server.nextDeadline());
+        self.pump.bringForward(self.server.nextDeadline());
     }
 
     /// The session whose client sent `data` on `path`.
@@ -665,7 +683,6 @@ pub const ServerDriver = struct {
         self.transport.sendOnChannel(channel, &from, msg) catch {};
     }
 };
-
 
 // ── Tests ────────────────────────────────────────────────────────────────
 
@@ -879,6 +896,44 @@ fn sessionCount(server: *const ServerDriver) usize {
 
 test "a client driver is admitted by a server driver over UDP loopback" {
     try admitOverUdp(&golden_client, &golden_server, 185);
+}
+
+test "a due timer fires while received messages keep its context busy" {
+    var sb = @import("../runtime/backend.zig").ScriptedBackend.init(0);
+    var rt = Runtime.init(sb.clock(), sb.backend(), .{ .mode = .manual });
+    // Each received message brings the timer forward to a deadline already
+    // due, as a driver's receive turn does.
+    const Owner = struct {
+        pump: Pump,
+        fired: bool = false,
+
+        fn onReceive(ctx: *anyopaque, _: []const u8, _: Locator, _: Channel) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.pump.bringForward(0);
+        }
+        fn onTimer(t: *Timer, _: *runtime_mod.Turn) void {
+            const pump: *Pump = @fieldParentPtr("timer", t);
+            const self: *@This() = @fieldParentPtr("pump", pump);
+            self.fired = true;
+        }
+    };
+    var owner: Owner = .{ .pump = .{ .runtime = &rt } };
+    owner.pump.init(testing.allocator, .{ .ctx = &owner, .on_receive = Owner.onReceive }, Owner.onTimer);
+    owner.pump.arm(0);
+    // Messages are queued before each drive, so the fire is queued behind
+    // them every time.
+    const h = owner.pump.rx.handler();
+    for (0..4) |_| {
+        if (owner.fired) break;
+        for (0..2) |_| h.on_receive(h.ctx, "message", Locator.udp4(.{ 127, 0, 0, 1 }, 7400), Channel.none);
+        _ = try rt.drive(64, 0);
+    }
+    try testing.expect(owner.fired);
+
+    owner.pump.close();
+    rt.releaseOwner();
+    while (rt.getState() != .backend_stopped) _ = try rt.drive(64, 0);
+    rt.deinit();
 }
 
 test "a registration whose client never confirms ACCEPT retires at its deadline, its streams with it" {
