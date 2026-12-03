@@ -133,6 +133,21 @@ pub const ShmemConfig = struct {
     /// How often to sweep up after crashed participants. 0 = only when the
     /// participant is created.
     sweep_interval_ms: u32 = 10_000,
+    /// Large payloads to same-host readers by reference into this
+    /// participant's segment (docs/design/shmem-payload-segments.md). A
+    /// participant whose segment can't be created sends them inline.
+    payloads: bool = true,
+    /// Smaller payloads always go inline, and are never segment chunks.
+    inline_below: u32 = 4096,
+    /// Each regular extent of the segment: a multiple of 1 MiB.
+    segment_extent_bytes: u32 = 8 * 1024 * 1024,
+    /// The cap on all the segment's extents, below 4 GiB.
+    segment_max_bytes: u32 = 256 * 1024 * 1024,
+    /// The most bytes lent to one reader participant at once.
+    reader_quota_bytes: u32 = 64 * 1024 * 1024,
+    /// The most same-host reader participants lent payloads at once (1 to
+    /// 1024).
+    readers: u32 = 64,
 };
 
 pub const TcpConfig = struct {

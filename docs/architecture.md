@@ -277,6 +277,12 @@ lanes = 32                    # most same-host participants sending to this one 
 lane_bytes = 262144           # per lane, a power of two from 256 KiB to 64 MiB
 directory = ""                # "" = the platform's per-user default
 sweep_interval_ms = 10000     # sweeps up after crashed participants; 0 = only at creation
+payloads = true               # large payloads to same-host readers by reference (docs/design/shmem-payload-segments.md)
+inline_below = 4096           # smaller payloads always go inline
+segment_extent_bytes = 8388608   # each extent of payload memory, a multiple of 1 MiB
+segment_max_bytes = 268435456    # the cap on all of them, below 4 GiB
+reader_quota_bytes = 67108864    # most bytes lent to one reader participant at once
+readers = 64                  # most same-host reader participants lent payloads at once, 1 to 1024
 
 [discovery]
 kind = "DISCOVERY_SPDP"  # a preset: "DISCOVERY_SPDP" | "DISCOVERY_STATIC" | "DISCOVERY_BROKER"

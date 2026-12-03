@@ -308,6 +308,13 @@ test "resolveProcessConfigFrom: shared memory is enabled for every participant b
     try std.testing.expectEqual(@as(u32, 262144), shmem.lane_bytes);
     try std.testing.expectEqualStrings("/tmp/zzdds-shm", shmem.directory);
     try std.testing.expectEqual(@as(u32, 10000), shmem.sweep_interval_ms);
+    // Payloads by reference, with the defaults.
+    try std.testing.expect(shmem.payloads);
+    try std.testing.expectEqual(@as(u32, 4096), shmem.inline_below);
+    try std.testing.expectEqual(@as(u32, 8 << 20), shmem.segment_extent_bytes);
+    try std.testing.expectEqual(@as(u32, 256 << 20), shmem.segment_max_bytes);
+    try std.testing.expectEqual(@as(u32, 64 << 20), shmem.reader_quota_bytes);
+    try std.testing.expectEqual(@as(u32, 64), shmem.readers);
 }
 
 test "resolveProcessConfig: no zzdds.toml in cwd falls back to defaults" {

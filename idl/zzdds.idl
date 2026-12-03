@@ -89,7 +89,7 @@ module zzdds {
     struct ShmemConfig {
         @default(FALSE)  boolean        enabled;
         // The most same-host participants sending to this one at once, 1 to
-        // 1024, and each one's ring, 256 KiB to 64 MiB, a multiple of 8.
+        // 1024, and each one's ring, a power of two from 256 KiB to 64 MiB.
         @default(32)     unsigned long  lanes;
         @default(262144) unsigned long  lane_bytes;
         // An absolute path; "" for the platform's per-user default.
@@ -97,6 +97,21 @@ module zzdds {
         // How often to sweep up after crashed participants; 0 = only when
         // created.
         @default(10000)  unsigned long  sweep_interval_ms;
+        // Large payloads to same-host readers by reference into this
+        // participant's segment (docs/design/shmem-payload-segments.md),
+        // when shared memory is enabled. Smaller than inline_below, they
+        // always go inline.
+        @default(TRUE)      boolean        payloads;
+        @default(4096)      unsigned long  inline_below;
+        // Each regular extent, a multiple of 1 MiB, and the cap on all of
+        // them, below 4 GiB.
+        @default(8388608)   unsigned long  segment_extent_bytes;
+        @default(268435456) unsigned long  segment_max_bytes;
+        // The most bytes lent to one reader participant at once.
+        @default(67108864)  unsigned long  reader_quota_bytes;
+        // The most same-host reader participants lent payloads at once, 1 to
+        // 1024.
+        @default(64)        unsigned long  readers;
     };
 
     struct TransportConfig {
