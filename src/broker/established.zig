@@ -181,7 +181,7 @@ pub const Streams = struct {
     }
 
     fn makeReader(self: *Streams, k: usize) !*StatefulReader {
-        const r = try StatefulReader.init(self.alloc, guidOf(self.config.local[k].reader_guid), self.output.transport(), .keep_last, 1, true);
+        const r = try StatefulReader.init(self.alloc, guidOf(self.config.local[k].reader_guid), self.output.transport(), true);
         errdefer r.deinit();
         r.setReassemblyLimits(.{ .max_samples = 2, .max_bytes = self.config.max_receive_frame_bytes });
         // Frames behind a missing one: the peer has at most this many
