@@ -4,6 +4,10 @@ Status: proposed. Phase 4 of `shmem-zero-copy.md` (part A): RTPS over
 shared-memory inboxes, with payloads still inline. Phase 5 adds payload
 segments and references on top of it.
 
+Revised before phase 5 (decision 4): shared memory is touched only with
+32-bit atomics, so the participant key is 32 bits, handed out by a counter
+rather than drawn at random, and the rings count in 32 bits.
+
 ## Goal
 
 Two participants on one host exchange user-data RTPS messages through shared
@@ -101,11 +105,33 @@ What the code gives a transport today, and what that decides:
   directory, whatever their network namespaces. A token file that another
   user owns, or can change, is refused, in case it was written while the
   directory was open to them.
-- **Participant key.** A random nonzero 64-bit value per participant. It names
-  everything the participant owns: `<key>.lock`, its doorbell socket
-  `<key>.sock`, and its inbox (and in phase 5 its segment). It is also the
-  value a producer writes when it claims a lane (below), so one
-  compare-and-swap both claims the lane and says who holds it.
+- **Participant key.** A nonzero 32-bit value per participant, as 8 hex
+  digits. It names everything the participant owns: `<key>.lock`, its
+  doorbell socket `<key>.sock`, and its inbox (and in phase 5 its segment).
+  A key is unique only within its directory, which is enough for files there.
+  macOS and Windows shared objects live outside it, in a namespace shared by
+  the whole machine on macOS and the whole logon session on Windows. Two
+  directories (two users' on macOS, or one moved by
+  `transport.shmem.directory`) hand out the same keys, so names there carry
+  the host token too, as `<token>`, 16 hex digits.
+  It is also the value a producer writes when it claims a lane (below), so
+  one 32-bit compare-and-swap both claims the lane and says who holds it.
+  - **Why not the GUID prefix.** It is 12 bytes, which no 32-bit
+    compare-and-swap can write. Claiming a lane and then writing the prefix
+    would leave a moment when the lane is taken but its holder isn't named
+    yet. A claimer that died then would leave a lane nobody could tie to a
+    lock file, and one merely stalled could finish writing its name over the
+    lane's next holder's if the lane were freed meanwhile.
+  - **Handed out by a counter.** `<dir>/keys` holds one 32-bit word, the next
+    key, and every participant maps it and takes its key with one atomic
+    fetch-and-add (skipping 0). The file is created as the host token is,
+    written under a temporary name and linked into place, and refused on the
+    same terms. A random 32-bit key could repeat a recently
+    dead participant's while another inbox still holds a lane under it, and
+    the owner would then take the newcomer for the dead one. A counter
+    repeats a key only after 2^32 participants of this user on this host.
+    Even then, a key whose `<key>.lock` is in place is skipped (see
+    Liveness), so no two live participants share one.
 
 ### Locator
 
@@ -114,8 +140,12 @@ The `shmem` locator kind, with its layout redefined (nothing uses it yet):
 | Field | Holds |
 |---|---|
 | `address[0..8]` | host token |
-| `address[8..16]` | participant key |
-| `port` | inbox layout version |
+| `address[8..12]` | participant key |
+| `address[12..16]` | zero |
+| `port` | inbox layout version (2) |
+
+Layout version 2 is the revision's. A participant of an earlier release
+announces version 1, and the two talk UDP.
 
 `shmem_zc` goes away. Phase 5's payload references travel in inline QoS, not
 locators.
@@ -128,22 +158,31 @@ silently, like an unclaimed custom locator, rather than warn once per peer.
 ### The inbox
 
 One per participant: a shared object it creates and owns, named from its key
-(`/dev/shm/zzdds-<uid>/<key>.inbox`, macOS `/zz<key>i`, Windows
-`Local\zzdds-<key>-inbox`). Its layout:
+(`<dir>/<key>.inbox` on Linux, macOS `/zz<token><key>i`, Windows
+`Local\zzdds-<token>-<key>-inbox`). Its layout:
 
 - **Header:** magic, layout version, lane count and lane size, then the
   `sleeping` flag (see Receiving) on a line of its own.
-- **Lane table:** one entry per lane, holding a `holder`: 0 when the lane is
-  free, otherwise the producer's participant key.
+- **Lane table:** one 32-bit entry per lane, holding a `holder`: 0 when the
+  lane is free, otherwise the producer's participant key.
 - **Lanes:** each one a single-producer, single-consumer byte ring, with its
   own `head` (the consumer's) and `tail` (the producer's) on separate lines.
-  They count the bytes ever taken and published, so `tail - head` is what
-  the ring holds.
+  They are 32-bit counts of the bytes ever taken and published, modulo 2^32,
+  so `tail - head` (wrapping) is what the ring holds. A lane's size is a
+  power of two, so a position in the ring is the count modulo that size,
+  even across the counts' wrap.
 
 Fields that different parties write are on separate 128-byte lines, the
 larger of the common cache line sizes, so the layout is the same on every
-target. The rings and the lane table need lock-free 64-bit atomics, so the
-transport is for 64-bit targets only.
+target.
+
+**Shared memory is touched only with atomics of 32 bits or less.** zzdds may
+run on 32-bit targets that have shared memory: VxWorks, INTEGRITY, PikeOS,
+QNX before SDP 8.0 and embedded Linux all still support 32-bit CPUs. Some of
+those CPUs have no 64-bit compare-and-swap (32-bit PowerPC, MIPS32, RV32), and
+Zig compiles no 64-bit atomic at all for a 32-bit target, even where the CPU
+has one. An atomic that a target emulated with a lock in the process would be
+no use anyway in memory other processes share: they don't take that lock.
 
 Records in a lane are a `u32` length padded to 8 bytes, then the RTPS
 message, padded to 8 bytes too. A record that wouldn't fit before the end of
@@ -183,7 +222,7 @@ participants. Past that, `can_reach` says no and those peers use UDP.
   1. The host token must match.
   2. The inbox must open and map, with the right magic and version.
   3. The producer connects to the owner's `<key>.sock` and sends a hello: its
-     own participant key (see Doorbell).
+     own participant key, 4 bytes (see Doorbell).
   4. A lane must be claimed: compare-and-swap the producer's key into a free
      `holder`, or find one it already holds.
 
@@ -314,7 +353,7 @@ connection for as long as it holds its lane.
   as a datagram. The owner waits on one socket per producer (at most `lanes`)
   plus the listener, and a producer on one per inbox it reaches.
 - **Path length.** Socket paths are limited to 108 bytes (104 on macOS), so
-  the directory to 85 bytes (81 on macOS), leaving room for `/<key>.sock`.
+  the directory to 93 bytes (89 on macOS), leaving room for `/<key>.sock`.
   The default directories fit. One that doesn't fails at start, and the
   participant runs without the transport. On Windows the directory must also
   be ASCII, the only AF_UNIX paths tested there, so a user name that isn't
@@ -325,7 +364,7 @@ connection for as long as it holds its lane.
 | | Inbox (phase 5: segment extents) | Removed by |
 |---|---|---|
 | Linux | file in the per-user directory on `/dev/shm`, `mmap`ed | the reaper `unlink`s it |
-| macOS | `shm_open` (names ≤ 31 bytes: `/zz<16 hex><suffix>`), mode 0600 | the reaper `shm_unlink`s it |
+| macOS | `shm_open` (names ≤ 31 bytes: `/zz<token><key>` is 27, leaving 4 for a suffix), mode 0600 | the reaper `shm_unlink`s it |
 | Windows | named pagefile-backed mapping, `Local\` namespace | the kernel, when the last handle closes |
 
 macOS POSIX shared memory can be sized only once. The inbox's size is fixed,
@@ -347,13 +386,19 @@ reaper), made concrete:
 
 - **Lock files.** Each participant holds `<dir>/<key>.lock` for its whole life.
   - **POSIX:** `flock(LOCK_EX)`, close-on-exec. The file is created and locked
-    under a temporary name, then renamed into place, so a sweep never finds an
-    unlocked lock file belonging to a participant that is still starting.
+    under a temporary name, then linked into place and the temporary name
+    removed, so a sweep never finds an unlocked lock file belonging to a
+    participant that is still starting. It is linked, not renamed, because a
+    link fails when a lock file is already there, where a rename would
+    replace it. A participant whose key's lock file is there takes the next
+    key from the counter.
   - **Windows:** `CreateFile` with no sharing and `FILE_FLAG_DELETE_ON_CLOSE`,
     not inheritable. Another process's open fails with a sharing violation
     while the owner lives. When the owner's process exits, crash included, the
     kernel closes the handle and the file disappears. This is simpler than
-    `LockFileEx`: no separate lock step, and no file is left behind.
+    `LockFileEx`: no separate lock step, and no file is left behind. The
+    file is created only if none is there, and a participant whose key's
+    lock file is there takes the next key.
   - **Order:** the lock file is in place before its participant creates its
     doorbell socket or inbox, or announces its locator.
 - **A producer that leaves or dies** closes its connection. For a process
@@ -396,7 +441,7 @@ parent's death shows only once the child exits too, as with `flock` alone.
 [transport.shmem]
 enabled = false          # opt-in at first
 lanes = 32               # most same-host producer participants per inbox, 1 to 1024
-lane_bytes = 262144      # per lane, 256 KiB to 64 MiB, a multiple of 8
+lane_bytes = 262144      # per lane, 256 KiB to 64 MiB, a power of two
 directory = ""           # "" = the platform default above
 ```
 
@@ -532,8 +577,11 @@ with it copies 4 to 6.
 
 - **Unit tests,** single-process. Two mappings of one object behave as two
   processes would.
-  - The lane ring: wrap-around, full, and exactly full.
+  - The lane ring: wrap-around, full, and exactly full, and its 32-bit
+    counts wrapping.
   - Lane claiming and freeing.
+  - Keys from the counter, past a key whose lock file is in place and past
+    0 when it wraps.
   - The sleeping-flag handshake, raced from threads with the runtime's
     deterministic test seams.
   - A producer that publishes, then closes its connection without ringing
@@ -549,7 +597,10 @@ with it copies 4 to 6.
     - hang-up seen on both sides;
     - the path-length check;
   - sweeps removing a dead participant's socket (and on POSIX its inbox);
-  - the host token race;
+  - the host token race, and the key counter's creation race and processes
+    racing for keys;
+  - two directories handing out the same keys, whose participants' objects
+    don't collide on macOS and Windows;
   - the directory checks.
 - **Multi-process tests** (`integration-tests`): a writer and reader process
   over the inbox, reliable and best-effort.
@@ -592,6 +643,13 @@ with it copies 4 to 6.
    - multi-process tests;
    - a CI leg running the integration and interop suites with the transport
      enabled.
+5. **The revision** (decision 4), after 1 to 4 landed:
+   - the key counter in `<dir>/keys`, mapped by every participant;
+   - 32-bit keys in names, the locator, the hello and the lane table, with
+     lock files linked into place;
+   - the host token in macOS and Windows object names;
+   - 32-bit ring counts, power-of-two lanes, layout version 2, and no more
+     64-bit-only gate.
 
 ## Decisions
 
@@ -604,6 +662,18 @@ with it copies 4 to 6.
    - it said nothing about liveness, which then needed probing and a timer.
 3. **Opt-in** (`enabled = false`) until it has run in CI and the interop suite
    for a while. Confirmed in review of #226.
+4. **Atomics of 32 bits or less** in shared memory, so that 32-bit targets
+   with shared memory are supported. Following from it:
+   - the participant key is 32 bits, so one compare-and-swap still claims a
+     lane and names its holder. It isn't the GUID prefix, which takes 12
+     bytes (see Participant key);
+   - keys come from a counter in `<dir>/keys`, since 32 random bits could
+     repeat a key that an inbox still holds a lane under;
+   - a counter's key is unique only in its directory, so macOS and Windows
+     object names, which aren't per directory, carry the host token too;
+   - the ring counts are 32 bits, over lanes whose size is a power of two;
+   - the inbox's layout version becomes 2, and the transport's 64-bit-only
+     gate goes.
 
 ## Open questions
 
