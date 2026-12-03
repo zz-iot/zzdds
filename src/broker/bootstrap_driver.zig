@@ -68,6 +68,9 @@ const Pump = struct {
     /// Once set, no turn arms the timer again: `close` cancels it last.
     mu: Mutex = .{},
     stopping: bool = false,
+    /// Guarded by `mu`: a `wake` the timer's turn has not yet taken, which
+    /// its `arm` keeps.
+    woken: bool = false,
 
     fn init(self: *Pump, alloc: std.mem.Allocator, handler: ReceiveHandler, on_timer: *const fn (*Timer, *runtime_mod.Turn) void) void {
         self.context = Context.init(self.runtime, pending_limit);
@@ -87,7 +90,9 @@ const Pump = struct {
         self.mu.lock();
         defer self.mu.unlock();
         if (self.stopping) return;
-        if (deadline) |d| {
+        if (self.woken) {
+            _ = self.runtime.armTimer(&self.timer, clamp(self.now()));
+        } else if (deadline) |d| {
             _ = self.runtime.armTimer(&self.timer, clamp(d));
         } else self.runtime.cancelTimer(&self.timer);
     }
@@ -101,6 +106,23 @@ const Pump = struct {
         defer self.mu.unlock();
         if (self.stopping) return;
         if (deadline) |d| _ = self.runtime.armTimerNoLater(&self.timer, clamp(d));
+    }
+
+    /// From any thread: the timer fires now, and keeps doing so, whatever
+    /// the turns arm, until one takes the wake (`takeWake`).
+    fn wake(self: *Pump) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.stopping) return;
+        self.woken = true;
+        _ = self.runtime.armTimerNoLater(&self.timer, clamp(self.now()));
+    }
+
+    /// From the timer's turn, before what the wake was for.
+    fn takeWake(self: *Pump) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.woken = false;
     }
 
     fn clamp(deadline: u64) i64 {
@@ -187,8 +209,7 @@ pub const ClientDriver = struct {
     /// brings the next forward.
     pub fn wake(self: *ClientDriver) void {
         if (!self.opened.load(.acquire)) return;
-        self.woken.store(true, .release);
-        self.pump.bringForward(self.pump.now());
+        self.pump.wake();
     }
 
     /// The driver's clock.
@@ -211,8 +232,6 @@ pub const ClientDriver = struct {
     /// only after: until then it drops what the listened port delivers,
     /// which is not yet for it, since no request has left.
     opened: std.atomic.Value(bool) = .init(false),
-    /// Set by `wake`; taken by the turn that runs `on_turn`.
-    woken: std.atomic.Value(bool) = .init(false),
     local_prefix: GuidPrefix,
     /// Learned from the broker's first correlated message.
     broker_prefix: GuidPrefix = GuidPrefix.unknown,
@@ -311,13 +330,11 @@ pub const ClientDriver = struct {
             if (!self.openPath()) action = self.client.pathClosed(now);
         }
         self.act(action);
-        // A wake from here on is not covered by this turn's `on_turn`.
-        self.woken.store(false, .release);
+        // A wake from here on is not covered by this turn's `on_turn`: the
+        // arm below keeps it.
+        self.pump.takeWake();
         const wanted = if (self.config.on_turn) |h| h.run(h.ctx) else null;
-        var next = earlier(self.client.nextDeadline(), wanted);
-        // Arming here would replace what a wake since brought forward.
-        if (self.woken.load(.acquire)) next = now;
-        self.pump.arm(next);
+        self.pump.arm(earlier(self.client.nextDeadline(), wanted));
     }
 
     fn earlier(a: ?u64, b: ?u64) ?u64 {

@@ -231,17 +231,14 @@ pub const Streams = struct {
         q.appendAssumeCapacity(try self.alloc.dupe(u8, frame));
     }
 
-    /// Sends what waits, in order, while the writers have room.
+    /// Sends what waits, in order, while the writers take it.
     fn sendQueued(self: *Streams) void {
         for (&self.queued, 0..) |*q, k| {
             var sent: usize = 0;
             while (sent < q.items.len) : (sent += 1) {
-                self.write(@fromBackingInt(@intCast(k)), q.items[sent]) catch |e| {
-                    // Waits for more room; anything else loses it, as a
-                    // refused `send` would have.
-                    if (e == error.OutOfResources) break;
-                    continue;
-                };
+                // Kept, whatever stopped it, for the next acknowledgement:
+                // the owner already counts it sent.
+                self.write(@fromBackingInt(@intCast(k)), q.items[sent]) catch break;
             }
             for (q.items[0..sent]) |f| self.alloc.free(f);
             q.replaceRangeAssumeCapacity(0, sent, &.{});
