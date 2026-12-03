@@ -126,13 +126,15 @@ pub const ShmemTransport = struct {
         if (comptime !supported) return error.Unsupported;
         const config: inbox_mod.Config = .{ .lanes = options.lanes, .lane_bytes = options.lane_bytes };
         if (!config.valid()) return error.InvalidConfig;
-        const dir = try platform.Dir.open(options.directory);
+        var dir = try platform.Dir.open(options.directory);
         const host = try platform.hostToken(&dir);
+        dir.token = host;
         _ = platform.sweep(&dir, 0);
-        const key = platform.newKey();
-        // In place before anything else it owns (design: Liveness).
-        const lock = try platform.LockFile.acquire(&dir, key);
+        // The key and its lock file, in place before anything else it owns
+        // (design: Liveness).
+        const lock = try platform.takeKey(&dir);
         errdefer lock.release(&dir);
+        const key = lock.key;
         const mapping = try platform.Mapping.create(&dir, key, .inbox, config.size());
         errdefer {
             platform.removeObject(&dir, key, .inbox);
@@ -248,8 +250,8 @@ pub const ShmemTransport = struct {
         const fd = platform.connect(&self.dir, key, connect_wait_ms) catch return null;
         // Closing the connection frees a lane claimed below.
         defer if (!keep) platform.closeSocket(fd);
-        var hello: [8]u8 = undefined;
-        std.mem.writeInt(u64, &hello, self.key, .little);
+        var hello: [@sizeOf(Key)]u8 = undefined;
+        std.mem.writeInt(Key, &hello, self.key, .little);
         const n = platform.write(fd, &hello) catch return null;
         if (n != hello.len) return null;
         const producer = inbox.claim(self.key) orelse return null;
@@ -724,7 +726,7 @@ const Incoming = struct {
     source: Source = undefined,
     /// The producer's key, once its hello is whole and accepted; 0 before.
     key: Key = 0,
-    hello: [8]u8 = undefined,
+    hello: [@sizeOf(Key)]u8 = undefined,
     hello_len: u8 = 0,
 };
 
@@ -809,7 +811,7 @@ fn serviceIncoming(ctx: *anyopaque, _: u32, scratch: *[backend_mod.service_scrat
         const take = @min(inc.hello.len - inc.hello_len, n);
         @memcpy(inc.hello[inc.hello_len..][0..take], scratch[0..take]);
         inc.hello_len += @intCast(take);
-        if (inc.hello_len == inc.hello.len and !self.greet(inc, std.mem.readInt(u64, &inc.hello, .little))) {
+        if (inc.hello_len == inc.hello.len and !self.greet(inc, std.mem.readInt(Key, &inc.hello, .little))) {
             self.hangUp(inc, .keep_lane);
             return 1;
         }
@@ -1068,7 +1070,7 @@ test "only a live inbox in the same directory, with this layout, is reachable" {
     try testing.expect(!t.canReach(&b.locator()));
     try testing.expect(!t.canReach(&Locator.udp4(.{ 127, 0, 0, 1 }, 7400)));
     // No inbox by that key: refused, and remembered.
-    const nobody: Locator = .{ .shmem = .{ .host = at.host, .key = platform.newKey(), .version = at.version } };
+    const nobody: Locator = .{ .shmem = .{ .host = at.host, .key = platform.randomKey(), .version = at.version } };
     try testing.expect(!t.canReach(&nobody));
     try testing.expect(b.refused.contains(nobody.shmem.key));
     try testing.expect(t.canReach(&a.locator()));
@@ -1224,8 +1226,8 @@ test "a lane holding something other than records gets its producer hung up on, 
     {
         // b breaks its lane: a tail far beyond anything published.
         const p = b.peers.get(a.key).?;
-        p.producer.tail = 1 << 40;
-        p.producer.head = 1 << 40;
+        p.producer.tail = 1 << 30;
+        p.producer.head = 1 << 30;
     }
     try sendTo(b, a, "garbage");
     try host.driveUntil(b, noPeers);
@@ -1261,8 +1263,8 @@ test "a lane holding something other than records stays held, though its produce
     a.transport().unlisten(&a.locator(), r.handler());
     {
         const p = b.peers.get(a.key).?;
-        p.producer.tail = 1 << 40;
-        p.producer.head = 1 << 40;
+        p.producer.tail = 1 << 30;
+        p.producer.head = 1 << 30;
     }
     try sendTo(b, a, "garbage");
     const b_key = b.key;
@@ -1304,7 +1306,7 @@ test "a sweep frees lanes that dead producers hold without a connection, and kee
     // Lanes claimed with no connection, as when accepting one failed: one
     // by a key with no lock file (dead), one by b's (alive).
     const inbox = try inbox_mod.Inbox.attach(a.mapping.bytes);
-    const dead = platform.newKey();
+    const dead = platform.randomKey();
     var p = inbox.claim(dead).?;
     _ = try p.publish(&.{piece("from the dead")});
     _ = inbox.claim(b.key).?;
@@ -1334,7 +1336,7 @@ test "the sweep forgets refused peers once they are gone, on the runtime's timer
     const b = try host.participant(.{ .sweep_interval_ms = 10 });
     defer b.deinit();
     b.transport().attachRuntime(&host.poll.runtime);
-    const nobody: Locator = .{ .shmem = .{ .host = b.host, .key = platform.newKey(), .version = inbox_mod.version } };
+    const nobody: Locator = .{ .shmem = .{ .host = b.host, .key = platform.randomKey(), .version = inbox_mod.version } };
     try testing.expect(!b.transport().canReach(&nobody));
     const Forgot = struct {
         fn f(t: *ShmemTransport) bool {
@@ -1383,7 +1385,7 @@ test "with a runtime's thread servicing the inbox, a stream from two senders arr
         mu: CondMutex = .{},
         cv: Condvar = .{},
         next: [2]u32 = .{ 0, 0 },
-        senders: [2]u64 = .{ 0, 0 },
+        senders: [2]Key = .{ 0, 0 },
         bad: bool = false,
 
         fn onReceive(ctx: *anyopaque, data: []const u8, src: Locator, _: iface.Channel) void {

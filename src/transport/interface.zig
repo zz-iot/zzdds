@@ -48,8 +48,9 @@ pub const LocatorTier = enum(u2) {
 ///
 /// kind=udp_v4:   address[12..16] = IPv4 address, bytes 0-11 zero.
 /// kind=udp_v6:   address = full 128-bit IPv6 address.
-/// kind=shmem:    address[0..8] = host token, address[8..16] = participant
-///                key (both little-endian u64); port = inbox layout version.
+/// kind=shmem:    address[0..8] = host token (little-endian u64),
+///                address[8..12] = participant key (little-endian u32),
+///                address[12..16] zero; port = inbox layout version.
 pub const LocatorWire = extern struct {
     kind: i32,
     port: u32,
@@ -75,7 +76,7 @@ pub const LocatorWire = extern struct {
             } },
             LocatorKind.shmem => .{ .shmem = .{
                 .host = std.mem.readInt(u64, self.address[0..8], .little),
-                .key = std.mem.readInt(u64, self.address[8..16], .little),
+                .key = std.mem.readInt(u32, self.address[8..12], .little),
                 .version = self.port,
             } },
             LocatorKind.tcp_v4 => .{ .tcp_v4 = .{
@@ -120,8 +121,9 @@ pub const Locator = union(enum) {
         /// The host token: equal exactly when two participants share the
         /// per-user directory.
         host: u64,
-        /// The participant key, which names the inbox.
-        key: u64,
+        /// The participant key, which names the inbox: unique among the
+        /// participants that share the directory.
+        key: u32,
         /// The inbox's layout version.
         version: u32,
     };
@@ -259,10 +261,10 @@ pub const Locator = union(enum) {
                 var w = LocatorWire{
                     .kind = LocatorKind.shmem,
                     .port = s.version,
-                    .address = undefined,
+                    .address = std.mem.zeroes([16]u8),
                 };
                 std.mem.writeInt(u64, w.address[0..8], s.host, .little);
-                std.mem.writeInt(u64, w.address[8..16], s.key, .little);
+                std.mem.writeInt(u32, w.address[8..12], s.key, .little);
                 break :blk w;
             },
             .tcp_v4 => |t| blk: {

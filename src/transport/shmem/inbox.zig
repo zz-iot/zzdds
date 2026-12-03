@@ -17,12 +17,15 @@ const iface = @import("../interface.zig");
 
 pub const IoVec = iface.IoVec;
 
+/// A participant key, as the lane table holds it: nonzero.
+pub const Key = u32;
+
 /// 64-bit atomics on shared memory must be lock-free.
 pub const supported = @bitSizeOf(usize) == 64;
 
 /// The layout version, which a participant's `shmem` locator also carries.
 /// Bump it whenever the layout or the protocol over it changes.
-pub const version: u32 = 1;
+pub const version: u32 = 2;
 
 /// "zzddsinb", little-endian.
 const magic: u64 = 0x626e_6973_6464_7a7a;
@@ -69,7 +72,7 @@ pub const Config = struct {
 };
 
 fn controlsOffset(lanes: u32) usize {
-    return std.mem.alignForward(usize, holders_offset + @as(usize, lanes) * 8, line);
+    return std.mem.alignForward(usize, holders_offset + @as(usize, lanes) * @sizeOf(Key), line);
 }
 
 fn dataOffset(lanes: u32) usize {
@@ -127,8 +130,8 @@ pub const Inbox = struct {
     }
 
     /// Lane `i`'s holder: 0 when free, otherwise the producer's key.
-    fn holder(self: Inbox, i: u32) *A64 {
-        return self.at(A64, holders_offset + @as(usize, i) * 8);
+    fn holder(self: Inbox, i: u32) *A32 {
+        return self.at(A32, holders_offset + @as(usize, i) * @sizeOf(Key));
     }
 
     /// Lane `i`'s `head`: bytes the consumer has taken, ever. Only the
@@ -150,7 +153,7 @@ pub const Inbox = struct {
 
     /// Claims a lane for the producer `key`: the one it already holds, or
     /// else a free one. Null when every lane is held by someone else.
-    pub fn claim(self: Inbox, key: u64) ?Producer {
+    pub fn claim(self: Inbox, key: Key) ?Producer {
         std.debug.assert(key != 0);
         var i: u32 = 0;
         while (i < self.lanes) : (i += 1) {
@@ -319,7 +322,7 @@ pub const Consumer = struct {
     }
 
     /// Lane `i`'s holder: the producer's key, or 0 when the lane is free.
-    pub fn holderOf(self: *const Consumer, i: u32) u64 {
+    pub fn holderOf(self: *const Consumer, i: u32) Key {
         return self.inbox.holder(i).load(.acquire);
     }
 
@@ -329,7 +332,7 @@ pub const Consumer = struct {
     }
 
     /// The lane `key` holds, if any.
-    pub fn laneOf(self: *const Consumer, key: u64) ?u32 {
+    pub fn laneOf(self: *const Consumer, key: Key) ?u32 {
         std.debug.assert(key != 0);
         var i: u32 = 0;
         while (i < self.inbox.lanes) : (i += 1) {
@@ -536,7 +539,7 @@ test "lanes are claimed once per producer, and freed for another" {
     var c: Consumer = .init(Inbox.format(bytes, small));
     const inbox = try Inbox.attach(bytes);
     var lanes: [small.lanes]u32 = undefined;
-    for (&lanes, 1..) |*l, key| l.* = inbox.claim(key).?.lane;
+    for (&lanes, 1..) |*l, key| l.* = inbox.claim(@intCast(key)).?.lane;
     for (lanes, 0..) |l, i| try testing.expectEqual(@as(u32, @intCast(i)), l);
     try testing.expectEqual(@as(?Producer, null), inbox.claim(99));
     try testing.expectEqual(@as(u32, 2), inbox.claim(3).?.lane); // already held
@@ -718,7 +721,7 @@ test "the sleeping handshake never strands a record, raced from threads" {
             return self.sleeps.load(.monotonic) >= n / checkpoint;
         }
 
-        fn produce(self: *@This(), inbox: Inbox, key: u64) void {
+        fn produce(self: *@This(), inbox: Inbox, key: Key) void {
             var p = inbox.claim(key).?;
             var n: u64 = 0;
             while (n < per_producer) : (n += 1) {
@@ -738,8 +741,8 @@ test "the sleeping handshake never strands a record, raced from threads" {
     var started: usize = 0;
     defer for (threads[0..started]) |th| th.join();
     errdefer s.stop.store(true, .monotonic);
-    for (&threads, 1..) |*th, key| {
-        th.* = try std.Thread.spawn(.{}, Shared.produce, .{ &s, inbox, key });
+    for (&threads, 1..) |*th, i| {
+        th.* = try std.Thread.spawn(.{}, Shared.produce, .{ &s, inbox, @as(Key, @intCast(i)) });
         started += 1;
     }
     var got: u64 = 0;
@@ -764,17 +767,19 @@ test "the sleeping handshake never strands a record, raced from threads" {
 
 test "two mappings of one inbox behave as two processes would" {
     if (!platform.supported) return error.SkipZigTest;
-    const dir = try platform.Dir.open("");
-    const key = platform.newKey();
-    const owner = try platform.Mapping.create(&dir, key, .inbox, small.size());
+    var t = try platform.TestDir.init();
+    defer t.deinit();
+    const dir = &t.dir;
+    const key = platform.randomKey();
+    const owner = try platform.Mapping.create(dir, key, .inbox, small.size());
     defer {
-        platform.removeObject(&dir, key, .inbox);
+        platform.removeObject(dir, key, .inbox);
         owner.unmap();
     }
     var c: Consumer = .init(Inbox.format(owner.bytes, small));
-    const peer = try platform.Mapping.open(&dir, key, .inbox);
+    const peer = try platform.Mapping.open(dir, key, .inbox);
     defer peer.unmap();
-    var p = (try Inbox.attach(peer.bytes)).claim(platform.newKey()).?;
+    var p = (try Inbox.attach(peer.bytes)).claim(platform.randomKey()).?;
     try testing.expect(c.sleep());
     try testing.expectEqual(Publish.ring, try p.publish(&.{piece("across")}));
     c.wake();
