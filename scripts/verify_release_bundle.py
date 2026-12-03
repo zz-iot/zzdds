@@ -332,30 +332,40 @@ def _run_python_hello_world_pair(
         text=True,
         env=env,
     )
-    time.sleep(0.5)
-    pub = subprocess.Popen(
-        [py_exe, str(example_dir / "publisher.py"), "--domain", str(domain)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        env=env,
-    )
-    deadline = time.monotonic() + 60
-    outs: dict[str, str] = {}
-    for name, proc in (("pub", pub), ("sub", sub)):
-        remaining = max(1.0, deadline - time.monotonic())
-        try:
-            outs[name], _ = proc.communicate(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            outs[name], _ = proc.communicate()
-            fail(f"{label} hello_world {name} (domain {domain}) timed out:\n{outs[name]}")
-    markers = {"pub": "Publisher: done.", "sub": "Subscriber: received all 10 samples in order."}
-    for name, proc in (("pub", pub), ("sub", sub)):
-        if proc.returncode != 0:
-            fail(f"{label} hello_world {name} (domain {domain}) exited {proc.returncode}:\n{outs[name]}")
-        if markers[name] not in outs[name]:
-            fail(f"{label} hello_world {name} (domain {domain}) missing marker {markers[name]!r}:\n{outs[name]}")
+    pub: subprocess.Popen[str] | None = None
+    try:
+        time.sleep(0.5)
+        pub = subprocess.Popen(
+            [py_exe, str(example_dir / "publisher.py"), "--domain", str(domain)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+        )
+        deadline = time.monotonic() + 60
+        outs: dict[str, str] = {}
+        for name, proc in (("pub", pub), ("sub", sub)):
+            remaining = max(1.0, deadline - time.monotonic())
+            try:
+                outs[name], _ = proc.communicate(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                outs[name], _ = proc.communicate()
+                fail(f"{label} hello_world {name} (domain {domain}) timed out:\n{outs[name]}")
+        markers = {"pub": "Publisher: done.", "sub": "Subscriber: received all 10 samples in order."}
+        for name, proc in (("pub", pub), ("sub", sub)):
+            if proc.returncode != 0:
+                fail(f"{label} hello_world {name} (domain {domain}) exited {proc.returncode}:\n{outs[name]}")
+            if markers[name] not in outs[name]:
+                fail(f"{label} hello_world {name} (domain {domain}) missing marker {markers[name]!r}:\n{outs[name]}")
+    finally:
+        for proc in (pub, sub):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
     log(f"{label}: hello_world pair (domain {domain}) exchanged 10 samples and exited cleanly")
 
 

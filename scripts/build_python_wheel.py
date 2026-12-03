@@ -238,8 +238,16 @@ def build_wheel(
             raise FileNotFoundError(f"missing required Python SDK file in {prefix}: {req}")
 
     ext_path, shlib_path = _find_extension_and_shlib(prefix)
+    zidl_bin: Path | None = None
+    if include_zidl:
+        zidl_candidates = [prefix / "bin" / "zidl.exe", prefix / "bin" / "zidl"]
+        zidl_bin = next((p for p in zidl_candidates if p.is_file()), None)
+        if zidl_bin is None:
+            raise FileNotFoundError(f"no bundled bin/zidl found under {prefix}")
+
     pep440_ver = normalize_pep440_version(version)
-    plat_tag = platform_tag or detect_platform_tag([shlib_path, ext_path])
+    tag_binaries = [shlib_path, ext_path] + ([zidl_bin] if zidl_bin is not None else [])
+    plat_tag = platform_tag or detect_platform_tag(tag_binaries)
 
     entries: list[tuple[str, bytes, int]] = []
     for arcname, src, mode in _iter_package_files(py_zzdds, "zzdds"):
@@ -251,11 +259,7 @@ def build_wheel(
     for arcname, src, mode in _iter_package_files(py_zidl_cdr, "zidl_cdr"):
         entries.append((arcname, src.read_bytes(), mode))
 
-    if include_zidl:
-        zidl_candidates = [prefix / "bin" / "zidl.exe", prefix / "bin" / "zidl"]
-        zidl_bin = next((p for p in zidl_candidates if p.is_file()), None)
-        if zidl_bin is None:
-            raise FileNotFoundError(f"no bundled bin/zidl found under {prefix}")
+    if zidl_bin is not None:
         entries.append((f"zzdds/bin/{zidl_bin.name}", zidl_bin.read_bytes(), 0o755))
 
     dist_info = f"zzdds-{pep440_ver}.dist-info"

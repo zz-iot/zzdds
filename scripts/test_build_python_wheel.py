@@ -140,6 +140,37 @@ class BuildWheelTests(unittest.TestCase):
                 self.assertIn("zzdds/zzdds.dll", names)
                 self.assertIn("zzdds/bin/zidl.exe", names)
 
+    def test_bundled_zidl_raises_minimum_os_platform_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            prefix = self._make_fake_prefix(td_path / "prefix", windows=False)
+            seen_binaries: list[str] = []
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> mock.MagicMock:
+                target = Path(cmd[-1]).name
+                seen_binaries.append(target)
+                proc = mock.MagicMock(returncode=0)
+                if "-d" in cmd:
+                    proc.stdout = (
+                        " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
+                        if target != "zidl"
+                        else " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
+                    )
+                else:
+                    proc.stdout = "GLIBC_2.39" if target == "zidl" else "GLIBC_2.34"
+                return proc
+
+            with (
+                mock.patch.object(bpw.sys, "platform", "linux"),
+                mock.patch("platform.machine", return_value="x86_64"),
+                mock.patch("shutil.which", return_value="/usr/bin/readelf"),
+                mock.patch("subprocess.run", side_effect=fake_run),
+            ):
+                whl = bpw.build_wheel(prefix, td_path / "dist", version="0.3.16-zig.0.17.1")
+
+            self.assertIn("zidl", seen_binaries)
+            self.assertEqual(whl.name, "zzdds-0.3.16-cp311-abi3-manylinux_2_39_x86_64.whl")
+
 
 if __name__ == "__main__":
     unittest.main()
