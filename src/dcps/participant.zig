@@ -2587,21 +2587,11 @@ pub const DomainParticipantImpl = struct {
             self.mu.unlock();
         }
 
-        const r_cache_kind: history_mod.HistoryKind = if (qos.history.kind == .KEEP_ALL_HISTORY_QOS)
-            .keep_all
-        else
-            .keep_last;
-        const r_cache_depth: u32 = if (r_cache_kind == .keep_last)
-            @max(1, @as(u32, @bitCast(qos.history.depth)))
-        else
-            0;
         const r_reliable = qos.reliability.kind == .RELIABLE_RELIABILITY_QOS;
         const adapter = try adapters.RtpsProtocolReader.init(
             self.alloc,
             guid,
             self.transport,
-            r_cache_kind,
-            r_cache_depth,
             r_reliable,
         );
         errdefer adapter.deinit();

@@ -154,11 +154,36 @@ const Loan = struct {
     taken: bool,
 };
 
+/// What the reader keeps of a change's payload: the change's own handle,
+/// retained, when it has one (a reassembled sample, or one held out of order
+/// or before its writer matched); else a copy of the borrowed bytes, which
+/// it alone holds and so owns outright, as before payload handles.
+const Held = struct {
+    data: []u8,
+    owner: ?*history_mod.PayloadOwner = null,
+
+    fn of(alloc: std.mem.Allocator, change: *const history_mod.CacheChange) error{OutOfMemory}!Held {
+        if (change.owner != null) {
+            const p = change.payload().retain();
+            return .{ .data = @constCast(p.bytes), .owner = p.owner };
+        }
+        return .{ .data = try alloc.dupe(u8, change.data) };
+    }
+
+    fn free(self: Held, alloc: std.mem.Allocator) void {
+        if (self.owner) |o| (history_mod.PayloadRef{ .bytes = self.data, .owner = o }).release() else alloc.free(self.data);
+    }
+};
+
 pub const PendingChange = struct {
-    /// Full CDR payload (4-byte encap header + CDR bytes).  Owned by this struct.
+    /// Full CDR payload (4-byte encap header + CDR bytes): with no `owner`,
+    /// an allocation of `alloc`'s this struct owns; with one, a payload it
+    /// holds a share of, which nobody writes.
     /// Empty for NOT_ALIVE_DISPOSED / NOT_ALIVE_UNREGISTERED changes.
     data: []u8,
-    /// Allocator used to free `data`.
+    /// The payload handle's owner, when `data` is shared (see `Held`).
+    owner: ?*history_mod.PayloadOwner = null,
+    /// Allocator used to free `data` (when it has no owner) and the struct.
     alloc: std.mem.Allocator,
     /// DDS sample metadata stamped at enqueue time.
     info: DDS.SampleInfo,
@@ -194,7 +219,19 @@ pub const PendingChange = struct {
     /// doc comment above). Does NOT free the struct itself; only used where
     /// the struct isn't separately heap-allocated.
     pub fn deinit(self: PendingChange) void {
-        self.alloc.free(self.data);
+        self.held().free(self.alloc);
+    }
+
+    fn held(self: PendingChange) Held {
+        return .{ .data = self.data, .owner = self.owner };
+    }
+
+    /// Whether a copy-mode take can hand `data` over as an allocation of
+    /// `alloc`'s, with no copy: one this struct owns outright, or the last
+    /// share of a heap payload that is exactly its allocation.
+    fn movable(self: *const PendingChange, alloc: std.mem.Allocator) bool {
+        const o = self.owner orelse return true;
+        return (history_mod.PayloadRef{ .bytes = self.data, .owner = o }).canTake(alloc);
     }
 
     /// `EntityQuiesce` `on_last` callback for a `*PendingChange` reachable
@@ -1368,27 +1405,27 @@ pub const DataReaderImpl = struct {
     /// (ownership, time or content filter, resource limits, OOM), notifying
     /// if tracking it queued a coherent set. Returns `how`, for onDataCb to
     /// return.
-    fn dropSampleUnlock(self: *Self, copy: []u8, coherent_queued: bool, how: history_mod.Delivery) history_mod.Delivery {
+    fn dropSampleUnlock(self: *Self, copy: Held, coherent_queued: bool, how: history_mod.Delivery) history_mod.Delivery {
         defer if (coherent_queued) {
             if (self.status_cond) |sc| sc.notifyWakeup();
             self.deferListener(DDS.DATA_AVAILABLE_STATUS);
         };
         self.mu.unlock();
-        self.alloc.free(copy);
+        copy.free(self.alloc);
         return how;
     }
 
     /// Counts a sample RESOURCE_LIMITS rejects for `reason`, then drops it as
     /// `dropSampleUnlock` does and raises on_sample_rejected. `ih` is its
     /// instance, or HANDLE_NIL for one the reader had no room to register.
-    fn rejectSampleUnlock(self: *Self, reason: DDS.SampleRejectedStatusKind, ih: DDS.InstanceHandle_t, copy: []u8, coherent_queued: bool) history_mod.Delivery {
+    fn rejectSampleUnlock(self: *Self, reason: DDS.SampleRejectedStatusKind, ih: DDS.InstanceHandle_t, copy: Held, coherent_queued: bool) history_mod.Delivery {
         self.sample_rejected_total += 1;
         self.sample_rejected_total_change += 1;
         self.sample_rejected_last_reason = reason;
         self.sample_rejected_last_handle = ih;
         self.status_changes |= DDS.SAMPLE_REJECTED_STATUS;
         self.mu.unlock();
-        self.alloc.free(copy);
+        copy.free(self.alloc);
         if (self.status_cond) |sc| sc.notifyWakeup();
         self.deferListener(DDS.SAMPLE_REJECTED_STATUS);
         if (coherent_queued) self.deferListener(DDS.DATA_AVAILABLE_STATUS);
@@ -1404,7 +1441,7 @@ pub const DataReaderImpl = struct {
         if (!self.quiesce.acquire()) return .dropped;
         defer self.quiesce.release(self, reallyDeinit);
 
-        const copy = self.alloc.dupe(u8, change.data) catch return .dropped;
+        const copy = Held.of(self.alloc, change) catch return .dropped;
         self.mu.lock();
 
         // COHERENT SETS: a sample counts toward its writer's set arriving
@@ -1505,7 +1542,7 @@ pub const DataReaderImpl = struct {
             const wip = self.coherent_wip.getPtr(change.writer_guid) orelse
                 return self.dropSampleUnlock(copy, coherent_queued, .dropped);
             const states = self.applyChangeLocked(entry, change.key_hash, change.kind);
-            self.storeKeyIfNeeded(entry, change.kind, copy);
+            self.storeKeyIfNeeded(entry, change.kind, copy.data);
             const src_time = change.source_timestamp.toTime();
             const coh_expiry: ?i64 = if (change.kind == .alive)
                 // Prefer this sample's own PID_LIFESPAN inline QoS (RTPS §8.7.2 Table
@@ -1519,7 +1556,8 @@ pub const DataReaderImpl = struct {
             else
                 null;
             const pc = PendingChange{
-                .data = copy,
+                .data = copy.data,
+                .owner = copy.owner,
                 .alloc = self.alloc,
                 .info = .{
                     .sample_state = DDS.NOT_READ_SAMPLE_STATE,
@@ -1613,7 +1651,7 @@ pub const DataReaderImpl = struct {
 
         // Build SampleInfo from the CacheChange.
         const states = self.applyChangeLocked(entry, change.key_hash, change.kind);
-        self.storeKeyIfNeeded(entry, change.kind, copy);
+        self.storeKeyIfNeeded(entry, change.kind, copy.data);
         const src_time = change.source_timestamp.toTime();
         const expiry: ?i64 = if (change.kind == .alive)
             // See the coherent-set branch above: inline PID_LIFESPAN takes
@@ -1626,7 +1664,8 @@ pub const DataReaderImpl = struct {
             null;
         const pc = self.alloc.create(PendingChange) catch return self.dropSampleUnlock(copy, coherent_queued, .dropped);
         pc.* = .{
-            .data = copy,
+            .data = copy.data,
+            .owner = copy.owner,
             .alloc = self.alloc,
             .info = .{
                 .sample_state = DDS.NOT_READ_SAMPLE_STATE,
@@ -2879,7 +2918,8 @@ pub const DataReaderImpl = struct {
 
     /// Takes `pc`, out of the queue, for a copy-mode take: its data, moved
     /// out with `pc` freed, or `copy` of it, made beforehand because a read
-    /// loan pins `pc` (`copyPinnedLocked`), which that loan's end then frees.
+    /// loan pins `pc`, which that loan's end then frees, or because its
+    /// payload is shared (`copyPinnedLocked`).
     /// With `mu` held, under which alone a loan pins a sample.
     fn takeOutLocked(self: *Self, pc: *PendingChange, copy: ?[]u8) []u8 {
         if (copy) |c| {
@@ -2887,15 +2927,19 @@ pub const DataReaderImpl = struct {
             return c;
         }
         std.debug.assert(!pc.quiesce.shared());
-        const data = pc.data;
+        const data = if (pc.owner) |o|
+            (history_mod.PayloadRef{ .bytes = pc.data, .owner = o }).takeBuf(self.alloc).?
+        else
+            pc.data;
         self.alloc.destroy(pc);
         return data;
     }
 
     /// Copies, before a copy-mode take changes anything, the payloads of the
     /// samples it will take (the first `n` `pending` samples `sel` selects)
-    /// that a read loan pins, which `takeOutLocked` cannot move: one entry
-    /// per sample taken, null for one not pinned. Empty if none is pinned.
+    /// that `takeOutLocked` cannot move: pinned by a read loan, or a payload
+    /// another holder shares. One entry per sample taken, null for one it
+    /// can move. Empty if it can move them all.
     /// The caller frees it with `freeCopies`. With `mu` held.
     fn copyPinnedLocked(self: *Self, n: usize, sel: Selection) error{OutOfMemory}![]?[]u8 {
         var pinned = false;
@@ -2903,7 +2947,7 @@ pub const DataReaderImpl = struct {
         for (self.pending.items) |pc| {
             if (k >= n) break;
             if (!sel.selects(self, pc)) continue;
-            if (pc.quiesce.shared()) pinned = true;
+            if (pc.quiesce.shared() or !pc.movable(self.alloc)) pinned = true;
             k += 1;
         }
         if (!pinned) return &.{};
@@ -2914,7 +2958,7 @@ pub const DataReaderImpl = struct {
         for (self.pending.items) |pc| {
             if (k >= n) break;
             if (!sel.selects(self, pc)) continue;
-            if (pc.quiesce.shared()) copies[k] = try self.alloc.dupe(u8, pc.data);
+            if (pc.quiesce.shared() or !pc.movable(self.alloc)) copies[k] = try self.alloc.dupe(u8, pc.data);
             k += 1;
         }
         return copies;
@@ -5169,6 +5213,35 @@ test "takeRaw: expired LIFESPAN sample is silently discarded" {
 
     try testing.expect(dr.takeRaw() == null);
     try testing.expectEqual(@as(usize, 0), dr.pending.items.len);
+}
+
+test "takeRaw: a payload the reader alone holds moves out; one shared is copied" {
+    const alloc = testing.allocator;
+    var clock = time_test.ManualClock.init(0);
+    var dr = mkTestReaderForGenerationTests(alloc, &clock);
+    defer deinitTestReader(&dr, alloc);
+    const info: DDS.SampleInfo = .{ .sample_state = DDS.NOT_READ_SAMPLE_STATE, .view_state = DDS.NEW_VIEW_STATE, .instance_state = DDS.ALIVE_INSTANCE_STATE, .instance_handle = 1, .valid_data = true };
+
+    // Held as a handle (a reassembled sample, say), and by nobody else.
+    const sole = try history_mod.PayloadRef.copy(alloc, "sole");
+    // Held as a handle that something else (an out-of-order buffer) shares.
+    const shared = try history_mod.PayloadRef.copy(alloc, "shared");
+    const other = shared.retain();
+    defer other.release();
+    for ([_]history_mod.PayloadRef{ sole, shared }) |p| {
+        const pc = try alloc.create(PendingChange);
+        pc.* = .{ .data = @constCast(p.bytes), .owner = p.owner, .alloc = alloc, .info = info };
+        try dr.pending.append(alloc, pc);
+    }
+
+    const a = dr.takeRaw().?;
+    defer alloc.free(a.data);
+    try testing.expectEqual(@intFromPtr(sole.bytes.ptr), @intFromPtr(a.data.ptr));
+    const b = dr.takeRaw().?;
+    defer alloc.free(b.data);
+    try testing.expectEqualStrings("shared", b.data);
+    try testing.expect(b.data.ptr != other.bytes.ptr);
+    try testing.expectEqualStrings("shared", other.bytes);
 }
 
 fn mkTestReaderForGenerationTests(alloc: std.mem.Allocator, clock: *time_test.ManualClock) DataReaderImpl {

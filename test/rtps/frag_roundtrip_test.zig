@@ -231,7 +231,7 @@ fn makeWriter(alloc: std.mem.Allocator, transport: Transport) !*StatefulWriter {
 }
 
 fn makeReader(alloc: std.mem.Allocator, transport: Transport, reliable: bool) !*StatefulReader {
-    return StatefulReader.init(alloc, READER_GUID, transport, .keep_all, 0, reliable);
+    return StatefulReader.init(alloc, READER_GUID, transport, reliable);
 }
 
 fn addProxies(alloc: std.mem.Allocator, writer: *StatefulWriter, reader: *StatefulReader, reliable: bool) !void {

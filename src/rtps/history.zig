@@ -1,14 +1,18 @@
 //! RTPS History Cache (RTPS 2.5 §8.4.1).
 //!
-//! Stores CacheChange records for writer and reader state machines.
+//! Stores a writer's CacheChange records. A reader keeps none: it hands each
+//! change to its callback, and the DCPS store is its cache.
 //!
 //!   Writer side: call `addWriterChange` — the cache assigns the next SN.
 //!   `addLoanedWriterChange` adopts a buffer from `loanPayload` instead of
 //!   copying the payload.
-//!   Reader side: call `addReaderChange` — uses the remote writer's SN.
 //!
-//!   KEEP_LAST (depth N): retains at most N changes; oldest is freed when full.
+//!   KEEP_LAST (depth N): retains at most N changes; oldest is released when
+//!   full.
 //!   KEEP_ALL: retains all changes until explicitly removed.
+//!
+//! Each change's payload is a `PayloadRef`: the cache is one of its holders,
+//! and a send snapshot retains it rather than copying it.
 //!
 //! Not thread-safe — callers must hold a lock.
 
@@ -16,7 +20,10 @@ const std = @import("std");
 const guid_mod = @import("guid.zig");
 const sn_mod = @import("sequence_number.zig");
 const time_mod = @import("../util/time.zig");
+const payload_mod = @import("payload.zig");
 
+pub const PayloadRef = payload_mod.PayloadRef;
+pub const PayloadOwner = payload_mod.Owner;
 pub const Guid = guid_mod.Guid;
 pub const SequenceNumber = sn_mod.SequenceNumber;
 pub const RtpsTimestamp = time_mod.RtpsTimestamp;
@@ -92,8 +99,9 @@ pub const Delivery = enum {
 /// One change stored in the history cache.
 ///
 /// `data` contains the full serialized payload: 4-byte CDR encapsulation header
-/// followed by CDR-encoded data bytes. The slice is owned by the HistoryCache
-/// that produced it; do not free externally.
+/// followed by CDR-encoded data bytes. `owner` counts its holders (see
+/// `payload.zig`); a change without one borrows `data`, as a received change
+/// does for the call that delivers it.
 pub const CacheChange = struct {
     kind: ChangeKind,
     writer_guid: Guid,
@@ -104,9 +112,8 @@ pub const CacheChange = struct {
     key_hash: [16]u8,
     /// Serialized payload (encap header + CDR). Empty for NOT_ALIVE_* changes.
     data: []const u8,
-    /// The alignment `data` was allocated at, which freeing it needs: a
-    /// copy's is 1, an adopted loan's `payload_loan_alignment`.
-    data_alignment: std.mem.Alignment = .@"1",
+    /// The owner of `data`, or null when it is borrowed (or empty).
+    owner: ?*PayloadOwner = null,
     /// When non-null, this change is part of a coherent set.
     /// Value = the writer SN of the set's first sample; emitted as PID_COHERENT_SET.
     coherent_set_sn: ?SequenceNumber = null,
@@ -125,6 +132,17 @@ pub const CacheChange = struct {
     /// null = not present on this sample; the reader falls back to whatever
     /// duration it learned for this writer via SEDP discovery.
     inline_lifespan_ns: ?i64 = null,
+
+    /// The change's payload as a handle (borrowed if it has no owner).
+    pub fn payload(self: *const CacheChange) PayloadRef {
+        return .{ .bytes = self.data, .owner = self.owner };
+    }
+
+    /// Sets the change's payload to `p`, which it then holds.
+    pub fn setPayload(self: *CacheChange, p: PayloadRef) void {
+        self.data = p.bytes;
+        self.owner = p.owner;
+    }
 };
 
 // ── HistoryCache ──────────────────────────────────────────────────────────────
@@ -188,10 +206,9 @@ pub const HistoryCache = struct {
         self.changes.deinit(self.alloc);
     }
 
-    /// Frees a change's payload, at the alignment it was allocated with.
-    fn freeData(self: *Self, ch: CacheChange) void {
-        if (ch.data.len == 0) return;
-        self.alloc.rawFree(@constCast(ch.data), ch.data_alignment, @returnAddress());
+    /// Lets go of a change's payload: freed unless a send still holds it.
+    fn freeData(_: *Self, ch: CacheChange) void {
+        ch.payload().release();
     }
 
     /// A buffer to serialize a payload into, in place, for
@@ -228,16 +245,18 @@ pub const HistoryCache = struct {
         key_hash: [16]u8,
         data: []const u8,
     ) !SequenceNumber {
-        const data_copy = try self.alloc.dupe(u8, data);
-        errdefer self.alloc.free(data_copy);
+        const p = try PayloadRef.copy(self.alloc, data);
+        errdefer p.release();
         // Before the trim, so a failure leaves the instance's last change.
         try self.changes.ensureTotalCapacity(self.alloc, self.changes.items.len + self.reserved + 1);
-        return self.addOwnedLocked(kind, writer_guid, source_timestamp, instance_handle, key_hash, data_copy, .@"1");
+        return self.addOwnedLocked(kind, writer_guid, source_timestamp, instance_handle, key_hash, p);
     }
 
     /// `addWriterChange`, adopting the first `used_len` bytes of `buf` (from
     /// `loanPayload`) instead of copying them. Takes `buf` whatever it
-    /// returns: on failure it is freed.
+    /// returns: on failure it is freed. A payload that came out shorter
+    /// than its loan gives back the rest when the allocator can shrink it in
+    /// place, and otherwise keeps it, rather than copying.
     pub fn addLoanedWriterChange(
         self: *Self,
         kind: ChangeKind,
@@ -248,24 +267,16 @@ pub const HistoryCache = struct {
         buf: PayloadLoan,
         used_len: usize,
     ) !SequenceNumber {
-        const data = try self.fitLoan(buf, used_len);
-        errdefer self.alloc.free(data);
+        std.debug.assert(used_len <= buf.len);
+        const kept: []u8 = if (used_len < buf.len and self.alloc.resize(buf, used_len)) buf[0..used_len] else buf;
+        const p = PayloadRef.adopt(self.alloc, kept, payload_loan_alignment, used_len) catch |err| {
+            self.alloc.rawFree(kept, payload_loan_alignment, @returnAddress());
+            return err;
+        };
+        errdefer p.release();
         // Before the trim, so a failure leaves the instance's last change.
         try self.changes.ensureTotalCapacity(self.alloc, self.changes.items.len + self.reserved + 1);
-        return self.addOwnedLocked(kind, writer_guid, source_timestamp, instance_handle, key_hash, data, payload_loan_alignment);
-    }
-
-    /// `buf`'s first `used_len` bytes as an allocation of their own, since a free
-    /// needs the allocated length: `buf` itself when it is that long, else
-    /// shrunk in place, else copied. Frees `buf` on failure.
-    fn fitLoan(self: *Self, buf: PayloadLoan, used_len: usize) error{OutOfMemory}!PayloadLoan {
-        std.debug.assert(used_len <= buf.len);
-        if (used_len == buf.len) return buf;
-        if (self.alloc.resize(buf, used_len)) return buf[0..used_len];
-        defer self.alloc.free(buf);
-        const exact = try self.alloc.alignedAlloc(u8, payload_loan_alignment, used_len);
-        @memcpy(exact, buf[0..used_len]);
-        return exact;
+        return self.addOwnedLocked(kind, writer_guid, source_timestamp, instance_handle, key_hash, p);
     }
 
     /// Makes room for `n` changes, added later with `addReservedWriterChange`.
@@ -279,10 +290,10 @@ pub const HistoryCache = struct {
         self.reserved -= n;
     }
 
-    /// Adds a change without allocating, taking ownership of `data`, which
-    /// must come from this cache's allocator. With `uses_reservation`, the
-    /// change takes one reserved slot; without, it must replace a change of
-    /// its instance under KEEP_LAST 1, and takes that change's slot.
+    /// Adds a change without allocating, taking the caller's hold on `data`.
+    /// With `uses_reservation`, the change takes one reserved slot; without,
+    /// it must replace a change of its instance under KEEP_LAST 1, and takes
+    /// that change's slot.
     pub fn addReservedWriterChange(
         self: *Self,
         kind: ChangeKind,
@@ -290,15 +301,14 @@ pub const HistoryCache = struct {
         source_timestamp: RtpsTimestamp,
         instance_handle: InstanceHandle,
         key_hash: [16]u8,
-        data: []u8,
+        data: PayloadRef,
         uses_reservation: bool,
     ) SequenceNumber {
         if (uses_reservation) self.reserved -= 1;
-        return self.addOwnedLocked(kind, writer_guid, source_timestamp, instance_handle, key_hash, data, .@"1");
+        return self.addOwnedLocked(kind, writer_guid, source_timestamp, instance_handle, key_hash, data);
     }
 
-    /// Adds a change owning `data`, allocated at `data_alignment`, into
-    /// capacity already made.
+    /// Adds a change holding `data` into capacity already made.
     fn addOwnedLocked(
         self: *Self,
         kind: ChangeKind,
@@ -306,8 +316,7 @@ pub const HistoryCache = struct {
         source_timestamp: RtpsTimestamp,
         instance_handle: InstanceHandle,
         key_hash: [16]u8,
-        data: []u8,
-        data_alignment: std.mem.Alignment,
+        data: PayloadRef,
     ) SequenceNumber {
         const sn = self.next_sn;
         self.next_sn += 1;
@@ -319,8 +328,8 @@ pub const HistoryCache = struct {
             .source_timestamp = source_timestamp,
             .instance_handle = instance_handle,
             .key_hash = key_hash,
-            .data = data,
-            .data_alignment = data_alignment,
+            .data = data.bytes,
+            .owner = data.owner,
         });
         return sn;
     }
@@ -334,43 +343,12 @@ pub const HistoryCache = struct {
         return sn;
     }
 
-    // ── Reader-side ───────────────────────────────────────────────────────────
-
-    /// Add a change received from the wire. `ch.data` is copied into the cache.
-    /// Silently ignores duplicate (same writer_guid + sequence_number).
-    pub fn addReaderChange(self: *Self, ch: CacheChange) !void {
-        // Deduplication check.
-        for (self.changes.items) |*existing| {
-            if (existing.sequence_number == ch.sequence_number and
-                existing.writer_guid.eql(ch.writer_guid)) return;
-        }
-
-        const data_copy = try self.alloc.dupe(u8, ch.data);
-        errdefer self.alloc.free(data_copy);
-
-        var owned = ch;
-        owned.data = data_copy;
-        owned.data_alignment = .@"1";
-
-        self.trimForKeepLast(ch.instance_handle);
-        try self.changes.append(self.alloc, owned);
-    }
-
     // ── Lookup ────────────────────────────────────────────────────────────────
 
     /// Find a change by sequence number. Returns null if not in cache.
     pub fn getChange(self: *const Self, sn: SequenceNumber) ?*const CacheChange {
         for (self.changes.items) |*ch| {
             if (ch.sequence_number == sn) return ch;
-        }
-        return null;
-    }
-
-    /// Find a change by writer GUID and sequence number.
-    /// Use this on the reader side where multiple writers may share the same SN.
-    pub fn getChangeForWriter(self: *const Self, writer_guid: Guid, sn: SequenceNumber) ?*const CacheChange {
-        for (self.changes.items) |*ch| {
-            if (ch.sequence_number == sn and ch.writer_guid.eql(writer_guid)) return ch;
         }
         return null;
     }
@@ -601,24 +579,19 @@ test "HistoryCache KEEP_LAST per-instance: depth=2 independent per instance" {
     try testing.expect(cache.getChange(sn2) != null);
 }
 
-test "HistoryCache addReaderChange deduplication" {
-    var cache = HistoryCache.init(testing.allocator, .keep_all, 0);
+test "HistoryCache: a change evicted while a send holds its payload stays readable until released" {
+    var cache = HistoryCache.init(testing.allocator, .keep_last, 1);
     defer cache.deinit();
-
-    const g = makeGuid(6);
-    var payload = [_]u8{ 0x00, 0x07, 0x00, 0x00 };
-    const ch = CacheChange{
-        .kind = .alive,
-        .writer_guid = g,
-        .sequence_number = 42,
-        .source_timestamp = ZERO_TS,
-        .instance_handle = NIL_IH,
-        .key_hash = NIL_KH,
-        .data = &payload,
-    };
-    try cache.addReaderChange(ch);
-    try cache.addReaderChange(ch); // duplicate — should be ignored
-    try testing.expectEqual(@as(usize, 1), cache.len());
+    const g = makeGuid(2);
+    const sn = try cache.addWriterChange(.alive, g, ZERO_TS, NIL_IH, NIL_KH, "first");
+    // A send snapshot retains the payload rather than copying it.
+    const held = cache.getChange(sn).?.payload().retain();
+    try testing.expectEqual(@intFromPtr(cache.getChange(sn).?.data.ptr), @intFromPtr(held.bytes.ptr));
+    // KEEP_LAST 1: the next write evicts it; the snapshot's hold keeps it.
+    _ = try cache.addWriterChange(.alive, g, ZERO_TS, NIL_IH, NIL_KH, "second");
+    try testing.expectEqual(@as(?*const CacheChange, null), cache.getChange(sn));
+    try testing.expectEqualStrings("first", held.bytes);
+    held.release();
 }
 
 test "HistoryCache adopts a loaned payload, with no copy, and frees it at its alignment" {

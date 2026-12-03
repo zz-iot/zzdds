@@ -467,22 +467,22 @@ pub const SpdpSedpDiscovery = struct {
 
     fn vtAdoptWriter(ctx: *anyopaque, guid: Guid) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
-        self.announcements.adoptWriter(self.alloc, guid);
+        self.announcements.adoptWriter(guid);
     }
 
     fn vtAbandonWriter(ctx: *anyopaque, guid: Guid) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
-        self.announcements.abandonWriter(self.alloc, guid);
+        self.announcements.abandonWriter(guid);
     }
 
     fn vtAnnounceWriter(ctx: *anyopaque, guid: Guid) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
-        self.announcements.announceWriter(self.alloc, guid);
+        self.announcements.announceWriter(guid);
     }
 
     fn vtRetractWriter(ctx: *anyopaque, guid: Guid) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
-        self.announcements.retractWriter(self.alloc, guid);
+        self.announcements.retractWriter(guid);
     }
 
     fn vtPrepareReader(ctx: *anyopaque, info: *const iface.ReaderAnnouncement) anyerror!void {
@@ -492,22 +492,22 @@ pub const SpdpSedpDiscovery = struct {
 
     fn vtAdoptReader(ctx: *anyopaque, guid: Guid) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
-        self.announcements.adoptReader(self.alloc, guid);
+        self.announcements.adoptReader(guid);
     }
 
     fn vtAbandonReader(ctx: *anyopaque, guid: Guid) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
-        self.announcements.abandonReader(self.alloc, guid);
+        self.announcements.abandonReader(guid);
     }
 
     fn vtAnnounceReader(ctx: *anyopaque, guid: Guid) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
-        self.announcements.announceReader(self.alloc, guid);
+        self.announcements.announceReader(guid);
     }
 
     fn vtRetractReader(ctx: *anyopaque, guid: Guid) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
-        self.announcements.retractReader(self.alloc, guid);
+        self.announcements.retractReader(guid);
     }
 
     fn vtDeinit(ctx: *anyopaque) void {
