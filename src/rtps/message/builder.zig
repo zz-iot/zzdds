@@ -251,6 +251,10 @@ pub const MessageBuilder = struct {
         /// that carry it inline, ignoring the writer's discovered offered QoS for this
         /// purpose. null = omit (writer has no lifespan configured).
         lifespan: ?RtpsDuration = null,
+        /// PID_ZZDDS_PAYLOAD_REF: the payload by reference into the writer's
+        /// shared-memory segment. With it the DATA carries no serialized
+        /// payload, and sets neither DataFlag nor KeyFlag.
+        payload_ref: ?sub.PayloadRefParam = null,
         /// More inline QoS parameters, already encoded little-endian, each
         /// padded to four bytes, without PID_SENTINEL: written after the
         /// ones above.
@@ -264,14 +268,16 @@ pub const MessageBuilder = struct {
         params: DataParams,
         payload: []const u8,
     ) void {
+        std.debug.assert(params.payload_ref == null or payload.len == 0);
         const has_iqos = params.key_hash != null or params.status_info != null or
             params.coherent_set_sn != null or params.group_seq_num != null or
             params.group_coherent_sn != null or params.writer_group_info != null or
-            params.lifespan != null or params.inline_qos_params.len != 0;
+            params.lifespan != null or params.inline_qos_params.len != 0 or
+            params.payload_ref != null;
         // D and K are mutually exclusive (RTPS §9.4.5.3): set D for data, K for key-only.
         // no_payload leaves both clear (end-of-coherent-set marker, RTPS §9.6.4.2).
         var flags: u8 = sub.FLAG_ENDIANNESS;
-        if (!params.no_payload) {
+        if (!params.no_payload and params.payload_ref == null) {
             flags |= if (params.is_key) sub.DataFlags.key_flag else sub.DataFlags.data_present;
         }
         if (has_iqos) flags |= sub.DataFlags.inline_qos;
@@ -296,6 +302,7 @@ pub const MessageBuilder = struct {
         if (params.group_coherent_sn != null) fixed_len += 12; // PID_GROUP_COHERENT_SET
         if (params.writer_group_info != null) fixed_len += 8; // PID_WRITER_GROUP_INFO
         if (params.lifespan != null) fixed_len += 12; // PID_LIFESPAN
+        if (params.payload_ref != null) fixed_len += 4 + sub.PayloadRefParam.wire_len;
         std.debug.assert(params.inline_qos_params.len % 4 == 0);
         fixed_len += params.inline_qos_params.len;
         if (has_iqos) fixed_len += 4; // PID_SENTINEL
@@ -350,6 +357,11 @@ pub const MessageBuilder = struct {
             self.scratch.writeU16Le(8);
             self.scratch.writeI32Le(ls.seconds);
             self.scratch.writeU32Le(ls.fraction);
+        }
+        if (params.payload_ref) |r| {
+            self.scratch.writeU16Le(@backingInt(sub.ParameterId.zzdds_payload_ref));
+            self.scratch.writeU16Le(sub.PayloadRefParam.wire_len);
+            self.scratch.writeBytes(&r.encode());
         }
         self.scratch.writeBytes(params.inline_qos_params);
         if (has_iqos) {

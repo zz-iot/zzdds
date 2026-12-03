@@ -236,7 +236,7 @@ status. Empty metadata is an encoded empty list, not an ambiguous arbitrary byte
 
 Provisional optional vendor PIDs: capabilities 0x8004 (canonical full SPDP payload),
 directed request 0x8005 and offer 0x8006 (inline QoS only). These follow origin-version
-0x8003 and existing locator PIDs 0x8001/0x8002. Parameter values use CDR with the containing
+0x8003, and avoid 0x8001/0x8002, once reserved. Parameter values use CDR with the containing
 list's byte order and no nested encapsulation. descriptor_version is 1; service kind 1
 is broker discovery. Role flags CLIENT=1 and SERVER=2 may combine; other bits reject.
 Descriptors are unique by service kind; unsupported service offers do not create sessions.
