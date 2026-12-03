@@ -2,8 +2,9 @@
 //!
 //! The model here deliberately ignores packet encoding and transport details. It
 //! predicts which DATA sequence numbers may be sent for ACKNACK inputs: only
-//! the SNs the bitmap requests, final or not, with stale count suppression and
-//! coherent-pending skips.
+//! the SNs the bitmap requests, final or not, with stale count suppression,
+//! coherent-pending skips, and NACK suppression: a script runs well within one
+//! heartbeat period, so SNs the last repair answered are not repaired again.
 
 const std = @import("std");
 const zzdds = @import("zzdds");
@@ -101,6 +102,10 @@ const WriterModel = struct {
     next_sn: SequenceNumber = 1,
     coherent_active: bool = false,
     last_acknack_count: ?i32 = null,
+    /// The SNs the last repairing ACKNACK was answered for (a DATA, an end
+    /// marker or a GAP), and those it left suppressed.
+    last_repair: [MAX_SN + 1]bool = @as([(MAX_SN + 1)]bool, @splat(false)),
+    highest_acked: SequenceNumber = 0,
 
     fn write(self: *@This()) SequenceNumber {
         const sn = self.next_sn;
@@ -132,6 +137,7 @@ const WriterModel = struct {
         self: *@This(),
         alloc: std.mem.Allocator,
         nack_set: SequenceNumberSet,
+        highest_sn: SequenceNumber,
         count: i32,
     ) !std.ArrayListUnmanaged(SequenceNumber) {
         var sent: std.ArrayListUnmanaged(SequenceNumber) = .empty;
@@ -139,18 +145,43 @@ const WriterModel = struct {
             const diff: i32 = @bitCast(@as(u32, @bitCast(count)) -% @as(u32, @bitCast(last)));
             if (diff <= 0) return sent;
         }
+        // Progress ends the suppression.
+        if (highest_sn > self.highest_acked) {
+            self.last_repair = @as([(MAX_SN + 1)]bool, @splat(false));
+            self.highest_acked = highest_sn;
+        }
 
+        var answered = @as([(MAX_SN + 1)]bool, @splat(false));
+        var any = false;
         var sn: SequenceNumber = nack_set.base;
         var bit: u32 = 0;
         while (bit < nack_set.num_bits) : ({
             sn += 1;
             bit += 1;
         }) {
-            if (nack_set.contains(sn) and self.canSend(sn)) try sent.append(alloc, sn);
+            if (!nack_set.contains(sn) or !self.answers(sn)) continue;
+            if (self.last_repair[@intCast(sn)]) {
+                // Suppressed, and still so after this repair.
+                answered[@intCast(sn)] = true;
+                continue;
+            }
+            answered[@intCast(sn)] = true;
+            any = true;
+            if (self.canSend(sn)) try sent.append(alloc, sn);
         }
 
-        if (sent.items.len > 0) self.last_acknack_count = count;
+        if (any) {
+            self.last_acknack_count = count;
+            self.last_repair = answered;
+        }
         return sent;
+    }
+
+    /// Whether a NACK of `sn` is answered: with its DATA or end marker, or a
+    /// GAP for an SN written but no longer held.
+    fn answers(self: *const @This(), sn: SequenceNumber) bool {
+        if (sn <= 0 or sn > MAX_SN or sn >= self.next_sn) return false;
+        return !self.coherent_pending[@intCast(sn)];
     }
 
     fn canSend(self: *const @This(), sn: SequenceNumber) bool {
@@ -160,7 +191,28 @@ const WriterModel = struct {
     }
 };
 
-fn makeWriter(alloc: std.mem.Allocator, rec: *Recording) !*StatefulWriter {
+/// A writer on a scripted runtime that never runs: its clock stands still,
+/// so every NACK falls within the suppression period of the repair before.
+const Bench = struct {
+    sb: zzdds.runtime.ScriptedBackend,
+    runtime: zzdds.runtime.Runtime,
+    writer: *StatefulWriter,
+
+    fn init(self: *Bench, alloc: std.mem.Allocator, rec: *Recording) !void {
+        self.sb = zzdds.runtime.ScriptedBackend.init(0);
+        self.runtime = zzdds.runtime.Runtime.init(self.sb.clock(), self.sb.backend(), .{ .mode = .manual });
+        self.writer = try makeWriter(alloc, rec, &self.runtime);
+    }
+
+    fn deinit(self: *Bench) void {
+        self.writer.deinit();
+        self.runtime.releaseOwner();
+        while (self.runtime.getState() != .backend_stopped) _ = self.runtime.drive(64, 0) catch break;
+        self.runtime.deinit();
+    }
+};
+
+fn makeWriter(alloc: std.mem.Allocator, rec: *Recording, runtime: *zzdds.runtime.Runtime) !*StatefulWriter {
     const writer = try StatefulWriter.init(
         alloc,
         WRITER_GUID,
@@ -171,6 +223,8 @@ fn makeWriter(alloc: std.mem.Allocator, rec: *Recording) !*StatefulWriter {
         rtps.writer_sm.DEFAULT_FRAG_SIZE,
         false,
     );
+    errdefer writer.deinit();
+    writer.attachRuntime(runtime);
     const rp = try ReaderProxy.init(alloc, READER_GUID, &.{READER_LOC}, &.{}, false, true);
     try writer.addMatchedReader(rp);
     rec.reset();
@@ -217,7 +271,7 @@ fn expectAckNackMatchesModel(
 ) !void {
     rec.reset();
     writer.handleAckNack(READER_GUID, highest_sn, nack_set, count, final);
-    var expected = try model.acknack(alloc, nack_set, count);
+    var expected = try model.acknack(alloc, nack_set, highest_sn, count);
     defer expected.deinit(alloc);
     try expectDataSns(rec, expected.items);
 }
@@ -243,8 +297,10 @@ fn runWriterScript(alloc: std.mem.Allocator, ops: []const WriterScriptOp) !void 
     errdefer std.debug.print("writer script failed: {any}\n", .{ops});
 
     var rec: Recording = .{};
-    const writer = try makeWriter(alloc, &rec);
-    defer writer.deinit();
+    var bench: Bench = undefined;
+    try bench.init(alloc, &rec);
+    defer bench.deinit();
+    const writer = bench.writer;
     var model = WriterModel{};
     var ack_count: i32 = 1;
 
@@ -290,8 +346,10 @@ fn runWriterScript(alloc: std.mem.Allocator, ops: []const WriterScriptOp) !void 
 test "writer model: non-final empty AckNack resends nothing" {
     const alloc = testing.allocator;
     var rec: Recording = .{};
-    const writer = try makeWriter(alloc, &rec);
-    defer writer.deinit();
+    var bench: Bench = undefined;
+    try bench.init(alloc, &rec);
+    defer bench.deinit();
+    const writer = bench.writer;
     var model = WriterModel{};
 
     try writeBoth(writer, &model, "one");
@@ -305,8 +363,10 @@ test "writer model: non-final empty AckNack resends nothing" {
 test "writer model: final AckNack sends only explicitly NACKed changes" {
     const alloc = testing.allocator;
     var rec: Recording = .{};
-    const writer = try makeWriter(alloc, &rec);
-    defer writer.deinit();
+    var bench: Bench = undefined;
+    try bench.init(alloc, &rec);
+    defer bench.deinit();
+    const writer = bench.writer;
     var model = WriterModel{};
 
     try writeBoth(writer, &model, "one");
@@ -321,8 +381,10 @@ test "writer model: final AckNack sends only explicitly NACKed changes" {
 test "writer model: non-final sparse AckNack sends only NACKed changes" {
     const alloc = testing.allocator;
     var rec: Recording = .{};
-    const writer = try makeWriter(alloc, &rec);
-    defer writer.deinit();
+    var bench: Bench = undefined;
+    try bench.init(alloc, &rec);
+    defer bench.deinit();
+    const writer = bench.writer;
     var model = WriterModel{};
 
     try writeBoth(writer, &model, "one");
@@ -339,8 +401,10 @@ test "writer model: non-final sparse AckNack sends only NACKed changes" {
 test "writer model: duplicate AckNack count is suppressed after a retransmit" {
     const alloc = testing.allocator;
     var rec: Recording = .{};
-    const writer = try makeWriter(alloc, &rec);
-    defer writer.deinit();
+    var bench: Bench = undefined;
+    try bench.init(alloc, &rec);
+    defer bench.deinit();
+    const writer = bench.writer;
     var model = WriterModel{};
 
     try writeBoth(writer, &model, "one");
@@ -357,8 +421,10 @@ test "writer model: duplicate AckNack count is suppressed after a retransmit" {
 test "writer model: pure ACK does not stale-suppress later NACK with same count" {
     const alloc = testing.allocator;
     var rec: Recording = .{};
-    const writer = try makeWriter(alloc, &rec);
-    defer writer.deinit();
+    var bench: Bench = undefined;
+    try bench.init(alloc, &rec);
+    defer bench.deinit();
+    const writer = bench.writer;
     var model = WriterModel{};
 
     try writeBoth(writer, &model, "one");
@@ -375,8 +441,10 @@ test "writer model: pure ACK does not stale-suppress later NACK with same count"
 test "writer model: AckNack count rollover is accepted then duplicate suppressed" {
     const alloc = testing.allocator;
     var rec: Recording = .{};
-    const writer = try makeWriter(alloc, &rec);
-    defer writer.deinit();
+    var bench: Bench = undefined;
+    try bench.init(alloc, &rec);
+    defer bench.deinit();
+    const writer = bench.writer;
     var model = WriterModel{};
 
     try writeBoth(writer, &model, "one");
@@ -394,8 +462,10 @@ test "writer model: AckNack count rollover is accepted then duplicate suppressed
 test "writer model: AckNack does not retransmit samples still inside coherent window" {
     const alloc = testing.allocator;
     var rec: Recording = .{};
-    const writer = try makeWriter(alloc, &rec);
-    defer writer.deinit();
+    var bench: Bench = undefined;
+    try bench.init(alloc, &rec);
+    defer bench.deinit();
+    const writer = bench.writer;
     var model = WriterModel{};
 
     try writeBoth(writer, &model, "one");
@@ -456,4 +526,28 @@ test "writer model: bounded scripts starting with ack_final_first match implemen
 comptime {
     // One test above per op: a new op needs a test of its own.
     std.debug.assert(std.enums.values(WriterScriptOp).len == 6);
+}
+
+test "writer model: two lost SNs NACKed in turns are not repaired alternately within the period" {
+    const alloc = testing.allocator;
+    var rec: Recording = .{};
+    var bench: Bench = undefined;
+    try bench.init(alloc, &rec);
+    defer bench.deinit();
+    const writer = bench.writer;
+    var model = WriterModel{};
+    for (0..3) |_| try writeBoth(writer, &model, "x");
+
+    var only_2 = SequenceNumberSet{ .base = 2, .num_bits = 1, .bitmap = std.mem.zeroes([8]u32) };
+    only_2.set(2);
+    var both = SequenceNumberSet{ .base = 2, .num_bits = 2, .bitmap = std.mem.zeroes([8]u32) };
+    both.set(2);
+    both.set(3);
+    // SN 2 is repaired; then SN 3, with SN 2 still suppressed; then neither.
+    try expectAckNackMatchesModel(alloc, writer, &model, &rec, only_2, 1, 1, false);
+    try expectDataSns(&rec, &.{2});
+    try expectAckNackMatchesModel(alloc, writer, &model, &rec, both, 1, 2, false);
+    try expectDataSns(&rec, &.{3});
+    try expectAckNackMatchesModel(alloc, writer, &model, &rec, both, 1, 3, false);
+    try expectDataSns(&rec, &.{});
 }

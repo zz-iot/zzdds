@@ -1559,3 +1559,96 @@ test "coherent_set: multi-writer publisher shares GSN counter for global orderin
     try testing.expectEqual(group_set, w1_marker.group.?);
     try testing.expectEqual(group_set, w2_marker.group.?);
 }
+
+test "loss_persistent: a sample lost on every send is repaired about once per heartbeat period, not every round trip" {
+    const alloc = testing.allocator;
+    var sb = zzdds.runtime.ScriptedBackend.init(0);
+    var runtime = zzdds.runtime.Runtime.init(sb.clock(), sb.backend(), .{ .mode = .manual });
+
+    const net = try MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt_r = try MockTransport.init(alloc, net, &.{R1_LOC});
+    defer mt_r.deinit();
+    const mt_w = try MockTransport.init(alloc, net, &.{W1_LOC});
+    defer mt_w.deinit();
+
+    // Every message carrying DATA for SN 2 is lost, until `lossy` is cleared.
+    const LoseSn2 = struct {
+        lossy: bool = true,
+        fn drop(ctx: *anyopaque, _: *const Locator, data: []const u8, _: u64) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            if (!self.lossy) return false;
+            var params: [32]InlineQosParam = undefined;
+            var it = MessageIterator.init(data) catch return false;
+            while (it.next(&params) catch null) |sub| switch (sub) {
+                .data => |d| if (d.writer_sn == 2) return true,
+                else => {},
+            };
+            return false;
+        }
+    };
+    var lose: LoseSn2 = .{};
+    const lossy_w = try LossyTransport.init(alloc, mt_w.transport(), .{ .ctx = &lose, .should_drop = LoseSn2.drop });
+    defer lossy_w.deinit(alloc);
+
+    const writer = try StatefulWriter.init(alloc, W1_GUID, lossy_w.transport(), .keep_all, 0, EntityIds.unknown, rtps.writer_sm.DEFAULT_FRAG_SIZE, true);
+    writer.attachRuntime(&runtime);
+    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), true);
+    defer reader.deinit();
+    var col = Collector.init(alloc);
+    defer col.deinit();
+    reader.setCallback(col.callback());
+
+    var wd = WriterDispatch{ .writer = writer };
+    var rd = ReaderDispatch{ .reader = reader };
+    try mt_w.transport().listen(&W1_LOC, wd.makeHandler());
+    try mt_r.transport().listen(&R1_LOC, rd.makeHandler());
+
+    try writer.addMatchedReader(try ReaderProxy.init(alloc, R1_GUID, &.{R1_LOC}, &.{}, false, true));
+    try reader.addMatchedWriter(try WriterProxy.init(alloc, W1_GUID, &.{W1_LOC}, &.{}, true));
+    try write(writer, "one");
+    try write(writer, "two");
+    try write(writer, "three");
+
+    // Delivers until nothing is queued, within a message budget a repair
+    // loop that answers every round trip would exceed.
+    const settle = struct {
+        fn run(n: *MockNetwork, w: *MockTransport, r: *MockTransport) !void {
+            var messages: usize = 0;
+            while (w.queueLen() != 0 or r.queueLen() != 0) {
+                messages += w.queueLen() + r.queueLen();
+                if (messages > 64) return error.NeverQuiet;
+                n.deliverAll();
+            }
+        }
+    }.run;
+
+    // Two simulated seconds: ten heartbeat periods.
+    const step = 50 * std.time.ns_per_ms;
+    var t: i64 = 0;
+    while (t < 2 * std.time.ns_per_s) : (t += step) {
+        try settle(net, mt_w, mt_r);
+        _ = try runtime.drive(64, step);
+    }
+    try settle(net, mt_w, mt_r);
+    // SN 3 waits behind SN 2.
+    try testing.expectEqual(@as(usize, 1), col.samples.items.len);
+    const repairs = lossy_w.dropped.load(.monotonic);
+    try testing.expect(repairs >= 5 and repairs <= 25);
+
+    // Once SN 2 gets through, the rest follows.
+    lose.lossy = false;
+    t = 0;
+    while (t < 2 * rtps.writer_sm.StatefulWriter.HB_INTERVAL_NS and col.samples.items.len < 3) : (t += step) {
+        try settle(net, mt_w, mt_r);
+        _ = try runtime.drive(64, step);
+    }
+    try settle(net, mt_w, mt_r);
+    try testing.expectEqual(@as(usize, 3), col.samples.items.len);
+    try testing.expectEqualSlices(u8, "two", col.samples.items[1]);
+
+    writer.deinit();
+    runtime.releaseOwner();
+    while (runtime.getState() != .backend_stopped) _ = runtime.drive(64, 0) catch break;
+    runtime.deinit();
+}

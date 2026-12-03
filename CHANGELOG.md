@@ -10,6 +10,12 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-03
 
+- Reliable writers pace repairs: a NACK of SNs just repaired to the same reader is not
+  answered again for one heartbeat period (200 ms), nor with a HEARTBEAT, unless the
+  reader has acknowledged more since (RTPS nackSuppressionDuration). A sample lost on
+  every send is now repaired about once per period instead of once per round trip,
+  which had flooded the link. Not applied while a reader's history replay holds live
+  data back.
 - Broker established streams: past ACCEPT, the broker client and the broker each install
   the session's reliable CONTROL and STATE streams (`src/broker/established.zig`), the
   RTPS reliable writer and reader on the admission's channel, with the endpoint GUIDs
