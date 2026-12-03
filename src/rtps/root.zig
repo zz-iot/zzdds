@@ -5,6 +5,7 @@ pub const locator = @import("locator.zig");
 pub const sequence_number = @import("sequence_number.zig");
 pub const message = @import("message/root.zig");
 pub const history = @import("history.zig");
+pub const payload = @import("payload.zig");
 pub const received_set = @import("received_set.zig");
 pub const reassembly = @import("reassembly.zig");
 pub const unmatched_cache = @import("unmatched_cache.zig");
@@ -27,6 +28,7 @@ pub const HistoryCache = history.HistoryCache;
 pub const CacheChange = history.CacheChange;
 pub const ChangeKind = history.ChangeKind;
 pub const InstanceHandle = history.InstanceHandle;
+pub const PayloadRef = payload.PayloadRef;
 
 pub const StatelessWriter = writer_sm.StatelessWriter;
 pub const StatefulWriter = writer_sm.StatefulWriter;

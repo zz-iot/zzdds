@@ -30,6 +30,7 @@ const SCRATCH_SIZE = msg.builder.SCRATCH_SIZE;
 const IoVec = msg.builder.IoVec;
 
 pub const HistoryCache = history_mod.HistoryCache;
+pub const PayloadRef = history_mod.PayloadRef;
 pub const Payload = history_mod.Payload;
 pub const PayloadLoan = history_mod.PayloadLoan;
 pub const CacheChange = history_mod.CacheChange;
@@ -540,7 +541,7 @@ pub const EndMarker = struct {
 /// end marker.
 fn markerSnapshot(comptime Snapshot: type, m: EndMarker) Snapshot {
     return .{
-        .data = &.{},
+        .payload = .empty,
         .sn = m.sn,
         .key_hash = std.mem.zeroes([16]u8),
         .kind = .alive,
@@ -1818,7 +1819,9 @@ pub const StatefulWriter = struct {
         // marker: markers go out in SN order with the samples, so a replayed
         // coherent set ends like a live one.
         const ChangeSnapshot = struct {
-            data: []u8,
+            /// Retained: the change may leave the history once the lock is
+            /// released.
+            payload: PayloadRef,
             sn: SequenceNumber,
             key_hash: [16]u8,
             kind: ChangeKind,
@@ -1831,7 +1834,7 @@ pub const StatefulWriter = struct {
         };
         var changes: std.ArrayListUnmanaged(ChangeSnapshot) = .empty;
         defer {
-            for (changes.items) |c| self.alloc.free(c.data);
+            for (changes.items) |c| c.payload.release();
             changes.deinit(self.alloc);
         }
         const markers = self.end_markers.items;
@@ -1880,9 +1883,9 @@ pub const StatefulWriter = struct {
                 }
                 return .{ .through = ch.sequence_number, .blocked = false, .count = 1 };
             }
-            const data_copy = try self.alloc.dupe(u8, ch.data);
+            const held = ch.payload().retain();
             changes.append(self.alloc, .{
-                .data = data_copy,
+                .payload = held,
                 .sn = ch.sequence_number,
                 .key_hash = ch.key_hash,
                 .kind = ch.kind,
@@ -1892,7 +1895,7 @@ pub const StatefulWriter = struct {
                 .group_coherent_sn = ch.group_coherent_sn,
                 .writer_group_info = ch.writer_group_info,
             }) catch |err| {
-                self.alloc.free(data_copy);
+                held.release();
                 return err;
             };
             self.tracer.submit(.{ .send_data = .{
@@ -1958,7 +1961,7 @@ pub const StatefulWriter = struct {
                     .group_coherent_sn = c.group_coherent_sn,
                     .writer_group_info = c.writer_group_info,
                     .lifespan = if (c.kind == .alive) self_lifespan else null,
-                }, c.data);
+                }, c.payload.bytes);
             }
             if (!sendDataIovecs(self_transport, locs_buf[0..n_locs], b.iovecs(), self_hold)) {
                 sent.blocked = true;
@@ -2249,8 +2252,8 @@ pub const StatefulWriter = struct {
         self.cache.release(n);
     }
 
-    /// `write`, without allocating: stores a change that owns `data` (from
-    /// this writer's allocator) and sends it. With `uses_reservation`, the
+    /// `write`, without allocating: stores a change that takes the caller's
+    /// hold on `data`, and sends it. With `uses_reservation`, the
     /// change takes a slot `reserveChanges` made; without, it must replace
     /// its instance's change under KEEP_LAST 1. Not for coherent sets.
     pub fn writeReserved(
@@ -2259,7 +2262,7 @@ pub const StatefulWriter = struct {
         source_timestamp: RtpsTimestamp,
         instance_handle: InstanceHandle,
         key_hash: [16]u8,
-        data: []u8,
+        data: PayloadRef,
         uses_reservation: bool,
     ) SequenceNumber {
         self.mu.lock();
@@ -2744,15 +2747,10 @@ pub const StatefulWriter = struct {
             };
             defer self.alloc.free(snaps);
             // ch may become invalid once self.mu is released (e.g. a
-            // concurrent write() or KEEP_LAST eviction) -- copy its payload
-            // and fixed fields out now while still locked. Before the proxies
-            // are marked as being sent to, so a failure leaves none marked.
-            const data_copy = self.alloc.dupe(u8, ch.data) catch {
-                self.sendChangeToAllNonFragLockedFallback(ch);
-                if (ch.sequence_number > self.last_flushed_sn) self.last_flushed_sn = ch.sequence_number;
-                return;
-            };
-            defer self.alloc.free(data_copy);
+            // concurrent write() or KEEP_LAST eviction) -- retain its payload
+            // and copy its fixed fields out now while still locked.
+            const held = ch.payload().retain();
+            defer held.release();
             var n_snaps: usize = 0;
 
             for (self.reader_proxies.items) |*rp| {
@@ -2828,7 +2826,7 @@ pub const StatefulWriter = struct {
                     .group_coherent_sn = ch_group_coherent_sn,
                     .writer_group_info = ch_writer_group_info,
                     .lifespan = if (ch_kind == .alive) self_lifespan else null,
-                }, data_copy);
+                }, held.bytes);
                 if (!sendDataIovecs(self_transport, s.locs[0..s.n_locs], b.iovecs(), self_hold)) {
                     s.blocked = true;
                     continue;

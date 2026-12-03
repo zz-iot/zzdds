@@ -204,6 +204,7 @@ test {
     _ = @import("rtps/message/parser.zig");
     _ = @import("rtps/message/builder.zig");
     _ = @import("rtps/history.zig");
+    _ = @import("rtps/payload.zig");
     _ = @import("rtps/writer_sm.zig");
     _ = @import("rtps/reader_sm.zig");
     _ = @import("rtps/reassembly.zig");

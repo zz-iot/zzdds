@@ -52,6 +52,7 @@ const Guid = guid_mod.Guid;
 const GuidPrefix = guid_mod.GuidPrefix;
 const EntityIds = guid_mod.EntityIds;
 const StatefulWriter = writer_sm_mod.StatefulWriter;
+const PayloadRef = history_mod.PayloadRef;
 const StatefulReader = reader_sm_mod.StatefulReader;
 const CacheChange = history_mod.CacheChange;
 const ChangeKind = history_mod.ChangeKind;
@@ -326,10 +327,10 @@ const Announcements = struct {
 
     const Prepared = struct {
         /// To write on the next announce, until written.
-        payload: ?[]u8,
+        payload: ?PayloadRef,
         /// Prepared to replace `payload`, until adopted or abandoned.
-        staged: ?[]u8 = null,
-        disposal: []u8,
+        staged: ?PayloadRef = null,
+        disposal: PayloadRef,
         /// A slot is reserved in `writer`'s history.
         slot: bool,
         announced: bool = false,
@@ -338,9 +339,9 @@ const Announcements = struct {
     fn deinit(self: *Announcements, alloc: std.mem.Allocator) void {
         var it = self.endpoints.valueIterator();
         while (it.next()) |p| {
-            if (p.payload) |pl| alloc.free(pl);
-            if (p.staged) |st| alloc.free(st);
-            alloc.free(p.disposal);
+            if (p.payload) |pl| pl.release();
+            if (p.staged) |st| st.release();
+            p.disposal.release();
         }
         self.endpoints.deinit(alloc);
         self.mu.deinit();
@@ -376,14 +377,14 @@ const Announcements = struct {
     /// Takes `payload` and `disposal` on success; frees nothing on failure.
     /// For an endpoint prepared already, `payload` is staged to replace what
     /// it has, until `adopt` or `abandon`.
-    fn prepare(self: *Announcements, alloc: std.mem.Allocator, kh: [16]u8, payload: []u8, disposal: []u8) !void {
+    fn prepare(self: *Announcements, alloc: std.mem.Allocator, kh: [16]u8, payload: PayloadRef, disposal: PayloadRef) !void {
         self.mu.lock();
         defer self.mu.unlock();
         const gop = try self.endpoints.getOrPut(alloc, kh);
         if (gop.found_existing) {
-            if (gop.value_ptr.staged) |old| alloc.free(old);
+            if (gop.value_ptr.staged) |old| old.release();
             gop.value_ptr.staged = payload;
-            alloc.free(disposal);
+            disposal.release();
             return;
         }
         if (self.writer) |w| w.reserveChanges(1) catch |err| {
@@ -394,26 +395,26 @@ const Announcements = struct {
     }
 
     /// The staged replacement becomes what the next announce writes.
-    fn adopt(self: *Announcements, alloc: std.mem.Allocator, kh: [16]u8) void {
+    fn adopt(self: *Announcements, kh: [16]u8) void {
         self.mu.lock();
         defer self.mu.unlock();
         const p = self.endpoints.getPtr(kh) orelse return;
         const staged = p.staged orelse return;
-        if (p.payload) |old| alloc.free(old);
+        if (p.payload) |old| old.release();
         p.payload = staged;
         p.staged = null;
     }
 
-    fn abandon(self: *Announcements, alloc: std.mem.Allocator, kh: [16]u8) void {
+    fn abandon(self: *Announcements, kh: [16]u8) void {
         self.mu.lock();
         defer self.mu.unlock();
         const p = self.endpoints.getPtr(kh) orelse return;
-        if (p.staged) |st| alloc.free(st);
+        if (p.staged) |st| st.release();
         p.staged = null;
     }
 
-    fn announce(self: *Announcements, alloc: std.mem.Allocator, kh: [16]u8) void {
-        var payload: []u8 = undefined;
+    fn announce(self: *Announcements, kh: [16]u8) void {
+        var payload: PayloadRef = undefined;
         var first = false;
         var writer: ?*StatefulWriter = null;
         {
@@ -427,11 +428,11 @@ const Announcements = struct {
             writer = self.writer;
         }
         // Not started: nothing is written, nor disposed later.
-        const w = writer orelse return alloc.free(payload);
+        const w = writer orelse return payload.release();
         _ = w.writeReserved(.alive, RtpsTimestamp.now(), kh, kh, payload, first);
     }
 
-    fn retract(self: *Announcements, alloc: std.mem.Allocator, kh: [16]u8) void {
+    fn retract(self: *Announcements, kh: [16]u8) void {
         var writer: ?*StatefulWriter = null;
         const kv = blk: {
             self.mu.lock();
@@ -440,15 +441,15 @@ const Announcements = struct {
             break :blk self.endpoints.fetchRemove(kh);
         } orelse return;
         const p = kv.value;
-        if (p.payload) |pl| alloc.free(pl);
-        if (p.staged) |st| alloc.free(st);
-        const w = writer orelse return alloc.free(p.disposal);
+        if (p.payload) |pl| pl.release();
+        if (p.staged) |st| st.release();
+        const w = writer orelse return p.disposal.release();
         if (p.announced) {
             // Replaces the announcement in its slot.
             _ = w.writeReserved(.not_alive_disposed, RtpsTimestamp.now(), kh, kh, p.disposal, false);
         } else {
             if (p.slot) w.releaseChanges(1);
-            alloc.free(p.disposal);
+            p.disposal.release();
         }
     }
 };
@@ -471,51 +472,51 @@ pub const LocalAnnouncements = struct {
     }
 
     pub fn prepareWriter(self: *LocalAnnouncements, alloc: std.mem.Allocator, ann: *const WriterAnnouncement) !void {
-        const payload = try encodeWriterData(alloc, ann);
-        errdefer alloc.free(payload);
-        const disposal = try encodeEndpointDisposalPayload(alloc, ann.guid);
-        errdefer alloc.free(disposal);
+        const payload = try PayloadRef.owned(alloc, try encodeWriterData(alloc, ann));
+        errdefer payload.release();
+        const disposal = try PayloadRef.owned(alloc, try encodeEndpointDisposalPayload(alloc, ann.guid));
+        errdefer disposal.release();
         try self.publications.prepare(alloc, guidToKeyHash(ann.guid), payload, disposal);
     }
 
-    pub fn adoptWriter(self: *LocalAnnouncements, alloc: std.mem.Allocator, guid: Guid) void {
-        self.publications.adopt(alloc, guidToKeyHash(guid));
+    pub fn adoptWriter(self: *LocalAnnouncements, guid: Guid) void {
+        self.publications.adopt(guidToKeyHash(guid));
     }
 
-    pub fn abandonWriter(self: *LocalAnnouncements, alloc: std.mem.Allocator, guid: Guid) void {
-        self.publications.abandon(alloc, guidToKeyHash(guid));
+    pub fn abandonWriter(self: *LocalAnnouncements, guid: Guid) void {
+        self.publications.abandon(guidToKeyHash(guid));
     }
 
-    pub fn announceWriter(self: *LocalAnnouncements, alloc: std.mem.Allocator, guid: Guid) void {
-        self.publications.announce(alloc, guidToKeyHash(guid));
+    pub fn announceWriter(self: *LocalAnnouncements, guid: Guid) void {
+        self.publications.announce(guidToKeyHash(guid));
     }
 
-    pub fn retractWriter(self: *LocalAnnouncements, alloc: std.mem.Allocator, guid: Guid) void {
-        self.publications.retract(alloc, guidToKeyHash(guid));
+    pub fn retractWriter(self: *LocalAnnouncements, guid: Guid) void {
+        self.publications.retract(guidToKeyHash(guid));
     }
 
     pub fn prepareReader(self: *LocalAnnouncements, alloc: std.mem.Allocator, ann: *const ReaderAnnouncement) !void {
-        const payload = try encodeReaderData(alloc, ann);
-        errdefer alloc.free(payload);
-        const disposal = try encodeEndpointDisposalPayload(alloc, ann.guid);
-        errdefer alloc.free(disposal);
+        const payload = try PayloadRef.owned(alloc, try encodeReaderData(alloc, ann));
+        errdefer payload.release();
+        const disposal = try PayloadRef.owned(alloc, try encodeEndpointDisposalPayload(alloc, ann.guid));
+        errdefer disposal.release();
         try self.subscriptions.prepare(alloc, guidToKeyHash(ann.guid), payload, disposal);
     }
 
-    pub fn adoptReader(self: *LocalAnnouncements, alloc: std.mem.Allocator, guid: Guid) void {
-        self.subscriptions.adopt(alloc, guidToKeyHash(guid));
+    pub fn adoptReader(self: *LocalAnnouncements, guid: Guid) void {
+        self.subscriptions.adopt(guidToKeyHash(guid));
     }
 
-    pub fn abandonReader(self: *LocalAnnouncements, alloc: std.mem.Allocator, guid: Guid) void {
-        self.subscriptions.abandon(alloc, guidToKeyHash(guid));
+    pub fn abandonReader(self: *LocalAnnouncements, guid: Guid) void {
+        self.subscriptions.abandon(guidToKeyHash(guid));
     }
 
-    pub fn announceReader(self: *LocalAnnouncements, alloc: std.mem.Allocator, guid: Guid) void {
-        self.subscriptions.announce(alloc, guidToKeyHash(guid));
+    pub fn announceReader(self: *LocalAnnouncements, guid: Guid) void {
+        self.subscriptions.announce(guidToKeyHash(guid));
     }
 
-    pub fn retractReader(self: *LocalAnnouncements, alloc: std.mem.Allocator, guid: Guid) void {
-        self.subscriptions.retract(alloc, guidToKeyHash(guid));
+    pub fn retractReader(self: *LocalAnnouncements, guid: Guid) void {
+        self.subscriptions.retract(guidToKeyHash(guid));
     }
 };
 
@@ -942,19 +943,19 @@ pub const SedpEndpoints = struct {
     }
 
     pub fn adoptWriter(self: *Self, guid: Guid) void {
-        self.announcements.adoptWriter(self.alloc, guid);
+        self.announcements.adoptWriter(guid);
     }
 
     pub fn abandonWriter(self: *Self, guid: Guid) void {
-        self.announcements.abandonWriter(self.alloc, guid);
+        self.announcements.abandonWriter(guid);
     }
 
     pub fn announceWriter(self: *Self, guid: Guid) void {
-        self.announcements.announceWriter(self.alloc, guid);
+        self.announcements.announceWriter(guid);
     }
 
     pub fn retractWriter(self: *Self, guid: Guid) void {
-        self.announcements.retractWriter(self.alloc, guid);
+        self.announcements.retractWriter(guid);
     }
 
     pub fn prepareReader(self: *Self, ann: *const ReaderAnnouncement) !void {
@@ -962,19 +963,19 @@ pub const SedpEndpoints = struct {
     }
 
     pub fn adoptReader(self: *Self, guid: Guid) void {
-        self.announcements.adoptReader(self.alloc, guid);
+        self.announcements.adoptReader(guid);
     }
 
     pub fn abandonReader(self: *Self, guid: Guid) void {
-        self.announcements.abandonReader(self.alloc, guid);
+        self.announcements.abandonReader(guid);
     }
 
     pub fn announceReader(self: *Self, guid: Guid) void {
-        self.announcements.announceReader(self.alloc, guid);
+        self.announcements.announceReader(guid);
     }
 
     pub fn retractReader(self: *Self, guid: Guid) void {
-        self.announcements.retractReader(self.alloc, guid);
+        self.announcements.retractReader(guid);
     }
 
     // ── Transport receive callback ────────────────────────────────────────────

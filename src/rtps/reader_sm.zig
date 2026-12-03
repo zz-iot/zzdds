@@ -30,6 +30,7 @@ const SequenceNumberSet = msg.submessage.SequenceNumberSet;
 const FragmentNumberSet = msg.submessage.FragmentNumberSet;
 
 pub const CacheChange = history_mod.CacheChange;
+pub const PayloadRef = history_mod.PayloadRef;
 pub const ChangeKind = history_mod.ChangeKind;
 pub const InstanceHandle = history_mod.InstanceHandle;
 pub const ReceivedSet = received_set_mod.ReceivedSet;
@@ -221,7 +222,7 @@ pub const WriterProxy = struct {
         self.multicast_locators.deinit(alloc);
         self.selected_locators.deinit(alloc);
         self.received.deinit(alloc);
-        for (self.pending_changes.items) |*ch| alloc.free(ch.data);
+        for (self.pending_changes.items) |*ch| ch.payload().release();
         self.pending_changes.deinit(alloc);
         for (self.reassembly.values()) |*entry| entry.deinit(alloc);
         self.reassembly.deinit(alloc);
@@ -747,9 +748,12 @@ pub const StatefulReader = struct {
 
         if (!entry.isComplete()) return;
 
-        // Assembled — deliver through the normal DATA path.  The callback
-        // copies what it keeps, so we can free entry.data after delivery.
-        const assembled_data = entry.data;
+        // Assembled — deliver through the normal DATA path, handing the buffer
+        // over as a payload: whoever keeps the sample holds it rather than
+        // copying it. With no memory for the handle, the change borrows the
+        // buffer, and a keeper copies it.
+        const assembled = PayloadRef.adopt(self.alloc, entry.data, .@"1", entry.data.len) catch
+            PayloadRef.borrowed(entry.data);
         const change = CacheChange{
             .kind = .alive,
             .writer_guid = writer_guid,
@@ -757,7 +761,8 @@ pub const StatefulReader = struct {
             .source_timestamp = entry.source_timestamp,
             .instance_handle = history_mod.INSTANCE_HANDLE_NIL,
             .key_hash = entry.key_hash,
-            .data = assembled_data,
+            .data = assembled.bytes,
+            .owner = assembled.owner,
             .coherent_set_sn = entry.coherent_set_sn,
             .group_seq_num = entry.group_seq_num,
             .group_coherent_sn = entry.group_coherent_sn,
@@ -767,7 +772,7 @@ pub const StatefulReader = struct {
         defer {
             var removed = wp.?.reassembly.fetchSwapRemove(sn).?;
             removed.value.received.deinit();
-            self.alloc.free(removed.value.data);
+            if (assembled.owner != null) assembled.release() else self.alloc.free(removed.value.data);
         }
         try self.deliverChangeLocked(wp.?, change);
     }
@@ -976,11 +981,12 @@ pub const StatefulReader = struct {
                 // Buffer the change (including EOC markers, which have data.len == 0)
                 // so deliverPendingLocked can fire on_eoc when the gap fills.  Without
                 // buffering the EOC, the writer's coherent set would never end.
-                const data_copy = try self.alloc.dupe(u8, change.data);
+                // It holds the payload: retained if the change owns one (a
+                // reassembled sample), else copied.
                 var owned = change;
-                owned.data = data_copy;
+                owned.setPayload(try change.payload().keep(self.alloc));
                 wp.pending_changes.append(self.alloc, owned) catch {
-                    self.alloc.free(data_copy);
+                    owned.payload().release();
                     return;
                 };
                 _ = wp.received.insert(self.alloc, sn) catch {};
@@ -1089,7 +1095,7 @@ pub const StatefulReader = struct {
             while (i < wp.pending_changes.items.len) : (i += 1) {
                 if (wp.pending_changes.items[i].sequence_number == next_sn) {
                     const pending_ch = wp.pending_changes.orderedRemove(i);
-                    defer self.alloc.free(pending_ch.data);
+                    defer pending_ch.payload().release();
                     const is_eoc = isEndMarker(&pending_ch);
                     if (!is_eoc) {
                         self.deliverLocked(wp, &pending_ch);
@@ -2375,6 +2381,41 @@ fn expectReassembling(reader: *StatefulReader, sns: []const SequenceNumber) !voi
     const wp = &reader.writer_proxies.items[0];
     try testing.expectEqual(sns.len, wp.reassembly.count());
     for (sns) |sn| try testing.expect(wp.reassembly.contains(sn));
+}
+
+test "StatefulReader hands a reassembled sample on as a handle, held out of order without a copy" {
+    // The reassembly buffer becomes the payload: on_data gets a change with
+    // an owner, which a keeper retains instead of copying, and the buffer
+    // a held out-of-order sample was reassembled into is the one delivered.
+    const reader = try limitedReader(48, true, .{});
+    defer reader.deinit();
+    const wguid = makeGuid(48, 0xC2);
+    const Seen = struct {
+        n: usize = 0,
+        owned: [2]bool = .{ false, false },
+        // The payload's last byte: the payload itself is gone once on_data
+        // returns, since nothing here keeps it.
+        tail: [2]u8 = .{ 0, 0 },
+        fn onData(ctx: *anyopaque, ch: *const CacheChange) history_mod.Delivery {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.owned[self.n] = ch.owner != null;
+            self.tail[self.n] = ch.data[ch.data.len - 1];
+            self.n += 1;
+            return .kept;
+        }
+    };
+    var seen: Seen = .{};
+    reader.setCallback(.{ .ctx = &seen, .on_data = Seen.onData });
+
+    // SN 2 first, whole: held until SN 1 arrives.
+    for ([_]SequenceNumber{ 2, 1 }) |sn| {
+        try reader.handleDataFrag(wguid, ZERO_TS, testFrag(sn, 1, &.{ 0, 1, 0, 0 }));
+        try reader.handleDataFrag(wguid, ZERO_TS, testFrag(sn, 2, &.{ 5, 6, 7, 8 }));
+        try reader.handleDataFrag(wguid, ZERO_TS, testFrag(sn, 3, &.{ 9, 10, 11, @intCast(sn) }));
+    }
+    try testing.expectEqual(@as(usize, 2), seen.n);
+    try testing.expect(seen.owned[0] and seen.owned[1]);
+    try testing.expectEqual([2]u8{ 1, 2 }, seen.tail);
 }
 
 test "StatefulReader reassembly limit: a reliable reader keeps the lowest SNs" {

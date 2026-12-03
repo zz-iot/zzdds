@@ -20,6 +20,7 @@
 const std = @import("std");
 const mutex_mod = @import("../util/mutex.zig");
 const history_mod = @import("history.zig");
+const PayloadRef = history_mod.PayloadRef;
 const guid_mod = @import("guid.zig");
 const sn_mod = @import("sequence_number.zig");
 const time_mod = @import("../util/time.zig");
@@ -92,7 +93,7 @@ pub const Collected = struct {
     pub const Partial = struct { sn: SequenceNumber, entry: ReassemblyEntry };
 
     pub fn deinit(self: *Collected, alloc: std.mem.Allocator) void {
-        for (self.samples.items) |ch| alloc.free(ch.data);
+        for (self.samples.items) |ch| ch.payload().release();
         self.samples.deinit(alloc);
         self.sample_has_key_hash.deinit(alloc);
         for (self.partials.items) |*p| p.entry.deinit(alloc);
@@ -165,9 +166,8 @@ pub const UnmatchedCache = struct {
         if (!self.reserveLocked(change.data.len, now_ns)) return;
         const w = self.writerLocked(writer, now_ns) orelse return;
         defer self.dropIfEmptyLocked(writer);
-        const data = self.alloc.dupe(u8, change.data) catch return;
         var held = change.*;
-        held.data = data;
+        held.setPayload(change.payload().keep(self.alloc) catch return);
         if (!has_key_hash) held.key_hash = std.mem.zeroes([16]u8);
         self.appendSampleLocked(w, .{ .change = held, .has_key_hash = has_key_hash, .target = target, .expires_ns = now_ns + ttl_ns });
     }
@@ -218,6 +218,10 @@ pub const UnmatchedCache = struct {
         done.entry.received.deinit();
         // Its bytes, already counted, are counted again as the sample's.
         self.bytes -= done.entry.data_size;
+        const assembled = PayloadRef.adopt(self.alloc, done.entry.data, .@"1", done.entry.data.len) catch {
+            self.alloc.free(done.entry.data);
+            return;
+        };
         self.appendSampleLocked(w, .{
             .change = .{
                 .kind = .alive,
@@ -226,7 +230,8 @@ pub const UnmatchedCache = struct {
                 .source_timestamp = done.entry.source_timestamp,
                 .instance_handle = history_mod.INSTANCE_HANDLE_NIL,
                 .key_hash = done.entry.key_hash,
-                .data = done.entry.data,
+                .data = assembled.bytes,
+                .owner = assembled.owner,
                 .coherent_set_sn = done.entry.coherent_set_sn,
                 .group_seq_num = done.entry.group_seq_num,
                 .group_coherent_sn = done.entry.group_coherent_sn,
@@ -249,16 +254,16 @@ pub const UnmatchedCache = struct {
         const first = out.samples.items.len;
         for (w.samples.items) |s| {
             if (!forReader(s.target, reader)) continue;
-            const data = try alloc.dupe(u8, s.change.data);
-            var copy = s.change;
-            copy.data = data;
+            // Shares the payload: retained, not copied.
+            const copy = s.change;
+            const held = copy.payload().retain();
             out.samples.append(alloc, copy) catch {
-                alloc.free(data);
+                held.release();
                 return error.OutOfMemory;
             };
             try out.sample_has_key_hash.append(alloc, s.has_key_hash);
         }
-        sortAndDedupe(alloc, out, first);
+        sortAndDedupe(out, first);
         for (w.partials.items) |p| {
             if (!forReader(p.target, reader)) continue;
             var entry = try p.entry.clone(alloc);
@@ -333,7 +338,7 @@ pub const UnmatchedCache = struct {
 
     /// Sorts out.samples[first..] by SN and drops repeats, which a sample
     /// sent both to every reader and directly to `reader` would be.
-    fn sortAndDedupe(alloc: std.mem.Allocator, out: *Collected, first: usize) void {
+    fn sortAndDedupe(out: *Collected, first: usize) void {
         const items = out.samples.items[first..];
         const has = out.sample_has_key_hash.items[first..];
         // Insertion sort: at most max_samples_per_writer, mostly in order.
@@ -348,7 +353,7 @@ pub const UnmatchedCache = struct {
         var kept: usize = 0;
         for (items, has, 0..) |ch, h, k| {
             if (kept > 0 and items[kept - 1].sequence_number == ch.sequence_number) {
-                alloc.free(ch.data);
+                ch.payload().release();
                 continue;
             }
             items[kept] = items[k];
@@ -393,10 +398,10 @@ pub const UnmatchedCache = struct {
         if (w.samples.items.len >= self.limits.max_samples_per_writer) {
             const evicted = w.samples.orderedRemove(0);
             self.bytes -= evicted.change.data.len;
-            self.alloc.free(evicted.change.data);
+            evicted.change.payload().release();
         }
         w.samples.append(self.alloc, s) catch {
-            self.alloc.free(s.change.data);
+            s.change.payload().release();
             return;
         };
         self.bytes += s.change.data.len;
@@ -413,7 +418,7 @@ pub const UnmatchedCache = struct {
                 }
                 const s = w.samples.orderedRemove(i);
                 self.bytes -= s.change.data.len;
-                self.alloc.free(s.change.data);
+                s.change.payload().release();
             }
             i = 0;
             while (i < w.partials.items.len) {
@@ -439,7 +444,7 @@ pub const UnmatchedCache = struct {
     fn freeWriter(self: *Self, w: *Writer) void {
         for (w.samples.items) |s| {
             self.bytes -= s.change.data.len;
-            self.alloc.free(s.change.data);
+            s.change.payload().release();
         }
         w.samples.deinit(self.alloc);
         for (w.partials.items) |*p| {
