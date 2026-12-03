@@ -131,6 +131,10 @@ pub const ClientDriver = struct {
     channel: Channel = Channel.none,
     /// Opened by `start`, for the first attempt.
     channel_fresh: bool = false,
+    /// Set once `start` has opened `channel`. The context reads `channel`
+    /// only after: until then it drops what the listened port delivers,
+    /// which is not yet for it, since no request has left.
+    opened: std.atomic.Value(bool) = .init(false),
     local_prefix: GuidPrefix,
     /// Learned from the broker's first correlated message.
     broker_prefix: GuidPrefix = GuidPrefix.unknown,
@@ -186,6 +190,9 @@ pub const ClientDriver = struct {
         errdefer self.unlisten();
         self.channel = try self.transport.openChannel(&self.config.local, &self.config.broker);
         self.channel_fresh = true;
+        // A close before this goes unseen: the first send on the channel
+        // finds it closed.
+        self.opened.store(true, .release);
         // The first attempt starts on the timer, in the context.
         self.pump.arm(self.pump.now());
     }
@@ -253,6 +260,7 @@ pub const ClientDriver = struct {
 
     fn onChannelClosed(ctx: *anyopaque, channel: Channel) void {
         const self: *ClientDriver = @ptrCast(@alignCast(ctx));
+        if (!self.opened.load(.acquire)) return;
         if (channel.isNone() or !std.meta.eql(channel, self.channel)) return;
         if (self.client.phase == .idle) {
             // Before the first attempt: it opens another channel when its
@@ -266,6 +274,7 @@ pub const ClientDriver = struct {
 
     fn onReceive(ctx: *anyopaque, data: []const u8, from: Locator, channel: Channel) void {
         const self: *ClientDriver = @ptrCast(@alignCast(ctx));
+        if (!self.opened.load(.acquire)) return;
         if (!self.fromBroker(from, channel)) return;
         var reader = bootstrap.Reader.init(data, self.local_prefix) catch return;
         while (reader.next()) |item| {
@@ -683,6 +692,107 @@ test "a channel that closes before the first attempt leaves that attempt to star
     }
     try testing.expectEqual(client_admission.Phase.introducing, client.client.phase);
     try testing.expect(!client.channel.isNone());
+}
+
+test "a close reported while start opens the channel is not read against start's store of it" {
+    // Under ThreadSanitizer: the context reads `channel` for the close on
+    // another thread, with nothing ordering that read and start's store.
+    const alloc = testing.allocator;
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 193, .ipv6_enabled = false }, 0, null);
+    defer udp.deinit();
+    try udp.transport().attachBackend(mp.backend());
+
+    // The UDP transport, but its first open_channel also reports that
+    // channel closed to the listening driver, and its clock holds `start` once,
+    // past its store of the channel, until the context has run the close.
+    const Hook = struct {
+        var inner: *const Transport.Vtable = undefined;
+        var vtable: Transport.Vtable = undefined;
+        var handler: ?ReceiveHandler = null;
+        var inner_clock: @import("../util/time.zig").Clock = undefined;
+        var opened: std.atomic.Value(bool) = .init(false);
+        var closed_run: std.atomic.Value(bool) = .init(false);
+        threadlocal var hold_next_now: bool = false;
+
+        fn listen(ctx: *anyopaque, loc: *const Locator, h: ReceiveHandler) anyerror!void {
+            try inner.listen(ctx, loc, h);
+            handler = h;
+        }
+        fn openChannel(ctx: *anyopaque, local: *const Locator, remote: *const Locator) anyerror!Channel {
+            const ch = try inner.open_channel.?(ctx, local, remote);
+            // Only start's: later attempts' channels stay open.
+            if (opened.load(.acquire)) return ch;
+            const h = handler orelse return ch;
+            h.on_channel_closed.?(h.ctx, ch);
+            hold_next_now = true;
+            opened.store(true, .release);
+            return ch;
+        }
+        fn nowNs(_: *anyopaque) i64 {
+            if (hold_next_now) {
+                hold_next_now = false;
+                while (!closed_run.load(.acquire)) std.Thread.yield() catch {};
+            }
+            return inner_clock.nowNs();
+        }
+        fn sleepNs(_: *anyopaque, d: i64) void {
+            inner_clock.sleepNs(d);
+        }
+        const clock_vtable: @import("../util/time.zig").Clock.Vtable = .{ .now_ns = nowNs, .sleep_ns = sleepNs };
+    };
+    const t = udp.transport();
+    Hook.inner = t.vtable;
+    Hook.vtable = t.vtable.*;
+    Hook.vtable.listen = Hook.listen;
+    Hook.vtable.open_channel = Hook.openChannel;
+    const hooked: Transport = .{ .ctx = t.ctx, .vtable = &Hook.vtable };
+    Hook.inner_clock = mp.runtime.clock;
+    mp.runtime.clock = .{ .ctx = undefined, .vtable = &Hook.clock_vtable };
+    defer mp.runtime.clock = Hook.inner_clock;
+
+    const local = Locator.udp4(.{ 0, 0, 0, 0 }, 7400 + 2 * 193 + 10);
+    // The listened port has a socket for the channel before the driver's
+    // own listen.
+    const Ignore = struct {
+        fn f(_: *anyopaque, _: []const u8, _: Locator, _: Channel) void {}
+    };
+    var keep_ctx: u8 = 0;
+    const keep: ReceiveHandler = .{ .ctx = &keep_ctx, .on_receive = Ignore.f };
+    try t.listen(&local, keep);
+    defer t.unlisten(&local, keep);
+    const client = try ClientDriver.create(alloc, hooked, &mp.runtime, .{
+        .admission = clientAdmission(.udp),
+        .local = local,
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, 7400 + 2 * 194 + 10),
+        .seed = @splat(12),
+    });
+    defer client.destroy();
+
+    const Drive = struct {
+        fn run(p: *rt_testing.ManualPoll) void {
+            while (!Hook.opened.load(.acquire)) std.Thread.yield() catch {};
+            // Runs the close, queued to the driver's context.
+            p.drive(0) catch {};
+            Hook.closed_run.store(true, .release);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Drive.run, .{&mp});
+    client.start() catch |err| {
+        Hook.closed_run.store(true, .release);
+        thread.join();
+        return err;
+    };
+    defer client.stop();
+    thread.join();
+    // Whether the close was seen or not, the first attempt goes out.
+    for (0..10) |_| {
+        if (client.client.phase != .idle) break;
+        try mp.drive(10 * ms);
+    }
+    try testing.expectEqual(client_admission.Phase.introducing, client.client.phase);
 }
 
 test "a sample that cannot be a DATA payload is refused at create, not on the first send" {

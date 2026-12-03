@@ -9,6 +9,7 @@ const DDS = @import("zzdds_generated").DDS;
 
 const testing = std.testing;
 const UdpTransport = zzdds.udp_transport.UdpTransport;
+const TcpTransport = zzdds.tcp_transport.TcpTransport;
 const SpdpSedpDiscovery = zzdds.combined_discovery.SpdpSedpDiscovery;
 const DomainParticipantFactoryImpl = zzdds.dcps.DomainParticipantFactoryImpl;
 const DomainParticipantImpl = zzdds.dcps.DomainParticipantImpl;
@@ -111,23 +112,7 @@ test "a participant with the broker beside SPDP is admitted by the broker over U
     defer alloc.free(sample);
     var admitted: Admitted = .{};
     const server = try ServerDriver.create(alloc, server_udp.transport(), rt, .{
-        .admission = .{
-            .domain_id = domain,
-            .domain_tag = "",
-            .server_sample = sample,
-            .receive_limits = .{ .maximum_frame_bytes = 8192 },
-            .min_lease_ns = 1 * sec,
-            .max_lease_ns = 30 * sec,
-            .establishment_timeout_ns = 5 * sec,
-            .admission_retry_window_ns = 2 * sec,
-            .cookie_lifetime_ns = 1 * sec,
-            .introduction_lifetime_ns = 3 * sec,
-            .max_reply_frame_bytes = 1200,
-            .reply_overhead_bytes = 0,
-            .max_pending = 4,
-            .max_introductions = 4,
-            .max_registrations = 4,
-        },
+        .admission = serverAdmission(domain, sample),
         .local = Locator.udp4(.{ 0, 0, 0, 0 }, broker_port),
         .transport_kind = .udp,
         .on_admitted = .{ .ctx = &admitted, .run = Admitted.run },
@@ -154,6 +139,124 @@ test "a participant with the broker beside SPDP is admitted by the broker over U
     p.mu.lock();
     defer p.mu.unlock();
     try testing.expectEqual(@as(usize, 1), p.discovered_participants.count());
+}
+
+fn serverAdmission(domain: u32, sample: []const u8) @FieldType(ServerDriver.Config, "admission") {
+    return .{
+        .domain_id = domain,
+        .domain_tag = "",
+        .server_sample = sample,
+        .receive_limits = .{ .maximum_frame_bytes = 8192 },
+        .min_lease_ns = 1 * sec,
+        .max_lease_ns = 30 * sec,
+        .establishment_timeout_ns = 5 * sec,
+        .admission_retry_window_ns = 2 * sec,
+        .cookie_lifetime_ns = 1 * sec,
+        .introduction_lifetime_ns = 3 * sec,
+        .max_reply_frame_bytes = 1200,
+        .reply_overhead_bytes = 0,
+        .max_pending = 4,
+        .max_introductions = 4,
+        .max_registrations = 4,
+    };
+}
+
+const Path = enum { tcp4, udp6, tcp6 };
+
+/// A participant with the broker at `path`'s address, on loopback, is
+/// admitted by a broker that starts after it.
+fn admitOver(path: Path, participant_id: u16) !void {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const domain = test_domain.get();
+    var mp: ManualPoll = undefined;
+    try mp.init(alloc);
+    try zzdds.runtime.default_registry.global.install(&mp.runtime);
+    defer {
+        zzdds.runtime.default_registry.global.clear();
+        mp.deinit();
+    }
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = participant_id, .ipv6_enabled = path == .udp6 }, domain, null);
+    defer udp.deinit();
+    if (path != .tcp4 and !zzdds.udp_transport.ipv6LoopbackAvailable()) return error.SkipZigTest;
+    const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), domain, 1_000);
+    const factory = try DomainParticipantFactoryImpl.init(alloc, udp.transport(), disc.toDiscovery(), noop_security, .spec_random, .{});
+    defer {
+        factory.deinit();
+        disc.deinit();
+    }
+
+    const broker_port: u16 = @intCast(7400 + 250 * domain + 10 + 2 * (participant_id + 60));
+    var address_buf: [48]u8 = undefined;
+    const address_text = try switch (path) {
+        .tcp4 => std.fmt.bufPrint(&address_buf, "tcp://127.0.0.1:{d}", .{broker_port}),
+        .udp6 => std.fmt.bufPrint(&address_buf, "udp://[::1]:{d}", .{broker_port}),
+        .tcp6 => std.fmt.bufPrint(&address_buf, "tcp://[::1]:{d}", .{broker_port}),
+    };
+    const addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse(address_text)};
+    var config = config_mod.Config{};
+    config.discovery.broker.enabled = true;
+    config.discovery.broker.addresses = &addresses;
+    config.discovery.broker.bootstrap.attempt_timeout_ms = 1_000;
+    config.discovery.broker.bootstrap.retry_min_delay_ms = 50;
+    config.discovery.broker.bootstrap.retry_max_delay_ms = 200;
+    config.transport.udp.ipv6_enabled = path == .udp6;
+    const dp = factory.createParticipantWithConfig(domain, &.{}, null, 0, config);
+    try testing.expect(dp.ptr != nil.NIL_PTR);
+    defer _ = factory.toDDSFactory().delete_participant(dp);
+    const p: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
+    const client = p.broker_client orelse return error.NoBrokerClient;
+    const rt = p.runtime.?;
+
+    const loopback6: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    var server_udp: ?*UdpTransport = null;
+    defer if (server_udp) |t| t.deinit();
+    var server_tcp: ?*TcpTransport = null;
+    defer if (server_tcp) |t| t.deinit();
+    const server_transport = switch (path) {
+        .udp6 => blk: {
+            server_udp = try UdpTransport.init(alloc, .{ .participant_id = participant_id + 60, .ipv6_enabled = true, .bind_wildcard = true }, domain, null);
+            break :blk server_udp.?.transport();
+        },
+        .tcp4, .tcp6 => blk: {
+            server_tcp = try TcpTransport.init(alloc, .{ .bind_address = if (path == .tcp4) "127.0.0.1" else "::1" });
+            break :blk server_tcp.?.transport();
+        },
+    };
+    try server_transport.attachBackend(rt.backend);
+    const sample = try serverSample(alloc, domain);
+    defer alloc.free(sample);
+    var admitted: Admitted = .{};
+    const server = try ServerDriver.create(alloc, server_transport, rt, .{
+        .admission = serverAdmission(domain, sample),
+        .local = switch (path) {
+            .tcp4 => Locator.tcp4(.{ 127, 0, 0, 1 }, broker_port),
+            .udp6 => Locator.udp6(@splat(0), broker_port),
+            .tcp6 => Locator.tcp6(loopback6, broker_port),
+        },
+        .transport_kind = if (path == .udp6) .udp else .tcp,
+        .on_admitted = .{ .ctx = &admitted, .run = Admitted.run },
+    });
+    defer server.destroy();
+    try server.start();
+    defer server.stop();
+
+    try driveUntil(&mp, client, established);
+    try testing.expectEqual(@as(u32, 1), admitted.count.load(.acquire));
+    // A TCP client has a transport of its own, apart from user data.
+    try testing.expectEqual(path != .udp6, client.tcp != null);
+}
+
+test "a participant with the broker at a TCP address is admitted over a connection of its own" {
+    try admitOver(.tcp4, 3);
+}
+
+test "a participant with the broker at an IPv6 UDP address is admitted from its metatraffic port" {
+    try admitOver(.udp6, 4);
+}
+
+test "a participant with the broker at an IPv6 TCP address is admitted" {
+    try admitOver(.tcp6, 5);
 }
 
 /// An ordinary participant's SPDP sample for `domain`.
@@ -196,7 +299,31 @@ fn driveUntil(mp: *ManualPoll, ctx: anytype, comptime done: fn (@TypeOf(ctx)) bo
     if (!done(ctx)) return error.Timeout;
 }
 
-test "a participant whose SPDP sample cannot fit the broker request in the UDP payload budget is not created" {
+test "a participant without IPv6 is not created with the broker at an IPv6 UDP address" {
+    const alloc = testing.allocator;
+    const domain = test_domain.get();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 6, .ipv6_enabled = false }, domain, null);
+    defer udp.deinit();
+    const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), domain, 1_000);
+    const factory = try DomainParticipantFactoryImpl.init(alloc, udp.transport(), disc.toDiscovery(), noop_security, .spec_random, .{});
+    defer {
+        factory.deinit();
+        disc.deinit();
+    }
+    const addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse("udp://[::1]:7400")};
+    var config = config_mod.Config{};
+    config.discovery.broker.enabled = true;
+    config.discovery.broker.addresses = &addresses;
+    config.transport.udp.ipv6_enabled = false;
+    // Its metatraffic port has no IPv6 socket for the request to leave from.
+    const dp = factory.createParticipantWithConfig(domain, &.{}, null, 0, config);
+    defer if (dp.ptr != nil.NIL_PTR) {
+        _ = factory.toDDSFactory().delete_participant(dp);
+    };
+    try testing.expect(dp.ptr == nil.NIL_PTR);
+}
+
+test "a participant whose SPDP sample cannot fit the broker request in the UDP payload budget, or the TCP sample limit, is not created" {
     const alloc = testing.allocator;
     const domain = test_domain.get();
     const udp = try UdpTransport.init(alloc, .{ .participant_id = 2, .ipv6_enabled = false }, domain, null);
@@ -225,4 +352,18 @@ test "a participant whose SPDP sample cannot fit the broker request in the UDP p
     const fits = factory.createParticipantWithConfig(domain, &qos, null, 0, config);
     try testing.expect(fits.ptr != nil.NIL_PTR);
     try testing.expectEqual(DDS.RETCODE_OK, factory.toDDSFactory().delete_participant(fits));
+
+    // Over TCP, the sample limit bounds it instead.
+    const tcp_addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse("tcp://127.0.0.1:7400")};
+    config.discovery.broker.addresses = &tcp_addresses;
+    config.discovery.broker.bootstrap.tcp_sample_limit_bytes = 2048;
+    const over = factory.createParticipantWithConfig(domain, &qos, null, 0, config);
+    defer if (over.ptr != nil.NIL_PTR) {
+        _ = factory.toDDSFactory().delete_participant(over);
+    };
+    try testing.expect(over.ptr == nil.NIL_PTR);
+    config.discovery.broker.bootstrap.tcp_sample_limit_bytes = null;
+    const within = factory.createParticipantWithConfig(domain, &qos, null, 0, config);
+    try testing.expect(within.ptr != nil.NIL_PTR);
+    try testing.expectEqual(DDS.RETCODE_OK, factory.toDDSFactory().delete_participant(within));
 }

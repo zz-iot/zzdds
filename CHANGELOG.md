@@ -10,6 +10,13 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-02
 
+- Broker client over TCP and IPv6: the participant's broker address may be `udp://` or
+  `tcp://`, IPv4 or IPv6. A UDP request leaves from the metatraffic port, on the
+  address's family (each listened UDP port now also binds an unannounced `::1`, as it
+  does `127.0.0.1`); a TCP client connects on a transport of its own, with
+  `transport.tcp`'s socket options, and its SPDP sample must fit
+  `tcp_sample_limit_bytes`. Still one address, `BROKER_VIEW_ALL` and
+  `BROKER_ALLOW_DEGRADED`.
 - Broker client in the participant: with `discovery.broker.enabled` beside SPDP, a
   participant announces itself as a broker discovery client in SPDP and runs bootstrap
   from its metatraffic unicast port to the broker's ACCEPT

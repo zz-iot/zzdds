@@ -1799,30 +1799,39 @@ pub const DomainParticipantImpl = struct {
         // become due (armCheck).
     }
 
-    /// Sends the broker this participant's SPDP announcement, from its
-    /// metatraffic port, where discovery already listens.
+    /// Sends the broker this participant's SPDP announcement: to a UDP
+    /// broker from its metatraffic port, where discovery already listens;
+    /// to a TCP broker on a connection of the client's own.
     fn startBrokerClient(self: *Self, meta: []const Locator) !void {
-        const port = for (meta) |loc| switch (loc) {
-            .udp_v4 => |u| break u.port,
-            else => {},
-        } else return error.NoMetatrafficPort;
         const sample = (try self.discovery.copyLocalSample(self.alloc)) orelse return error.NoParticipantSample;
         defer self.alloc.free(sample);
-        const client = broker_client.Client.create(self.alloc, self.discovery_transport, self.runtime.?, &self.config.discovery.broker, .{
+        const broker = &self.config.discovery.broker;
+        const client = broker_client.Client.create(self.alloc, self.runtime.?, broker, .{
             .domain_id = @intCast(self.domain_id),
             .domain_tag = self.config.domain.tag,
             .guid_prefix = self.guid.prefix.bytes,
             .sample = sample,
-            .metatraffic_port = port,
+            .udp = self.discovery_transport,
+            .metatraffic = meta,
+            .tcp = self.config.transport.tcp,
             .lease_duration_ms = self.config.participant.lease_duration_ms,
         }) catch |err| {
-            if (err == error.MessageTooLarge) log_mod.dcps.warn(
-                "participant: its {d}-byte SPDP sample makes the broker request exceed the {d}-byte UDP payload budget (discovery.broker.bootstrap.udp_payload_limit_bytes)",
-                .{ sample.len, (self.config.discovery.broker.bootstrap.resolve() catch unreachable).udp_payload_limit_bytes },
-            ) else log_mod.dcps.warn("participant: cannot create its broker client ({s})", .{@errorName(err)});
+            const limits = broker.bootstrap.resolve() catch unreachable;
+            switch (err) {
+                error.MessageTooLarge => if (broker.addresses[0].transport == .udp) log_mod.dcps.warn(
+                    "participant: its {d}-byte SPDP sample makes the broker request exceed the {d}-byte UDP payload budget (discovery.broker.bootstrap.udp_payload_limit_bytes)",
+                    .{ sample.len, limits.udp_payload_limit_bytes },
+                ) else log_mod.dcps.warn(
+                    "participant: its {d}-byte SPDP sample exceeds the {d}-byte TCP sample limit (discovery.broker.bootstrap.tcp_sample_limit_bytes)",
+                    .{ sample.len, limits.tcp_sample_limit_bytes },
+                ),
+                error.NoMetatrafficPort => log_mod.dcps.warn("participant: it has no UDP metatraffic port for the broker request to leave from", .{}),
+                else => log_mod.dcps.warn("participant: cannot create its broker client ({s})", .{@errorName(err)}),
+            }
             return err;
         };
         client.start() catch |err| {
+            log_mod.dcps.warn("participant: cannot start its broker client ({s})", .{@errorName(err)});
             client.stop();
             client.destroy();
             return err;

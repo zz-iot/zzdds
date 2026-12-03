@@ -385,14 +385,12 @@ pub const TcpConnection = struct {
     fn offer(conn: *TcpConnection, frame: []const u8) bool {
         const self = conn.owner;
         var snap: [MAX_RECEIVE_HANDLERS]ReceiveHandler = undefined;
-        var count: usize = 0;
-        {
-            self.handler_mu.lock();
-            defer self.handler_mu.unlock();
-            for (self.handlers.items) |h| {
-                snap[count] = h;
-                count += 1;
-            }
+        const count = self.beginDispatch(&snap);
+        var dframe: DispatchFrame = .{ .owner = self, .prev = dispatch_stack };
+        dispatch_stack = &dframe;
+        defer {
+            dispatch_stack = dframe.prev;
+            self.endDispatch();
         }
         const src = remoteKeyToLocator(&conn.remote);
         var took: [MAX_RECEIVE_HANDLERS]*anyopaque = undefined;
@@ -508,6 +506,12 @@ fn closeConnFdOnce(conn: *TcpConnection) void {
 
 // ── TcpTransport ──────────────────────────────────────────────────────────────
 
+/// One frame per TcpTransport dispatch running on this thread, so that an
+/// unlisten() from inside a handler does not wait for the dispatch that
+/// called it.
+const DispatchFrame = struct { owner: *const TcpTransport, prev: ?*DispatchFrame };
+threadlocal var dispatch_stack: ?*DispatchFrame = null;
+
 pub const TcpTransport = struct {
     alloc: std.mem.Allocator,
     config: schema.TcpConfig,
@@ -542,6 +546,13 @@ pub const TcpTransport = struct {
     /// services call dispatchToHandlers without holding conn_mu.
     handler_mu: Mutex,
     handlers: std.ArrayListUnmanaged(ReceiveHandler),
+    /// Handler calls running now, each from a snapshot of `handlers` that
+    /// may hold a handler unlisten() has since removed. unlisten() waits
+    /// for them, those on its own thread aside (`DispatchFrame`), before it
+    /// returns and its caller frees the handler's ctx. Guarded by
+    /// handler_mu; signaled via dispatch_cond.
+    dispatching: usize = 0,
+    dispatch_cond: Condvar = .{},
 
     listen_fd: ?posix.socket_t,
     listen_port: u16,
@@ -696,17 +707,47 @@ pub const TcpTransport = struct {
 
     fn dispatchToHandlers(self: *Self, data: []const u8, src: Locator, channel: Channel) void {
         var snap: [MAX_RECEIVE_HANDLERS]ReceiveHandler = undefined;
-        var count: usize = 0;
-        {
-            self.handler_mu.lock();
-            defer self.handler_mu.unlock();
-            std.debug.assert(self.handlers.items.len <= snap.len);
-            for (self.handlers.items) |h| {
-                snap[count] = h;
-                count += 1;
-            }
+        const count = self.beginDispatch(&snap);
+        var frame: DispatchFrame = .{ .owner = self, .prev = dispatch_stack };
+        dispatch_stack = &frame;
+        defer {
+            dispatch_stack = frame.prev;
+            self.endDispatch();
         }
         for (snap[0..count]) |h| h.on_receive(h.ctx, data, src, channel);
+    }
+
+    /// Snapshots `handlers` into `snap` and counts a dispatch running from
+    /// it, until `endDispatch`.
+    fn beginDispatch(self: *Self, snap: *[MAX_RECEIVE_HANDLERS]ReceiveHandler) usize {
+        self.handler_mu.lock();
+        defer self.handler_mu.unlock();
+        std.debug.assert(self.handlers.items.len <= snap.len);
+        for (self.handlers.items, 0..) |h, i| snap[i] = h;
+        self.dispatching += 1;
+        return self.handlers.items.len;
+    }
+
+    fn endDispatch(self: *Self) void {
+        self.handler_mu.lock();
+        defer self.handler_mu.unlock();
+        self.dispatching -= 1;
+        // Not only at zero: an unlisten from inside a dispatch waits for
+        // the count to fall to its own.
+        self.dispatch_cond.broadcast();
+    }
+
+    /// Waits until the only dispatches left are this thread's own, which
+    /// can finish only after the caller returns.
+    fn waitDispatchesDrained(self: *Self) void {
+        var own: usize = 0;
+        var f = dispatch_stack;
+        while (f) |frame| : (f = frame.prev) {
+            if (frame.owner == self) own += 1;
+        }
+        self.handler_mu.lock();
+        defer self.handler_mu.unlock();
+        while (self.dispatching > own) self.dispatch_cond.wait(&self.handler_mu);
     }
 
     /// Notify every registered handler's on_channel_closed, if set, that
@@ -714,15 +755,12 @@ pub const TcpTransport = struct {
     /// dispatchToHandlers, for the same lock-discipline reasons.
     fn dispatchChannelClosed(self: *Self, channel: Channel) void {
         var snap: [MAX_RECEIVE_HANDLERS]ReceiveHandler = undefined;
-        var count: usize = 0;
-        {
-            self.handler_mu.lock();
-            defer self.handler_mu.unlock();
-            std.debug.assert(self.handlers.items.len <= snap.len);
-            for (self.handlers.items) |h| {
-                snap[count] = h;
-                count += 1;
-            }
+        const count = self.beginDispatch(&snap);
+        var frame: DispatchFrame = .{ .owner = self, .prev = dispatch_stack };
+        dispatch_stack = &frame;
+        defer {
+            dispatch_stack = frame.prev;
+            self.endDispatch();
         }
         for (snap[0..count]) |h| if (h.on_channel_closed) |cb| cb(h.ctx, channel);
     }
@@ -1436,6 +1474,9 @@ pub const TcpTransport = struct {
         self.conn_mu.unlock();
 
         listener.finish(self);
+        // A dispatch may still call `handler` from its snapshot: the
+        // caller frees its ctx once this returns.
+        self.waitDispatchesDrained();
     }
 
     fn vtUnicastLocators(ctx: *anyopaque, out: *std.ArrayListUnmanaged(Locator), alloc: std.mem.Allocator) anyerror!void {

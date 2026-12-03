@@ -398,6 +398,8 @@ const DrainFrame = struct {
 /// calls. See DrainFrame, cancelQueuedClosuresForCtx, selfDebtForPortEntry.
 threadlocal var drain_stack: ?*DrainFrame = null;
 
+const loopback_v6: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+
 /// One frame per PortEntry.dispatch running on this thread, so that an
 /// unlisten() from inside a receive callback does not wait for the dispatch
 /// that called it.
@@ -587,7 +589,9 @@ const PortEntry = struct {
             dispatch_stack = frame.prev;
             self.mu.lock();
             self.dispatching -= 1;
-            if (self.dispatching == 0) self.pending_cond.broadcast();
+            // Not only at zero: an unlisten from inside a dispatch waits
+            // for the count to fall to its own.
+            self.pending_cond.broadcast();
             self.mu.unlock();
             self.unref();
         }
@@ -1164,6 +1168,9 @@ pub const UdpTransport = struct {
                 if (s.addr_kind == LocatorKind.udp_v6) wildcard_v6 = true;
                 continue;
             }
+            // Only for sending to and receiving from ::1 on this host
+            // (addLoopbackV6Socket), not announced.
+            if (s.addr_kind == LocatorKind.udp_v6 and std.mem.eql(u8, &s.bound_ip, &loopback_v6)) continue;
             const loc: Locator = switch (s.addr_kind) {
                 LocatorKind.udp_v4 => .{ .udp_v4 = .{ .addr = s.bound_ip[12..16].*, .port = meta_port } },
                 LocatorKind.udp_v6 => .{ .udp_v6 = .{ .addr = s.bound_ip, .port = meta_port } },
@@ -1705,6 +1712,7 @@ pub const UdpTransport = struct {
                         self.addUnicastSocket(ia, port, pe.asHandler()) catch |err|
                             log.transport.warn("udp: reserved-port unicast v6 socket port {}: {}", .{ port, err });
                     }
+                    self.addLoopbackV6Socket(port, pe.asHandler());
                 }
             }
             try self.rebuildLocatorsLocked();
@@ -1749,8 +1757,23 @@ pub const UdpTransport = struct {
                 self.addUnicastSocket(loopback, port, pe.asHandler()) catch |err|
                     log.transport.warn("udp: loopback unicast socket port {}: {}", .{ port, err });
             }
+            if (self.config.ipv6_enabled) self.addLoopbackV6Socket(port, pe.asHandler());
         }
         try self.rebuildLocatorsLocked();
+    }
+
+    /// Binds ::1 on `port`, which active_ifaces never holds, so that a
+    /// peer or broker on IPv6 loopback has a socket to send from here and
+    /// to reach. A host without IPv6 has no ::1: then there is none.
+    fn addLoopbackV6Socket(self: *Self, port: u32, handler: ReceiveHandler) void {
+        const loopback = IfAddr{
+            .kind = LocatorKind.udp_v6,
+            .ip = loopback_v6,
+            .name = std.mem.zeroes([16]u8),
+            .flags = 0,
+        };
+        self.addUnicastSocket(loopback, port, handler) catch |err|
+            log.transport.debug("udp: IPv6 loopback unicast socket port {}: {}", .{ port, err });
     }
 
     fn vtJoinMulticast(ctx: *anyopaque, group: *const Locator) anyerror!void {
@@ -2245,6 +2268,14 @@ const BufferSizes = struct {
     }
 };
 
+/// Whether this host has ::1 to bind: hosts without IPv6 have none, and
+/// many with IPv6 loopback have no other IPv6 address.
+pub fn ipv6LoopbackAvailable() bool {
+    const fd = createUnicastSocket(LocatorKind.udp_v6, loopback_v6, 0, .{}) catch return false;
+    socketClose(fd);
+    return true;
+}
+
 fn createUnicastSocket(addr_kind: i32, ip: [16]u8, port: u16, buffers: BufferSizes) !posix.socket_t {
     const family: u32 = if (addr_kind == LocatorKind.udp_v4) posix.AF.INET else posix.AF.INET6;
     const fd = try socketCreate(family, posix.SOCK.DGRAM);
@@ -2641,6 +2672,33 @@ test "a port's last handler may unlisten itself from its own callback" {
     udp.mu.lock();
     defer udp.mu.unlock();
     try std.testing.expect(udp.port_entries.get(port) == null);
+}
+
+test "a port bound per interface has an unannounced IPv6 loopback socket to send to ::1 from" {
+    const alloc = std.testing.allocator;
+    var hp: rt_testing.HostedPoll = undefined;
+    try hp.init(alloc);
+    defer hp.deinit();
+    if (!ipv6LoopbackAvailable()) return error.SkipZigTest;
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 195, .ipv4_enabled = false }, 0, null);
+    defer udp.deinit();
+    try udp.transport().attachBackend(hp.backend());
+    const t = udp.transport();
+    var locs: std.ArrayListUnmanaged(Locator) = .empty;
+    defer locs.deinit(alloc);
+
+    const port: u16 = 7400 + 2 * 195 + 10;
+    const Ignore = struct {
+        fn f(_: *anyopaque, _: []const u8, _: Locator, _: Channel) void {}
+    };
+    var ctx: u8 = 0;
+    const h: ReceiveHandler = .{ .ctx = &ctx, .on_receive = Ignore.f };
+    const local = Locator.udp6(@splat(0), port);
+    try t.listen(&local, h);
+    defer t.unlisten(&local, h);
+    _ = try t.openChannel(&local, &Locator.udp6(loopback_v6, port));
+    try t.unicastLocators(&locs, alloc);
+    for (locs.items) |l| try std.testing.expect(!(l == .udp_v6 and std.mem.eql(u8, &l.udp_v6.addr, &loopback_v6)));
 }
 
 test "two participants share one UdpTransport; independent teardown" {
