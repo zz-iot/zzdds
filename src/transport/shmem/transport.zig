@@ -25,6 +25,7 @@ const log = @import("../../log.zig");
 const platform = @import("platform.zig");
 const inbox_mod = @import("inbox.zig");
 const payloads_mod = @import("payloads.zig");
+pub const Payloads = payloads_mod.Payloads;
 
 const Locator = iface.Locator;
 const Transport = iface.Transport;

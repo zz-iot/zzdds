@@ -35,6 +35,7 @@ const waitset = @import("waitset.zig");
 const Mutex = @import("../util/mutex.zig").Mutex;
 const DefaultQos = @import("default_qos.zig").DefaultQos;
 const adapters = @import("../rtps/protocol_adapters.zig");
+const reader_sm = @import("../rtps/reader_sm.zig");
 const history_mod = @import("../rtps/history.zig");
 const guid_mod = @import("../rtps/guid.zig");
 const unmatched_mod = @import("../rtps/unmatched_cache.zig");
@@ -132,7 +133,7 @@ const noop_pr_vtable = proto.ProtocolReader.Vtable{
         fn f(_: *anyopaque, _: std.mem.Allocator, _: *std.ArrayListUnmanaged(proto.Guid)) anyerror!void {}
     }.f,
     .handle_incoming_change = struct {
-        fn f(_: *anyopaque, _: proto.Guid, _: proto.SequenceNumber, _: proto.RtpsTimestamp, _: [16]u8, _: []const u8, _: proto.ChangeKind, _: ?proto.SequenceNumber, _: ?proto.SequenceNumber, _: ?proto.SequenceNumber, _: ?i64) void {}
+        fn f(_: *anyopaque, _: proto.Guid, _: proto.SequenceNumber, _: proto.RtpsTimestamp, _: [16]u8, _: proto.PayloadRef, _: proto.ChangeKind, _: ?proto.SequenceNumber, _: ?proto.SequenceNumber, _: ?proto.SequenceNumber, _: ?i64) void {}
     }.f,
     .handle_heartbeat = struct {
         fn f(_: *anyopaque, _: proto.Guid, _: proto.EntityId, _: proto.SequenceNumber, _: proto.SequenceNumber, _: i32, _: bool, _: bool) void {}
@@ -895,7 +896,7 @@ pub const TypeSupport = struct {
     /// participant.mu. It must not call DDS APIs or transfer context ownership.
     same_registration: ?*const fn (*anyopaque, *anyopaque) bool = null,
     minimal_identifier: [15]u8 = @splat(0),
-    sample_processor: ?@import("../rtps/reader_sm.zig").SampleProcessor = null,
+    sample_processor: ?reader_sm.SampleProcessor = null,
     /// Opaque context passed as the first argument to all function pointers.
     /// Follows the same convention as Transport and Security plugin vtables.
     /// Zig-native implementations that need no state may pass `undefined`.
@@ -1072,6 +1073,10 @@ pub const DomainParticipantImpl = struct {
     /// network transport (UDP, or TCP) in `composite`, which `transport`
     /// then is (docs/design/shmem-inbox-transport.md#participant-integration).
     owned_shmem_transport: ?*ShmemTransport,
+    /// Its payloads by reference, when it has a segment or can receive
+    /// references: retained, as the transport may close before the last
+    /// queued message is dispatched or discarded (see `finishDestroy`).
+    shmem_payloads: ?*shmem_transport.Payloads = null,
     /// While its inbox is listened on: its locator is announced, and
     /// discovery filters peers' data locators through `transport`. Read by
     /// the locator timer, so atomic.
@@ -1343,6 +1348,10 @@ pub const DomainParticipantImpl = struct {
             .discovery_transport = transport,
             .owned_tcp_transport = owned_tcp,
             .owned_shmem_transport = owned_shmem,
+            .shmem_payloads = if (owned_shmem) |s| if (s.payloads) |p| retained: {
+                p.retain();
+                break :retained p;
+            } else null else null,
             .discovery = discovery,
             .security = security,
             .config = config,
@@ -1389,6 +1398,7 @@ pub const DomainParticipantImpl = struct {
             .mu = .{},
         };
         errdefer alloc.destroy(self);
+        errdefer if (self.shmem_payloads) |p| p.release();
         if (owned_shmem) |s| {
             self.composite = Composite.init(s.transport(), data_transport);
             self.transport = self.composite.transport();
@@ -1516,6 +1526,7 @@ pub const DomainParticipantImpl = struct {
         /// Drops a datagram that was queued and never processed.
         fn discard(req: *runtime_mod.Request) void {
             const item = of(req);
+            item.participant.giveBackRefs(item.data, &item.src);
             item.participant.ingress_budget.release(item.admission);
             destroy(req);
         }
@@ -1526,6 +1537,7 @@ pub const DomainParticipantImpl = struct {
     fn ingressOnReceive(ctx: *anyopaque, raw: []const u8, src: Locator, _: transport_if.Channel) void {
         const self = cast(ctx);
         const adm = self.ingress_budget.admit(IngressBudget.peerKey(raw, src), raw.len) orelse {
+            self.giveBackRefs(raw, &src);
             _ = self.ingress_drops.fetchAdd(1, .monotonic);
             return;
         };
@@ -1539,6 +1551,7 @@ pub const DomainParticipantImpl = struct {
         const self = cast(ctx);
         if (raw.len > self.ingress_budget.maxPeerBytes()) {
             // Never fits: dropped, as an oversized datagram would be.
+            self.giveBackRefs(raw, &src);
             _ = self.ingress_drops.fetchAdd(1, .monotonic);
             return true;
         }
@@ -1560,10 +1573,10 @@ pub const DomainParticipantImpl = struct {
 
     /// Queues a copy of `raw`, for which `adm` took room.
     fn queueIngress(self: *Self, raw: []const u8, src: Locator, adm: IngressBudget.Admission) void {
-        const item = self.alloc.create(Ingress) catch return self.dropIngress(adm);
+        const item = self.alloc.create(Ingress) catch return self.dropIngress(raw, &src, adm);
         const data = self.alloc.dupe(u8, raw) catch {
             self.alloc.destroy(item);
-            return self.dropIngress(adm);
+            return self.dropIngress(raw, &src, adm);
         };
         item.* = .{ .alloc = self.alloc, .participant = self, .src = src, .data = data, .admission = adm };
         item.req.on_done = Ingress.destroy;
@@ -1575,7 +1588,8 @@ pub const DomainParticipantImpl = struct {
         };
     }
 
-    fn dropIngress(self: *Self, adm: IngressBudget.Admission) void {
+    fn dropIngress(self: *Self, raw: []const u8, src: *const Locator, adm: IngressBudget.Admission) void {
+        self.giveBackRefs(raw, src);
         self.ingress_budget.release(adm);
         _ = self.ingress_drops.fetchAdd(1, .monotonic);
     }
@@ -1589,6 +1603,8 @@ pub const DomainParticipantImpl = struct {
         const alloc = self.alloc;
         self.ingress.deinit();
         self.timers.deinit();
+        // After ingress: a message queued there may still give back references.
+        if (self.shmem_payloads) |p| p.release();
         self.listener_group.deinit();
         const rt = self.runtime.?;
         const hook = self.on_destroy;
@@ -2567,7 +2583,7 @@ pub const DomainParticipantImpl = struct {
         adapter.setKeyed(registered_keyed orelse false);
         // Large payloads from the participant's shared-memory segment, lent
         // to same-host readers by reference.
-        if (self.owned_shmem_transport) |s| if (s.payloads) |p| if (p.segment != null) adapter.setLender(p.lender());
+        if (self.shmem_payloads) |p| if (p.segment != null) adapter.setLender(p.lender());
 
         const pw = adapter.toProtocolWriter();
 
@@ -2692,6 +2708,10 @@ pub const DomainParticipantImpl = struct {
             .max_samples = self.config.rtps.reassembly_max_samples,
             .max_bytes = self.config.rtps.reassembly_max_bytes,
         });
+        if (self.config.transport.shmem.payloads) if (self.shmem_payloads) |p| {
+            p.retain();
+            adapter.reader.setClaims(claimHooks(p));
+        };
 
         const pr = adapter.toProtocolReader();
 
@@ -3173,7 +3193,8 @@ pub const DomainParticipantImpl = struct {
             .source_timestamp = c.ts,
             .instance_handle = history_mod.INSTANCE_HANDLE_NIL,
             .key_hash = c.key_hash orelse std.mem.zeroes([16]u8),
-            .data = c.payload,
+            .data = c.payload.bytes,
+            .owner = c.payload.owner,
             .coherent_set_sn = c.coherent_set_sn,
             .group_seq_num = c.group_seq_num,
             .group_coherent_sn = c.group_coherent_sn,
@@ -3190,7 +3211,7 @@ pub const DomainParticipantImpl = struct {
         sn: anytype,
         ts: time_mod.RtpsTimestamp,
         key_hash: ?[16]u8,
-        payload: []const u8,
+        payload: history_mod.PayloadRef,
         kind: history_mod.ChangeKind,
         coherent_set_sn: ?history_mod.SequenceNumber,
         group_seq_num: ?history_mod.SequenceNumber,
@@ -3204,7 +3225,7 @@ pub const DomainParticipantImpl = struct {
             writer_guid: Guid,
             sn: @TypeOf(sn),
             ts: time_mod.RtpsTimestamp,
-            payload: []const u8,
+            payload: history_mod.PayloadRef,
             kind: history_mod.ChangeKind,
             coherent_set_sn: ?history_mod.SequenceNumber,
             group_seq_num: ?history_mod.SequenceNumber,
@@ -3230,7 +3251,7 @@ pub const DomainParticipantImpl = struct {
                 .entity_kind = dw_bytes[offset + 15],
             };
             if (eid.eql(EntityIds.unknown)) continue;
-            self.dispatchToReaders(eid, .{ .key_hash = key_hash, .payload = payload, .kind = kind }, ctx);
+            self.dispatchToReaders(eid, .{ .key_hash = key_hash, .payload = payload.bytes, .kind = kind }, ctx);
         }
     }
 
@@ -3240,8 +3261,97 @@ pub const DomainParticipantImpl = struct {
     //
     // Lock order: participant.mu → StatefulReader.mu (correct order).
 
-    fn userDataOnReceive(ctx: *anyopaque, raw: []const u8, _: Locator, _: transport_if.Channel) void {
+    /// The payloads a message's references name, resolved before any of its
+    /// submessages is dispatched, so that one failing later strands none
+    /// (docs/design/shmem-payload-segments.md, Receiving a reference). In
+    /// message order; null for one that couldn't be had, whose sample is
+    /// lost.
+    const Resolved = struct {
+        refs: [max]?history_mod.PayloadRef = undefined,
+        len: usize = 0,
+        next: usize = 0,
+
+        /// Past this many in one message, the rest are given back and
+        /// their samples lost. A writer sends one per message.
+        const max = 32;
+
+        /// The next reference's payload, in message order.
+        fn take(self: *Resolved) ?history_mod.PayloadRef {
+            if (self.next >= self.len) return null;
+            defer self.next += 1;
+            return self.refs[self.next];
+        }
+
+        /// The adapter's own holds: what no reader kept is given back.
+        fn release(self: *const Resolved) void {
+            for (self.refs[0..self.len]) |r| if (r) |p| p.release();
+        }
+    };
+
+    /// Resolves the references in `raw`, a message from `src`. Only the
+    /// shared-memory transport delivers them: from any other source, or
+    /// without payloads, there is nothing to resolve, and their DATAs are
+    /// dropped.
+    fn resolveRefs(self: *Self, raw: []const u8, src: *const Locator) Resolved {
+        var out: Resolved = .{};
+        const p = self.payloads() orelse return out;
+        if (src.* != .shmem) return out;
+        var it = parser_mod.MessageIterator.init(raw) catch return out;
+        var params: [32]submsg_mod.InlineQosParam = undefined;
+        while (it.next(&params) catch null) |sm| switch (sm) {
+            .data => |d| if (d.payloadRef()) |r| {
+                if (out.len == Resolved.max) {
+                    p.giveBack(src, r);
+                    continue;
+                }
+                out.refs[out.len] = p.resolve(src, r);
+                out.len += 1;
+            },
+            else => {},
+        };
+        return out;
+    }
+
+    /// The participant's payloads by reference, if it has shared memory.
+    fn payloads(self: *const Self) ?*shmem_transport.Payloads {
+        return self.shmem_payloads;
+    }
+
+    /// Gives back the references in `raw`, a message from `src` dropped
+    /// before it was dispatched: from the lane on, this participant owns
+    /// them (Receiving a reference).
+    /// A reader's claims, on `p`, which the reader holds until it is gone:
+    /// it can outlive the transport (docs/design/shmem-payload-segments.md,
+    /// The reader table).
+    fn claimHooks(p: *shmem_transport.Payloads) reader_sm.ClaimHooks {
+        const H = struct {
+            fn matched(ctx: *anyopaque, loc: *const Locator) void {
+                payloadsOf(ctx).matchedAt(loc);
+            }
+            fn unmatched(ctx: *anyopaque, loc: *const Locator) void {
+                payloadsOf(ctx).unmatchedAt(loc);
+            }
+            fn release(ctx: *anyopaque) void {
+                payloadsOf(ctx).release();
+            }
+            fn payloadsOf(ctx: *anyopaque) *shmem_transport.Payloads {
+                return @ptrCast(@alignCast(ctx));
+            }
+        };
+        return .{ .ctx = p, .matched = H.matched, .unmatched = H.unmatched, .release = H.release };
+    }
+
+    fn giveBackRefs(self: *const Self, raw: []const u8, src: *const Locator) void {
+        if (self.payloads()) |p| p.giveBackMessage(src, raw);
+    }
+
+    fn userDataOnReceive(ctx: *anyopaque, raw: []const u8, from: Locator, _: transport_if.Channel) void {
         const self = cast(ctx);
+
+        // Its references first: once dispatched, what no reader kept is
+        // given back.
+        var resolved = self.resolveRefs(raw, &from);
+        defer resolved.release();
 
         var it = parser_mod.MessageIterator.init(raw) catch return;
         var param_buf: [32]submsg_mod.InlineQosParam = undefined;
@@ -3265,6 +3375,12 @@ pub const DomainParticipantImpl = struct {
                     src_prefix = src.guid_prefix;
                 },
                 .data => |d| {
+                    // Taken in message order, before anything skips the DATA. A
+                    // reference that couldn't be had loses its sample.
+                    const payload: history_mod.PayloadRef = if (d.payloadRef() != null)
+                        resolved.take() orelse continue
+                    else
+                        .borrowed(d.serialized_payload);
                     if (!dst_prefix.eql(GuidPrefix.unknown) and
                         !dst_prefix.eql(self.guid.prefix)) continue;
 
@@ -3278,7 +3394,7 @@ pub const DomainParticipantImpl = struct {
 
                     if (d.inline_qos) |iq| {
                         if (iq.get(.directed_write)) |dw_bytes| {
-                            dispatchDirectedWrite(self, dw_bytes, d.isLittleEndian(), writer_guid, d.writer_sn, current_ts, key_hash, d.serialized_payload, kind, coherent_set_sn, group_seq_num, group_coherent_sn, lifespan_ns);
+                            dispatchDirectedWrite(self, dw_bytes, d.isLittleEndian(), writer_guid, d.writer_sn, current_ts, key_hash, payload, kind, coherent_set_sn, group_seq_num, group_coherent_sn, lifespan_ns);
                             continue;
                         }
                     }
@@ -3289,7 +3405,7 @@ pub const DomainParticipantImpl = struct {
                         writer_guid: Guid,
                         sn: @TypeOf(d.writer_sn),
                         ts: time_mod.RtpsTimestamp,
-                        payload: []const u8,
+                        payload: history_mod.PayloadRef,
                         kind: history_mod.ChangeKind,
                         coherent_set_sn: ?history_mod.SequenceNumber,
                         group_seq_num: ?history_mod.SequenceNumber,
@@ -3301,11 +3417,11 @@ pub const DomainParticipantImpl = struct {
                         }
                         pub const hold = holdData;
                     };
-                    self.dispatchToReaders(d.reader_entity_id, .{ .key_hash = key_hash, .payload = d.serialized_payload, .kind = kind }, Deliver{
+                    self.dispatchToReaders(d.reader_entity_id, .{ .key_hash = key_hash, .payload = payload.bytes, .kind = kind }, Deliver{
                         .writer_guid = writer_guid,
                         .sn = d.writer_sn,
                         .ts = current_ts,
-                        .payload = d.serialized_payload,
+                        .payload = payload,
                         .kind = kind,
                         .coherent_set_sn = coherent_set_sn,
                         .group_seq_num = group_seq_num,

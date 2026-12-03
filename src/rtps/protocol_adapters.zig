@@ -737,14 +737,14 @@ pub const RtpsProtocolReader = struct {
     }
 
     /// Deliver a DATA submessage from the RTPS message dispatcher.
-    /// `serialized_payload` is borrowed — the cache makes its own copy.
+    /// `payload` is valid for the call: the reader keeps a handle to it.
     fn vtHandleIncomingChange(
         ctx: *anyopaque,
         writer_guid: Guid,
         sn: history_mod.SequenceNumber,
         source_timestamp: history_mod.RtpsTimestamp,
         key_hash: [16]u8,
-        serialized_payload: []const u8,
+        payload: history_mod.PayloadRef,
         kind: history_mod.ChangeKind,
         coherent_set_sn: ?history_mod.SequenceNumber,
         group_seq_num: ?history_mod.SequenceNumber,
@@ -759,7 +759,8 @@ pub const RtpsProtocolReader = struct {
             .source_timestamp = source_timestamp,
             .instance_handle = history_mod.INSTANCE_HANDLE_NIL,
             .key_hash = key_hash,
-            .data = serialized_payload,
+            .data = payload.bytes,
+            .owner = payload.owner,
             .coherent_set_sn = coherent_set_sn,
             .group_seq_num = group_seq_num,
             .group_coherent_sn = group_coherent_sn,
@@ -773,7 +774,7 @@ pub const RtpsProtocolReader = struct {
                 if (cb.on_writer_alive) |f| f(cb.ctx, writer_guid, .data);
             }
         }
-        // handleData stores a copy.
+        // handleData keeps a handle: a copy only of a borrowed payload.
         self.reader.handleData(writer_guid, change) catch {};
     }
 

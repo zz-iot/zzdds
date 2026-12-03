@@ -38,6 +38,7 @@ pub const SequenceNumber = history_mod.SequenceNumber;
 pub const CacheChange = history_mod.CacheChange;
 pub const Payload = history_mod.Payload;
 pub const PayloadLoan = history_mod.PayloadLoan;
+pub const PayloadRef = history_mod.PayloadRef;
 pub const payload_loan_alignment = history_mod.payload_loan_alignment;
 pub const CoherentFlushMode = history_mod.CoherentFlushMode;
 pub const GroupCoherentSet = history_mod.GroupCoherentSet;
@@ -725,17 +726,19 @@ pub const ProtocolReader = struct {
         ) anyerror!void,
 
         /// Called by the participant's RTPS message dispatcher when a DATA
-        /// submessage arrives addressed to this reader.  `serialized_payload`
-        /// is BORROWED — valid only for the duration of this call.
-        /// The implementation copies it into the history cache if the writer
-        /// is matched; otherwise it is a no-op.
+        /// submessage arrives addressed to this reader. `payload` is valid for
+        /// the call: a reader that keeps it keeps a handle (`PayloadRef.keep`),
+        /// copying it only if it is borrowed. A payload by reference into
+        /// another participant's segment has an owner, and is held, not
+        /// copied. The implementation keeps it if the writer is matched;
+        /// otherwise it is a no-op.
         handle_incoming_change: *const fn (
             ctx: *anyopaque,
             writer_guid: Guid,
             sn: SequenceNumber,
             source_timestamp: RtpsTimestamp,
             key_hash: [16]u8,
-            serialized_payload: []const u8,
+            payload: PayloadRef,
             kind: ChangeKind,
             coherent_set_sn: ?SequenceNumber,
             group_seq_num: ?SequenceNumber,
@@ -861,7 +864,7 @@ pub const ProtocolReader = struct {
         sn: SequenceNumber,
         source_timestamp: RtpsTimestamp,
         key_hash: [16]u8,
-        serialized_payload: []const u8,
+        payload: PayloadRef,
         kind: ChangeKind,
         coherent_set_sn: ?SequenceNumber,
         group_seq_num: ?SequenceNumber,
@@ -874,7 +877,7 @@ pub const ProtocolReader = struct {
             sn,
             source_timestamp,
             key_hash,
-            serialized_payload,
+            payload,
             kind,
             coherent_set_sn,
             group_seq_num,

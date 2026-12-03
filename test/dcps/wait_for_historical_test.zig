@@ -515,9 +515,9 @@ test "wait_for_historical_data: returns OK after history fully delivered (data b
     var payload = [_]u8{ 0x00, 0x01, 0x00, 0x00, 0xAB, 0xCD };
 
     // Deliver SN=1,2,3 before the first HEARTBEAT arrives.
-    dr_impl.proto_reader.handleIncomingChange(writer_guid, 1, ts, kh, &payload, .alive, null, null, null, null);
-    dr_impl.proto_reader.handleIncomingChange(writer_guid, 2, ts, kh, &payload, .alive, null, null, null, null);
-    dr_impl.proto_reader.handleIncomingChange(writer_guid, 3, ts, kh, &payload, .alive, null, null, null, null);
+    dr_impl.proto_reader.handleIncomingChange(writer_guid, 1, ts, kh, .borrowed(&payload), .alive, null, null, null, null);
+    dr_impl.proto_reader.handleIncomingChange(writer_guid, 2, ts, kh, .borrowed(&payload), .alive, null, null, null, null);
+    dr_impl.proto_reader.handleIncomingChange(writer_guid, 3, ts, kh, .borrowed(&payload), .alive, null, null, null, null);
 
     // Before HB: history_established=false → timeout.
     const rc1 = dr_raw.vtable.wait_for_historical_data(dr_raw.ptr, &DURATION_ZERO);
@@ -570,12 +570,12 @@ test "wait_for_historical_data: returns OK once pending data fills history floor
     try testing.expectEqual(DDS.RETCODE_TIMEOUT, rc1);
 
     // Deliver SN=1 only — still short of floor (2).
-    dr_impl.proto_reader.handleIncomingChange(writer_guid, 1, ts, kh, &payload, .alive, null, null, null, null);
+    dr_impl.proto_reader.handleIncomingChange(writer_guid, 1, ts, kh, .borrowed(&payload), .alive, null, null, null, null);
     const rc2 = dr_raw.vtable.wait_for_historical_data(dr_raw.ptr, &DURATION_ZERO);
     try testing.expectEqual(DDS.RETCODE_TIMEOUT, rc2);
 
     // Deliver SN=2 — cumulativeAck=2 >= floor=2 → OK.
-    dr_impl.proto_reader.handleIncomingChange(writer_guid, 2, ts, kh, &payload, .alive, null, null, null, null);
+    dr_impl.proto_reader.handleIncomingChange(writer_guid, 2, ts, kh, .borrowed(&payload), .alive, null, null, null, null);
     const rc3 = dr_raw.vtable.wait_for_historical_data(dr_raw.ptr, &DURATION_ZERO);
     try testing.expectEqual(DDS.RETCODE_OK, rc3);
     try testing.expectEqual(@as(usize, 2), available(dr_impl));
@@ -616,8 +616,8 @@ test "wait_for_historical_data: history the reader rejects for RESOURCE_LIMITS f
 
     // The writer's history is two samples; the reader has room for one.
     dr_impl.proto_reader.handleHeartbeat(writer_guid, EntityIds.unknown, 1, 2, 1, false, false);
-    dr_impl.proto_reader.handleIncomingChange(writer_guid, 1, ts, kh, &payload, .alive, null, null, null, null);
-    dr_impl.proto_reader.handleIncomingChange(writer_guid, 2, ts, kh, &payload, .alive, null, null, null, null);
+    dr_impl.proto_reader.handleIncomingChange(writer_guid, 1, ts, kh, .borrowed(&payload), .alive, null, null, null, null);
+    dr_impl.proto_reader.handleIncomingChange(writer_guid, 2, ts, kh, .borrowed(&payload), .alive, null, null, null, null);
     try testing.expectEqual(@as(usize, 1), available(dr_impl));
 
     // The second sample was rejected: that history cannot arrive complete.
@@ -695,9 +695,9 @@ test "wait_for_historical_data: a writer lost before delivering its history leav
     // History is SNs 1-4: 1 arrives, a GAP drops 3, 4 arrives out of
     // order, 2 never does.
     dr_impl.proto_reader.handleHeartbeat(writer_guid, EntityIds.unknown, 1, 4, 1, true, false);
-    dr_impl.proto_reader.handleIncomingChange(writer_guid, 1, ts, kh, &payload, .alive, null, null, null, null);
+    dr_impl.proto_reader.handleIncomingChange(writer_guid, 1, ts, kh, .borrowed(&payload), .alive, null, null, null, null);
     dr_impl.proto_reader.handleGap(writer_guid, 3, .{ .base = 4, .num_bits = 0, .bitmap = std.mem.zeroes([8]u32) });
-    dr_impl.proto_reader.handleIncomingChange(writer_guid, 4, ts, kh, &payload, .alive, null, null, null, null);
+    dr_impl.proto_reader.handleIncomingChange(writer_guid, 4, ts, kh, .borrowed(&payload), .alive, null, null, null, null);
     try testing.expectEqual(DDS.RETCODE_TIMEOUT, dr_raw.vtable.wait_for_historical_data(dr_raw.ptr, &DURATION_ZERO));
     var lost: DDS.SampleLostStatus = undefined;
     try testing.expectEqual(DDS.RETCODE_OK, dr_raw.vtable.get_sample_lost_status(dr_raw.ptr, &lost));

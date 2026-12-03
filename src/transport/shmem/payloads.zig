@@ -73,6 +73,10 @@ pub const Payloads = struct {
     no_refs: std.AutoHashMapUnmanaged(Key, void) = .empty,
 
     // For diagnostics and tests.
+    /// References lent: sent, or taken back if dropped.
+    lent: std.atomic.Value(u32) = .init(0),
+    /// References resolved to a payload held.
+    resolved: std.atomic.Value(u32) = .init(0),
     /// References dropped and given back: refused, or to an entry gone
     /// copies-only.
     refused: std.atomic.Value(u32) = .init(0),
@@ -185,7 +189,8 @@ pub const Payloads = struct {
         return true;
     }
 
-    /// The key of the same-host reader participant at `loc`.
+    /// The key of the participant at `loc`, if it is another on this host
+    /// reached through shared memory.
     fn readerKey(self: *const Payloads, loc: *const Locator) ?Key {
         return switch (loc.*) {
             .shmem => |s| if (s.host == self.host and s.key != 0 and s.key != self.key) s.key else null,
@@ -206,6 +211,7 @@ pub const Payloads = struct {
         }
         const entry = seg.entryOf(key) orelse return null;
         const ref = seg.lend(entry, key, lent.chunk, self.quota) orelse return null;
+        _ = self.lent.fetchAdd(1, .monotonic);
         return .{
             .segment = self.key,
             .extent = ref.extent,
@@ -310,6 +316,17 @@ pub const Payloads = struct {
         w.claim(self);
     }
 
+    /// `matched`, for a writer reached at `loc`: nothing unless it is a
+    /// shared-memory locator of another participant on this host.
+    pub fn matchedAt(self: *Payloads, loc: *const Locator) void {
+        if (self.readerKey(loc)) |k| self.matched(k);
+    }
+
+    /// `unmatched`, for a writer `matchedAt` counted.
+    pub fn unmatchedAt(self: *Payloads, loc: *const Locator) void {
+        if (self.readerKey(loc)) |k| self.unmatched(k);
+    }
+
     /// A match `matched` counted is gone. Once none is left and nothing of
     /// that segment is held, its entry is marked departing, and the segment
     /// is unmapped once no reference to it is still on its way.
@@ -380,6 +397,7 @@ pub const Payloads = struct {
             // A second reader endpoint, or a retransmission: the chunk is
             // held already.
             remote.giveBack(entry, ref);
+            _ = self.resolved.fetchAdd(1, .monotonic);
             return .{ .bytes = bytes, .owner = &h.owner };
         };
         w.holds.ensureUnusedCapacity(self.gpa, 1) catch return self.refuse(w, ref);
@@ -389,6 +407,7 @@ pub const Payloads = struct {
         w.holds.putAssumeCapacity(at, h);
         w.live += 1;
         self.retain();
+        _ = self.resolved.fetchAdd(1, .monotonic);
         return .{ .bytes = bytes, .owner = &h.owner };
     }
 

@@ -711,9 +711,9 @@ test "checked registration installs the processor on a real legacy DataReader" {
     const pr = protocol.?;
     const writer = checkedGuid(64, 2);
     _ = try pr.addMatchedWriter(&.{ .guid = writer, .unicast_locators = &.{}, .multicast_locators = &.{}, .reliability = .best_effort });
-    pr.handleIncomingChange(writer, 1, .zero, @splat(0xcc), &.{ 0xff, 0 }, .alive, null, null, null, null);
+    pr.handleIncomingChange(writer, 1, .zero, @splat(0xcc), .borrowed(&.{ 0xff, 0 }), .alive, null, null, null, null);
     try testing.expectEqual(@as(usize, 0), dr.pending.items.len);
-    pr.handleIncomingChange(writer, 1, .zero, @splat(0xcc), &.{ 1, 0 }, .alive, null, null, null, null);
+    pr.handleIncomingChange(writer, 1, .zero, @splat(0xcc), .borrowed(&.{ 1, 0 }), .alive, null, null, null, null);
     try testing.expectEqual(@as(usize, 1), dr.pending.items.len);
     // A conflicting or newly checked install must not alter an existing topic.
     const late = fx.dp.create_topic("LateCheckedTopic", "LateCheckedType", .{}, null, 0);

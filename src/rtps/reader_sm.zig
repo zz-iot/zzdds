@@ -138,6 +138,9 @@ pub const WriterProxy = struct {
     /// construction, and moved on lease refresh in addMatchedWriter) — never
     /// per-send.
     selected_locators: std.ArrayListUnmanaged(Locator),
+    /// The shared-memory locator its reader counted a claim for, in the
+    /// writer participant's payload segment (`StatefulReader.claims`).
+    claimed: ?Locator = null,
     /// Disjoint set of all SNs received from this writer.
     /// cumulativeAck() gives the highest contiguous SN from SN 1.
     received: ReceivedSet,
@@ -294,6 +297,19 @@ pub const SampleProcessor = struct {
 /// Reliable reader with per-writer tracking and ACKNACK generation.
 /// Typical use: SEDP endpoint discovery reception.
 /// Thread-safe: all public methods lock `mu`.
+/// The participant's claims on other participants' payload segments
+/// (`StatefulReader.claims`): one count per matched writer reached through
+/// a shared-memory locator. Called under the reader's lock; must not call
+/// back into it.
+pub const ClaimHooks = struct {
+    ctx: *anyopaque,
+    matched: *const fn (ctx: *anyopaque, loc: *const Locator) void,
+    unmatched: *const fn (ctx: *anyopaque, loc: *const Locator) void,
+    /// The reader is gone, with every claim it counted let go: it held
+    /// `ctx` until now.
+    release: *const fn (ctx: *anyopaque) void,
+};
+
 pub const StatefulReader = struct {
     alloc: std.mem.Allocator,
     guid: Guid,
@@ -301,6 +317,11 @@ pub const StatefulReader = struct {
     writer_proxies: std.ArrayListUnmanaged(WriterProxy),
     callback: ?DataCallback,
     sample_processor: ?SampleProcessor = null,
+    /// Told of each matched writer reached through shared memory, and of
+    /// its unmatching, so the participant holds an entry in that writer
+    /// participant's payload segment while any match lasts
+    /// (docs/design/shmem-payload-segments.md, The reader table).
+    claims: ?ClaimHooks = null,
     /// Per matched writer (see setReassemblyLimits).
     reassembly_limits: ReassemblyLimits = .{},
     /// Per matched writer (see setPendingLimits).
@@ -383,8 +404,39 @@ pub const StatefulReader = struct {
         self.sample_processor = processor;
     }
 
+    /// Claims from now on go to `hooks`. Before any match.
+    pub fn setClaims(self: *Self, hooks: ClaimHooks) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.claims = hooks;
+    }
+
+    /// Counts a claim for `wp`'s shared-memory locator, if it is reached by
+    /// one, after letting go of the one it counted before. Under `mu`.
+    fn reclaimLocked(self: *Self, wp: *WriterProxy) void {
+        const hooks = self.claims orelse return;
+        const now: ?Locator = for (wp.selected_locators.items) |l| {
+            if (l == .shmem) break l;
+        } else null;
+        if (wp.claimed) |c| if (now) |n| if (c.eql(n)) return;
+        self.unclaimLocked(wp);
+        if (now) |n| hooks.matched(hooks.ctx, &n);
+        wp.claimed = now;
+    }
+
+    /// Lets go of the claim counted for `wp`, if any. Under `mu`.
+    fn unclaimLocked(self: *Self, wp: *WriterProxy) void {
+        const c = wp.claimed orelse return;
+        wp.claimed = null;
+        if (self.claims) |hooks| hooks.unmatched(hooks.ctx, &c);
+    }
+
     pub fn deinit(self: *Self) void {
-        for (self.writer_proxies.items) |*wp| wp.deinit(self.alloc);
+        for (self.writer_proxies.items) |*wp| {
+            self.unclaimLocked(wp);
+            wp.deinit(self.alloc);
+        }
+        if (self.claims) |hooks| hooks.release(hooks.ctx);
         self.writer_proxies.deinit(self.alloc);
         std.debug.assert(self.history_waits.items.len == 0);
         self.history_waits.deinit(self.alloc);
@@ -482,6 +534,7 @@ pub const StatefulReader = struct {
                 wp.unicast_locators = proxy.unicast_locators;
                 wp.multicast_locators = proxy.multicast_locators;
                 wp.selected_locators = proxy.selected_locators;
+                self.reclaimLocked(wp);
                 wp.reliable = proxy.reliable;
                 wp.is_local = proxy.is_local;
                 // Dispose the incoming proxy's empty tracking fields cleanly.
@@ -501,6 +554,7 @@ pub const StatefulReader = struct {
         };
         if (commit) |c| c.install(c.ctx, true);
         const new_wp = &self.writer_proxies.items[self.writer_proxies.items.len - 1];
+        self.reclaimLocked(new_wp);
         self.last_match_id += 1;
         new_wp.match_id = self.last_match_id;
 
@@ -601,6 +655,7 @@ pub const StatefulReader = struct {
             if (self.writer_proxies.items[i].guid.eql(guid)) {
                 was_ready = was_ready or self.writer_proxies.items[i].protocol_ready;
                 lost +|= undeliveredHistory(&self.writer_proxies.items[i]);
+                self.unclaimLocked(&self.writer_proxies.items[i]);
                 self.writer_proxies.items[i].deinit(self.alloc);
                 _ = self.writer_proxies.swapRemove(i);
                 out.removed = true;
@@ -2751,4 +2806,62 @@ test "StatefulReader pending limits: a change past the byte limit is not held" {
     try reader.handleData(wguid, pendingChange(53, 3, "abcd"));
     try testing.expectEqual(@as(usize, 1), wp.pending_changes.items.len);
     try testing.expect(!wp.received.contains(3));
+}
+
+/// Counts the claims a reader makes, per locator key.
+const ClaimCounter = struct {
+    counts: [4]i32 = @splat(0),
+    released: bool = false,
+
+    fn matched(ctx: *anyopaque, loc: *const Locator) void {
+        const self: *ClaimCounter = @ptrCast(@alignCast(ctx));
+        self.counts[loc.shmem.key] += 1;
+    }
+    fn unmatched(ctx: *anyopaque, loc: *const Locator) void {
+        const self: *ClaimCounter = @ptrCast(@alignCast(ctx));
+        self.counts[loc.shmem.key] -= 1;
+    }
+    fn release(ctx: *anyopaque) void {
+        const self: *ClaimCounter = @ptrCast(@alignCast(ctx));
+        self.released = true;
+    }
+    fn hooks(self: *ClaimCounter) ClaimHooks {
+        return .{ .ctx = self, .matched = matched, .unmatched = unmatched, .release = release };
+    }
+};
+
+test "StatefulReader: a claim per writer reached through shared memory, moved when its locator changes, and let go when unmatched or the reader is gone" {
+    var counter: ClaimCounter = .{};
+    var nctx: u8 = 0;
+    const t = Transport{ .ctx = &nctx, .vtable = &@import("writer_sm.zig").test_null_vtable };
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(20, 0xC7), t, true);
+    reader.setClaims(counter.hooks());
+    const a: Locator = .{ .shmem = .{ .host = 1, .key = 1, .version = 2 } };
+    const b: Locator = .{ .shmem = .{ .host = 1, .key = 2, .version = 2 } };
+    const udp = Locator.udp4(.{ 10, 0, 0, 2 }, 7411);
+    const w1 = makeGuid(21, 0xC2);
+    const w2 = makeGuid(22, 0xC2);
+    const w3 = makeGuid(23, 0xC2);
+
+    try reader.addMatchedWriter(try WriterProxy.init(testing.allocator, w1, &.{a}, &.{}, true));
+    try reader.addMatchedWriter(try WriterProxy.init(testing.allocator, w2, &.{a}, &.{}, true));
+    try reader.addMatchedWriter(try WriterProxy.init(testing.allocator, w3, &.{udp}, &.{}, true));
+    try testing.expectEqual([4]i32{ 0, 2, 0, 0 }, counter.counts);
+
+    // Refreshed at the same locator: nothing changes; at another: the
+    // claim moves.
+    _ = try reader.addOrRefreshMatchedWriter(try WriterProxy.init(testing.allocator, w1, &.{a}, &.{}, true));
+    try testing.expectEqual([4]i32{ 0, 2, 0, 0 }, counter.counts);
+    _ = try reader.addOrRefreshMatchedWriter(try WriterProxy.init(testing.allocator, w1, &.{b}, &.{}, true));
+    try testing.expectEqual([4]i32{ 0, 1, 1, 0 }, counter.counts);
+    _ = try reader.addOrRefreshMatchedWriter(try WriterProxy.init(testing.allocator, w1, &.{udp}, &.{}, true));
+    try testing.expectEqual([4]i32{ 0, 1, 0, 0 }, counter.counts);
+
+    reader.removeMatchedWriter(w3);
+    reader.removeMatchedWriter(w1);
+    try testing.expectEqual([4]i32{ 0, 1, 0, 0 }, counter.counts);
+    try testing.expect(!counter.released);
+    reader.deinit();
+    try testing.expectEqual([4]i32{ 0, 0, 0, 0 }, counter.counts);
+    try testing.expect(counter.released);
 }
