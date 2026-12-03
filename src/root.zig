@@ -184,6 +184,7 @@ test {
     _ = @import("transport/monitor/polling.zig");
     _ = @import("transport/shmem/platform.zig");
     _ = @import("transport/shmem/inbox.zig");
+    _ = @import("transport/shmem/segment.zig");
     _ = @import("transport/shmem/transport.zig");
     _ = @import("transport/composite.zig");
     _ = @import("discovery/interface.zig");

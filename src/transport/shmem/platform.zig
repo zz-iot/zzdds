@@ -16,6 +16,7 @@ const c = std.c;
 const sock = @import("../../util/sock.zig");
 const guid_gen = @import("../../util/guid_gen.zig");
 const log = @import("../../log.zig");
+const segment = @import("segment.zig");
 
 const is_windows = builtin.os.tag == .windows;
 const is_linux = builtin.os.tag == .linux;
@@ -931,6 +932,12 @@ pub const LockFile = struct {
         return error.Unavailable;
     }
 
+    /// For tests: lets the lock go as a crash does. On POSIX the file stays,
+    /// unlocked, for a sweep to find; on Windows the kernel removes it.
+    pub fn abandon(self: LockFile) void {
+        closeFile(self.file);
+    }
+
     /// Removes the lock file: the participant's last step, after it has
     /// removed its socket and shared objects.
     pub fn release(self: LockFile, dir: *const Dir) void {
@@ -978,10 +985,11 @@ pub const Reaper = struct {
     file: File,
     key: Key,
 
-    /// Removes the participant's shared objects, socket and lock file, in
-    /// that order, then gives up its lock.
+    /// Removes the participant's shared objects (its inbox and segment),
+    /// socket and lock file, in that order, then gives up its lock.
     pub fn reap(self: Reaper, dir: *const Dir) void {
-        inline for (comptime std.enums.values(Object)) |o| removeObject(dir, self.key, o);
+        removeObject(dir, self.key, .inbox);
+        segment.remove(dir, self.key);
         var buf: PathBuf = undefined;
         if (comptime !is_windows) {
             _ = c.unlink(dir.entry(&buf, self.key, socket_suffix));
@@ -1003,9 +1011,9 @@ pub const Swept = struct {
 /// Removes what crashed participants left in the directory, other than
 /// `own`'s:
 /// - POSIX: each lock file whose lock can be taken is a dead participant's;
-///   its inbox, socket and lock file are removed.
+///   its inbox, segment, socket and lock file are removed.
 /// - Windows: the kernel has removed a dead participant's lock file and
-///   inbox; a `<key>.sock` with no `<key>.lock` is deleted.
+///   shared objects; a `<key>.sock` with no `<key>.lock` is deleted.
 /// - Both: a temporary file its writer no longer holds is removed.
 pub fn sweep(dir: *const Dir, own: Key) Swept {
     var swept: Swept = .{};
@@ -1066,28 +1074,44 @@ fn removeTemp(dir: *const Dir, name: []const u8) bool {
 
 // ── Shared objects ───────────────────────────────────────────────────────────
 
-/// The shared objects a participant owns.
-pub const Object = enum {
+/// The shared objects a participant owns: its inbox, and with payloads its
+/// segment's control area and extents (`segment.zig`).
+pub const Object = union(enum) {
     inbox,
+    control,
+    /// The segment's extent of this index, below 4096.
+    extent: u32,
 
-    /// - Linux: `<dir>/<key>.inbox`, on tmpfs for the default directory.
-    /// - macOS: `/zz<token><key>i`, 28 bytes (POSIX shared memory names are
-    ///   at most 31).
-    /// - Windows: `Local\zzdds-<token>-<key>-inbox`, a pagefile-backed
-    ///   mapping.
+    /// | | Linux, in the directory | macOS | Windows |
+    /// |---|---|---|---|
+    /// | inbox | `<key>.inbox` | `/zz<token><key>i` | `Local\zzdds-<token>-<key>-inbox` |
+    /// | control | `<key>.ctl` | `/zz<token><key>c` | `Local\zzdds-<token>-<key>-ctl` |
+    /// | extent n | `<key>.x<n>` | `/zz<token><key>x<n>` | `Local\zzdds-<token>-<key>-x<n>` |
+    ///
+    /// `n` is in hex. Linux's live on tmpfs for the default directory,
+    /// macOS's are POSIX shared memory, whose names are at most 31 bytes,
+    /// and Windows's are pagefile-backed mappings.
     ///
     /// A key is unique only in its directory, and macOS and Windows names
     /// live outside it, in a namespace shared by the whole machine or logon
     /// session, so they carry the directory's host token too.
     fn name(self: Object, dir: *const Dir, out: *PathBuf, key: Key) [:0]const u8 {
         if (comptime !is_linux) std.debug.assert(dir.token != 0);
+        if (self == .extent) std.debug.assert(self.extent < 0x1000);
+        if (comptime is_linux) return switch (self) {
+            .inbox => dir.entry(out, key, inbox_suffix),
+            .control => printZ(out, "{s}{c}{x:0>8}.ctl", .{ dir.path(), sep, key }) catch unreachable,
+            .extent => |n| printZ(out, "{s}{c}{x:0>8}.x{x}", .{ dir.path(), sep, key, n }) catch unreachable,
+        };
+        if (comptime is_darwin) return switch (self) {
+            .inbox => printZ(out, "/zz{x:0>16}{x:0>8}i", .{ dir.token, key }) catch unreachable,
+            .control => printZ(out, "/zz{x:0>16}{x:0>8}c", .{ dir.token, key }) catch unreachable,
+            .extent => |n| printZ(out, "/zz{x:0>16}{x:0>8}x{x}", .{ dir.token, key, n }) catch unreachable,
+        };
         return switch (self) {
-            .inbox => if (comptime is_linux)
-                dir.entry(out, key, inbox_suffix)
-            else if (comptime is_darwin)
-                printZ(out, "/zz{x:0>16}{x:0>8}i", .{ dir.token, key }) catch unreachable
-            else
-                printZ(out, "Local\\zzdds-{x:0>16}-{x:0>8}-inbox", .{ dir.token, key }) catch unreachable,
+            .inbox => printZ(out, "Local\\zzdds-{x:0>16}-{x:0>8}-inbox", .{ dir.token, key }) catch unreachable,
+            .control => printZ(out, "Local\\zzdds-{x:0>16}-{x:0>8}-ctl", .{ dir.token, key }) catch unreachable,
+            .extent => |n| printZ(out, "Local\\zzdds-{x:0>16}-{x:0>8}-x{x}", .{ dir.token, key, n }) catch unreachable,
         };
     }
 };
@@ -1100,7 +1124,8 @@ pub const MapError = error{
     Unavailable,
 };
 
-/// A shared object mapped into this process, read and write.
+/// A shared object mapped into this process: read and write, or with
+/// `openReadOnly` read only, where a write faults.
 pub const Mapping = struct {
     bytes: []align(std.heap.page_size_min) u8,
     /// Windows: the mapping's handle. A named object loses its name when its
@@ -1130,7 +1155,7 @@ pub const Mapping = struct {
                 closeFile(h);
                 return error.AlreadyExists;
             }
-            return mapView(h, size);
+            return mapView(h, size, true);
         }
         const fd = if (comptime is_darwin)
             c.shm_open(n, @bitCast(c.O{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }), @as(c_uint, 0o600))
@@ -1142,7 +1167,7 @@ pub const Mapping = struct {
         if (comptime is_linux) {
             try reserve(fd, size);
         } else if (c.ftruncate(fd, @intCast(size)) != 0) return error.Unavailable;
-        return mapFd(fd, size);
+        return mapFd(fd, size, true);
     }
 
     /// Linux: sizes the file with all its pages allocated now. A sparse file
@@ -1154,25 +1179,37 @@ pub const Mapping = struct {
         if (errno() != .OPNOTSUPP or c.ftruncate(fd, @intCast(size)) != 0) return error.Unavailable;
     }
 
-    /// Maps all of `key`'s `object`.
+    /// Maps all of `key`'s `object`, read and write.
     pub fn open(dir: *const Dir, key: Key, object: Object) MapError!Mapping {
+        return openAs(dir, key, object, true);
+    }
+
+    /// Maps all of `key`'s `object`, read only: opened and mapped so, so this
+    /// process can't change it.
+    pub fn openReadOnly(dir: *const Dir, key: Key, object: Object) MapError!Mapping {
+        return openAs(dir, key, object, false);
+    }
+
+    fn openAs(dir: *const Dir, key: Key, object: Object, writable: bool) MapError!Mapping {
         var buf: PathBuf = undefined;
         const n = object.name(dir, &buf, key);
         if (comptime is_windows) {
             var w: [path_cap]u16 = undefined;
-            const h = win.OpenFileMappingW(win.FILE_MAP_READ | win.FILE_MAP_WRITE, 0, win.wide(&w, n)) orelse
+            const access = win.FILE_MAP_READ | if (writable) win.FILE_MAP_WRITE else 0;
+            const h = win.OpenFileMappingW(access, 0, win.wide(&w, n)) orelse
                 return if (win.notFound(win.GetLastError())) error.NotFound else error.Unavailable;
-            return mapView(h, 0);
+            return mapView(h, 0, writable);
         }
+        const mode: c.O = .{ .ACCMODE = if (writable) .RDWR else .RDONLY };
         const fd = if (comptime is_darwin)
-            c.shm_open(n, @bitCast(c.O{ .ACCMODE = .RDWR }), @as(c_uint, 0))
+            c.shm_open(n, @bitCast(mode), @as(c_uint, 0))
         else
-            c.open(n, .{ .ACCMODE = .RDWR, .NOFOLLOW = true, .CLOEXEC = true });
+            c.open(n, .{ .ACCMODE = mode.ACCMODE, .NOFOLLOW = true, .CLOEXEC = true });
         if (fd < 0) return if (errno() == .NOENT) error.NotFound else error.Unavailable;
         defer _ = c.close(fd);
         const info = fileInfo(fd) orelse return error.Unavailable;
         if (info.size == 0) return error.Unavailable;
-        return mapFd(fd, @intCast(info.size));
+        return mapFd(fd, @intCast(info.size), writable);
     }
 
     pub fn unmap(self: Mapping) void {
@@ -1184,17 +1221,18 @@ pub const Mapping = struct {
         }
     }
 
-    fn mapFd(fd: c.fd_t, size: usize) MapError!Mapping {
-        const p = c.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+    fn mapFd(fd: c.fd_t, size: usize, writable: bool) MapError!Mapping {
+        const p = c.mmap(null, size, .{ .READ = true, .WRITE = writable }, .{ .TYPE = .SHARED }, fd, 0);
         if (p == c.MAP_FAILED) return error.Unavailable;
         const base: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(p));
         return .{ .bytes = base[0..size], .section = {} };
     }
 
     /// Takes `h`. `size` 0: the whole mapping.
-    fn mapView(h: win.HANDLE, size: usize) MapError!Mapping {
+    fn mapView(h: win.HANDLE, size: usize, writable: bool) MapError!Mapping {
         errdefer closeFile(h);
-        const p = win.MapViewOfFile(h, win.FILE_MAP_READ | win.FILE_MAP_WRITE, 0, 0, size) orelse return error.Unavailable;
+        const access = win.FILE_MAP_READ | if (writable) win.FILE_MAP_WRITE else 0;
+        const p = win.MapViewOfFile(h, access, 0, 0, size) orelse return error.Unavailable;
         var len = size;
         if (len == 0) {
             var info: win.MEMORY_BASIC_INFORMATION = undefined;
@@ -1208,6 +1246,20 @@ pub const Mapping = struct {
         return .{ .bytes = base[0..len], .section = h };
     }
 };
+
+/// For tests, POSIX only: creates `key`'s `object` empty, as a crash between
+/// creating and sizing it leaves it.
+pub fn createEmptyForTest(dir: *const Dir, key: Key, object: Object) !void {
+    if (comptime is_windows) @compileError("POSIX only");
+    var buf: PathBuf = undefined;
+    const n = object.name(dir, &buf, key);
+    const fd = if (comptime is_darwin)
+        c.shm_open(n, @bitCast(c.O{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }), @as(c_uint, 0o600))
+    else
+        c.open(n, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+    if (fd < 0) return error.Unavailable;
+    _ = c.close(fd);
+}
 
 /// Removes `key`'s `object` by name. Mappings of it stay valid until
 /// unmapped. Windows has nothing to remove: the kernel frees a mapping when
@@ -1700,6 +1752,35 @@ test "two directories' participants with the same key have objects of their own"
     }
     a.bytes[0] = 1;
     try testing.expectEqual(@as(u8, 0), b.bytes[0]);
+}
+
+test "a participant's objects have names of their own, and open read-only too" {
+    if (!supported) return error.SkipZigTest;
+    var t = try TestDir.init();
+    defer t.deinit();
+    const key = randomKey();
+    const objects = [_]Object{ .inbox, .control, .{ .extent = 0 }, .{ .extent = 0xfff } };
+    var made: [objects.len]Mapping = undefined;
+    for (objects, &made, 0..) |o, *m, i| {
+        m.* = try Mapping.create(&t.dir, key, o, 4096);
+        m.bytes[0] = @intCast(i + 1);
+    }
+    defer for (objects, made) |o, m| {
+        removeObject(&t.dir, key, o);
+        m.unmap();
+    };
+    for (objects, 0..) |o, i| {
+        const r = try Mapping.openReadOnly(&t.dir, key, o);
+        defer r.unmap();
+        try testing.expectEqual(@as(u8, @intCast(i + 1)), r.bytes[0]);
+        made[i].bytes[1] = 9;
+        try testing.expectEqual(@as(u8, 9), r.bytes[1]);
+    }
+    // macOS names are at most 31 bytes, with the largest extent index.
+    var buf: PathBuf = undefined;
+    const n = (Object{ .extent = 0xfff }).name(&t.dir, &buf, std.math.maxInt(Key));
+    if (comptime is_darwin) try testing.expectEqual(@as(usize, 31), n.len);
+    try testing.expectError(error.NotFound, Mapping.openReadOnly(&t.dir, key, .{ .extent = 1 }));
 }
 
 test "on Linux, a mapping is allocated in full when it is created" {
