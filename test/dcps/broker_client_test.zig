@@ -154,12 +154,140 @@ test "a participant with the broker beside SPDP is admitted by the broker over U
     try testing.expectEqual(@as(usize, 1), p.discovered_participants.count());
 }
 
+/// What the broker's store holds of the participant: its own record's
+/// revision, and its writer's record, if any.
+const Held = struct {
+    server: *ServerDriver,
+    identity: broker.origin_store.Identity,
+
+    fn participantRevision(self: Held) ?u64 {
+        const bytes = self.server.store.get(.{
+            .participant_guid = self.identity.participant_guid,
+            .incarnation = self.identity.incarnation,
+            .kind = .participant,
+            .entity_guid = self.identity.participant_guid,
+        }) orelse return null;
+        return (broker.origin_record.decode(bytes) catch return null).revision;
+    }
+
+    fn writer(self: Held) ?broker.origin_record.Record {
+        var it = self.server.store.entries.iterator();
+        while (it.next()) |e| {
+            if (e.key_ptr.kind != .writer or !std.mem.eql(u8, &e.key_ptr.participant_guid, &self.identity.participant_guid)) continue;
+            return broker.origin_record.decode(e.value_ptr.bytes) catch null;
+        }
+        return null;
+    }
+
+    fn hasParticipant(self: Held) bool {
+        return self.participantRevision() != null;
+    }
+    fn hasWriter(self: Held) bool {
+        const w = self.writer() orelse return false;
+        return w.change == .upsert;
+    }
+    fn writerRemoved(self: Held) bool {
+        const w = self.writer() orelse return false;
+        return w.change == .remove;
+    }
+};
+
+test "an admitted participant's inventory reaches the broker's store, and its endpoint and USER_DATA changes follow" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const domain = test_domain.get();
+    var mp: ManualPoll = undefined;
+    try mp.init(alloc);
+    try zzdds.runtime.default_registry.global.install(&mp.runtime);
+    defer {
+        zzdds.runtime.default_registry.global.clear();
+        mp.deinit();
+    }
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 2, .ipv6_enabled = false }, domain, null);
+    defer udp.deinit();
+    const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), domain, 1_000);
+    const factory = try DomainParticipantFactoryImpl.init(alloc, udp.transport(), disc.toDiscovery(), noop_security, .spec_random, .{});
+    defer {
+        factory.deinit();
+        disc.deinit();
+    }
+    const broker_port: u16 = @intCast(7400 + 250 * domain + 10 + 2 * 61);
+    var address_buf: [32]u8 = undefined;
+    const address_text = try std.fmt.bufPrint(&address_buf, "udp://127.0.0.1:{d}", .{broker_port});
+    const addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse(address_text)};
+    var config = config_mod.Config{};
+    config.discovery.broker.enabled = true;
+    config.discovery.broker.addresses = &addresses;
+    config.discovery.broker.bootstrap.attempt_timeout_ms = 1_000;
+    config.discovery.broker.bootstrap.retry_min_delay_ms = 50;
+    config.discovery.broker.bootstrap.retry_max_delay_ms = 200;
+    const dp = factory.createParticipantWithConfig(domain, &.{}, null, 0, config);
+    try testing.expect(dp.ptr != nil.NIL_PTR);
+    defer _ = factory.toDDSFactory().delete_participant(dp);
+    const p: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
+    // A writer committed before the broker admits the participant is in its
+    // inventory.
+    const publisher = dp.create_publisher(.{}, null, 0);
+    const topic = dp.create_topic("BrokerOrigin", "OriginType", .{}, null, 0);
+    const early = publisher.create_datawriter(topic, .{}, null, 0);
+    try testing.expect(early.ptr != nil.NIL_PTR);
+
+    const server_udp = try UdpTransport.init(alloc, .{ .participant_id = 61, .ipv6_enabled = false }, domain, null);
+    defer server_udp.deinit();
+    const rt = p.runtime.?;
+    try server_udp.transport().attachBackend(rt.backend);
+    const sample = try serverSample(alloc, domain);
+    defer alloc.free(sample);
+    var admitted: Admitted = .{};
+    const server = try ServerDriver.create(alloc, server_udp.transport(), rt, .{
+        .admission = serverAdmission(domain, sample),
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, broker_port),
+        .transport_kind = .udp,
+        .on_confirmed = .{ .ctx = &admitted, .run = Admitted.confirm },
+    });
+    defer server.destroy();
+    try server.start();
+    defer server.stop();
+
+    var guid: [16]u8 = undefined;
+    guid[0..12].* = p.guid.prefix.bytes;
+    guid[12..16].* = .{ 0, 0, 1, 0xc1 };
+    const held: Held = .{ .server = server, .identity = .{ .participant_guid = guid, .incarnation = p.origin_clock.incarnation } };
+    try driveUntil(&mp, held, Held.hasWriter);
+    try testing.expect(held.hasParticipant());
+
+    // Deleted, its removal follows.
+    try testing.expectEqual(DDS.RETCODE_OK, publisher.delete_datawriter(early));
+    try driveUntil(&mp, held, Held.writerRemoved);
+
+    // A new USER_DATA is a new participant sample, at a later revision.
+    const before = held.participantRevision().?;
+    var user_data = [_]u8{ 1, 2, 3 };
+    var qos: DDS.DomainParticipantQos = .{};
+    qos.user_data.value = .{ ._buffer = &user_data, ._length = 3, ._maximum = 3, ._release = false };
+    try testing.expectEqual(DDS.RETCODE_OK, dp.vtable.set_qos(dp.ptr, &qos));
+    const Later = struct {
+        held: Held,
+        before: u64,
+        fn done(self: @This()) bool {
+            return (self.held.participantRevision() orelse 0) > self.before;
+        }
+    };
+    try driveUntil(&mp, Later{ .held = held, .before = before }, Later.done);
+
+    // A writer made now goes straight to the broker.
+    const late = publisher.create_datawriter(topic, .{}, null, 0);
+    try testing.expect(late.ptr != nil.NIL_PTR);
+    try driveUntil(&mp, held, Held.hasWriter);
+    try testing.expect(p.broker_client.?.upload.settled() or p.broker_client.?.upload.outstanding.count() > 0);
+}
+
 fn serverAdmission(domain: u32, sample: []const u8) @FieldType(ServerDriver.Config, "admission") {
     return .{
         .domain_id = domain,
         .domain_tag = "",
         .server_sample = sample,
-        .receive_limits = .{ .maximum_frame_bytes = 8192 },
+        .receive_limits = .{ .maximum_frame_bytes = 8192, .maximum_records = 16, .maximum_record_bytes = 4096, .maximum_inventory_bytes = 65536 },
         .min_lease_ns = 1 * sec,
         .max_lease_ns = 30 * sec,
         .establishment_timeout_ns = 5 * sec,
@@ -307,12 +435,14 @@ fn established(client: *broker.participant_client.Client) bool {
 }
 
 /// Drives the runtime until `done`, for at most about ten seconds.
+/// Drives until `done`, for at most 10 s on the runtime's clock: traffic
+/// wakes each drive early, so a count of drives is no measure of time.
 fn driveUntil(mp: *ManualPoll, ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool) !void {
-    for (0..200) |_| {
-        if (done(ctx)) return;
+    const until = mp.runtime.clock.nowNs() + 10 * sec;
+    while (!done(ctx)) {
+        if (mp.runtime.clock.nowNs() >= until) return error.Timeout;
         try mp.drive(50 * std.time.ns_per_ms);
     }
-    if (!done(ctx)) return error.Timeout;
 }
 
 test "a participant without IPv6 is not created with the broker at an IPv6 UDP address" {

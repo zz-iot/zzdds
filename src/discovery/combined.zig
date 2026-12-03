@@ -292,7 +292,19 @@ pub const SpdpSedpDiscovery = struct {
         .update_locators = vtUpdateLocators,
         .update_user_data = vtUpdateUserData,
         .copy_local_sample = vtCopyLocalSample,
+        .committed_endpoints = vtCommittedEndpoints,
+        .set_endpoint_observer = vtSetEndpointObserver,
     };
+
+    fn vtCommittedEndpoints(ctx: *anyopaque, alloc: std.mem.Allocator) error{OutOfMemory}![]iface.CommittedEndpoint {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        return self.announcements.committed(alloc);
+    }
+
+    fn vtSetEndpointObserver(ctx: *anyopaque, observer: ?iface.EndpointObserver) void {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        self.announcements.setObserver(observer);
+    }
 
     /// SPDP's announced payload.
     fn vtCopyLocalSample(ctx: *anyopaque, alloc: std.mem.Allocator) error{OutOfMemory}!?[]u8 {

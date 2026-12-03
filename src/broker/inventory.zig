@@ -103,11 +103,16 @@ fn sampleVersion(sample: []const u8) Error!?origin.Version {
 
 fn item(alloc: std.mem.Allocator, key: record.Key, version: ?origin.Version, sample: []const u8) Error!Item {
     const v = version orelse return error.Unversioned;
-    if (!std.mem.eql(u8, &v.incarnation, &key.incarnation)) return error.Unversioned;
+    return .{ .key = key, .revision = v.revision, .bytes = try encodeUpsert(alloc, key, v, sample) };
+}
+
+/// The encoded UPSERT of `key` at `version`, from its full native `sample`.
+pub fn encodeUpsert(alloc: std.mem.Allocator, key: record.Key, version: origin.Version, sample: []const u8) Error![]u8 {
+    if (!std.mem.eql(u8, &version.incarnation, &key.incarnation)) return error.Unversioned;
     const encoding: record.DiscoveryEncoding = if (sample.len >= 2 and sample[1] == 0x02) .pl_cdr_be else .pl_cdr_le;
-    const bytes = try record.encode(alloc, .{
+    return record.encode(alloc, .{
         .key = key,
-        .revision = v.revision,
+        .revision = version.revision,
         .change = .upsert,
         .encoding = encoding,
         .protocol_version = .{ header.PROTOCOL_VERSION.major, header.PROTOCOL_VERSION.minor },
@@ -115,7 +120,27 @@ fn item(alloc: std.mem.Allocator, key: record.Key, version: ?origin.Version, sam
         .metadata = &record.metadata_full_data,
         .payload = sample,
     });
-    return .{ .key = key, .revision = v.revision, .bytes = bytes };
+}
+
+/// The encoded REMOVE of `key` at `version`, without a native sample: its
+/// key and version are all there is (wire.md#metadata-values).
+pub fn encodeRemove(alloc: std.mem.Allocator, key: record.Key, version: origin.Version) Error![]u8 {
+    if (!std.mem.eql(u8, &version.incarnation, &key.incarnation)) return error.Unversioned;
+    return record.encode(alloc, .{
+        .key = key,
+        .revision = version.revision,
+        .change = .remove,
+        .encoding = .pl_cdr_le,
+        .protocol_version = .{ header.PROTOCOL_VERSION.major, header.PROTOCOL_VERSION.minor },
+        .vendor_id = header.VENDOR_ID.bytes,
+        .metadata = &record.metadata_empty,
+        .payload = &.{},
+    });
+}
+
+/// The version an SPDP sample carries, which must be there.
+pub fn participantVersion(sample: []const u8) Error!origin.Version {
+    return (try sampleVersion(sample)) orelse error.Unversioned;
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────

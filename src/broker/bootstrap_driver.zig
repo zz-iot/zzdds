@@ -158,6 +158,9 @@ pub const ClientDriver = struct {
         on_established: ?Callback = null,
         /// Each established frame the broker sends, in the driver's context.
         on_frame: ?established.FrameHandler = null,
+        /// Called in the driver's context at the end of each timer turn;
+        /// `wake` brings one forward.
+        on_turn: ?TurnHandler = null,
         seed: ?Seed = null,
     };
 
@@ -165,6 +168,18 @@ pub const ClientDriver = struct {
         ctx: *anyopaque,
         run: *const fn (ctx: *anyopaque, session: *const client_admission.Session) void,
     };
+
+    pub const TurnHandler = struct {
+        ctx: *anyopaque,
+        run: *const fn (ctx: *anyopaque) void,
+    };
+
+    /// Has the driver's context run a turn soon, `on_turn` included. From
+    /// any thread; nothing before `start`.
+    pub fn wake(self: *ClientDriver) void {
+        if (!self.opened.load(.acquire)) return;
+        self.pump.bringForward(self.pump.now());
+    }
 
     alloc: std.mem.Allocator,
     transport: Transport,
@@ -279,6 +294,7 @@ pub const ClientDriver = struct {
             if (!self.openPath()) action = self.client.pathClosed(now);
         }
         self.act(action);
+        if (self.config.on_turn) |h| h.run(h.ctx);
         self.pump.arm(self.client.nextDeadline());
     }
 

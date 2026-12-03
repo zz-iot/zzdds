@@ -2,8 +2,9 @@
 //! the service capabilities its SPDP announcement carries and the bootstrap
 //! driver that takes it to ACCEPT and confirms it on the session's CONTROL
 //! stream (protocol.md "SPDP-based broker service establishment" and
-//! "Establishment ordering"). Nothing past that runs yet: no inventory,
-//! view or readiness.
+//! "Establishment ordering"), then uploads the participant's origin
+//! inventory and follows it with each local change (`origin_upload.zig`).
+//! No view or readiness runs yet.
 
 const std = @import("std");
 const wire = @import("wire.zig");
@@ -18,6 +19,12 @@ const tr = @import("../transport/interface.zig");
 const runtime_mod = @import("../runtime/core.zig");
 const log_mod = @import("../log.zig");
 const TcpTransport = @import("../transport/tcp.zig").TcpTransport;
+const Mutex = @import("../util/mutex.zig").Mutex;
+const guid_gen = @import("../util/guid_gen.zig");
+const record = @import("origin_record.zig");
+const inventory = @import("inventory.zig");
+const origin_upload = @import("origin_upload.zig");
+const origin = @import("../discovery/origin.zig");
 
 const schema = wire.schema;
 const Locator = tr.Locator;
@@ -51,6 +58,10 @@ pub fn capabilityParameter(buf: *[capability_parameter_capacity]u8) []const u8 {
     return intro.writeParameter(buf, .little, intro.pid_capabilities, caps) catch unreachable;
 }
 
+/// The most local changes a client holds: queued for its context, or held
+/// there until the inventory commits. Past that, a fresh cut covers them.
+pub const max_held_changes = 256;
+
 pub const Client = struct {
     alloc: std.mem.Allocator,
     driver: *ClientDriver,
@@ -58,6 +69,26 @@ pub const Client = struct {
     tcp: ?*TcpTransport = null,
     /// Set once the broker's ACCEPT is validated.
     established: std.atomic.Value(bool) = .init(false),
+    source: Source,
+    participant_guid: [16]u8,
+    incarnation: [16]u8,
+    /// The broker's receive limits, once admitted. In the driver's context.
+    broker_limits: ?schema.ReceiveLimits = null,
+    /// In the driver's context.
+    upload: origin_upload.Upload,
+    /// Local changes from any thread, for the driver's context to take:
+    /// each an owned encoded record.
+    mu: Mutex = .{},
+    queue: std.ArrayList(origin_upload.Change) = .empty,
+    /// More changes came than `queue` holds: the next cut covers them.
+    queue_overflowed: bool = false,
+
+    /// Where the client takes its inventory cuts from: the participant's
+    /// committed state.
+    pub const Source = struct {
+        ctx: *anyopaque,
+        cut: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator) anyerror!inventory.Cut,
+    };
 
     pub const Params = struct {
         domain_id: u32,
@@ -78,6 +109,7 @@ pub const Client = struct {
         tcp: config_mod.TcpConfig = .{},
         lease_duration_ms: u32,
         seed: ?driver_mod.Seed = null,
+        source: Source,
     };
 
     /// Fails for a broker configuration `unsupported` refuses, or one whose
@@ -111,7 +143,20 @@ pub const Client = struct {
 
         const self = try alloc.create(Client);
         errdefer alloc.destroy(self);
-        self.* = .{ .alloc = alloc, .driver = undefined };
+        var request_prefix: [8]u8 = undefined;
+        guid_gen.fillOsRandom(&request_prefix);
+        var participant_guid: [16]u8 = undefined;
+        participant_guid[0..12].* = params.guid_prefix;
+        participant_guid[12..16].* = .{ 0, 0, 1, 0xc1 };
+        self.* = .{
+            .alloc = alloc,
+            .driver = undefined,
+            .source = params.source,
+            .participant_guid = participant_guid,
+            .incarnation = params.incarnation,
+            .upload = .init(alloc, request_prefix, max_held_changes),
+        };
+        errdefer self.upload.deinit();
         const transport: tr.Transport = switch (address.transport) {
             .udp => params.udp,
             .tcp => blk: {
@@ -160,6 +205,8 @@ pub const Client = struct {
                 .tcp => writer_sm.DEFAULT_FRAG_SIZE,
             },
             .on_established = .{ .ctx = self, .run = onEstablished },
+            .on_frame = .{ .ctx = self, .run = onFrame },
+            .on_turn = .{ .ctx = self, .run = onTurn },
             .seed = params.seed,
         });
         return self;
@@ -181,14 +228,196 @@ pub const Client = struct {
 
     pub fn destroy(self: *Client) void {
         self.driver.destroy();
+        self.upload.deinit();
+        for (self.queue.items) |c| self.alloc.free(c.bytes);
+        self.queue.deinit(self.alloc);
+        self.mu.deinit();
         self.alloc.destroy(self);
+    }
+
+    /// A local endpoint's announcement committed, with its SEDP sample:
+    /// for the broker. From any thread.
+    pub fn noteEndpoint(self: *Client, kind: record.RecordKind, guid: [16]u8, version: ?origin.Version, sample: []const u8) void {
+        const v = version orelse return;
+        const key = self.keyOf(kind, guid);
+        const bytes = inventory.encodeUpsert(self.alloc, key, v, sample) catch return self.overflow();
+        self.enqueue(.{ .key = key, .revision = v.revision, .change = .upsert, .bytes = bytes });
+    }
+
+    /// A committed local endpoint retracted, with its removal's version.
+    pub fn noteRemoved(self: *Client, kind: record.RecordKind, guid: [16]u8, removal: ?origin.Version) void {
+        const v = removal orelse return;
+        const key = self.keyOf(kind, guid);
+        const bytes = inventory.encodeRemove(self.alloc, key, v) catch return self.overflow();
+        self.enqueue(.{ .key = key, .revision = v.revision, .change = .remove, .bytes = bytes });
+    }
+
+    /// The participant's SPDP sample changed to `sample`.
+    pub fn noteParticipant(self: *Client, sample: []const u8) void {
+        const v = inventory.participantVersion(sample) catch return;
+        const key = self.keyOf(.participant, self.participant_guid);
+        const bytes = inventory.encodeUpsert(self.alloc, key, v, sample) catch return self.overflow();
+        self.enqueue(.{ .key = key, .revision = v.revision, .change = .upsert, .bytes = bytes });
+    }
+
+    fn keyOf(self: *const Client, kind: record.RecordKind, guid: [16]u8) record.Key {
+        return .{ .participant_guid = self.participant_guid, .incarnation = self.incarnation, .kind = kind, .entity_guid = guid };
+    }
+
+    /// Takes `c`'s bytes.
+    fn enqueue(self: *Client, c: origin_upload.Change) void {
+        const queued = blk: {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (self.queue.items.len < max_held_changes) {
+                if (self.queue.append(self.alloc, c)) |_| break :blk true else |_| {}
+            }
+            self.queue_overflowed = true;
+            break :blk false;
+        };
+        if (!queued) self.alloc.free(c.bytes);
+        self.driver.wake();
+    }
+
+    fn overflow(self: *Client) void {
+        self.mu.lock();
+        self.queue_overflowed = true;
+        self.mu.unlock();
+        self.driver.wake();
     }
 
     fn onEstablished(ctx: *anyopaque, session: *const client_admission.Session) void {
         const self: *Client = @ptrCast(@alignCast(ctx));
-        _ = session;
+        self.broker_limits = session.broker_receive_limits;
         self.established.store(true, .release);
         log_mod.dcps.info("participant: admitted by the broker", .{});
+        self.drain();
+        self.uploadCut();
+    }
+
+    /// In the driver's context: the queued changes go to the upload.
+    fn onTurn(ctx: *anyopaque) void {
+        const self: *Client = @ptrCast(@alignCast(ctx));
+        if (self.broker_limits == null) return;
+        self.drain();
+    }
+
+    /// Moves the queued changes to the upload, which sends or holds them;
+    /// on overflow, a fresh cut covers them.
+    fn drain(self: *Client) void {
+        var queue: std.ArrayList(origin_upload.Change) = .empty;
+        var overflowed = false;
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            std.mem.swap(std.ArrayList(origin_upload.Change), &queue, &self.queue);
+            overflowed = self.queue_overflowed;
+            self.queue_overflowed = false;
+        }
+        defer {
+            for (queue.items) |c| self.alloc.free(c.bytes);
+            queue.deinit(self.alloc);
+        }
+        var frames: origin_upload.Frames = .empty;
+        defer origin_upload.freeFrames(self.alloc, &frames);
+        for (queue.items) |c| self.upload.change(c, &frames) catch {
+            overflowed = true;
+            break;
+        };
+        self.send(frames.items);
+        if (overflowed) self.recover();
+    }
+
+    /// Local changes were lost: a fresh cut covers them, once no MUTATE
+    /// awaits its result.
+    fn recover(self: *Client) void {
+        if (self.upload.outstanding.count() != 0) {
+            // The last result recovers it.
+            self.upload.state = .failed;
+            return;
+        }
+        self.uploadCut();
+    }
+
+    /// Sends the participant's current committed state as an inventory.
+    fn uploadCut(self: *Client) void {
+        const limits = self.broker_limits orelse return;
+        const cut = self.source.cut(self.source.ctx, self.alloc) catch |err| {
+            log_mod.dcps.warn("participant: cannot take its broker inventory ({s})", .{@errorName(err)});
+            self.upload.state = .failed;
+            return;
+        };
+        defer cut.deinit(self.alloc);
+        if (!fits(&cut, limits)) {
+            log_mod.dcps.warn("participant: its broker inventory of {d} records ({d} bytes) exceeds the broker's limits", .{ cut.items.len, cut.total_bytes });
+            self.upload.state = .failed;
+            return;
+        }
+        var frames: origin_upload.Frames = .empty;
+        defer origin_upload.freeFrames(self.alloc, &frames);
+        self.upload.begin(&cut, &frames) catch |err| {
+            log_mod.dcps.warn("participant: cannot send its broker inventory ({s})", .{@errorName(err)});
+            self.upload.state = .failed;
+            return;
+        };
+        self.send(frames.items);
+    }
+
+    fn fits(cut: *const inventory.Cut, limits: schema.ReceiveLimits) bool {
+        if (cut.items.len > limits.maximum_records or cut.total_bytes > limits.maximum_inventory_bytes) return false;
+        for (cut.items) |it| if (it.bytes.len > limits.maximum_record_bytes) return false;
+        return true;
+    }
+
+    /// On STATE. A frame the stream refuses leaves the broker without what
+    /// follows, which its COMMIT, never coming, shows.
+    fn send(self: *Client, frames: []const []u8) void {
+        const streams = self.driver.streams orelse return;
+        for (frames) |f| streams.send(.state, f) catch |err| {
+            log_mod.dcps.warn("participant: cannot send to the broker ({s})", .{@errorName(err)});
+            return;
+        };
+    }
+
+    /// The broker's COMMIT and REJECT replies, on CONTROL.
+    fn onFrame(ctx: *anyopaque, class: established.Class, frame: wire.Frame) void {
+        const self: *Client = @ptrCast(@alignCast(ctx));
+        if (class != .control) return;
+        const env = wire.decodeEnvelope(frame) catch return;
+        var frames: origin_upload.Frames = .empty;
+        defer origin_upload.freeFrames(self.alloc, &frames);
+        switch (frame.operation) {
+            .commit => {
+                var v: schema.CommitReply.View = .{};
+                env.decodeBody(schema.CommitReply, &v, std.mem.Allocator.failing) catch return;
+                self.upload.onCommit(.{
+                    .related_request = v.related_request,
+                    .commit_kind = v.commit_kind,
+                    .store_cut = v.store_cut,
+                    .inventory_generation = v.inventory_generation,
+                    .origin_revision = v.origin_revision,
+                }, &frames) catch {
+                    self.upload.state = .failed;
+                };
+            },
+            .reject => {
+                var v: schema.RejectReply.View = .{};
+                env.decodeBody(schema.RejectReply, &v, std.mem.Allocator.failing) catch return;
+                const was_failed = self.upload.state == .failed;
+                const mutation = self.upload.outstanding.contains(v.failure.related_request);
+                self.upload.onReject(v.failure.related_request, v.inventory_generation);
+                if (self.upload.state == .failed and !was_failed)
+                    log_mod.dcps.warn("participant: the broker refused its origin state (error {d})", .{v.failure.error_code});
+                // A refused mutation is repaired by a fresh inventory; a
+                // refused inventory is not retried on this session, which
+                // would refuse it again.
+                if (!mutation) return;
+            },
+            else => return,
+        }
+        self.send(frames.items);
+        // Failed locally, and now nothing awaits a result: start over.
+        if (self.upload.state == .failed and self.upload.outstanding.count() == 0) self.uploadCut();
     }
 };
 

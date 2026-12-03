@@ -334,6 +334,8 @@ const ParticipantLocators = struct {
 const Disposal = struct {
     payload: PayloadRef,
     inline_qos: []const u8 = &.{},
+    /// The removal's origin version.
+    version: ?origin.Version = null,
 
     fn encode(alloc: std.mem.Allocator, guid: Guid, version: ?origin.Version) !Disposal {
         const bytes = try encodeEndpointDisposalPayload(alloc, guid);
@@ -348,9 +350,11 @@ const Disposal = struct {
             alloc.free(buf);
             return err;
         };
-        return .{ .payload = payload, .inline_qos = buf[len..] };
+        return .{ .payload = payload, .inline_qos = buf[len..], .version = v };
     }
 };
+
+pub const Observer = iface.EndpointObserver;
 
 /// The local endpoints one built-in writer announces, each with what its
 /// announcement and its disposal need made ahead, so neither can fail for
@@ -360,6 +364,9 @@ const Disposal = struct {
 /// writer's history, where the disposal later replaces the announcement.
 const Announcements = struct {
     mu: Mutex = .{},
+    kind: CommittedEndpoint.Kind,
+    /// Guarded by `mu`.
+    observer: ?Observer = null,
     /// Guarded by `mu`. Null until `start` makes it: slots are then
     /// reserved for what was prepared before.
     writer: ?*StatefulWriter = null,
@@ -478,6 +485,8 @@ const Announcements = struct {
         var payload: PayloadRef = undefined;
         var first = false;
         var writer: ?*StatefulWriter = null;
+        var observer: ?Observer = null;
+        var version: ?origin.Version = null;
         {
             self.mu.lock();
             defer self.mu.unlock();
@@ -490,22 +499,35 @@ const Announcements = struct {
             first = !p.announced;
             p.announced = true;
             writer = self.writer;
+            observer = self.observer;
+            version = p.version;
         }
+        // Held for the observer, past the writer's taking it.
+        const held = payload.retain();
+        defer held.release();
         // Not started: nothing is written, nor disposed later.
-        const w = writer orelse return payload.release();
-        _ = w.writeReserved(.alive, RtpsTimestamp.now(), kh, kh, payload, first, &.{});
+        if (writer) |w| {
+            _ = w.writeReserved(.alive, RtpsTimestamp.now(), kh, kh, payload, first, &.{});
+        } else payload.release();
+        if (observer) |o| o.committed(o.ctx, self.kind, kh, version, held.bytes);
     }
 
     fn retract(self: *Announcements, kh: [16]u8) void {
         var writer: ?*StatefulWriter = null;
+        var observer: ?Observer = null;
         const kv = blk: {
             self.mu.lock();
             defer self.mu.unlock();
             writer = self.writer;
+            observer = self.observer;
             break :blk self.endpoints.fetchRemove(kh);
         } orelse return;
         const p = kv.value;
-        if (p.committed) |c| c.payload.release();
+        // Only what was committed is withdrawn.
+        if (p.committed) |c| {
+            c.payload.release();
+            if (observer) |o| o.retracted(o.ctx, self.kind, kh, p.disposal.version);
+        }
         if (p.payload) |pl| pl.release();
         if (p.staged) |st| st.release();
         if (p.staged_disposal) |sd| sd.payload.release();
@@ -541,29 +563,24 @@ const Committed = struct {
     version: ?origin.Version,
 };
 
-/// A local endpoint's committed announcement, as a broker inventory cut
-/// takes it.
-pub const CommittedEndpoint = struct {
-    kind: Kind,
-    /// The endpoint's GUID, as bytes.
-    guid: [16]u8,
-    version: ?origin.Version,
-    /// The SEDP sample, encapsulation included: held, released by `deinit`.
-    payload: PayloadRef,
-
-    pub const Kind = enum { writer, reader };
-
-    pub fn deinit(self: CommittedEndpoint) void {
-        self.payload.release();
-    }
-};
+pub const CommittedEndpoint = iface.CommittedEndpoint;
 
 /// What the publications and subscriptions writers announce. It can outlive
 /// the writers (`SedpEndpoints.useAnnouncements`): endpoints are prepared
 /// before discovery starts, and a plugin that restarts makes new writers.
 pub const LocalAnnouncements = struct {
-    publications: Announcements = .{},
-    subscriptions: Announcements = .{},
+    publications: Announcements = .{ .kind = .writer },
+    subscriptions: Announcements = .{ .kind = .reader },
+
+    /// Tells `observer` of every local endpoint change committed from now
+    /// on; null to stop.
+    pub fn setObserver(self: *LocalAnnouncements, observer: ?Observer) void {
+        inline for (.{ &self.publications, &self.subscriptions }) |set| {
+            set.mu.lock();
+            defer set.mu.unlock();
+            set.observer = observer;
+        }
+    }
 
     pub fn deinit(self: *LocalAnnouncements, alloc: std.mem.Allocator) void {
         self.publications.deinit(alloc);
@@ -2012,7 +2029,7 @@ test "an endpoint's disposal carries the removal version of what it last adopted
         }
     };
     const g: Guid = .{ .prefix = .{ .bytes = @splat(0x64) }, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } };
-    var set: Announcements = .{};
+    var set: Announcements = .{ .kind = .writer };
     defer set.deinit(alloc);
     const kh = guidToKeyHash(g);
     try set.prepare(alloc, kh, .empty, null, try Disposal.encode(alloc, g, v.of(2)));
