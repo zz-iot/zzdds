@@ -189,8 +189,6 @@ pub const WlpEndpoints = struct {
             self.alloc,
             Guid{ .prefix = local.guid.prefix, .entity_id = EntityIds.p2p_builtin_participant_message_reader },
             self.transport,
-            .keep_last,
-            1,
             // RELIABLE unconditionally -- a deliberate simplification of the
             // spec's optional BEST_EFFORT reader path (§8.4.13.3), which
             // would additionally require advertising

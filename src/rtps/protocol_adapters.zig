@@ -7,7 +7,7 @@
 //! Lifecycle:
 //!   - `RtpsProtocolWriter.init(alloc, guid, transport, cache_depth, peer_reader_eid)`
 //!     creates a StatefulWriter and wraps it.
-//!   - `RtpsProtocolReader.init(alloc, guid, transport, cache_kind, cache_depth, reliable)`
+//!   - `RtpsProtocolReader.init(alloc, guid, transport, reliable)`
 //!     creates a StatefulReader and wraps it.
 //!   - `deinit()` via the vtable frees both the state machine and the adapter.
 
@@ -514,11 +514,9 @@ pub const RtpsProtocolReader = struct {
         alloc: std.mem.Allocator,
         guid: Guid,
         transport: reader_sm.Transport,
-        cache_kind: HistoryKind,
-        cache_depth: u32,
         reliable: bool,
     ) !*Self {
-        const r = try StatefulReader.init(alloc, guid, transport, cache_kind, cache_depth, reliable);
+        const r = try StatefulReader.init(alloc, guid, transport, reliable);
         errdefer r.deinit();
         const self = try alloc.create(Self);
         self.* = .{ .alloc = alloc, .reader = r };
@@ -871,7 +869,7 @@ test "RtpsProtocolReader: on_writer_matching installs with the proxy, and a supe
     const reader_guid = Guid{ .prefix = .{ .bytes = @as([12]u8, @splat(0x11)) }, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x07 } };
     const writer_guid = Guid{ .prefix = .{ .bytes = @as([12]u8, @splat(0x22)) }, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } };
 
-    const adapter = try RtpsProtocolReader.init(testing.allocator, reader_guid, transport, .keep_all, 0, true);
+    const adapter = try RtpsProtocolReader.init(testing.allocator, reader_guid, transport, true);
     defer adapter.deinit();
 
     const Seen = struct {

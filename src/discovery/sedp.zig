@@ -772,8 +772,6 @@ pub const SedpEndpoints = struct {
             self.alloc,
             Guid{ .prefix = local.guid.prefix, .entity_id = EntityIds.sedp_builtin_publications_reader },
             self.transport,
-            .keep_last,
-            1,
             true, // SEDP builtin readers are RELIABLE (RTPS §8.5)
         );
         self.pub_reader.?.setTracer(self.tracer);
@@ -797,8 +795,6 @@ pub const SedpEndpoints = struct {
             self.alloc,
             Guid{ .prefix = local.guid.prefix, .entity_id = EntityIds.sedp_builtin_subscriptions_reader },
             self.transport,
-            .keep_last,
-            1,
             true, // SEDP builtin readers are RELIABLE (RTPS §8.5)
         );
         self.sub_reader.?.setTracer(self.tracer);

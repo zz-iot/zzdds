@@ -274,8 +274,6 @@ fn makeTestPair(alloc: std.mem.Allocator, local_prefix: GuidPrefix, with_writer:
             alloc,
             Guid{ .prefix = local_prefix, .entity_id = TEST_READER_EID },
             test_null_transport,
-            .keep_last,
-            1,
             true,
         );
     }

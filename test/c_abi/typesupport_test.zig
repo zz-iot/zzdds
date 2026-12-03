@@ -607,7 +607,7 @@ test "checked C registration rejects before DATA, fragment and prematch admissio
         defer fx.deinit();
         try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "Checked", checkedSample, 1, null));
         const ts = fx.impl().type_support_registry.get("Checked").?;
-        const reader = try rtps.StatefulReader.init(testing.allocator, checkedGuid(61, 7), fx.t.transport(), .keep_all, 0, reliable);
+        const reader = try rtps.StatefulReader.init(testing.allocator, checkedGuid(61, 7), fx.t.transport(), reliable);
         defer reader.deinit();
         reader.setSampleProcessor(ts.sample_processor);
         const Delivered = struct {

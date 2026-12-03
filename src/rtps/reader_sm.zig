@@ -4,7 +4,8 @@
 //!   Delivers received DATA directly to a callback; no history cache.
 //!
 //! StatefulReader: reliable, per-writer ACK tracking. Used for SEDP reception.
-//!   Stores changes in a history cache; sends ACKNACK in response to HEARTBEAT.
+//!   Hands changes to a callback in order, keeping only out-of-order ones
+//!   until the gap fills; sends ACKNACK in response to HEARTBEAT.
 
 const std = @import("std");
 const history_wait = @import("../protocol/history_wait.zig");
@@ -28,7 +29,6 @@ const SCRATCH_SIZE = msg.builder.SCRATCH_SIZE;
 const SequenceNumberSet = msg.submessage.SequenceNumberSet;
 const FragmentNumberSet = msg.submessage.FragmentNumberSet;
 
-pub const HistoryCache = history_mod.HistoryCache;
 pub const CacheChange = history_mod.CacheChange;
 pub const ChangeKind = history_mod.ChangeKind;
 pub const InstanceHandle = history_mod.InstanceHandle;
@@ -290,7 +290,6 @@ pub const StatefulReader = struct {
     alloc: std.mem.Allocator,
     guid: Guid,
     transport: Transport,
-    cache: HistoryCache,
     writer_proxies: std.ArrayListUnmanaged(WriterProxy),
     callback: ?DataCallback,
     sample_processor: ?SampleProcessor = null,
@@ -331,8 +330,6 @@ pub const StatefulReader = struct {
         alloc: std.mem.Allocator,
         guid: Guid,
         transport: Transport,
-        cache_kind: history_mod.HistoryKind,
-        cache_depth: u32,
         reliable: bool,
     ) !*Self {
         const self = try alloc.create(Self);
@@ -340,7 +337,6 @@ pub const StatefulReader = struct {
             .alloc = alloc,
             .guid = guid,
             .transport = transport,
-            .cache = HistoryCache.init(alloc, cache_kind, cache_depth),
             .writer_proxies = .empty,
             .callback = null,
             .mu = .{},
@@ -375,7 +371,6 @@ pub const StatefulReader = struct {
         self.writer_proxies.deinit(self.alloc);
         std.debug.assert(self.history_waits.items.len == 0);
         self.history_waits.deinit(self.alloc);
-        self.cache.deinit();
         self.mu.deinit();
         if (self.sample_processor) |p| if (p.release) |release| release(p.ctx);
         self.alloc.destroy(self);
@@ -646,7 +641,7 @@ pub const StatefulReader = struct {
 
     /// Handle a received DATA submessage from a matched writer.
     ///
-    /// BEST_EFFORT (reliable=false): adds to cache and delivers immediately,
+    /// BEST_EFFORT (reliable=false): delivers immediately,
     /// unless its SN is at or below the highest received from that writer
     /// (RTPS 2.5 §8.4.12.1.4, T2), in which case it is dropped.
     /// RELIABLE (reliable=true): buffers out-of-order changes per WriterProxy;
@@ -752,8 +747,8 @@ pub const StatefulReader = struct {
 
         if (!entry.isComplete()) return;
 
-        // Assembled — deliver through the normal DATA path.  The cache dupes
-        // entry.data internally, so we can free it after delivery.
+        // Assembled — deliver through the normal DATA path.  The callback
+        // copies what it keeps, so we can free entry.data after delivery.
         const assembled_data = entry.data;
         const change = CacheChange{
             .kind = .alive,
@@ -918,8 +913,8 @@ pub const StatefulReader = struct {
         for (locs) |loc| writer_sm.sendIovecs(self.transport, &loc, b.iovecs()) catch {};
     }
 
-    /// Deliver a complete change (DATA or fully-assembled DATA_FRAG) to the cache
-    /// and callback.  Handles RELIABLE ordering and BEST_EFFORT immediate delivery.
+    /// Deliver a complete change (DATA or fully-assembled DATA_FRAG) to the
+    /// callback.  Handles RELIABLE ordering and BEST_EFFORT immediate delivery.
     /// Called under self.mu.  Does NOT check for duplicates — callers must guard.
     fn deliverChangeLocked(self: *Self, wp: *WriterProxy, incoming: CacheChange) !void {
         var change = incoming;
@@ -954,7 +949,7 @@ pub const StatefulReader = struct {
         } });
 
         // End-of-coherent-set marker: track the SN in received (to avoid
-        // perpetual NACKs) but never add it to the application-visible cache;
+        // perpetual NACKs) but never deliver it as a sample;
         // the DCPS layer gets it through on_eoc instead of on_data.
         const is_eoc = isEndMarker(&change);
 
@@ -962,15 +957,10 @@ pub const StatefulReader = struct {
             const prev_highest = wp.received.cumulativeAck();
             if (sn == prev_highest + 1) {
                 _ = wp.received.insert(self.alloc, sn) catch {};
-                // A change the cache has no room for is received all the
-                // same, and noted dropped: what follows it is still
-                // delivered, and the history waits settled, before the
-                // error returns.
-                var delivered: error{OutOfMemory}!void = {};
                 if (!is_eoc) {
-                    delivered = self.deliverLocked(wp, &change);
+                    self.deliverLocked(wp, &change);
                 } else {
-                    // EOC marker: not cached, but notify the DCPS layer so it can
+                    // EOC marker: not a sample, but notify the DCPS layer so it can
                     // flush the coherent WIP without adding a data sample to pending.
                     if (self.callback) |cb| if (cb.on_eoc) |f| {
                         f(cb.ctx, &change);
@@ -978,7 +968,6 @@ pub const StatefulReader = struct {
                     };
                 }
                 self.deliverPendingLocked(wp, sn);
-                try delivered;
             } else {
                 // Out-of-order: check if already buffered.
                 for (wp.pending_changes.items) |pc| {
@@ -1000,7 +989,7 @@ pub const StatefulReader = struct {
             _ = wp.received.insert(self.alloc, sn) catch {};
             dropReassemblyBelow(self.alloc, wp, sn);
             if (!is_eoc) {
-                try self.deliverLocked(wp, &change);
+                self.deliverLocked(wp, &change);
             } else if (self.callback) |cb| if (cb.on_eoc) |f| {
                 f(cb.ctx, &change);
                 self.flush_pending = true;
@@ -1081,16 +1070,14 @@ pub const StatefulReader = struct {
         }
     }
 
-    /// Hands `change`, received from `wp`, to the cache and the callback,
-    /// and notes a change that was lost on the way: history owed with it
-    /// cannot complete. Caller must hold `mu`.
-    fn deliverLocked(self: *Self, wp: *WriterProxy, change: *const CacheChange) error{OutOfMemory}!void {
-        errdefer wp.noteDropped(change.sequence_number);
-        try self.cache.addReaderChange(change.*);
+    /// Hands `change`, received from `wp`, to the callback, and notes a change
+    /// that was lost on the way: history owed with it cannot complete. The
+    /// reader keeps nothing of it: the DCPS store is the reader's cache, and
+    /// `wp.received` already turned away duplicates. Caller must hold `mu`.
+    fn deliverLocked(self: *Self, wp: *WriterProxy, change: *const CacheChange) void {
         const cb = self.callback orelse return;
         self.flush_pending = true;
-        const cached = self.cache.getChangeForWriter(change.writer_guid, change.sequence_number) orelse return;
-        if (cb.on_data(cb.ctx, cached) == .dropped) wp.noteDropped(change.sequence_number);
+        if (cb.on_data(cb.ctx, change) == .dropped) wp.noteDropped(change.sequence_number);
     }
 
     /// Deliver all buffered pending changes with SNs in (prev_delivered, cumulativeAck()].
@@ -1105,7 +1092,7 @@ pub const StatefulReader = struct {
                     defer self.alloc.free(pending_ch.data);
                     const is_eoc = isEndMarker(&pending_ch);
                     if (!is_eoc) {
-                        self.deliverLocked(wp, &pending_ch) catch {};
+                        self.deliverLocked(wp, &pending_ch);
                     } else {
                         if (self.callback) |cb| if (cb.on_eoc) |f| {
                             f(cb.ctx, &pending_ch);
@@ -1117,7 +1104,7 @@ pub const StatefulReader = struct {
             }
         }
         // Delivered in order up to here: the history a wait counts on may
-        // now be in the cache.
+        // now have been delivered.
         self.settleHistoryWaitsLocked();
     }
 
@@ -1661,7 +1648,7 @@ test "StatefulReader init/deinit" {
     const null_transport = Transport{ .ctx = &null_ctx, .vtable = &null_vtable };
 
     const guid = makeGuid(5, 0xC7);
-    const reader = try StatefulReader.init(testing.allocator, guid, null_transport, .keep_all, 0, false);
+    const reader = try StatefulReader.init(testing.allocator, guid, null_transport, false);
     defer reader.deinit();
     try testing.expectEqual(@as(usize, 0), reader.writer_proxies.items.len);
 }
@@ -1711,7 +1698,7 @@ test "StatefulReader BEST_EFFORT drops duplicates and earlier SNs after a late f
     };
 
     const reader_guid = makeGuid(6, 0xC7);
-    const reader = try StatefulReader.init(testing.allocator, reader_guid, null_transport, .keep_all, 0, false);
+    const reader = try StatefulReader.init(testing.allocator, reader_guid, null_transport, false);
     defer reader.deinit();
     reader.setCallback(.{ .ctx = &deliveries, .on_data = Cb.onData });
 
@@ -1751,6 +1738,81 @@ test "StatefulReader BEST_EFFORT drops duplicates and earlier SNs after a late f
     };
     try reader.handleData(writer_guid, earlier_change);
     try testing.expectEqual(@as(usize, 1), deliveries);
+}
+
+test "StatefulReader keeps no payload once it has delivered it" {
+    // A KEEP_ALL reader's RTPS cache once kept every payload it received,
+    // until the reader was deleted. The DCPS store is the reader's cache: the
+    // state machine hands each change on and keeps nothing of it, in order
+    // or out of order.
+    const null_transport = Transport{ .ctx = undefined, .vtable = &test_null_vtable };
+
+    // Counts the bytes the reader holds.
+    const Live = struct {
+        child: std.mem.Allocator,
+        bytes: usize = 0,
+        fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.child.rawAlloc(len, al, ra) orelse return null;
+            self.bytes += len;
+            return p;
+        }
+        fn free(ctx: *anyopaque, buf: []u8, al: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.bytes -= buf.len;
+            self.child.rawFree(buf, al, ra);
+        }
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = alloc,
+                .resize = std.mem.Allocator.noResize,
+                .remap = std.mem.Allocator.noRemap,
+                .free = free,
+            } };
+        }
+    };
+    var live: Live = .{ .child = testing.allocator };
+
+    var deliveries: usize = 0;
+    const Cb = struct {
+        fn onData(ctx: *anyopaque, _: *const CacheChange) history_mod.Delivery {
+            const count: *usize = @ptrCast(@alignCast(ctx));
+            count.* += 1;
+            return .kept;
+        }
+    };
+
+    const reader = try StatefulReader.init(live.allocator(), makeGuid(12, 0xC7), null_transport, true);
+    defer reader.deinit();
+    reader.setCallback(.{ .ctx = &deliveries, .on_data = Cb.onData });
+    const writer_guid = makeGuid(13, 0xC2);
+    try reader.addMatchedWriter(try WriterProxy.init(live.allocator(), writer_guid, &.{}, &.{}, true));
+
+    const payload_len = 4096;
+    var payload: [payload_len]u8 = @splat(0);
+    payload[1] = 0x01; // CDR_LE
+    const count = 64;
+    const before = live.bytes;
+    // SN 2 first, held until SN 1 fills the gap; then the rest in order.
+    for ([_]SequenceNumber{2} ++ [_]SequenceNumber{1} ++ blk: {
+        var rest: [count - 2]SequenceNumber = undefined;
+        for (&rest, 3..) |*s, sn| s.* = @intCast(sn);
+        break :blk rest;
+    }) |sn| {
+        try reader.handleData(writer_guid, .{
+            .kind = .alive,
+            .writer_guid = writer_guid,
+            .sequence_number = sn,
+            .source_timestamp = ZERO_TS,
+            .instance_handle = NIL_IH,
+            .key_hash = NIL_KH,
+            .data = &payload,
+        });
+    }
+    try testing.expectEqual(@as(usize, count), deliveries);
+    // What the reader still holds (the received set, say) is far less than
+    // one payload, let alone `count`.
+    try testing.expect(live.bytes -| before < payload_len);
 }
 
 test "addMatchedWriter re-match preserves received set" {
@@ -1794,7 +1856,7 @@ test "addMatchedWriter re-match preserves received set" {
     const null_transport = Transport{ .ctx = &null_ctx, .vtable = &null_vtable };
 
     const reader_guid = makeGuid(8, 0xC7);
-    const reader = try StatefulReader.init(testing.allocator, reader_guid, null_transport, .keep_all, 0, true);
+    const reader = try StatefulReader.init(testing.allocator, reader_guid, null_transport, true);
     defer reader.deinit();
 
     const loc = Locator{ .udp_v4 = .{ .addr = .{ 10, 0, 0, 1 }, .port = 7400 } };
@@ -1869,7 +1931,7 @@ test "StatefulReader takes data held from before the match on addOrRefreshMatche
     var null_ctx: TestNullCtx = .{};
     const null_transport = Transport{ .ctx = &null_ctx, .vtable = &test_null_vtable };
 
-    const reader = try StatefulReader.init(testing.allocator, makeGuid(10, 0xC7), null_transport, .keep_all, 0, true);
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(10, 0xC7), null_transport, true);
     defer reader.deinit();
 
     var delivered: usize = 0;
@@ -1933,7 +1995,7 @@ test "StatefulReader held data from before the match: out-of-order SN delivered 
     var null_ctx: TestNullCtx = .{};
     const null_transport = Transport{ .ctx = &null_ctx, .vtable = &test_null_vtable };
 
-    const reader = try StatefulReader.init(testing.allocator, makeGuid(11, 0xC7), null_transport, .keep_all, 0, true);
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(11, 0xC7), null_transport, true);
     defer reader.deinit();
 
     var delivered: usize = 0;
@@ -1983,7 +2045,7 @@ test "StatefulReader DATA_FRAG: source_timestamp and key_hash preserved through 
     const null_transport = Transport{ .ctx = &null_ctx, .vtable = &test_null_vtable };
 
     // best-effort: deliverChangeLocked fires immediately without a heartbeat.
-    const reader = try StatefulReader.init(testing.allocator, makeGuid(30, 0xC7), null_transport, .keep_all, 0, false);
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(30, 0xC7), null_transport, false);
     defer reader.deinit();
 
     const Ctx = struct {
@@ -2052,7 +2114,7 @@ test "StatefulReader DATA_FRAG: source_timestamp and key_hash preserved through 
     var null_ctx: TestNullCtx = .{};
     const null_transport = Transport{ .ctx = &null_ctx, .vtable = &test_null_vtable };
 
-    const reader = try StatefulReader.init(testing.allocator, makeGuid(31, 0xC7), null_transport, .keep_all, 0, true);
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(31, 0xC7), null_transport, true);
     defer reader.deinit();
 
     const Ctx = struct {
@@ -2120,7 +2182,7 @@ test "StatefulReader DATA_FRAG: source_timestamp and key_hash preserved through 
 test "StatefulReader DATA_FRAG: a reassembly started before the match finishes after it" {
     var null_ctx: TestNullCtx = .{};
     const null_transport = Transport{ .ctx = &null_ctx, .vtable = &test_null_vtable };
-    const reader = try StatefulReader.init(testing.allocator, makeGuid(32, 0xC7), null_transport, .keep_all, 0, false);
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(32, 0xC7), null_transport, false);
     defer reader.deinit();
 
     const Ctx = struct {
@@ -2233,7 +2295,7 @@ test "StatefulReader HEARTBEAT: a partly reassembled SN gets a NACK_FRAG, not a 
     // fragments are missing; a NACK_FRAG asks for the rest. Asking for the
     // whole SN again repeats the burst whose tail was lost.
     var cap: CaptureTransport = .{};
-    const reader = try StatefulReader.init(testing.allocator, makeGuid(40, 0xC7), cap.transport(), .keep_all, 0, true);
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(40, 0xC7), cap.transport(), true);
     defer reader.deinit();
 
     const wguid = makeGuid(41, 0xC2);
@@ -2264,7 +2326,7 @@ test "StatefulReader HEARTBEAT: a partly reassembled SN gets a NACK_FRAG, not a 
 test "StatefulReader GAP frees a partly reassembled SN" {
     var null_ctx: TestNullCtx = .{};
     const null_transport = Transport{ .ctx = &null_ctx, .vtable = &test_null_vtable };
-    const reader = try StatefulReader.init(testing.allocator, makeGuid(42, 0xC7), null_transport, .keep_all, 0, true);
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(42, 0xC7), null_transport, true);
     defer reader.deinit();
 
     const wguid = makeGuid(43, 0xC2);
@@ -2283,7 +2345,7 @@ test "StatefulReader GAP frees a partly reassembled SN" {
 test "StatefulReader GAP frees every partly reassembled SN it settles, among many" {
     var null_ctx: TestNullCtx = .{};
     const null_transport = Transport{ .ctx = &null_ctx, .vtable = &test_null_vtable };
-    const reader = try StatefulReader.init(testing.allocator, makeGuid(44, 0xC7), null_transport, .keep_all, 0, true);
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(44, 0xC7), null_transport, true);
     defer reader.deinit();
     reader.setReassemblyLimits(.{ .max_samples = 0, .max_bytes = 0 });
 
@@ -2302,7 +2364,7 @@ test "StatefulReader GAP frees every partly reassembled SN it settles, among man
 /// A reader matched with one writer, for the reassembly limit tests.
 fn limitedReader(id: u8, reliable: bool, limits: ReassemblyLimits) !*StatefulReader {
     const null_transport = Transport{ .ctx = undefined, .vtable = &test_null_vtable };
-    const reader = try StatefulReader.init(testing.allocator, makeGuid(id, 0xC7), null_transport, .keep_all, 0, reliable);
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(id, 0xC7), null_transport, reliable);
     errdefer reader.deinit();
     reader.setReassemblyLimits(limits);
     try reader.addMatchedWriter(try WriterProxy.init(testing.allocator, makeGuid(id, 0xC2), &.{}, &.{}, reliable));
@@ -2487,7 +2549,7 @@ test "checked sample processing precedes sequence accounting for DATA and fragme
     for ([_]bool{ false, true }) |reliable| {
         var null_ctx = TestNullCtx{};
         const transport = Transport{ .ctx = &null_ctx, .vtable = &test_null_vtable };
-        const reader = try StatefulReader.init(testing.allocator, makeGuid(71, 0x07), transport, .keep_all, 0, reliable);
+        const reader = try StatefulReader.init(testing.allocator, makeGuid(71, 0x07), transport, reliable);
         defer reader.deinit();
         var processor = Processor{};
         reader.sample_processor = .{ .ctx = &processor, .process = Processor.process };
@@ -2548,7 +2610,7 @@ test "checked sample processing also rejects malformed data held before matching
     };
     var null_ctx = TestNullCtx{};
     const transport = Transport{ .ctx = &null_ctx, .vtable = &test_null_vtable };
-    const reader = try StatefulReader.init(testing.allocator, makeGuid(73, 0x07), transport, .keep_all, 0, true);
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(73, 0x07), transport, true);
     defer reader.deinit();
     var processor = Processor{};
     reader.sample_processor = .{ .ctx = &processor, .process = Processor.process };

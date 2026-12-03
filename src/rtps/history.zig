@@ -1,11 +1,11 @@
 //! RTPS History Cache (RTPS 2.5 §8.4.1).
 //!
-//! Stores CacheChange records for writer and reader state machines.
+//! Stores a writer's CacheChange records. A reader keeps none: it hands each
+//! change to its callback, and the DCPS store is its cache.
 //!
 //!   Writer side: call `addWriterChange` — the cache assigns the next SN.
 //!   `addLoanedWriterChange` adopts a buffer from `loanPayload` instead of
 //!   copying the payload.
-//!   Reader side: call `addReaderChange` — uses the remote writer's SN.
 //!
 //!   KEEP_LAST (depth N): retains at most N changes; oldest is freed when full.
 //!   KEEP_ALL: retains all changes until explicitly removed.
@@ -334,43 +334,12 @@ pub const HistoryCache = struct {
         return sn;
     }
 
-    // ── Reader-side ───────────────────────────────────────────────────────────
-
-    /// Add a change received from the wire. `ch.data` is copied into the cache.
-    /// Silently ignores duplicate (same writer_guid + sequence_number).
-    pub fn addReaderChange(self: *Self, ch: CacheChange) !void {
-        // Deduplication check.
-        for (self.changes.items) |*existing| {
-            if (existing.sequence_number == ch.sequence_number and
-                existing.writer_guid.eql(ch.writer_guid)) return;
-        }
-
-        const data_copy = try self.alloc.dupe(u8, ch.data);
-        errdefer self.alloc.free(data_copy);
-
-        var owned = ch;
-        owned.data = data_copy;
-        owned.data_alignment = .@"1";
-
-        self.trimForKeepLast(ch.instance_handle);
-        try self.changes.append(self.alloc, owned);
-    }
-
     // ── Lookup ────────────────────────────────────────────────────────────────
 
     /// Find a change by sequence number. Returns null if not in cache.
     pub fn getChange(self: *const Self, sn: SequenceNumber) ?*const CacheChange {
         for (self.changes.items) |*ch| {
             if (ch.sequence_number == sn) return ch;
-        }
-        return null;
-    }
-
-    /// Find a change by writer GUID and sequence number.
-    /// Use this on the reader side where multiple writers may share the same SN.
-    pub fn getChangeForWriter(self: *const Self, writer_guid: Guid, sn: SequenceNumber) ?*const CacheChange {
-        for (self.changes.items) |*ch| {
-            if (ch.sequence_number == sn and ch.writer_guid.eql(writer_guid)) return ch;
         }
         return null;
     }
@@ -599,26 +568,6 @@ test "HistoryCache KEEP_LAST per-instance: depth=2 independent per instance" {
     try testing.expectEqual(@as(usize, 2), cache.len());
     try testing.expectEqual(@as(?*const CacheChange, null), cache.getChange(sn1));
     try testing.expect(cache.getChange(sn2) != null);
-}
-
-test "HistoryCache addReaderChange deduplication" {
-    var cache = HistoryCache.init(testing.allocator, .keep_all, 0);
-    defer cache.deinit();
-
-    const g = makeGuid(6);
-    var payload = [_]u8{ 0x00, 0x07, 0x00, 0x00 };
-    const ch = CacheChange{
-        .kind = .alive,
-        .writer_guid = g,
-        .sequence_number = 42,
-        .source_timestamp = ZERO_TS,
-        .instance_handle = NIL_IH,
-        .key_hash = NIL_KH,
-        .data = &payload,
-    };
-    try cache.addReaderChange(ch);
-    try cache.addReaderChange(ch); // duplicate — should be ignored
-    try testing.expectEqual(@as(usize, 1), cache.len());
 }
 
 test "HistoryCache adopts a loaned payload, with no copy, and frees it at its alignment" {
