@@ -21,6 +21,7 @@ const std = @import("std");
 const log = @import("../log.zig");
 const trace = @import("../trace.zig");
 const iface = @import("interface.zig");
+const origin = @import("origin.zig");
 const wire_codec = @import("wire_codec.zig");
 const tr_iface = @import("../transport/interface.zig");
 const guid_mod = @import("../rtps/guid.zig");
@@ -1269,6 +1270,7 @@ fn dupeLocal(alloc: std.mem.Allocator, ann: *const ParticipantAnnouncement) !Par
         .lease_duration_ms = ann.lease_duration_ms,
         .builtin_endpoint_set = ann.builtin_endpoint_set,
         .service_parameters = service_parameters,
+        .origin_clock = ann.origin_clock,
     };
 }
 
@@ -1338,6 +1340,16 @@ pub fn encodeSpdpParticipant(alloc: std.mem.Allocator, ann: *const ParticipantAn
         def_mc,
     );
 
+    // Each sample built is a committed change of this participant's content:
+    // it takes the next origin version.
+    var uparams: [1]zidl_cdr.RawParam = undefined;
+    var version: [origin.value_len]u8 = undefined;
+    if (ann.origin_clock) |c| {
+        version = c.next().value(.little);
+        uparams[0] = .{ .pid = origin.pid, .bytes = &version };
+        out.unknown_params = uparams[0..1];
+    }
+
     const payload = try wire_codec.emitPlCdr(Disc.SPDPdiscoveredParticipantData, alloc, out);
     if (ann.service_parameters.len == 0) return payload;
     // The service parameters go before the sentinel of the little-endian
@@ -1376,6 +1388,10 @@ pub fn decodeSpdpParticipant(
     // repeated domain ID or tag would leave the domain to whichever came
     // last. Ambiguous: drop it.
     if (try domainIdentityRepeated(payload)) return error.DuplicateParameter;
+    // A zzdds peer's origin version; one that breaks the extension's rules
+    // drops the announcement. Another vendor's 0x8003 means something else.
+    const endian: std.builtin.Endian = if (payload[1] & 1 != 0) .little else .big;
+    const version: ?origin.Version = if (vendor_id.eql(header_mod.VENDOR_ID)) try origin.find(data.unknown_params, endian) else null;
 
     // `guid_prefix` is the RTPS message header's own source prefix -- transport-verified,
     // in the sense that it's what our own receive path extracted from the datagram that
@@ -1446,6 +1462,7 @@ pub fn decodeSpdpParticipant(
             .lease_duration_ms = lease_ms,
             .builtin_endpoint_set = data.builtinEndpointSet,
             .vendor_id = vendor_id,
+            .origin = version,
         },
     };
 }
@@ -1636,4 +1653,53 @@ test "the local sample is a copy of what the participant announces" {
     const expected = try encodeSpdpParticipant(alloc, &ann);
     defer alloc.free(expected);
     try std.testing.expectEqualSlices(u8, expected, sample);
+}
+
+test "each participant sample built takes the next origin version; only a zzdds peer's is read" {
+    const alloc = std.testing.allocator;
+    const prefix: GuidPrefix = .{ .bytes = @splat(0x25) };
+    var clock = origin.Clock.init(@splat(0x3c));
+    const ann: ParticipantAnnouncement = .{
+        .guid = .{ .prefix = prefix, .entity_id = EntityIds.participant },
+        .domain_id = 7,
+        .name = "p",
+        .metatraffic_unicast_locators = &.{},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+        .origin_clock = &clock,
+    };
+    const first = try encodeSpdpParticipant(alloc, &ann);
+    defer alloc.free(first);
+    const second = try encodeSpdpParticipant(alloc, &ann);
+    defer alloc.free(second);
+
+    var a = try decodeSpdpParticipant(alloc, prefix, 7, first, header_mod.VENDOR_ID);
+    defer a.deinit();
+    var b = try decodeSpdpParticipant(alloc, prefix, 7, second, header_mod.VENDOR_ID);
+    defer b.deinit();
+    try std.testing.expectEqual(@as(u64, 1), a.data.origin.?.revision);
+    try std.testing.expectEqual(@as(u64, 2), b.data.origin.?.revision);
+    try std.testing.expectEqualSlices(u8, &clock.incarnation, &a.data.origin.?.incarnation);
+    // The broker reads the same incarnation from it.
+    const intro = @import("../broker/introduction.zig");
+    try std.testing.expectEqual(@as(?[16]u8, clock.incarnation), (try intro.findPayloadParameter(first, origin.pid)).?.value[0..16].*);
+
+    // Another vendor's 0x8003 is not ours to read.
+    var foreign = try decodeSpdpParticipant(alloc, prefix, 7, first, .{ .bytes = .{ 0x01, 0x10 } });
+    defer foreign.deinit();
+    try std.testing.expectEqual(@as(?origin.Version, null), foreign.data.origin);
+
+    // A zzdds peer's repeated or zero version drops the announcement.
+    const v = a.data.origin.?;
+    const twice = try std.mem.concat(alloc, u8, &.{ first[0 .. first.len - 4], &v.encode(.little), first[first.len - 4 ..] });
+    defer alloc.free(twice);
+    try std.testing.expectError(error.InvalidOriginVersion, decodeSpdpParticipant(alloc, prefix, 7, twice, header_mod.VENDOR_ID));
+    const zero = try alloc.dupe(u8, first);
+    defer alloc.free(zero);
+    const at = std.mem.indexOf(u8, zero, &v.encode(.little)).?;
+    @memset(zero[at + 20 .. at + 28], 0);
+    try std.testing.expectError(error.InvalidOriginVersion, decodeSpdpParticipant(alloc, prefix, 7, zero, header_mod.VENDOR_ID));
 }

@@ -56,8 +56,10 @@ Forward-looking only: known gaps, planned features, and open design questions.
   a transport (`src/broker/bootstrap_driver.zig`), and the discovery configuration, and
   a participant client beside SPDP, as far as ACCEPT over one UDP or TCP address, IPv4 or
   IPv6 (`src/broker/participant_client.zig`), and the session's reliable CONTROL and STATE
-  streams, on which the client confirms ACCEPT (`src/broker/established.zig`). Next:
-  inventory, view and readiness, then reconnect across addresses.
+  streams, on which the client confirms ACCEPT (`src/broker/established.zig`), and
+  origin versions on SPDP and SEDP announcements and disposals
+  (`src/discovery/origin.zig`). Next: inventory, view and readiness, then reconnect
+  across addresses.
 - **MTU-aware fragment sizing** — `rtps.fragment_size` is a static config value. Add an
   interface-MTU / path-MTU aware default (accounting for IP / UDP / RTPS / future security
   overhead) while keeping the explicit override for deterministic tests.

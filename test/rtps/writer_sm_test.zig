@@ -2901,3 +2901,65 @@ test "an acknowledgment wait covers the last change written, not a sequence numb
     ackThrough(w, a, 3, 1);
     try testing.expectEqual(@as(?ack_wait.Outcome, .satisfied), wait.outcome());
 }
+
+/// The value of the first inline QoS parameter `pid` on a DATA sent with
+/// `sn`, copied into `out`.
+fn sentInlineParam(rec: *const Recording, sn: SequenceNumber, pid: u16, out: []u8) ?[]const u8 {
+    for (rec.caps[0..rec.n]) |*cap| {
+        var it = MessageIterator.init(cap.buf[0..cap.len]) catch continue;
+        var params: [32]InlineQosParam = undefined;
+        while (it.next(&params) catch null) |sm| {
+            if (sm != .data or sm.data.writer_sn != sn) continue;
+            const iqos = sm.data.inline_qos orelse continue;
+            for (iqos.params) |p| if (@backingInt(p.pid) == pid) {
+                @memcpy(out[0..p.value.len], p.value);
+                return out[0..p.value.len];
+            };
+        }
+    }
+    return null;
+}
+
+test "writeReserved: a change's extra inline QoS goes with it when written, repaired, replayed and resent after a reconnect" {
+    const writer_guid = makeGuid(0x01, WRITER_EID);
+    const reader_guid = makeGuid(0x02, READER_EID);
+    const late_guid = makeGuid(0x03, READER_EID);
+    const loc = Locator.udp4(.{ 127, 0, 0, 1 }, 7120);
+    var rec: Recording = .{};
+    // Replaying its history to a reader matched later, as SEDP's do.
+    const w = try StatefulWriter.init(testing.allocator, writer_guid, rec.makeTransport(), .keep_all, 0, READER_EID, rtps.writer_sm.DEFAULT_FRAG_SIZE, true);
+    defer w.deinit();
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, reader_guid, &.{loc}, &.{}, false, true));
+
+    // A vendor parameter: PID 0x8003, eight bytes.
+    const param = [_]u8{ 0x03, 0x80, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    const payload = [_]u8{ 0, 3, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd };
+    try w.reserveChanges(1);
+    rec.reset();
+    const sn = w.writeReserved(.not_alive_disposed, ZERO_TS, NIL_IH, NIL_KH, rtps.PayloadRef.borrowed(&payload), true, &param);
+    var buf: [8]u8 = undefined;
+    try testing.expectEqualSlices(u8, param[4..], sentInlineParam(&rec, sn, 0x8003, &buf) orelse return error.NotSent);
+
+    rec.reset();
+    var nack_set = SequenceNumberSet{ .base = sn, .num_bits = 1, .bitmap = std.mem.zeroes([8]u32) };
+    nack_set.set(sn);
+    w.handleAckNack(reader_guid, sn - 1, nack_set, 1, false);
+    try testing.expectEqualSlices(u8, param[4..], sentInlineParam(&rec, sn, 0x8003, &buf) orelse return error.NotRepaired);
+
+    rec.reset();
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, late_guid, &.{loc}, &.{}, false, true));
+    // The replay's HEARTBEAT draws its NACK.
+    w.handleAckNack(late_guid, sn - 1, nack_set, 1, false);
+    try testing.expectEqualSlices(u8, param[4..], sentInlineParam(&rec, sn, 0x8003, &buf) orelse return error.NotReplayed);
+
+    // A BEST_EFFORT reader matched later has the history pushed to it.
+    rec.reset();
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, makeGuid(0x04, READER_EID), &.{loc}, &.{}, false, false));
+    try testing.expectEqualSlices(u8, param[4..], sentInlineParam(&rec, sn, 0x8003, &buf) orelse return error.NotPushed);
+
+    // And again to it after a reconnect.
+    rec.reset();
+    rec.connection_generation = 1;
+    w.checkConnectionGenerations();
+    try testing.expectEqualSlices(u8, param[4..], sentInlineParam(&rec, sn, 0x8003, &buf) orelse return error.NotResent);
+}

@@ -16,6 +16,14 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   every send is now repaired about once per period instead of once per round trip,
   which had flooded the link. Not applied while a reader's history replay holds live
   data back.
+- Origin versions: each zzdds participant has one incarnation and a revision counter
+  (`src/discovery/origin.zig`). Every SPDP sample it builds, and every endpoint change it
+  prepares, takes the next revision, carried in vendor PID 0x8003. The broker client
+  registers with the same incarnation. A received version is passed up with the discovered
+  participant, writer or reader, and is read only from zzdds participants. A zzdds
+  announcement with a zero, short or repeated version is dropped. An endpoint's disposal
+  carries a later revision, prepared with its announcement, in the DATA's inline QoS;
+  a zzdds disposal with a malformed one is not applied.
 - Broker established streams: past ACCEPT, the broker client and the broker each install
   the session's reliable CONTROL and STATE streams (`src/broker/established.zig`), the
   RTPS reliable writer and reader on the admission's channel, with the endpoint GUIDs

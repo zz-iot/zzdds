@@ -20,6 +20,7 @@ const std = @import("std");
 const log = @import("../log.zig");
 const trace = @import("../trace.zig");
 const iface = @import("interface.zig");
+const origin = @import("origin.zig");
 const adapter = @import("qos_adapter.zig");
 const wire_codec = @import("wire_codec.zig");
 const tr_iface = @import("../transport/interface.zig");
@@ -124,11 +125,17 @@ pub fn encodeWriterData(alloc: std.mem.Allocator, ann: *const WriterAnnouncement
     // (no declared member — see idl/rtps_discovery.idl). Only when XTypes is
     // built in AND a blob is available (advertising it without a TypeLookup
     // service stalls OpenDDS endpoint matching).
-    var uparams: [1]zidl_cdr.RawParam = undefined;
+    var uparams: [2]zidl_cdr.RawParam = undefined;
     var un: usize = 0;
     if (build_opts.xtypes and ann.type_info_cdr.len > 0) {
-        uparams[0] = .{ .pid = 0x0075, .bytes = @constCast(ann.type_info_cdr) };
-        un = 1;
+        uparams[un] = .{ .pid = 0x0075, .bytes = @constCast(ann.type_info_cdr) };
+        un += 1;
+    }
+    var version: [origin.value_len]u8 = undefined;
+    if (ann.origin) |v| {
+        version = v.value(.little);
+        uparams[un] = .{ .pid = origin.pid, .bytes = &version };
+        un += 1;
     }
     out.unknown_params = uparams[0..un];
 
@@ -171,6 +178,13 @@ pub fn encodeReaderData(alloc: std.mem.Allocator, ann: *const ReaderAnnouncement
 
     // Readers deliberately never emit PID_TYPE_INFORMATION (OpenDDS TypeLookup
     // round-trip stall — see the git history of this comment).
+    var uparams: [1]zidl_cdr.RawParam = undefined;
+    var version: [origin.value_len]u8 = undefined;
+    if (ann.origin) |v| {
+        version = v.value(.little);
+        uparams[0] = .{ .pid = origin.pid, .bytes = &version };
+        out.unknown_params = uparams[0..1];
+    }
     return emitPlCdr(Disc.DiscoveredReaderData, alloc, out);
 }
 
@@ -301,6 +315,8 @@ const ParticipantLocators = struct {
     /// common case) — see onParticipantDiscovered.
     unicast_for_data: []Locator, // owned
     multicast_for_data: []Locator, // owned
+    /// Announced by zzdds: its endpoints' origin versions are read.
+    zzdds: bool = false,
     alloc: std.mem.Allocator,
 
     fn deinit(self: *ParticipantLocators) void {
@@ -308,6 +324,31 @@ const ParticipantLocators = struct {
         self.alloc.free(self.multicast);
         self.alloc.free(self.unicast_for_data);
         self.alloc.free(self.multicast_for_data);
+    }
+};
+
+/// An endpoint's encoded disposal, and the inline QoS it is sent with: its
+/// origin version, if it has one, held in the payload's buffer past the
+/// payload (RTPS 2.5 §9.6.3: a key-only built-in disposal's payload holds
+/// only the endpoint GUID).
+const Disposal = struct {
+    payload: PayloadRef,
+    inline_qos: []const u8 = &.{},
+
+    fn encode(alloc: std.mem.Allocator, guid: Guid, version: ?origin.Version) !Disposal {
+        const bytes = try encodeEndpointDisposalPayload(alloc, guid);
+        const v = version orelse return .{ .payload = try PayloadRef.owned(alloc, bytes) };
+        const len = bytes.len;
+        const buf = alloc.realloc(bytes, len + origin.param_len) catch |err| {
+            alloc.free(bytes);
+            return err;
+        };
+        buf[len..][0..origin.param_len].* = v.encode(.little);
+        const payload = PayloadRef.adopt(alloc, buf, .@"1", len) catch |err| {
+            alloc.free(buf);
+            return err;
+        };
+        return .{ .payload = payload, .inline_qos = buf[len..] };
     }
 };
 
@@ -328,9 +369,11 @@ const Announcements = struct {
     const Prepared = struct {
         /// To write on the next announce, until written.
         payload: ?PayloadRef,
-        /// Prepared to replace `payload`, until adopted or abandoned.
+        /// Prepared to replace `payload` and `disposal`, until adopted or
+        /// abandoned.
         staged: ?PayloadRef = null,
-        disposal: PayloadRef,
+        staged_disposal: ?Disposal = null,
+        disposal: Disposal,
         /// A slot is reserved in `writer`'s history.
         slot: bool,
         announced: bool = false,
@@ -341,7 +384,8 @@ const Announcements = struct {
         while (it.next()) |p| {
             if (p.payload) |pl| pl.release();
             if (p.staged) |st| st.release();
-            p.disposal.release();
+            if (p.staged_disposal) |sd| sd.payload.release();
+            p.disposal.payload.release();
         }
         self.endpoints.deinit(alloc);
         self.mu.deinit();
@@ -375,16 +419,19 @@ const Announcements = struct {
     }
 
     /// Takes `payload` and `disposal` on success; frees nothing on failure.
-    /// For an endpoint prepared already, `payload` is staged to replace what
-    /// it has, until `adopt` or `abandon`.
-    fn prepare(self: *Announcements, alloc: std.mem.Allocator, kh: [16]u8, payload: PayloadRef, disposal: PayloadRef) !void {
+    /// For an endpoint prepared already, they are staged to replace what it
+    /// has, until `adopt` or `abandon`: its disposal carries the version
+    /// that follows its announcement's.
+    fn prepare(self: *Announcements, alloc: std.mem.Allocator, kh: [16]u8, payload: PayloadRef, disposal: Disposal) !void {
         self.mu.lock();
         defer self.mu.unlock();
         const gop = try self.endpoints.getOrPut(alloc, kh);
         if (gop.found_existing) {
-            if (gop.value_ptr.staged) |old| old.release();
-            gop.value_ptr.staged = payload;
-            disposal.release();
+            const p = gop.value_ptr;
+            if (p.staged) |old| old.release();
+            if (p.staged_disposal) |old| old.payload.release();
+            p.staged = payload;
+            p.staged_disposal = disposal;
             return;
         }
         if (self.writer) |w| w.reserveChanges(1) catch |err| {
@@ -403,6 +450,9 @@ const Announcements = struct {
         if (p.payload) |old| old.release();
         p.payload = staged;
         p.staged = null;
+        p.disposal.payload.release();
+        p.disposal = p.staged_disposal.?;
+        p.staged_disposal = null;
     }
 
     fn abandon(self: *Announcements, kh: [16]u8) void {
@@ -410,7 +460,9 @@ const Announcements = struct {
         defer self.mu.unlock();
         const p = self.endpoints.getPtr(kh) orelse return;
         if (p.staged) |st| st.release();
+        if (p.staged_disposal) |sd| sd.payload.release();
         p.staged = null;
+        p.staged_disposal = null;
     }
 
     fn announce(self: *Announcements, kh: [16]u8) void {
@@ -429,7 +481,7 @@ const Announcements = struct {
         }
         // Not started: nothing is written, nor disposed later.
         const w = writer orelse return payload.release();
-        _ = w.writeReserved(.alive, RtpsTimestamp.now(), kh, kh, payload, first);
+        _ = w.writeReserved(.alive, RtpsTimestamp.now(), kh, kh, payload, first, &.{});
     }
 
     fn retract(self: *Announcements, kh: [16]u8) void {
@@ -443,13 +495,14 @@ const Announcements = struct {
         const p = kv.value;
         if (p.payload) |pl| pl.release();
         if (p.staged) |st| st.release();
-        const w = writer orelse return p.disposal.release();
+        if (p.staged_disposal) |sd| sd.payload.release();
+        const w = writer orelse return p.disposal.payload.release();
         if (p.announced) {
             // Replaces the announcement in its slot.
-            _ = w.writeReserved(.not_alive_disposed, RtpsTimestamp.now(), kh, kh, p.disposal, false);
+            _ = w.writeReserved(.not_alive_disposed, RtpsTimestamp.now(), kh, kh, p.disposal.payload, false, p.disposal.inline_qos);
         } else {
             if (p.slot) w.releaseChanges(1);
-            p.disposal.release();
+            p.disposal.payload.release();
         }
     }
 };
@@ -474,8 +527,8 @@ pub const LocalAnnouncements = struct {
     pub fn prepareWriter(self: *LocalAnnouncements, alloc: std.mem.Allocator, ann: *const WriterAnnouncement) !void {
         const payload = try PayloadRef.owned(alloc, try encodeWriterData(alloc, ann));
         errdefer payload.release();
-        const disposal = try PayloadRef.owned(alloc, try encodeEndpointDisposalPayload(alloc, ann.guid));
-        errdefer disposal.release();
+        const disposal = try Disposal.encode(alloc, ann.guid, ann.removal_origin);
+        errdefer disposal.payload.release();
         try self.publications.prepare(alloc, guidToKeyHash(ann.guid), payload, disposal);
     }
 
@@ -498,8 +551,8 @@ pub const LocalAnnouncements = struct {
     pub fn prepareReader(self: *LocalAnnouncements, alloc: std.mem.Allocator, ann: *const ReaderAnnouncement) !void {
         const payload = try PayloadRef.owned(alloc, try encodeReaderData(alloc, ann));
         errdefer payload.release();
-        const disposal = try PayloadRef.owned(alloc, try encodeEndpointDisposalPayload(alloc, ann.guid));
-        errdefer disposal.release();
+        const disposal = try Disposal.encode(alloc, ann.guid, ann.removal_origin);
+        errdefer disposal.payload.release();
         try self.subscriptions.prepare(alloc, guidToKeyHash(ann.guid), payload, disposal);
     }
 
@@ -901,6 +954,7 @@ pub const SedpEndpoints = struct {
                 .multicast = data_mc,
                 .unicast_for_data = data_uc_for_data,
                 .multicast_for_data = data_mc_for_data,
+                .zzdds = data.vendor_id.eql(header_mod.VENDOR_ID),
             };
             self.participant_locs_mu.unlock();
         }
@@ -1013,10 +1067,16 @@ pub const SedpEndpoints = struct {
                                     } else {
                                         // Extract endpoint GUID: prefer PID_KEY_HASH in inline_qos
                                         // (RTPS §9.6.3.6 MAY), fall back to PID_ENDPOINT_GUID in payload.
-                                        const ep_guid: ?Guid = if (iqos.get(.key_hash)) |kh_bytes|
+                                        const decoded: ?Guid = if (iqos.get(.key_hash)) |kh_bytes|
                                             if (kh_bytes.len >= 16) keyHashToGuid(kh_bytes[0..16].*) else null
                                         else
                                             guidFromDisposalPayload(d.serialized_payload);
+                                        // A zzdds participant's disposal with a malformed
+                                        // origin version is not applied.
+                                        const ep_guid = if (self.originOf(src_prefix, iqos.raw, d.flags & 1 != 0)) |_| decoded else |_| blk: {
+                                            log.sedp.warn("sedp: dropped an endpoint disposal with a malformed origin version", .{});
+                                            break :blk null;
+                                        };
                                         // The reliable builtin reader must also consume the
                                         // disposal's sequence number.  Skipping its state machine
                                         // leaves an artificial gap and blocks later announcements,
@@ -1148,6 +1208,10 @@ pub const SedpEndpoints = struct {
             // doesn't read it as BEST_EFFORT.
             if (ep.data.reliability.kind == 0) ep.data.reliability.kind = 2;
             const g = guidFromBytes(&ep.data.writerGuid);
+            const version = self.originOf(g.prefix, ep.data.unknown_params, ep.little_endian) catch {
+                log.sedp.warn("sedp: dropped a writer announcement with a malformed origin version", .{});
+                return;
+            };
             var eff = self.resolveEffectiveLocators(g.prefix, ep.unicast, ep.multicast);
             defer eff.deinit(self.alloc);
             if (!eff.reachable) return;
@@ -1166,6 +1230,7 @@ pub const SedpEndpoints = struct {
                 .unicast_locators = eff.uc,
                 .multicast_locators = eff.mc,
                 .type_object = typeInfoBlob(ep.data.unknown_params),
+                .origin = version,
                 .raw_parameter_list = ch.data,
             };
             cbs.on_writer_discovered(cbs.ctx, &wd);
@@ -1180,6 +1245,10 @@ pub const SedpEndpoints = struct {
             // read as "weaker than BEST_EFFORT".
             if (ep.data.reliability.kind == 0) ep.data.reliability.kind = 1;
             const g = guidFromBytes(&ep.data.readerGuid);
+            const version = self.originOf(g.prefix, ep.data.unknown_params, ep.little_endian) catch {
+                log.sedp.warn("sedp: dropped a reader announcement with a malformed origin version", .{});
+                return;
+            };
             var eff = self.resolveEffectiveLocators(g.prefix, ep.unicast, ep.multicast);
             defer eff.deinit(self.alloc);
             if (!eff.reachable) return;
@@ -1197,6 +1266,7 @@ pub const SedpEndpoints = struct {
                 .partition_names = pnames,
                 .unicast_locators = eff.uc,
                 .multicast_locators = eff.mc,
+                .origin = version,
                 .raw_parameter_list = ch.data,
             };
             cbs.on_reader_discovered(cbs.ctx, &rd);
@@ -1213,6 +1283,18 @@ pub const SedpEndpoints = struct {
             alloc.free(self.mc);
         }
     };
+
+    /// The origin version of an endpoint announced or disposed by the
+    /// participant with `prefix`, from its retained PL_CDR parameters or its
+    /// whole inline QoS ParameterList: read only from a zzdds participant.
+    fn originOf(self: *Self, prefix: GuidPrefix, params: anytype, little_endian: bool) error{InvalidOriginVersion}!?origin.Version {
+        self.participant_locs_mu.lock();
+        const zzdds = if (self.participant_locs.get(prefix)) |pl| pl.zzdds else false;
+        self.participant_locs_mu.unlock();
+        if (!zzdds) return null;
+        const endian: std.builtin.Endian = if (little_endian) .little else .big;
+        return if (@TypeOf(params) == []const u8) origin.findInList(params, endian) else origin.find(params, endian);
+    }
 
     /// RTPS spec: when endpoint data omits explicit locators, fall back to the
     /// discovering participant's default unicast/multicast locators (from SPDP).
@@ -1633,4 +1715,188 @@ test "handleEndpointChange: a too-short payload is dropped, not delivered to the
     try testing.expect(!ctx.fired);
     sedp.handleEndpointChange(&bad, false);
     try testing.expect(!ctx.fired);
+}
+
+test "an endpoint announcement carries its origin version, read only from a zzdds participant" {
+    const alloc = std.testing.allocator;
+    const version: origin.Version = .{ .incarnation = @splat(0x5a), .revision = 42 };
+    const wprefix: GuidPrefix = .{ .bytes = @splat(0x61) };
+    const w = try encodeWriterData(alloc, &.{
+        .guid = .{ .prefix = wprefix, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } },
+        .participant_guid = .{ .prefix = wprefix, .entity_id = EntityIds.participant },
+        .topic_name = "T",
+        .type_name = "Ty",
+        .qos = .{},
+        .type_object = &.{},
+        .type_info_cdr = &.{},
+        .origin = version,
+    });
+    defer alloc.free(w);
+    const r = try encodeReaderData(alloc, &.{
+        .guid = .{ .prefix = wprefix, .entity_id = .{ .entity_key = .{ 0, 0, 2 }, .entity_kind = 0x07 } },
+        .participant_guid = .{ .prefix = wprefix, .entity_id = EntityIds.participant },
+        .topic_name = "T",
+        .type_name = "Ty",
+        .qos = .{},
+        .type_info_cdr = &.{},
+        .origin = version,
+    });
+    defer alloc.free(r);
+    // Without one, the parameter is absent.
+    const plain = try encodeWriterData(alloc, &.{
+        .guid = .{ .prefix = wprefix, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } },
+        .participant_guid = .{ .prefix = wprefix, .entity_id = EntityIds.participant },
+        .topic_name = "T",
+        .type_name = "Ty",
+        .qos = .{},
+        .type_object = &.{},
+        .type_info_cdr = &.{},
+    });
+    defer alloc.free(plain);
+    try std.testing.expectEqual(w.len - origin.param_len, plain.len);
+
+    const mock = @import("../transport/mock.zig");
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt = try mock.MockTransport.init(alloc, net, &.{});
+    defer mt.deinit();
+    const self = try SedpEndpoints.init(alloc, mt.transport());
+    defer self.deinit();
+    const other: GuidPrefix = .{ .bytes = @splat(0x62) };
+    inline for (.{ .{ wprefix, true }, .{ other, false } }) |p| {
+        try self.participant_locs.put(p[0], .{ .alloc = alloc, .unicast = &.{}, .multicast = &.{}, .unicast_for_data = &.{}, .multicast_for_data = &.{}, .zzdds = p[1] });
+    }
+
+    var we = try decodeEndpointT(Disc.DiscoveredWriterData, alloc, w);
+    defer we.deinit();
+    try std.testing.expectEqual(@as(?origin.Version, version), try self.originOf(wprefix, we.data.unknown_params, we.little_endian));
+    // Another vendor's 0x8003 is not ours to read.
+    try std.testing.expectEqual(@as(?origin.Version, null), try self.originOf(other, we.data.unknown_params, we.little_endian));
+    var re = try decodeEndpointT(Disc.DiscoveredReaderData, alloc, r);
+    defer re.deinit();
+    try std.testing.expectEqual(@as(?origin.Version, version), try self.originOf(wprefix, re.data.unknown_params, re.little_endian));
+
+    // A zzdds participant's repeated version breaks the extension.
+    const twice = try std.mem.concat(alloc, u8, &.{ w[0 .. w.len - 4], &version.encode(.little), w[w.len - 4 ..] });
+    defer alloc.free(twice);
+    var te = try decodeEndpointT(Disc.DiscoveredWriterData, alloc, twice);
+    defer te.deinit();
+    try std.testing.expectError(error.InvalidOriginVersion, self.originOf(wprefix, te.data.unknown_params, te.little_endian));
+}
+
+test "a zzdds participant's endpoint disposal is applied only with a well-formed origin version" {
+    const alloc = std.testing.allocator;
+    const mock = @import("../transport/mock.zig");
+    const builder_mod = @import("../rtps/message/builder.zig");
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt = try mock.MockTransport.init(alloc, net, &.{});
+    defer mt.deinit();
+    const self = try SedpEndpoints.init(alloc, mt.transport());
+    defer self.deinit();
+    const Lost = struct {
+        n: u32 = 0,
+        fn participant(_: *anyopaque, _: *const ParticipantData) void {}
+        fn lost(ctx: *anyopaque, _: Guid) void {
+            const l: *@This() = @ptrCast(@alignCast(ctx));
+            l.n += 1;
+        }
+        fn writer(_: *anyopaque, _: *const WriterData) void {}
+        fn reader(_: *anyopaque, _: *const ReaderData) void {}
+        fn wlp(_: *anyopaque, _: GuidPrefix, _: u8) void {}
+    };
+    var lost: Lost = .{};
+    const cbs: Callbacks = .{
+        .ctx = &lost,
+        .on_participant_discovered = Lost.participant,
+        .on_participant_lost = Lost.lost,
+        .on_writer_discovered = Lost.writer,
+        .on_writer_lost = Lost.lost,
+        .on_reader_discovered = Lost.reader,
+        .on_reader_lost = Lost.lost,
+        .on_wlp_alive = Lost.wlp,
+    };
+    self.callbacks = &cbs;
+    const peer: GuidPrefix = .{ .bytes = @splat(0x63) };
+    try self.participant_locs.put(peer, .{ .alloc = alloc, .unicast = &.{}, .multicast = &.{}, .unicast_for_data = &.{}, .multicast_for_data = &.{}, .zzdds = true });
+
+    const version: origin.Version = .{ .incarnation = @splat(0x5b), .revision = 9 };
+    const once = version.encode(.little);
+    const twice = once ++ once;
+    var zero = once;
+    @memset(zero[20..28], 0);
+    const g: Guid = .{ .prefix = peer, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } };
+    const payload = try encodeEndpointDisposalPayload(alloc, g);
+    defer alloc.free(payload);
+    // More parameters than the parsed inline QoS view holds: the version is
+    // read from the whole list.
+    const filler: [160]u8 = blk: {
+        var f: [160]u8 = undefined;
+        for (0..40) |i| f[4 * i ..][0..4].* = .{ 0x10, 0x80, 0, 0 };
+        break :blk f;
+    };
+    const once_then_late = once ++ filler ++ once;
+    const late_zero = filler ++ zero;
+    const late_once = filler ++ once;
+    const cases = [_]struct { params: []const u8, applied: bool }{
+        .{ .params = &twice, .applied = false },
+        .{ .params = &zero, .applied = false },
+        .{ .params = &once_then_late, .applied = false },
+        .{ .params = &late_zero, .applied = false },
+        .{ .params = &late_once, .applied = true },
+        .{ .params = &once, .applied = true },
+        .{ .params = &.{}, .applied = true },
+    };
+    for (cases, 1..) |c, sn| {
+        var scratch: [builder_mod.SCRATCH_SIZE]u8 = undefined;
+        var b = builder_mod.MessageBuilder.init(&scratch, peer);
+        b.addData(.{
+            .reader_entity_id = EntityIds.sedp_builtin_publications_reader,
+            .writer_entity_id = EntityIds.sedp_builtin_publications_writer,
+            .writer_sn = @intCast(sn),
+            .key_hash = guidToKeyHash(g),
+            .is_key = true,
+            .status_info = 1,
+            .inline_qos_params = c.params,
+        }, payload);
+        var buf: [512]u8 = undefined;
+        var off: usize = 0;
+        for (b.iovecs()) |iov| {
+            @memcpy(buf[off..][0..iov.len], iov.base[0..iov.len]);
+            off += iov.len;
+        }
+        const before = lost.n;
+        SedpEndpoints.onReceive(self, buf[0..off], .invalid, .none);
+        try std.testing.expectEqual(c.applied, lost.n == before + 1);
+    }
+}
+
+test "an endpoint's disposal carries the removal version of what it last adopted" {
+    const alloc = std.testing.allocator;
+    const v = struct {
+        fn of(revision: u64) origin.Version {
+            return .{ .incarnation = @splat(0x6c), .revision = revision };
+        }
+    };
+    const g: Guid = .{ .prefix = .{ .bytes = @splat(0x64) }, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } };
+    var set: Announcements = .{};
+    defer set.deinit(alloc);
+    const kh = guidToKeyHash(g);
+    try set.prepare(alloc, kh, .empty, try Disposal.encode(alloc, g, v.of(2)));
+    // A replacement abandoned keeps the disposal; one adopted replaces it.
+    try set.prepare(alloc, kh, .empty, try Disposal.encode(alloc, g, v.of(4)));
+    set.abandon(kh);
+    try std.testing.expectEqualSlices(u8, &v.of(2).encode(.little), set.endpoints.get(kh).?.disposal.inline_qos);
+    try set.prepare(alloc, kh, .empty, try Disposal.encode(alloc, g, v.of(6)));
+    set.adopt(kh);
+    const d = set.endpoints.get(kh).?.disposal;
+    try std.testing.expectEqualSlices(u8, &v.of(6).encode(.little), d.inline_qos);
+    // The payload stays the standard key-only one.
+    const plain = try encodeEndpointDisposalPayload(alloc, g);
+    defer alloc.free(plain);
+    try std.testing.expectEqualSlices(u8, plain, d.payload.bytes);
+    // Without a version, it is sent with none.
+    const none = try Disposal.encode(alloc, g, null);
+    defer none.payload.release();
+    try std.testing.expectEqual(@as(usize, 0), none.inline_qos.len);
 }

@@ -33,8 +33,14 @@ const Op = enum { announce_writer, retract_writer, announce_reader, retract_read
 /// With `fail_prepare`, preparing fails as for lack of memory, and with
 /// `fail_after`, it does once that many more have succeeded. `nested` is
 /// set when an announcement is asked for while one is being written.
+/// `origins` holds the origin version of each endpoint change prepared.
 const Recorder = struct {
     inner: disc.Discovery,
+    origins: [16]?disc.origin.Version = undefined,
+    removals: [16]?disc.origin.Version = undefined,
+    prepared: usize = 0,
+    /// The incarnation the participant's own announcement versions carry.
+    incarnation: ?[16]u8 = null,
     ops: [16]Op = undefined,
     n: usize = 0,
     writing: bool = false,
@@ -85,11 +91,20 @@ const Recorder = struct {
     }
 
     fn start(ctx: *anyopaque, local: *const disc.ParticipantAnnouncement, callbacks: *const disc.Callbacks) anyerror!void {
+        if (local.origin_clock) |c| of(ctx).incarnation = c.incarnation;
         return of(ctx).inner.start(local, callbacks);
     }
     fn stop(ctx: *anyopaque) void {
         of(ctx).inner.stop();
     }
+    fn notePrepared(self: *Recorder, v: ?disc.origin.Version, removal: ?disc.origin.Version) void {
+        if (self.prepared < self.origins.len) {
+            self.origins[self.prepared] = v;
+            self.removals[self.prepared] = removal;
+        }
+        self.prepared += 1;
+    }
+
     fn failing(self: *Recorder) bool {
         if (self.fail_prepare) return true;
         const n = self.fail_after orelse return false;
@@ -99,6 +114,7 @@ const Recorder = struct {
     }
     fn prepareWriter(ctx: *anyopaque, info: *const disc.WriterAnnouncement) anyerror!void {
         if (of(ctx).failing()) return error.OutOfMemory;
+        of(ctx).notePrepared(info.origin, info.removal_origin);
         return of(ctx).inner.prepareWriter(info);
     }
     fn adoptWriter(ctx: *anyopaque, guid: Guid) void {
@@ -122,6 +138,7 @@ const Recorder = struct {
     }
     fn prepareReader(ctx: *anyopaque, info: *const disc.ReaderAnnouncement) anyerror!void {
         if (of(ctx).failing()) return error.OutOfMemory;
+        of(ctx).notePrepared(info.origin, info.removal_origin);
         return of(ctx).inner.prepareReader(info);
     }
     fn adoptReader(ctx: *anyopaque, guid: Guid) void {
@@ -809,4 +826,37 @@ test "participant and factory deletion wait for writer and reader announcement c
             }
         }
     }
+}
+
+test "each prepared endpoint change takes a later origin version of the participant's incarnation, and a later one still for its disposal" {
+    var rec: Recorder = undefined;
+    var fx = try Fixture.init(testing.allocator, &rec);
+    defer fx.deinit();
+
+    var dw_qos = DDS.DataWriterQos{};
+    const dw = fx.pub_a.create_datawriter(fx.topic_a, dw_qos, null, 0);
+    try testing.expectEqual(DDS.RETCODE_OK, dw.vtable.enable(dw.ptr));
+    const dr = fx.sub_a.create_datareader(topicDesc(fx.topic_a), .{}, null, 0);
+    try testing.expectEqual(DDS.RETCODE_OK, dr.vtable.enable(dr.ptr));
+    dw_qos.deadline.period = .{ .sec = 3, .nanosec = 0 };
+    try testing.expectEqual(DDS.RETCODE_OK, dw.vtable.set_qos(dw.ptr, &dw_qos));
+
+    try testing.expectEqual(@as(usize, 3), rec.prepared);
+    // The participant's own SPDP sample takes its versions from the same
+    // incarnation.
+    const incarnation = rec.incarnation orelse return error.NoParticipantClock;
+    var revisions: [3]u64 = undefined;
+    for (rec.origins[0..3], rec.removals[0..3], &revisions) |o, d, *r| {
+        const v = o orelse return error.NoOrigin;
+        try testing.expect(v.valid());
+        try testing.expectEqualSlices(u8, &incarnation, &v.incarnation);
+        r.* = v.revision;
+        // Its disposal's version is later still.
+        const removal = d orelse return error.NoRemovalOrigin;
+        try testing.expectEqualSlices(u8, &incarnation, &removal.incarnation);
+        try testing.expect(removal.revision > v.revision);
+    }
+    // The writer's update is a later revision than its creation.
+    try testing.expect(revisions[2] > revisions[0]);
+    try testing.expect(revisions[1] != revisions[0]);
 }

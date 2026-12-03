@@ -20,6 +20,7 @@ const guid_mod = @import("../rtps/guid.zig");
 const header_mod = @import("../rtps/message/header.zig");
 const Runtime = @import("../runtime/core.zig").Runtime;
 const trace = @import("../trace.zig");
+pub const origin = @import("origin.zig");
 const Locator = transport.Locator;
 const Transport = transport.Transport;
 
@@ -137,6 +138,10 @@ pub const ParticipantAnnouncement = struct {
     /// (0x8004) when this participant takes part in broker discovery. They
     /// are part of the canonical sample every peer sees.
     service_parameters: []const u8 = &.{},
+    /// Hands out the participant's origin versions: each local sample SPDP
+    /// builds takes the next one (PID_ZZDDS_ORIGIN_VERSION). Null announces
+    /// none. Outlives the plugin's use of it.
+    origin_clock: ?*origin.Clock = null,
     /// Optional reachability check for this participant's user-data transport,
     /// when it differs from the discovery transport (e.g. TCP data + UDP
     /// discovery). Null (the default) means the data transport IS the
@@ -191,6 +196,13 @@ pub const WriterAnnouncement = struct {
     /// CDR-encoded XTypes TypeInformation blob (PID_TYPE_INFORMATION = 0x0075).
     /// Empty slice if not available; SEDP will omit the PID in that case.
     type_info_cdr: []const u8,
+    /// This content's origin version (PID_ZZDDS_ORIGIN_VERSION), allocated
+    /// once when the change is prepared. Null announces none.
+    origin: ?origin.Version = null,
+    /// The version the endpoint's disposal carries, should it be deleted
+    /// with this content: a later revision than `origin`, allocated with it
+    /// so that retracting cannot fail.
+    removal_origin: ?origin.Version = null,
 
     /// A copy owning every slice, and the QoS fields that own heap storage,
     /// for a holder that keeps the announcement past the call. Free with
@@ -232,6 +244,9 @@ pub const WriterAnnouncement = struct {
 pub const ReaderAnnouncement = struct {
     guid: Guid,
     participant_guid: Guid,
+    /// As `WriterAnnouncement.origin` and `.removal_origin`.
+    origin: ?origin.Version = null,
+    removal_origin: ?origin.Version = null,
     topic_name: []const u8,
     type_name: []const u8,
     qos: DDS.DataReaderQos,
@@ -365,6 +380,8 @@ pub const ParticipantData = struct {
     /// participant's SPDP announcement. Used to work around known per-vendor
     /// RTPS wire-format quirks (see header_mod.needsPidCoherentSetMarker).
     vendor_id: VendorId,
+    /// The announcement's origin version, from a zzdds peer that sent one.
+    origin: ?origin.Version = null,
     /// Raw PL_CDR parameter list (encap header + params + sentinel) exactly as
     /// received. Borrowed for the callback's duration only. Left empty by the
     /// default SPDP/SEDP path — a broker discovery plugin that persists
@@ -391,6 +408,8 @@ pub const WriterData = struct {
     multicast_locators: []const Locator,
     /// Remote XTypes TypeInformation blob (PID_TYPE_INFORMATION), may be empty.
     type_object: []const u8 = &.{},
+    /// As `ParticipantData.origin`.
+    origin: ?origin.Version = null,
     /// Raw PL_CDR parameter list as received; borrowed for the callback's
     /// duration only. Empty unless populated by the plugin.
     raw_parameter_list: []const u8 = &.{},
@@ -407,6 +426,7 @@ pub const ReaderData = struct {
     unicast_locators: []const Locator,
     multicast_locators: []const Locator,
     type_object: []const u8 = &.{},
+    origin: ?origin.Version = null,
     raw_parameter_list: []const u8 = &.{},
 };
 

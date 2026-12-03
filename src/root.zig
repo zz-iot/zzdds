@@ -236,6 +236,7 @@ test {
     _ = @import("rtps/protocol_adapters.zig");
     _ = @import("discovery/spdp.zig");
     _ = @import("discovery/sedp.zig");
+    _ = @import("discovery/origin.zig");
     _ = @import("discovery/qos_adapter.zig");
     _ = @import("discovery/wlp.zig");
     _ = @import("discovery/combined.zig");
