@@ -36,7 +36,7 @@ const ProgressBackend = backend_mod.ProgressBackend;
 const Source = backend_mod.Source;
 const Key = platform.Key;
 
-pub const supported = platform.supported and inbox_mod.supported and poll_backend.supported;
+pub const supported = platform.supported and poll_backend.supported;
 
 pub const Options = struct {
     /// The per-user directory; empty for the platform default.
@@ -112,11 +112,11 @@ pub const ShmemTransport = struct {
 
     // For diagnostics and tests.
     /// Messages dropped on a peer's full lane.
-    full: std.atomic.Value(u64) = .init(0),
+    full: std.atomic.Value(u32) = .init(0),
     /// Doorbell rings sent.
-    rings: std.atomic.Value(u64) = .init(0),
+    rings: std.atomic.Value(u32) = .init(0),
     /// Lanes of this inbox that held something other than records.
-    corrupt: std.atomic.Value(u64) = .init(0),
+    corrupt: std.atomic.Value(u32) = .init(0),
 
     const Self = @This();
 
@@ -1095,10 +1095,10 @@ test "a producer rings only once the consumer sleeps" {
     try sendTo(b, a, "one");
     try host.driveUntil(&r, Recorder.has(1));
     try host.settle();
-    try testing.expectEqual(@as(u64, 0), b.rings.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), b.rings.load(.monotonic));
     // Asleep now: the next send rings, and the ring wakes it.
     try sendTo(b, a, "two");
-    try testing.expectEqual(@as(u64, 1), b.rings.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), b.rings.load(.monotonic));
     try host.driveUntil(&r, Recorder.has(2));
 }
 
@@ -1122,7 +1122,7 @@ test "a full lane drops what doesn't fit, and the send still completes" {
         @memset(&big, @intCast(i));
         try sendTo(b, a, &big);
     }
-    try testing.expectEqual(@as(u64, 2), b.full.load(.monotonic));
+    try testing.expectEqual(@as(u32, 2), b.full.load(.monotonic));
     try host.driveUntil(&r, Recorder.has(3));
     try host.settle();
     try testing.expectEqual(@as(usize, 3), r.count());
@@ -1206,7 +1206,7 @@ test "a consumer that leaves is forgotten, and sends to it are lost" {
     a.deinit();
     try host.driveUntil(b, noPeers);
     try testing.expectEqual(SendOutcome.completed, try b.transport().sendGather(&to_a, &.{piece("anyone?")}));
-    try testing.expectEqual(@as(u64, 0), b.full.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), b.full.load(.monotonic));
     try testing.expect(!b.transport().canReach(&to_a));
 }
 
@@ -1231,7 +1231,7 @@ test "a lane holding something other than records gets its producer hung up on, 
     }
     try sendTo(b, a, "garbage");
     try host.driveUntil(b, noPeers);
-    try testing.expectEqual(@as(u64, 1), a.corrupt.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), a.corrupt.load(.monotonic));
     try testing.expectEqual(@as(usize, 0), r.count());
     try testing.expectEqual(b.key, a.consumer.holderOf(0));
     const c = try host.participant(.{});

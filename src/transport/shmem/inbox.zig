@@ -11,6 +11,10 @@
 //! alone (`Producer`). Every access to the shared bytes is an atomic or a
 //! copy, and nothing a producer writes can make the consumer read outside
 //! the inbox, so a broken producer spoils only its own lane.
+//!
+//! Every atomic is of 32 bits, which every target with shared memory has
+//! lock-free, 32-bit ones included: the lane holders are 32-bit participant
+//! keys, and the rings count bytes modulo 2^32.
 
 const std = @import("std");
 const iface = @import("../interface.zig");
@@ -20,15 +24,12 @@ pub const IoVec = iface.IoVec;
 /// A participant key, as the lane table holds it: nonzero.
 pub const Key = u32;
 
-/// 64-bit atomics on shared memory must be lock-free.
-pub const supported = @bitSizeOf(usize) == 64;
-
 /// The layout version, which a participant's `shmem` locator also carries.
 /// Bump it whenever the layout or the protocol over it changes.
 pub const version: u32 = 2;
 
-/// "zzddsinb", little-endian.
-const magic: u64 = 0x626e_6973_6464_7a7a;
+/// "zzib", little-endian.
+const magic: u32 = 0x6269_7a7a;
 
 /// The largest message a record holds.
 pub const max_message = iface.Transport.max_flattened_send;
@@ -51,17 +52,27 @@ const holders_offset = 2 * line;
 pub const Config = struct {
     /// The most producer participants the inbox takes at once.
     lanes: u32 = 32,
-    /// Each lane's ring, in bytes.
+    /// Each lane's ring, in bytes: a power of two, so that a position in the
+    /// ring is a count modulo its size, even across the count's wrap.
     lane_bytes: u32 = 256 * 1024,
 
     pub const max_lanes = 1024;
     pub const min_lane_bytes = 4 * max_message;
     pub const max_lane_bytes = 64 * 1024 * 1024;
 
+    comptime {
+        std.debug.assert(std.math.isPowerOfTwo(min_lane_bytes));
+    }
+
+    /// Within the limits, and small enough to map: on a 32-bit target, a
+    /// whole inbox at the limits wouldn't fit in the address space.
     pub fn valid(self: Config) bool {
-        return self.lanes >= 1 and self.lanes <= max_lanes and
+        if (!(self.lanes >= 1 and self.lanes <= max_lanes and
             self.lane_bytes >= min_lane_bytes and self.lane_bytes <= max_lane_bytes and
-            self.lane_bytes % record_align == 0;
+            std.math.isPowerOfTwo(self.lane_bytes))) return false;
+        // At most 1024 lanes of 64 MiB and their controls: well within 64 bits.
+        const total = @as(u64, dataOffset(self.lanes)) + @as(u64, self.lanes) * self.lane_bytes;
+        return total <= std.math.maxInt(usize);
     }
 
     /// The bytes an inbox with this configuration takes.
@@ -79,7 +90,6 @@ fn dataOffset(lanes: u32) usize {
     return controlsOffset(lanes) + @as(usize, lanes) * 2 * line;
 }
 
-const A64 = std.atomic.Value(u64);
 const A32 = std.atomic.Value(u32);
 
 /// A view of an inbox's bytes. Every party that maps the inbox has its own.
@@ -94,11 +104,11 @@ pub const Inbox = struct {
     pub fn format(bytes: []align(line) u8, config: Config) Inbox {
         std.debug.assert(bytes.len >= config.size());
         const self: Inbox = .{ .base = bytes.ptr, .lanes = config.lanes, .lane_bytes = config.lane_bytes };
-        std.mem.writeInt(u32, bytes[8..12], version, .little);
-        std.mem.writeInt(u32, bytes[12..16], config.lanes, .little);
-        std.mem.writeInt(u32, bytes[16..20], config.lane_bytes, .little);
+        std.mem.writeInt(u32, bytes[4..8], version, .little);
+        std.mem.writeInt(u32, bytes[8..12], config.lanes, .little);
+        std.mem.writeInt(u32, bytes[12..16], config.lane_bytes, .little);
         // Last, so a reader that sees the magic sees the rest.
-        self.at(A64, 0).store(magic, .release);
+        self.at(A32, 0).store(magic, .release);
         return self;
     }
 
@@ -111,11 +121,11 @@ pub const Inbox = struct {
     pub fn attach(bytes: []align(line) u8) AttachError!Inbox {
         if (bytes.len < holders_offset) return error.BadInbox;
         const probe: Inbox = .{ .base = bytes.ptr, .lanes = 0, .lane_bytes = 0 };
-        if (probe.at(A64, 0).load(.acquire) != magic) return error.BadInbox;
-        if (std.mem.readInt(u32, bytes[8..12], .little) != version) return error.BadInbox;
+        if (probe.at(A32, 0).load(.acquire) != magic) return error.BadInbox;
+        if (std.mem.readInt(u32, bytes[4..8], .little) != version) return error.BadInbox;
         const config: Config = .{
-            .lanes = std.mem.readInt(u32, bytes[12..16], .little),
-            .lane_bytes = std.mem.readInt(u32, bytes[16..20], .little),
+            .lanes = std.mem.readInt(u32, bytes[8..12], .little),
+            .lane_bytes = std.mem.readInt(u32, bytes[12..16], .little),
         };
         if (!config.valid() or config.size() > bytes.len) return error.BadInbox;
         return .{ .base = bytes.ptr, .lanes = config.lanes, .lane_bytes = config.lane_bytes };
@@ -134,16 +144,16 @@ pub const Inbox = struct {
         return self.at(A32, holders_offset + @as(usize, i) * @sizeOf(Key));
     }
 
-    /// Lane `i`'s `head`: bytes the consumer has taken, ever. Only the
-    /// consumer writes it.
-    fn head(self: Inbox, i: u32) *A64 {
-        return self.at(A64, controlsOffset(self.lanes) + @as(usize, i) * 2 * line);
+    /// Lane `i`'s `head`: bytes the consumer has taken, ever, modulo 2^32.
+    /// Only the consumer writes it.
+    fn head(self: Inbox, i: u32) *A32 {
+        return self.at(A32, controlsOffset(self.lanes) + @as(usize, i) * 2 * line);
     }
 
-    /// Lane `i`'s `tail`: bytes producers have published, ever. Only the
-    /// lane's holder writes it.
-    fn tail(self: Inbox, i: u32) *A64 {
-        return self.at(A64, controlsOffset(self.lanes) + @as(usize, i) * 2 * line + line);
+    /// Lane `i`'s `tail`: bytes producers have published, ever, modulo
+    /// 2^32. Only the lane's holder writes it.
+    fn tail(self: Inbox, i: u32) *A32 {
+        return self.at(A32, controlsOffset(self.lanes) + @as(usize, i) * 2 * line + line);
     }
 
     fn ring(self: Inbox, i: u32) []u8 {
@@ -198,10 +208,10 @@ pub const Producer = struct {
     inbox: Inbox,
     lane: u32,
     /// This producer's own `tail`, which only it writes.
-    tail: u64,
+    tail: u32,
     /// The consumer's `head` as last seen: free space is at least what it
     /// shows, so it is reloaded only when a record wouldn't fit.
-    head: u64,
+    head: u32,
 
     /// Copies `iovecs` into the lane as one record and publishes it. A lane
     /// whose counters make no sense, which only a broken consumer leaves,
@@ -232,7 +242,7 @@ pub const Producer = struct {
             @memcpy(ring[dst..][0..iov.len], iov.base[0..iov.len]);
             dst += iov.len;
         }
-        self.tail +%= need;
+        self.tail +%= @intCast(need);
         // The handshake (see `Consumer.sleep`): publish, then look.
         self.inbox.tail(self.lane).store(self.tail, .seq_cst);
         return if (self.inbox.sleeping().load(.seq_cst) != 0) .ring else .published;
@@ -249,7 +259,7 @@ pub const Record = struct {
     lane: u32,
     message: []const u8,
     /// The lane's `head` once this record is taken.
-    next: u64,
+    next: u32,
 };
 
 pub const Next = union(enum) {
@@ -291,7 +301,7 @@ pub const Consumer = struct {
         return .empty;
     }
 
-    fn record(self: *Consumer, i: u32, head: u64, tail: u64) ?Record {
+    fn record(self: *Consumer, i: u32, head: u32, tail: u32) ?Record {
         const ring = self.inbox.ring(i);
         // An aligned head keeps every header read inside the ring.
         const avail = tail -% head;
@@ -311,7 +321,7 @@ pub const Consumer = struct {
         return .{
             .lane = i,
             .message = ring[pos + record_header ..][0..len],
-            .next = head +% skip +% size,
+            .next = head +% @as(u32, @intCast(skip + size)),
         };
     }
 
@@ -424,7 +434,7 @@ test "an inbox attaches only when formatted with this layout" {
     const other = try Inbox.attach(bytes);
     try testing.expectEqual(owner, other);
     try testing.expectError(error.BadInbox, Inbox.attach(bytes[0 .. bytes.len - 8]));
-    std.mem.writeInt(u32, bytes[8..12], version + 1, .little);
+    std.mem.writeInt(u32, bytes[4..8], version + 1, .little);
     try testing.expectError(error.BadInbox, Inbox.attach(bytes));
 }
 
@@ -435,6 +445,12 @@ test "configurations outside the limits are invalid" {
     try testing.expect(!(Config{ .lanes = Config.max_lanes + 1 }).valid());
     try testing.expect(!(Config{ .lane_bytes = Config.min_lane_bytes - 8 }).valid());
     try testing.expect(!(Config{ .lane_bytes = Config.min_lane_bytes + 4 }).valid());
+    // Record-aligned, but not a power of two.
+    try testing.expect(!(Config{ .lane_bytes = Config.min_lane_bytes + 8 }).valid());
+    try testing.expect((Config{ .lane_bytes = 2 * Config.min_lane_bytes }).valid());
+    try testing.expect(!(Config{ .lane_bytes = 2 * Config.max_lane_bytes }).valid());
+    // 4 GiB of lanes: too much for a 32-bit address space.
+    try testing.expectEqual(@bitSizeOf(usize) > 32, (Config{ .lanes = 64, .lane_bytes = Config.max_lane_bytes }).valid());
 }
 
 test "records arrive whole and in order, gathered from several pieces" {
@@ -509,7 +525,7 @@ test "records that don't fit before the ring's end wrap, many times over" {
     var sent: u64 = 0;
     var got: u64 = 0;
     var wraps: u64 = 0;
-    var last_tail: u64 = 0;
+    var last_tail: u32 = 0;
     while (got < 2000) {
         // Publish until full, then take a few, so the lane stays near full.
         const len = rand.uintAtMost(usize, max_message);
@@ -531,6 +547,29 @@ test "records that don't fit before the ring's end wrap, many times over" {
         }
     }
     try testing.expect(wraps > 100);
+}
+
+test "a lane's 32-bit counts wrap past 2^32, its records with them" {
+    const bytes = try newInbox(small);
+    defer testing.allocator.free(bytes);
+    var c: Consumer = .init(Inbox.format(bytes, small));
+    const inbox = try Inbox.attach(bytes);
+    // A lane whose counts are 16 KiB short of wrapping: the ring's position
+    // is the count modulo its size, which divides 2^32.
+    const start: u32 = 0 -% @as(u32, 16 * 1024);
+    inbox.head(0).store(start, .release);
+    inbox.tail(0).store(start, .release);
+    var p = inbox.claim(1).?;
+    var buf: [6000]u8 = undefined;
+    var want: [buf.len]u8 = undefined;
+    var i: u64 = 0;
+    while (i < 40) : (i += 1) {
+        try testing.expectEqual(Publish.published, try p.publish(&.{piece(pattern(&buf, i))}));
+        try expectNext(&c, pattern(&want, i));
+    }
+    try testing.expect(p.tail < start); // wrapped
+    try testing.expectEqual(p.tail, inbox.head(0).load(.monotonic));
+    try testing.expect(c.next() == .empty);
 }
 
 test "lanes are claimed once per producer, and freed for another" {
@@ -555,7 +594,7 @@ test "lanes are claimed once per producer, and freed for another" {
     try testing.expect(c.next() == .empty);
     var q = inbox.claim(99).?;
     try testing.expectEqual(@as(u32, 2), q.lane);
-    try testing.expectEqual(@as(u64, 0), q.tail);
+    try testing.expectEqual(@as(u32, 0), q.tail);
     _ = try q.publish(&.{piece("new holder")});
     try expectNext(&c, "new holder");
 }
@@ -612,7 +651,7 @@ test "broken counters never lead outside the ring, and a freed lane starts afres
     defer testing.allocator.free(bytes);
     var c: Consumer = .init(Inbox.format(bytes, small));
     const inbox = try Inbox.attach(bytes);
-    const end: u64 = small.lane_bytes;
+    const end: u32 = small.lane_bytes;
 
     // A tail one byte short of the ring's end becomes the head, then one
     // that would leave a header read only one byte of ring.
@@ -698,14 +737,14 @@ test "the sleeping handshake never strands a record, raced from threads" {
     const Shared = struct {
         bell: Doorbell = .{},
         /// Records taken from each lane.
-        taken: [config.lanes]std.atomic.Value(u64) = @splat(.init(0)),
+        taken: [config.lanes]std.atomic.Value(u32) = @splat(.init(0)),
         /// Times the consumer has gone to sleep.
-        sleeps: std.atomic.Value(u64) = .init(0),
+        sleeps: std.atomic.Value(u32) = .init(0),
         /// Set on failure, so producers stop waiting.
         stop: std.atomic.Value(bool) = .init(false),
 
         /// Waits until `done` is true. False if the test failed meanwhile.
-        fn until(self: *@This(), comptime done: fn (*@This(), u64, u32) bool, n: u64, lane: u32) bool {
+        fn until(self: *@This(), comptime done: fn (*@This(), u32, u32) bool, n: u32, lane: u32) bool {
             while (!done(self, n, lane)) {
                 if (self.stop.load(.monotonic)) return false;
                 std.Thread.yield() catch {};
@@ -713,17 +752,17 @@ test "the sleeping handshake never strands a record, raced from threads" {
             return true;
         }
 
-        fn wasTaken(self: *@This(), n: u64, lane: u32) bool {
+        fn wasTaken(self: *@This(), n: u32, lane: u32) bool {
             return self.taken[lane].load(.acquire) > n;
         }
 
-        fn hasSlept(self: *@This(), n: u64, _: u32) bool {
+        fn hasSlept(self: *@This(), n: u32, _: u32) bool {
             return self.sleeps.load(.monotonic) >= n / checkpoint;
         }
 
         fn produce(self: *@This(), inbox: Inbox, key: Key) void {
             var p = inbox.claim(key).?;
-            var n: u64 = 0;
+            var n: u32 = 0;
             while (n < per_producer) : (n += 1) {
                 if (n % checkpoint == 0 and !self.until(hasSlept, n, p.lane)) return;
                 const v = std.mem.toBytes(n);
@@ -749,7 +788,7 @@ test "the sleeping handshake never strands a record, raced from threads" {
     while (got < threads.len * per_producer) {
         switch (c.next()) {
             .record => |r| {
-                try testing.expectEqual(s.taken[r.lane].load(.monotonic), std.mem.bytesToValue(u64, r.message));
+                try testing.expectEqual(s.taken[r.lane].load(.monotonic), std.mem.bytesToValue(u32, r.message));
                 c.take(r);
                 _ = s.taken[r.lane].fetchAdd(1, .release);
                 got += 1;
