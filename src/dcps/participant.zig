@@ -46,6 +46,8 @@ const TcpTransport = @import("../transport/tcp.zig").TcpTransport;
 const shmem_transport = @import("../transport/shmem/transport.zig");
 const broker_client = @import("../broker/participant_client.zig");
 const broker_inventory = @import("../broker/inventory.zig");
+const broker_record = @import("../broker/origin_record.zig");
+const broker_view = @import("../broker/view_stage.zig");
 const guid_gen = @import("../util/guid_gen.zig");
 const ShmemTransport = shmem_transport.ShmemTransport;
 const Composite = @import("../transport/composite.zig").Composite;
@@ -1876,6 +1878,9 @@ pub const DomainParticipantImpl = struct {
             }
             return err;
         };
+        // What the broker's view holds goes to discovery, reconciled there
+        // with what discovery itself finds. Set before the client runs.
+        if (self.discovery.takesBrokerEvidence()) client.view.observer = .{ .ctx = self, .changed = brokerViewChanged };
         // Local endpoint changes follow to the broker from here; what
         // committed before is in the inventory cut.
         self.broker_mu.lock();
@@ -1890,6 +1895,32 @@ pub const DomainParticipantImpl = struct {
     }
 
     /// Stops the broker client, once nothing can reach it.
+    /// A change to the broker's installed view, in the broker client's
+    /// context: evidence for discovery.
+    fn brokerViewChanged(ctx: *anyopaque, change: broker_view.Change) void {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        const key = change.key;
+        var ev: disc.BrokerEvidence = .{
+            .kind = switch (key.kind) {
+                .participant => .participant,
+                .writer => .writer,
+                .reader => .reader,
+            },
+            .guid = key.entity_guid,
+            .change = .withdraw,
+        };
+        switch (change.kind) {
+            .upsert => {
+                // The view installed it only once it decoded.
+                const r = broker_record.decode(change.bytes) catch return;
+                ev.change = .{ .upsert = .{ .version = r.version(), .vendor_id = .{ .bytes = r.vendor_id }, .payload = r.payload } };
+            },
+            .remove => ev.change = .{ .remove = .{ .incarnation = key.incarnation, .revision = change.revision } },
+            .withdraw => {},
+        }
+        self.discovery.brokerEvidence(&ev);
+    }
+
     fn dropBrokerClient(self: *Self) void {
         self.discovery.setEndpointObserver(null);
         const client = blk: {

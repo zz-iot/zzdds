@@ -17,6 +17,7 @@ const iface = @import("interface.zig");
 const spdp = @import("spdp.zig");
 const sedp = @import("sedp.zig");
 const wlp_mod = @import("wlp.zig");
+const source_gate = @import("source_gate.zig");
 const tr = @import("../transport/interface.zig");
 const trace = @import("../trace.zig");
 const header_mod = @import("../rtps/message/header.zig");
@@ -67,6 +68,9 @@ pub const SpdpSedpDiscovery = struct {
     sedp: *sedp.SedpEndpoints,
     wlp: *wlp_mod.WlpEndpoints,
     disc_fanout: DiscoveredFanout,
+    /// Between the sources, SPDP and SEDP and the broker's view, and the
+    /// participant's callbacks: one reconciled account of each entity.
+    gate: source_gate.Gate = undefined,
     /// What the participant's endpoints prepared, announced by `sedp`. Kept
     /// across `reset`: a participant prepares its endpoints before it
     /// starts, and its start makes the parts new after a stopped one.
@@ -124,12 +128,14 @@ pub const SpdpSedpDiscovery = struct {
             .wlp = undefined,
             .disc_fanout = undefined,
         };
-        try self.initParts();
+        try self.initParts(.fresh);
         return self;
     }
 
     /// Creates and wires SPDP, SEDP and WLP.
-    fn initParts(self: *Self) !void {
+    /// The gate is `.fresh` (undefined) on init, or `.replace`d on reset:
+    /// released once the new parts exist.
+    fn initParts(self: *Self, gate: enum { fresh, replace }) !void {
         const alloc = self.alloc;
         const sp = try spdp.SpdpEndpoints.init(
             alloc,
@@ -150,6 +156,8 @@ pub const SpdpSedpDiscovery = struct {
         self.sedp = se;
         self.wlp = wl;
         self.disc_fanout = .{ .sedp = se, .wlp = wl };
+        if (gate == .replace) self.gate.deinit();
+        self.gate.init(alloc, sp, se);
         if (self.tracer) |t| {
             sp.setTracer(t);
             se.setTracer(t);
@@ -182,6 +190,7 @@ pub const SpdpSedpDiscovery = struct {
 
     /// Frees SPDP, SEDP and WLP and, with a runtime, its closed contexts.
     fn deinitParts(self: *Self) void {
+        self.gate.deinit();
         self.wlp.deinit();
         self.sedp.deinit();
         self.spdp.deinit();
@@ -209,7 +218,7 @@ pub const SpdpSedpDiscovery = struct {
         const sp = self.spdp;
         const se = self.sedp;
         const wl = self.wlp;
-        try self.initParts();
+        try self.initParts(.replace);
         wl.deinit();
         se.deinit();
         sp.deinit();
@@ -294,7 +303,20 @@ pub const SpdpSedpDiscovery = struct {
         .copy_local_sample = vtCopyLocalSample,
         .committed_endpoints = vtCommittedEndpoints,
         .set_endpoint_observer = vtSetEndpointObserver,
+        .broker_evidence = vtBrokerEvidence,
     };
+
+    /// Only while discovery runs: the participant stops what feeds this
+    /// before it stops discovery.
+    fn vtBrokerEvidence(ctx: *anyopaque, ev: *const iface.BrokerEvidence) void {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (self.phase != .started) return;
+        }
+        self.gate.broker(ev);
+    }
 
     fn vtCommittedEndpoints(ctx: *anyopaque, alloc: std.mem.Allocator) error{OutOfMemory}![]iface.CommittedEndpoint {
         const self: *Self = @ptrCast(@alignCast(ctx));
@@ -375,8 +397,11 @@ pub const SpdpSedpDiscovery = struct {
         // This participant's tracer, replacing the one a previous
         // participant's start installed.
         self.setTracer(local.tracer orelse trace.Tracer.noop());
-        try self.wlp.start(local, cbs);
-        try self.sedp.start(local, cbs);
+        // The sources report through the gate.
+        const up = self.gate.start(cbs);
+        errdefer self.gate.stop();
+        try self.wlp.start(local, up);
+        try self.sedp.start(local, up);
 
         // SPDP deliberately never "discovers" this participant itself (see
         // spdp.zig's processSpdpPayload "ignore our own announcements" check --
@@ -430,7 +455,7 @@ pub const SpdpSedpDiscovery = struct {
         };
         DiscoveredFanout.onParticipantDiscovered(&self.disc_fanout, &self_data);
 
-        try self.spdp.start(local, cbs);
+        try self.spdp.start(local, up);
     }
 
     fn vtStop(ctx: *anyopaque) void {
@@ -455,6 +480,7 @@ pub const SpdpSedpDiscovery = struct {
         self.spdp.stop();
         self.wlp.stop();
         self.sedp.stop();
+        self.gate.stop();
         if (self.runtime != null) {
             // Unlistened and disarmed above: what is queued is dropped, and a
             // turn running elsewhere finishes first. Never stopped from
@@ -527,3 +553,56 @@ pub const SpdpSedpDiscovery = struct {
         self.deinit();
     }
 };
+
+test "a reset releases the gate it replaces" {
+    const alloc = std.testing.allocator;
+    const mock = @import("../transport/mock.zig");
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt = try mock.MockTransport.init(alloc, net, &.{});
+    defer mt.deinit();
+    const d = try SpdpSedpDiscovery.init(alloc, mt.transport(), 0, 1000);
+    defer d.deinit();
+
+    const Silent = struct {
+        fn participant(_: *anyopaque, _: *const iface.ParticipantData) void {}
+        fn guid(_: *anyopaque, _: iface.Guid) void {}
+        fn writer(_: *anyopaque, _: *const iface.WriterData) void {}
+        fn reader(_: *anyopaque, _: *const iface.ReaderData) void {}
+        fn wlp(_: *anyopaque, _: iface.GuidPrefix, _: u8) void {}
+    };
+    var ctx: u8 = 0;
+    const cbs: Callbacks = .{
+        .ctx = &ctx,
+        .on_participant_discovered = Silent.participant,
+        .on_participant_lost = Silent.guid,
+        .on_writer_discovered = Silent.writer,
+        .on_writer_lost = Silent.guid,
+        .on_reader_discovered = Silent.reader,
+        .on_reader_lost = Silent.guid,
+        .on_wlp_alive = Silent.wlp,
+    };
+    // The gate keeps a broker endpoint record, and its evidence.
+    const prefix: iface.GuidPrefix = .{ .bytes = @splat(0x33) };
+    const w: iface.Guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } };
+    const record = try sedp.encodeWriterData(alloc, &.{
+        .guid = w,
+        .participant_guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0xc1 } },
+        .topic_name = "T",
+        .type_name = "Ty",
+        .qos = .{},
+        .type_object = &.{},
+        .type_info_cdr = &.{},
+    });
+    defer alloc.free(record);
+    _ = d.gate.start(&cbs);
+    d.gate.broker(&.{ .kind = .writer, .guid = std.mem.toBytes(w), .change = .{ .upsert = .{
+        .version = .{ .incarnation = @splat(1), .revision = 1 },
+        .vendor_id = @import("../rtps/message/header.zig").VENDOR_ID,
+        .payload = record,
+    } } });
+    try std.testing.expectEqual(@as(u32, 1), d.gate.kept.count());
+    d.gate.stop();
+    d.phase = .stopped;
+    try d.reset(null);
+}
