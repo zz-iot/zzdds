@@ -20,6 +20,7 @@ const server_admission = @import("server_admission.zig");
 const bootstrap = @import("bootstrap_rtps.zig");
 const established = @import("established.zig");
 const origin_store = @import("origin_store.zig");
+const view_feed = @import("view_feed.zig");
 const parser = @import("../rtps/message/parser.zig");
 const tr = @import("../transport/interface.zig");
 const QueuedReceive = @import("../transport/queued_receive.zig").QueuedReceive;
@@ -43,6 +44,8 @@ pub const Seed = [std.Random.DefaultCsprng.secret_seed_length]u8;
 const pending_limit: u32 = 64;
 const request_parameter_capacity = 64;
 const view_request_capacity = 256;
+/// The view generation that a session's confirming VIEW_REQUEST asks for.
+pub const first_view_generation = 1;
 /// Fits a COMMIT or REJECT Frame.
 const origin_reply_capacity = 256;
 /// The most origin replies a session holds for a client that has not yet
@@ -242,6 +245,9 @@ pub const ClientDriver = struct {
     listening: bool = false,
     /// The established session's streams, on `channel`.
     streams: ?*established.Streams = null,
+    /// The request ID of the VIEW_REQUEST that confirmed the session's
+    /// ACCEPT, for generation `first_view_generation`.
+    first_view_request: wire.schema.Id128 = @splat(0),
 
     pub const CreateError = bootstrap.WriteError || error{ UnsupportedEndian, MessageTooLarge, OutOfMemory };
 
@@ -459,8 +465,9 @@ pub const ClientDriver = struct {
         self.streams = streams;
         var request_id: wire.schema.Id128 = undefined;
         self.prng.random().bytes(&request_id);
+        self.first_view_request = request_id;
         var buf: [view_request_capacity]u8 = undefined;
-        const body: wire.schema.ViewRequest = .{ .view_mode = session.view_mode, .view_generation = 1 };
+        const body: wire.schema.ViewRequest = .{ .view_mode = session.view_mode, .view_generation = first_view_generation };
         const frame = wire.writeEnvelope(&buf, .view_request, request_id, &.{}, body) catch unreachable;
         streams.startOutput() catch return;
         streams.send(.control, frame) catch {};
@@ -503,6 +510,9 @@ pub const ServerDriver = struct {
         on_confirmed: ?Callback = null,
         /// Each established frame a client sends, in the driver's context.
         on_frame: ?FrameHandler = null,
+        /// Deltas a session's view holds unacknowledged; past them, or the
+        /// client's view bytes, it is resynced.
+        max_pending_deltas: u32 = 256,
         seed: ?Seed = null,
     };
 
@@ -546,6 +556,8 @@ pub const ServerDriver = struct {
         /// Origin replies made before the client confirmed ACCEPT, which
         /// starts the broker's output: sent once it has. Each owned.
         early: std.ArrayList([]u8) = .empty,
+        /// The client's view of the store, with its streams.
+        feed: ?view_feed.Feed = null,
     };
 
     pub const CreateError = server_admission.InitError || bootstrap.WriteError;
@@ -579,6 +591,7 @@ pub const ServerDriver = struct {
             .sessions = sessions,
             .store = .init(alloc),
         };
+        self.store.observer = .{ .ctx = self, .changed = onStoreChange };
         self.config.admission.server_sample = sample;
         self.config.admission.reply_overhead_bytes = bootstrap.introduction_overhead;
         self.server = try .init(alloc, self.config.admission, self.prng.random());
@@ -600,6 +613,8 @@ pub const ServerDriver = struct {
         if (self.listening) self.transport.unlisten(&self.config.local, self.pump.rx.handler());
         self.listening = false;
         self.pump.close();
+        // No view is left to follow the withdrawals.
+        self.store.observer = null;
         for (self.sessions) |*session| dropSession(session);
     }
 
@@ -697,7 +712,12 @@ pub const ServerDriver = struct {
             .max_receive_frame_bytes = self.config.admission.receive_limits.maximum_frame_bytes,
             .max_send_frame_bytes = reg.client_receive_limits.maximum_frame_bytes,
             .fragment_size = self.config.fragment_size,
-            .max_queued = queued_reply_limit,
+            // A snapshot of what the client takes, and its view's deltas,
+            // at once; at least the replies.
+            .max_queued = @max(queued_reply_limit, @min(
+                reg.client_receive_limits.maximum_records +| 2 +| self.config.max_pending_deltas,
+                std.math.maxInt(u32),
+            )),
             .on_frame = .{ .ctx = session, .run = onFrame },
         }) catch {
             _ = self.server.close(token);
@@ -715,7 +735,99 @@ pub const ServerDriver = struct {
             .max_record_bytes = limits.maximum_record_bytes,
             .max_inventory_bytes = limits.maximum_inventory_bytes,
         });
+        var request_prefix: [8]u8 = undefined;
+        self.prng.random().bytes(&request_prefix);
+        const theirs = reg.client_receive_limits;
+        session.feed = .init(self.alloc, reg.participant_guid, .{
+            .max_records = theirs.maximum_records,
+            .max_view_bytes = theirs.maximum_view_bytes,
+            .max_record_bytes = theirs.maximum_record_bytes,
+            .max_frame_bytes = theirs.maximum_frame_bytes,
+            .max_pending_deltas = self.config.max_pending_deltas,
+            .max_pending_bytes = theirs.maximum_view_bytes,
+        }, request_prefix);
         return true;
+    }
+
+    /// A store change goes to every other session's view.
+    fn onStoreChange(ctx: *anyopaque, change: origin_store.Change) void {
+        const self: *ServerDriver = @ptrCast(@alignCast(ctx));
+        for (self.sessions) |*session| {
+            // A closed session is dropped later: nothing more for it.
+            if (session.streams == null or self.server.registration(session.token) == null) continue;
+            const feed = &(session.feed orelse continue);
+            var state: view_feed.Frames = .empty;
+            var control: view_feed.Frames = .empty;
+            feed.onChange(change, .{ .state = &state, .control = &control }) catch {
+                // The delta cannot be made: the view cannot go on, and
+                // without its RESYNC_REQUIRED, neither can the session.
+                feed.invalidate(wire.schema.ERROR_BACKEND_FAILURE, view_feed.resync_retry_ns, .{ .state = &state, .control = &control }) catch {
+                    _ = self.server.close(session.token);
+                };
+            };
+            self.deliver(session, &state, &control);
+        }
+    }
+
+    /// Sends a feed's frames, and frees them. A STATE frame the stream
+    /// refuses invalidates the view; a CONTROL one, the session.
+    fn deliver(self: *ServerDriver, session: *Session, state: *view_feed.Frames, control: *view_feed.Frames) void {
+        defer {
+            view_feed.freeFrames(self.alloc, state);
+            view_feed.freeFrames(self.alloc, control);
+        }
+        const streams = session.streams orelse return;
+        for (state.items) |f| streams.send(.state, f) catch {
+            session.feed.?.invalidate(wire.schema.ERROR_LIMIT, view_feed.resync_retry_ns, .{ .state = state, .control = control }) catch {
+                _ = self.server.close(session.token);
+                return;
+            };
+            break;
+        };
+        for (control.items) |f| streams.send(.control, f) catch {
+            _ = self.server.close(session.token);
+            return;
+        };
+    }
+
+    /// A confirmed session's VIEW_REQUEST, APPLIED or RESYNC_REQUIRED.
+    fn onView(self: *ServerDriver, session: *Session, frame: wire.Frame) void {
+        const feed = &(session.feed orelse return);
+        const env = wire.decodeEnvelope(frame) catch return;
+        var state: view_feed.Frames = .empty;
+        var control: view_feed.Frames = .empty;
+        const out: view_feed.Out = .{ .state = &state, .control = &control };
+        const ok = switch (frame.operation) {
+            .view_request => blk: {
+                var v: wire.schema.ViewRequest.View = .{};
+                env.decodeBody(wire.schema.ViewRequest, &v, std.mem.Allocator.failing) catch break :blk true;
+                break :blk if (feed.onRequest(&self.store, env.request_id, .{
+                    .view_mode = v.view_mode,
+                    .request_resume = v.request_resume,
+                    .cursor = v.cursor,
+                    .view_generation = v.view_generation,
+                }, out)) |_| true else |_| false;
+            },
+            .applied => blk: {
+                var v: wire.schema.Applied.View = .{};
+                env.decodeBody(wire.schema.Applied, &v, std.mem.Allocator.failing) catch break :blk true;
+                break :blk if (feed.onApplied(env.request_id, .{
+                    .view_generation = v.view_generation,
+                    .snapshot_cut = v.snapshot_cut,
+                    .applied_delivery_seq = v.applied_delivery_seq,
+                }, out)) |_| true else |_| false;
+            },
+            .resync_required => blk: {
+                var v: wire.schema.ResyncRequired.View = .{};
+                env.decodeBody(wire.schema.ResyncRequired, &v, std.mem.Allocator.failing) catch break :blk true;
+                feed.onResync(v.view_generation);
+                break :blk true;
+            },
+            else => true,
+        };
+        // Without memory for its view's frames, the session cannot go on.
+        if (!ok) _ = self.server.close(session.token);
+        self.deliver(session, &state, &control);
     }
 
     /// An established frame from a session's client. The first valid
@@ -729,9 +841,9 @@ pub const ServerDriver = struct {
             .origin_begin, .origin_record, .origin_end, .mutate => return self.onOrigin(session, frame),
             else => return,
         };
-        if (frame.operation != .view_request) return;
         const reg = self.server.registration(session.token) orelse return;
-        if (reg.confirmed) return;
+        if (reg.confirmed) return self.onView(session, frame);
+        if (frame.operation != .view_request) return;
         const env = wire.decodeEnvelope(frame) catch return;
         var request: wire.schema.ViewRequest.View = .{};
         env.decodeBody(wire.schema.ViewRequest, &request, std.mem.Allocator.failing) catch return;
@@ -755,6 +867,8 @@ pub const ServerDriver = struct {
             return;
         }
         if (self.config.on_confirmed) |cb| cb.run(cb.ctx, session.token);
+        // The confirming request is the first view's.
+        self.onView(session, frame);
     }
 
     /// An origin operation from `session`'s client: its result, if it has
@@ -869,6 +983,8 @@ pub const ServerDriver = struct {
         }
         for (session.early.items) |f| self.alloc.free(f);
         session.early.clearAndFree(self.alloc);
+        if (session.feed) |*f| f.deinit();
+        session.feed = null;
     }
 
     fn reply(self: *ServerDriver, r: server_admission.Reply, to: GuidPrefix, path: server_admission.Path, from: Locator, channel: Channel) void {

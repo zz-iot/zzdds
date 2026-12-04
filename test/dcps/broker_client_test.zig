@@ -349,6 +349,201 @@ test "a participant whose inventory exceeds the broker's bounds is stored once i
     try testing.expect(held.hasParticipant());
 }
 
+/// Another origin, put in the broker's store directly, in the driver's
+/// context as the store's own sessions are.
+const Foreign = struct {
+    session: broker.origin_store.Session,
+    guid: [16]u8,
+    made: std.ArrayList([]u8) = .empty,
+    next_request: u8 = 1,
+
+    const incarnation: [16]u8 = @splat(0x4f);
+
+    fn init(domain: u32) Foreign {
+        var guid: [16]u8 = @splat(0x77);
+        guid[12..16].* = .{ 0, 0, 1, 0xc1 };
+        return .{ .guid = guid, .session = .init(testing.allocator, .{ .participant_guid = guid, .incarnation = incarnation }, .{ .domain_id = domain, .domain_tag = "" }, .{
+            .max_records = 8,
+            .max_record_bytes = 1024,
+            .max_inventory_bytes = 8192,
+        }) };
+    }
+
+    fn deinit(self: *Foreign) void {
+        self.session.deinit();
+        for (self.made.items) |m| testing.allocator.free(m);
+        self.made.deinit(testing.allocator);
+    }
+
+    fn writerGuid(self: *const Foreign) [16]u8 {
+        var g = self.guid;
+        g[12..16].* = .{ 0, 0, 1, 2 };
+        return g;
+    }
+
+    fn key(self: *const Foreign, kind: broker.origin_record.RecordKind) broker.origin_record.Key {
+        return .{ .participant_guid = self.guid, .incarnation = incarnation, .kind = kind, .entity_guid = if (kind == .participant) self.guid else self.writerGuid() };
+    }
+
+    fn make(self: *Foreign, kind: broker.origin_record.RecordKind, revision: u64, change: broker.origin_record.ChangeKind) ![]u8 {
+        var buf: [64]u8 = undefined;
+        buf[0..4].* = .{ 0, 0x03, 0, 0 };
+        std.mem.writeInt(u16, buf[4..6], if (kind == .participant) 0x0050 else 0x005a, .little);
+        std.mem.writeInt(u16, buf[6..8], 16, .little);
+        buf[8..24].* = self.key(kind).entity_guid;
+        // The origin version: the incarnation, then the revision.
+        std.mem.writeInt(u16, buf[24..26], schema.PID_ZZDDS_ORIGIN_VERSION, .little);
+        std.mem.writeInt(u16, buf[26..28], 24, .little);
+        buf[28..44].* = incarnation;
+        std.mem.writeInt(u64, buf[44..52], revision, .little);
+        buf[52..56].* = .{ 0x0f, 0, 4, 0 };
+        std.mem.writeInt(u32, buf[56..60], test_domain.get(), .little);
+        buf[60..64].* = .{ 1, 0, 0, 0 };
+        const bytes = try broker.origin_record.encode(testing.allocator, .{
+            .key = self.key(kind),
+            .revision = revision,
+            .change = change,
+            .encoding = .pl_cdr_le,
+            .protocol_version = .{ 2, 5 },
+            .vendor_id = .{ 1, 0x1b },
+            .metadata = if (change == .upsert) &broker.origin_record.metadata_full_data else &broker.origin_record.metadata_empty,
+            .payload = if (change == .upsert) &buf else &.{},
+        });
+        try self.made.append(testing.allocator, bytes);
+        return bytes;
+    }
+
+    fn inventory(self: *Foreign, store: *broker.origin_store.Store, items: []const []const u8) !void {
+        var total: u64 = 0;
+        for (items) |it| total += it.len;
+        try testing.expectEqual(.none, std.meta.activeTag(self.session.onBegin(@splat(1), .{ .inventory_generation = 1, .local_cut = 1, .record_count = items.len, .total_record_bytes = total })));
+        for (items, 0..) |it, i| _ = self.session.onRecord(@splat(2), 1, i, it);
+        try testing.expectEqual(.commit, std.meta.activeTag(self.session.onEnd(store, @splat(3), .{ .inventory_generation = 1, .record_count = items.len })));
+    }
+
+    fn mutate(self: *Foreign, store: *broker.origin_store.Store, bytes: []const u8) !void {
+        self.next_request += 1;
+        try testing.expectEqual(.commit, std.meta.activeTag(self.session.onMutate(store, @splat(self.next_request), bytes)));
+    }
+};
+
+/// What the participant's installed broker view holds.
+const Installed = struct {
+    client: *broker.participant_client.Client,
+    foreign: *const Foreign,
+
+    fn has(self: Installed, kind: broker.origin_record.RecordKind, revision: u64) bool {
+        const e = self.client.view.installed.get(self.foreign.key(kind)) orelse return false;
+        return e.revision == revision;
+    }
+    fn live(self: Installed) bool {
+        return self.client.view.live and self.client.view.installed.count() == 0;
+    }
+    fn both(self: Installed) bool {
+        return self.has(.participant, 1) and self.has(.writer, 2);
+    }
+    fn newer(self: Installed) bool {
+        return self.has(.writer, 3);
+    }
+    fn writerGone(self: Installed) bool {
+        return self.client.view.live and !self.client.view.installed.contains(self.foreign.key(.writer)) and self.has(.participant, 1);
+    }
+};
+
+test "an admitted participant installs the broker's view of other origins, and follows its changes" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init();
+    const held = try fx.admit(16);
+    defer fx.deinit();
+    var foreign = Foreign.init(test_domain.get());
+    defer foreign.deinit();
+    const client = fx.p.broker_client.?;
+    const installed: Installed = .{ .client = client, .foreign = &foreign };
+    // Its own records are not in its view: the first is empty.
+    try driveUntil(&fx.mp, held, Held.hasParticipant);
+    try driveUntil(&fx.mp, installed, Installed.live);
+
+    // Another origin's inventory arrives as deltas, applied in sequence.
+    try foreign.inventory(&held.server.store, &.{ try foreign.make(.participant, 1, .upsert), try foreign.make(.writer, 2, .upsert) });
+    try driveUntil(&fx.mp, installed, Installed.both);
+    try foreign.mutate(&held.server.store, try foreign.make(.writer, 3, .upsert));
+    try driveUntil(&fx.mp, installed, Installed.newer);
+    try foreign.mutate(&held.server.store, try foreign.make(.writer, 4, .remove));
+    try driveUntil(&fx.mp, installed, Installed.writerGone);
+    try testing.expectEqual(@as(u64, 1), client.view.generation);
+
+    // A newer view is a snapshot of what the store holds now.
+    client.view_retry_at = client.driver.nowNs();
+    client.driver.wake();
+    const Second = struct {
+        installed: Installed,
+        fn done(self: @This()) bool {
+            return self.installed.client.view.generation == 2 and self.installed.client.view.live;
+        }
+    };
+    try driveUntil(&fx.mp, Second{ .installed = installed }, Second.done);
+    try testing.expect(installed.has(.participant, 1));
+    try testing.expectEqual(@as(usize, 1), client.view.installed.count());
+
+    // Its session gone, its records are withdrawn from the view.
+    held.server.store.withdraw(foreign.session.identity);
+    const Withdrawn = struct {
+        installed: Installed,
+        fn done(self: @This()) bool {
+            return self.installed.client.view.live and self.installed.client.view.installed.count() == 0;
+        }
+    };
+    try driveUntil(&fx.mp, Withdrawn{ .installed = installed }, Withdrawn.done);
+
+    // Each loss of the view is recovered with a newer generation.
+    var again = Foreign.init(test_domain.get());
+    defer again.deinit();
+    const Recovered = struct {
+        client: *broker.participant_client.Client,
+        past: u64,
+        fn done(self: @This()) bool {
+            return self.client.view.generation > self.past and self.client.view.live and self.client.view_retry_at == null;
+        }
+    };
+    const feed = for (held.server.sessions) |*sn| {
+        if (sn.feed) |*f| break f;
+    } else return error.NoSession;
+    // The broker invalidates it: past its bound of unacknowledged deltas.
+    feed.limits.max_pending_deltas = 0;
+    const g3 = client.view.generation;
+    try again.inventory(&held.server.store, &.{try again.make(.participant, 1, .upsert)});
+    try driveUntil(&fx.mp, Recovered{ .client = client, .past = g3 }, Recovered.done);
+    try testing.expectEqual(@as(usize, 1), client.view.installed.count());
+    feed.limits.max_pending_deltas = 8;
+
+    // The client finds a gap in its deltas.
+    const g4 = client.view.generation;
+    try again.mutate(&held.server.store, try again.make(.writer, 2, .upsert));
+    const Applied = struct {
+        client: *broker.participant_client.Client,
+        fn done(self: @This()) bool {
+            return self.client.view.applied == 1;
+        }
+    };
+    try driveUntil(&fx.mp, Applied{ .client = client }, Applied.done);
+    client.view.applied = 0;
+    try again.mutate(&held.server.store, try again.make(.writer, 3, .upsert));
+    try driveUntil(&fx.mp, Recovered{ .client = client, .past = g4 }, Recovered.done);
+    try testing.expectEqual(@as(usize, 2), client.view.installed.count());
+
+    // The broker refuses its request: correlated, it is requested anew.
+    const g5 = client.view.generation;
+    var buf: [256]u8 = undefined;
+    const refused = try broker.wire.writeEnvelope(&buf, .view_request, client.view_request, &.{}, schema.ViewRequest{
+        .view_mode = schema.VIEW_TOPIC_CANDIDATES,
+        .view_generation = g5 + 1,
+    });
+    try client.driver.streams.?.send(.control, refused);
+    try driveUntil(&fx.mp, Recovered{ .client = client, .past = g5 + 1 }, Recovered.done);
+    try testing.expectEqual(@as(usize, 2), client.view.installed.count());
+}
+
 fn serverAdmission(domain: u32, sample: []const u8) @FieldType(ServerDriver.Config, "admission") {
     return .{
         .domain_id = domain,
