@@ -670,8 +670,12 @@ with it copies 4 to 6.
    - UDP let any local user ring;
    - it failed across network namespaces;
    - it said nothing about liveness, which then needed probing and a timer.
-3. **Opt-in** (`enabled = false`) until it has run in CI and the interop suite
-   for a while. Confirmed in review of #226.
+3. **Opt-in** (`enabled = false`). Confirmed in review of #226, then made
+   indefinite (2026-12-04): a full payload segment fails large writes, every
+   participant commits an inbox, so a small `/dev/shm` holds few of them,
+   same-host traffic no longer shows in packet captures, and a crashed
+   participant leaves shared objects until a sweep. Making it the default
+   waits for real-world use and performance measurements.
 4. **Atomics of 32 bits or less** in shared memory, so that 32-bit targets
    with shared memory are supported. Following from it:
    - the participant key is 32 bits, so one compare-and-swap still claims a

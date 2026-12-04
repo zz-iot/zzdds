@@ -1507,7 +1507,8 @@ release notes).
   (`segment.zig`, `payloads.zig`): each participant lends payloads of
   `transport.shmem.inline_below` (4 KiB) and more from its own segment, and a same-host
   reader's DATA carries a reference (`PID_ZZDDS_PAYLOAD_REF`) instead of the bytes.
-  Shared memory stays opt-in until it has run in CI and the interop suite for a while.
+  Shared memory stays opt-in (the inbox design's decision 3): making it the default
+  waits for real-world use and performance measurements.
 - **Reliability traffic on reliable transports (SHMEM, TCP)** — the RTPS state machines
   don't know their transport: over TCP and the planned SHMEM inboxes they still send
   periodic HEARTBEATs and ACKNACKs and still fragment at the writer's `frag_size` (16 KB
