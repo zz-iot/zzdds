@@ -6,9 +6,9 @@
 //!
 //! Evidence counts only once admitted. Admission is per source
 //! (`Authorizer`): today all of it, as it arrives; authentication and
-//! permissions decide it here, for direct and broker evidence alike. An
-//! endpoint's evidence is admitted, too, only while its participant is
-//! installed, and a broker record only if it can be delivered.
+//! permissions decide it here, for direct and broker evidence alike. A
+//! broker endpoint record is admitted, too, only if it can be delivered:
+//! while its participant is installed.
 //!
 //! A participant known only through the broker is told to the participant
 //! with the locators its record announces; SPDP and SEDP do not learn it,
@@ -131,11 +131,6 @@ pub const Gate = struct {
         return a.admit(a.ctx, source, kind, guid);
     }
 
-    /// An endpoint's evidence counts only while its participant is installed.
-    fn endpointAdmitted(self: *const Gate, source: evidence.Source, kind: evidence.Kind, guid: [16]u8) bool {
-        return self.table.isInstalled(participantOf(guid[0..12].*)) and self.admitted(source, kind, guid);
-    }
-
     fn fromCtx(ctx: *anyopaque) *Gate {
         return @ptrCast(@alignCast(ctx));
     }
@@ -166,7 +161,7 @@ pub const Gate = struct {
         defer self.mu.unlock();
         const down = self.down orelse return;
         const guid = bytesOf(data.guid);
-        const d = self.table.put(guid, .writer, .direct, heldOf(data.origin, data.raw_parameter_list), self.endpointAdmitted(.direct, .writer, guid)) catch return;
+        const d = self.table.put(guid, .writer, .direct, heldOf(data.origin, data.raw_parameter_list), self.admitted(.direct, .writer, guid)) catch return;
         told(d, .writer, guid);
         if (d == .install) down.on_writer_discovered(down.ctx, data);
         if (d == .uninstall) down.on_writer_lost(down.ctx, data.guid);
@@ -178,7 +173,7 @@ pub const Gate = struct {
         defer self.mu.unlock();
         const down = self.down orelse return;
         const guid = bytesOf(data.guid);
-        const d = self.table.put(guid, .reader, .direct, heldOf(data.origin, data.raw_parameter_list), self.endpointAdmitted(.direct, .reader, guid)) catch return;
+        const d = self.table.put(guid, .reader, .direct, heldOf(data.origin, data.raw_parameter_list), self.admitted(.direct, .reader, guid)) catch return;
         told(d, .reader, guid);
         if (d == .install) down.on_reader_discovered(down.ctx, data);
         if (d == .uninstall) down.on_reader_lost(down.ctx, data.guid);
@@ -278,7 +273,7 @@ pub const Gate = struct {
         const kind: evidence.Kind = if (k.is_writer) .writer else .reader;
         const locs = self.locators.get(guid[0..12].*);
         const deliverable = if (locs) |l| self.deliver(null, k, l) else false;
-        const admit = deliverable and self.endpointAdmitted(.broker, kind, guid);
+        const admit = deliverable and self.admitted(.broker, kind, guid);
         const d = self.table.put(guid, kind, .broker, .{ .version = k.version, .digest = digest(k.payload) }, admit) catch return;
         told(d, kind, guid);
         switch (d) {
@@ -452,10 +447,6 @@ const Delivered = struct {
         unreachable;
     }
 };
-
-fn participantOf(prefix: [12]u8) [16]u8 {
-    return prefix ++ [4]u8{ 0, 0, 1, 0xc1 };
-}
 
 fn heldOf(version: ?origin.Version, raw: []const u8) evidence.Held {
     return .{ .version = version, .digest = digest(raw) };
