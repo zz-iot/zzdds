@@ -36,12 +36,25 @@ pub const Action = union(enum) {
     resync: u16,
 };
 
-/// An installed record changed: told after the view holds it.
+/// An installed record changed: told after the view holds it. Within one
+/// change of the view, participants are upserted before their endpoints,
+/// and withdrawn after them.
 pub const Change = struct {
     key: Key,
-    kind: enum { upsert, remove },
+    kind: Kind,
     /// An upsert's encoded record, valid for the call.
     bytes: []const u8 = &.{},
+    /// A removal's origin revision.
+    revision: u64 = 0,
+
+    pub const Kind = enum {
+        upsert,
+        /// The origin removed it, at `revision`: told whether or not the
+        /// view held it, as a removal outlasts the record.
+        remove,
+        /// The view no longer holds it; the origin did not remove it.
+        withdraw,
+    };
 };
 
 pub const Observer = struct {
@@ -208,12 +221,21 @@ pub const Stage = struct {
             old.deinit(self.alloc);
         }
         const o = self.observer orelse return;
-        var gone = old.iterator();
-        while (gone.next()) |e| if (!self.installed.contains(e.key_ptr.*)) o.changed(o.ctx, .{ .key = e.key_ptr.*, .kind = .remove });
-        var now = self.installed.iterator();
-        while (now.next()) |e| {
-            if (old.get(e.key_ptr.*)) |was| if (std.mem.eql(u8, was.bytes, e.value_ptr.bytes)) continue;
-            o.changed(o.ctx, .{ .key = e.key_ptr.*, .kind = .upsert, .bytes = e.value_ptr.bytes });
+        // Endpoints go before their participants; participants come first.
+        for ([_]bool{ false, true }) |participants| {
+            var gone = old.iterator();
+            while (gone.next()) |e| {
+                if ((e.key_ptr.kind == .participant) != participants or self.installed.contains(e.key_ptr.*)) continue;
+                o.changed(o.ctx, .{ .key = e.key_ptr.*, .kind = .withdraw });
+            }
+        }
+        for ([_]bool{ true, false }) |participants| {
+            var now = self.installed.iterator();
+            while (now.next()) |e| {
+                if ((e.key_ptr.kind == .participant) != participants) continue;
+                if (old.get(e.key_ptr.*)) |was| if (std.mem.eql(u8, was.bytes, e.value_ptr.bytes)) continue;
+                o.changed(o.ctx, .{ .key = e.key_ptr.*, .kind = .upsert, .bytes = e.value_ptr.bytes });
+            }
         }
     }
 
@@ -262,10 +284,18 @@ pub const Stage = struct {
             schema.DELTA_REMOVE, schema.DELTA_VIEW_WITHDRAW => {
                 if (d.record_bytes.len != 0 or d.removal_reason == 0) return self.fail(schema.ERROR_MALFORMED);
                 self.applied = d.delivery_seq;
-                const kv = self.installed.fetchRemove(d.entity) orelse return .{ .applied = d.delivery_seq };
-                self.installed_bytes -= kv.value.bytes.len;
-                self.alloc.free(kv.value.bytes);
-                if (self.observer) |o| o.changed(o.ctx, .{ .key = d.entity, .kind = .remove });
+                const removed = d.delta_kind == schema.DELTA_REMOVE;
+                const kv = self.installed.fetchRemove(d.entity);
+                if (kv) |held| {
+                    self.installed_bytes -= held.value.bytes.len;
+                    self.alloc.free(held.value.bytes);
+                }
+                if (self.observer) |o| {
+                    if (removed)
+                        o.changed(o.ctx, .{ .key = d.entity, .kind = .remove, .revision = d.origin_revision })
+                    else if (kv != null)
+                        o.changed(o.ctx, .{ .key = d.entity, .kind = .withdraw });
+                }
             },
             else => return self.fail(schema.ERROR_UNSUPPORTED),
         }
@@ -338,7 +368,7 @@ fn keyOfRecord(bytes: []const u8) Key {
 
 /// Logs what the observer hears.
 const Log = struct {
-    seen: std.ArrayList(struct { Key, @FieldType(Change, "kind") }) = .empty,
+    seen: std.ArrayList(struct { Key, Change.Kind }) = .empty,
     fn changed(ctx: *anyopaque, change: Change) void {
         const self: *Log = @ptrCast(@alignCast(ctx));
         self.seen.append(testing.allocator, .{ change.key, change.kind }) catch unreachable;
@@ -389,6 +419,8 @@ test "a snapshot installs whole, then deltas apply in sequence; the observer hea
     try testing.expectEqual(@as(usize, 0), log.seen.items.len);
     try testing.expectEqual(Action{ .applied = 0 }, stage.onEnd(.{ .view_generation = 1, .store_cut = 5, .record_count = 2, .ready_through_delivery_seq = 0 }));
     try testing.expectEqual(@as(usize, 2), log.seen.items.len);
+    // The participant before its endpoints.
+    try testing.expectEqual(record.RecordKind.participant, log.seen.items[0][0].kind);
     try testing.expectEqual(@as(usize, 2), stage.installed.count());
 
     // Another generation's delta, or a duplicate, changes nothing.
@@ -425,7 +457,7 @@ test "a replacement snapshot tells only what differs from the installed view" {
     try testing.expectEqual(Action{ .applied = 0 }, sendSnapshot(&stage, 2, 9, &.{ p, r4 }));
     try testing.expectEqual(@as(usize, 2), log.seen.items.len);
     for (log.seen.items) |s| {
-        if (s[1] == .remove) try testing.expect(s[0].eql(keyOfRecord(w))) else try testing.expect(s[0].eql(keyOfRecord(r4)));
+        if (s[1] == .withdraw) try testing.expect(s[0].eql(keyOfRecord(w))) else try testing.expect(s[0].eql(keyOfRecord(r4)));
     }
     try testing.expectEqual(@as(u64, 9), stage.cut);
 }

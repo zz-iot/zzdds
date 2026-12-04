@@ -18,8 +18,9 @@
 //! alike, so that no source installs what another was denied.
 //!
 //! Evidence without an origin version, from a peer without the extension,
-//! is installed as it comes, and is not compared with versioned evidence:
-//! both for one entity is a conflict, which keeps what was installed.
+//! is installed each time it comes, as its source reports only changes; it
+//! is not compared with versioned evidence: both for one entity is a
+//! conflict, which keeps what was installed.
 //!
 //! The table decides; its owner tells the participant. Not thread-safe.
 
@@ -120,7 +121,6 @@ pub const Table = struct {
         }
         const iv = installed.version orelse {
             if (put_held.version != null) return .conflict;
-            if (put_held.digest == installed.digest) return .none;
             e.installed = put_held;
             return .install;
         };
@@ -332,12 +332,11 @@ test "unauthorized evidence installs nothing and no longer sustains what it held
     try testing.expectEqual(Decision.uninstall, try t.put(writer_guid, .writer, .broker, at(8, 0xa), false));
 }
 
-test "evidence without a version installs as it comes, and is not mixed with versioned evidence" {
+test "evidence without a version installs each time it comes, and is not mixed with versioned evidence" {
     var t = Table.init(testing.allocator);
     defer t.deinit();
-    try testing.expectEqual(Decision.install, try t.put(writer_guid, .writer, .direct, .{ .version = null, .digest = 1 }, true));
-    try testing.expectEqual(Decision.none, try t.put(writer_guid, .writer, .direct, .{ .version = null, .digest = 1 }, true));
-    try testing.expectEqual(Decision.install, try t.put(writer_guid, .writer, .direct, .{ .version = null, .digest = 2 }, true));
+    try testing.expectEqual(Decision.install, try t.put(writer_guid, .writer, .direct, .{ .version = null }, true));
+    try testing.expectEqual(Decision.install, try t.put(writer_guid, .writer, .direct, .{ .version = null }, true));
     try testing.expectEqual(Decision.conflict, try t.put(writer_guid, .writer, .broker, at(3, 0), true));
     try testing.expectEqual(Decision.uninstall, t.withdraw(writer_guid, .direct));
     // Only the versioned evidence left, it is not installed in a conflict's

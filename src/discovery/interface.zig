@@ -449,6 +449,9 @@ pub const Callbacks = struct {
     /// specific writer -- the callee must refresh every matched writer from
     /// that prefix with that kind.
     on_wlp_alive: *const fn (ctx: *anyopaque, prefix: GuidPrefix, kind: u8) void,
+    /// The origin disposed an endpoint, with its removal's origin version:
+    /// told instead of `on_writer_lost` or `on_reader_lost` when set.
+    on_endpoint_removed: ?*const fn (ctx: *anyopaque, guid: Guid, is_writer: bool, removal: origin.Version) void = null,
 };
 
 /// Per-tick facts fed into a Discovery plugin's WLP periodic driver (RTPS
@@ -583,6 +586,12 @@ pub const Discovery = struct {
         /// Tells `observer` of each local endpoint change committed from
         /// now on; null to stop. Null for a plugin that keeps none.
         set_endpoint_observer: ?*const fn (ctx: *anyopaque, observer: ?EndpointObserver) void = null,
+
+        /// Evidence of a remote entity from the broker's view, reconciled
+        /// with what direct discovery holds of it before the participant
+        /// hears of it. Not under a lock the plugin's callbacks take. Null
+        /// for a plugin that takes none.
+        broker_evidence: ?*const fn (ctx: *anyopaque, evidence: *const BrokerEvidence) void = null,
     };
 
     // Forwarding helpers
@@ -671,6 +680,37 @@ pub const Discovery = struct {
     pub fn setEndpointObserver(self: Discovery, observer: ?EndpointObserver) void {
         if (self.vtable.set_endpoint_observer) |f| f(self.ctx, observer);
     }
+
+    /// Whether the plugin takes broker evidence.
+    pub fn takesBrokerEvidence(self: Discovery) bool {
+        return self.vtable.broker_evidence != null;
+    }
+
+    pub fn brokerEvidence(self: Discovery, evidence: *const BrokerEvidence) void {
+        if (self.vtable.broker_evidence) |f| f(self.ctx, evidence);
+    }
+};
+
+/// A change to what the broker's view holds of a remote entity.
+pub const BrokerEvidence = struct {
+    kind: Kind,
+    /// The entity's GUID, as bytes: its participant's for a participant.
+    guid: [16]u8,
+    change: union(enum) {
+        /// The record: its version, the vendor that announced it, and its
+        /// SPDP or SEDP sample, encapsulation included, valid for the call.
+        upsert: struct {
+            version: origin.Version,
+            vendor_id: VendorId,
+            payload: []const u8,
+        },
+        /// The origin removed it, at this version.
+        remove: origin.Version,
+        /// The view no longer holds it.
+        withdraw,
+    },
+
+    pub const Kind = enum { participant, writer, reader };
 };
 
 /// A local endpoint's committed announcement, as a broker inventory cut
