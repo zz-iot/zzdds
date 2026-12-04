@@ -44,6 +44,8 @@ pub const Seed = [std.Random.DefaultCsprng.secret_seed_length]u8;
 const pending_limit: u32 = 64;
 const request_parameter_capacity = 64;
 const view_request_capacity = 256;
+/// The view generation that a session's confirming VIEW_REQUEST asks for.
+pub const first_view_generation = 1;
 /// Fits a COMMIT or REJECT Frame.
 const origin_reply_capacity = 256;
 /// The most origin replies a session holds for a client that has not yet
@@ -243,6 +245,9 @@ pub const ClientDriver = struct {
     listening: bool = false,
     /// The established session's streams, on `channel`.
     streams: ?*established.Streams = null,
+    /// The request ID of the VIEW_REQUEST that confirmed the session's
+    /// ACCEPT, for generation `first_view_generation`.
+    first_view_request: wire.schema.Id128 = @splat(0),
 
     pub const CreateError = bootstrap.WriteError || error{ UnsupportedEndian, MessageTooLarge, OutOfMemory };
 
@@ -460,8 +465,9 @@ pub const ClientDriver = struct {
         self.streams = streams;
         var request_id: wire.schema.Id128 = undefined;
         self.prng.random().bytes(&request_id);
+        self.first_view_request = request_id;
         var buf: [view_request_capacity]u8 = undefined;
-        const body: wire.schema.ViewRequest = .{ .view_mode = session.view_mode, .view_generation = 1 };
+        const body: wire.schema.ViewRequest = .{ .view_mode = session.view_mode, .view_generation = first_view_generation };
         const frame = wire.writeEnvelope(&buf, .view_request, request_id, &.{}, body) catch unreachable;
         streams.startOutput() catch return;
         streams.send(.control, frame) catch {};
@@ -505,7 +511,7 @@ pub const ServerDriver = struct {
         /// Each established frame a client sends, in the driver's context.
         on_frame: ?FrameHandler = null,
         /// Deltas a session's view holds unacknowledged; past them, or the
-        /// client's inventory bytes, it is resynced.
+        /// client's view bytes, it is resynced.
         max_pending_deltas: u32 = 256,
         seed: ?Seed = null,
     };
@@ -734,10 +740,10 @@ pub const ServerDriver = struct {
         const theirs = reg.client_receive_limits;
         session.feed = .init(self.alloc, reg.participant_guid, .{
             .max_records = theirs.maximum_records,
-            .max_view_bytes = theirs.maximum_inventory_bytes,
+            .max_view_bytes = theirs.maximum_view_bytes,
             .max_frame_bytes = theirs.maximum_frame_bytes,
             .max_pending_deltas = self.config.max_pending_deltas,
-            .max_pending_bytes = theirs.maximum_inventory_bytes,
+            .max_pending_bytes = theirs.maximum_view_bytes,
         }, request_prefix);
         return true;
     }

@@ -97,6 +97,14 @@ pub const Stage = struct {
         self.staging = null;
     }
 
+    /// A new session: its generations start over. What was installed stays
+    /// until its first snapshot replaces it.
+    pub fn newSession(self: *Stage) void {
+        self.dropStaging();
+        self.live = false;
+        self.generation = 0;
+    }
+
     /// The next generation to request: what the current one staged goes.
     pub fn request(self: *Stage) u64 {
         self.dropStaging();
@@ -255,7 +263,8 @@ pub const Stage = struct {
         return .{ .applied = d.delivery_seq };
     }
 
-    fn fail(self: *Stage, reason: u16) Action {
+    /// Abandons the generation for `reason`.
+    pub fn fail(self: *Stage, reason: u16) Action {
         self.abandon(self.generation);
         return .{ .resync = reason };
     }

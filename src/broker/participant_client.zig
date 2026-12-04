@@ -25,6 +25,7 @@ const record = @import("origin_record.zig");
 const inventory = @import("inventory.zig");
 const origin_upload = @import("origin_upload.zig");
 const origin = @import("../discovery/origin.zig");
+const view_stage = @import("view_stage.zig");
 
 const schema = wire.schema;
 const Locator = tr.Locator;
@@ -65,6 +66,9 @@ pub const max_held_changes = 256;
 pub const max_outstanding_mutations = 32;
 const min_retry_delay_ns = 250 * std.time.ns_per_ms;
 const max_retry_delay_ns = 5 * std.time.ns_per_s;
+/// The largest view the client takes: past it, the broker refuses it.
+pub const max_view_records = 4096;
+pub const max_view_bytes = 16 * 1024 * 1024;
 
 pub const Client = struct {
     alloc: std.mem.Allocator,
@@ -90,6 +94,13 @@ pub const Client = struct {
     /// fresh cut, and the delay after that.
     retry_at: ?u64 = null,
     retry_delay_ns: u64 = 0,
+    /// In the driver's context: the broker's view, staged and installed.
+    view: view_stage.Stage,
+    /// The request ID of the current generation's VIEW_REQUEST.
+    view_request: schema.Id128 = @splat(0),
+    /// When an abandoned view is next requested, and the delay after that.
+    view_retry_at: ?u64 = null,
+    view_delay_ns: u64 = 0,
 
     /// Where the client takes its inventory cuts from: the participant's
     /// committed state.
@@ -163,6 +174,7 @@ pub const Client = struct {
             .participant_guid = participant_guid,
             .incarnation = params.incarnation,
             .upload = .init(alloc, request_prefix, max_held_changes, max_outstanding_mutations),
+            .view = .init(alloc, .{ .max_records = max_view_records, .max_view_bytes = max_view_bytes }),
         };
         errdefer self.upload.deinit();
         const transport: tr.Transport = switch (address.transport) {
@@ -193,7 +205,12 @@ pub const Client = struct {
                 .incarnation_id = params.incarnation,
                 .client_sample = params.sample,
                 .view_mode = schema.VIEW_ALL,
-                .receive_limits = .{ .maximum_frame_bytes = max_frame },
+                .receive_limits = .{
+                    .maximum_frame_bytes = max_frame,
+                    .maximum_record_bytes = max_frame,
+                    .maximum_records = max_view_records,
+                    .maximum_view_bytes = max_view_bytes,
+                },
                 .requested_lease_ns = @as(u64, params.lease_duration_ms) * ms,
                 // Resent four times within an attempt.
                 .retransmit_ns = @max(attempt_ns / 4, ms),
@@ -238,6 +255,7 @@ pub const Client = struct {
     pub fn destroy(self: *Client) void {
         self.driver.destroy();
         self.upload.deinit();
+        self.view.deinit();
         for (self.queue.items) |c| self.alloc.free(c.bytes);
         self.queue.deinit(self.alloc);
         self.mu.deinit();
@@ -303,6 +321,12 @@ pub const Client = struct {
         self.drain();
         self.uploadCut();
         self.settle();
+        // The confirming VIEW_REQUEST was the session's first.
+        self.view.newSession();
+        const generation = self.view.request();
+        std.debug.assert(generation == driver_mod.first_view_generation);
+        self.view_request = self.driver.first_view_request;
+        self.view_retry_at = null;
     }
 
     /// In the driver's context: the queued changes go to the upload, and a
@@ -311,12 +335,19 @@ pub const Client = struct {
         const self: *Client = @ptrCast(@alignCast(ctx));
         if (self.broker_limits == null) return null;
         self.drain();
-        if (self.retry_at) |at| if (self.driver.nowNs() >= at) {
+        const now = self.driver.nowNs();
+        if (self.retry_at) |at| if (now >= at) {
             self.retry_at = null;
             self.uploadCut();
         };
         self.settle();
-        return self.retry_at;
+        if (self.view_retry_at) |at| if (now >= at) {
+            self.view_retry_at = null;
+            self.requestView();
+        };
+        const view_at = self.view_retry_at orelse return self.retry_at;
+        const upload_at = self.retry_at orelse return view_at;
+        return @min(view_at, upload_at);
     }
 
     /// Moves the queued changes to the upload, which sends or holds them;
@@ -399,14 +430,125 @@ pub const Client = struct {
         };
     }
 
-    /// The broker's COMMIT and REJECT replies, on CONTROL.
+    /// Requests the view's next generation.
+    fn requestView(self: *Client) void {
+        const streams = self.driver.streams orelse return;
+        const generation = self.view.request();
+        self.driver.prng.random().bytes(&self.view_request);
+        var buf: [256]u8 = undefined;
+        const frame = wire.writeEnvelope(&buf, .view_request, self.view_request, &.{}, schema.ViewRequest{
+            .view_mode = schema.VIEW_ALL,
+            .view_generation = generation,
+        }) catch unreachable;
+        streams.send(.control, frame) catch self.viewLost(0);
+    }
+
+    /// The view's generation is abandoned: a newer one is requested after
+    /// `after_ns`, or a delay that grows with each loss in a row.
+    fn viewLost(self: *Client, after_ns: u64) void {
+        self.view.abandon(self.view.generation);
+        if (self.view_retry_at != null) return;
+        if (self.view_delay_ns == 0) log_mod.dcps.warn("participant: lost its broker view; requesting it again", .{});
+        self.view_delay_ns = std.math.clamp(self.view_delay_ns *| 2, min_retry_delay_ns, max_retry_delay_ns);
+        self.view_retry_at = self.driver.nowNs() +| @max(after_ns, self.view_delay_ns);
+        // Not in a turn: one requests it when due.
+        self.driver.wake();
+    }
+
+    /// Sends what the stage's `action` calls for.
+    fn viewAction(self: *Client, action: view_stage.Action) void {
+        const streams = self.driver.streams orelse return;
+        var buf: [256]u8 = undefined;
+        var request_id: schema.Id128 = undefined;
+        self.driver.prng.random().bytes(&request_id);
+        switch (action) {
+            .none => {},
+            .applied => |seq| {
+                // An installed snapshot ends a row of losses.
+                if (seq == 0) self.view_delay_ns = 0;
+                const frame = wire.writeEnvelope(&buf, .applied, request_id, &.{}, schema.Applied{
+                    .view_generation = self.view.generation,
+                    .snapshot_cut = self.view.cut,
+                    .applied_delivery_seq = seq,
+                }) catch unreachable;
+                streams.send(.control, frame) catch self.viewLost(0);
+            },
+            .resync => |reason| {
+                const generation = self.view.generation;
+                const frame = wire.writeEnvelope(&buf, .resync_required, request_id, &.{}, schema.ResyncRequired{
+                    .view_generation = generation,
+                    .reason = reason,
+                }) catch unreachable;
+                streams.send(.control, frame) catch {};
+                self.viewLost(0);
+            },
+        }
+    }
+
+    /// The broker's view frames, on STATE.
+    fn onViewFrame(self: *Client, frame: wire.Frame) void {
+        const env = wire.decodeEnvelope(frame) catch return self.viewAction(self.view.fail(schema.ERROR_MALFORMED));
+        const action: view_stage.Action = switch (frame.operation) {
+            .snapshot_begin => blk: {
+                var v: schema.ViewBegin.View = .{};
+                env.decodeBody(schema.ViewBegin, &v, std.mem.Allocator.failing) catch break :blk self.view.fail(schema.ERROR_MALFORMED);
+                break :blk self.view.onBegin(.{ .view_generation = v.view_generation, .store_cut = v.store_cut, .record_count = v.record_count, .total_record_bytes = v.total_record_bytes });
+            },
+            .snapshot_record => blk: {
+                var v: schema.ViewRecord.View = .{};
+                env.decodeBody(schema.ViewRecord, &v, self.alloc) catch break :blk self.view.fail(schema.ERROR_MALFORMED);
+                defer v.deinit(self.alloc);
+                break :blk self.view.onRecord(v.view_generation, v.store_cut, v.item.item_index, v.item.record_bytes.bytes);
+            },
+            .snapshot_end => blk: {
+                var v: schema.ViewEnd.View = .{};
+                env.decodeBody(schema.ViewEnd, &v, std.mem.Allocator.failing) catch break :blk self.view.fail(schema.ERROR_MALFORMED);
+                break :blk self.view.onEnd(.{ .view_generation = v.view_generation, .store_cut = v.store_cut, .record_count = v.record_count, .ready_through_delivery_seq = v.ready_through_delivery_seq });
+            },
+            .delta => blk: {
+                var v: schema.Delta.View = .{};
+                env.decodeBody(schema.Delta, &v, self.alloc) catch break :blk self.view.fail(schema.ERROR_MALFORMED);
+                defer v.deinit(self.alloc);
+                const key = view_stage.keyOf(v.entity) orelse break :blk self.view.fail(schema.ERROR_MALFORMED);
+                break :blk self.view.onDelta(.{
+                    .view_generation = v.view_generation,
+                    .delivery_seq = v.delivery_seq,
+                    .delta_kind = v.delta_kind,
+                    .entity = key,
+                    .origin_revision = v.origin_revision,
+                    .record_bytes = v.record_bytes.bytes,
+                    .removal_reason = v.removal_reason,
+                });
+            },
+            else => return,
+        };
+        self.viewAction(action);
+    }
+
+    /// The broker's COMMIT and REJECT replies, on CONTROL, its view's
+    /// invalidations, and its ERRORs for a view request; on STATE, its view.
     fn onFrame(ctx: *anyopaque, class: established.Class, frame: wire.Frame) void {
         const self: *Client = @ptrCast(@alignCast(ctx));
-        if (class != .control) return;
+        if (class == .state) return self.onViewFrame(frame);
         const env = wire.decodeEnvelope(frame) catch return;
         var frames: origin_upload.Frames = .empty;
         defer origin_upload.freeFrames(self.alloc, &frames);
         switch (frame.operation) {
+            .resync_required => {
+                var v: schema.ResyncRequired.View = .{};
+                env.decodeBody(schema.ResyncRequired, &v, std.mem.Allocator.failing) catch return;
+                if (v.view_generation != self.view.generation) return;
+                self.viewLost(@min(v.retry_after_ns, max_retry_delay_ns));
+                return;
+            },
+            .@"error" => {
+                var v: schema.ErrorBody.View = .{};
+                env.decodeBody(schema.ErrorBody, &v, std.mem.Allocator.failing) catch return;
+                if (!std.mem.eql(u8, &v.related_request, &self.view_request)) return;
+                if (self.view_delay_ns == 0) log_mod.dcps.warn("participant: the broker refused its view (error {d})", .{v.error_code});
+                self.viewLost(0);
+                return;
+            },
             .commit => {
                 var v: schema.CommitReply.View = .{};
                 env.decodeBody(schema.CommitReply, &v, std.mem.Allocator.failing) catch return;
