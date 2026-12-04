@@ -173,16 +173,16 @@ pub const Table = struct {
         return .uninstall;
     }
 
-    /// The participant forgot `prefix`'s participant and endpoints, as it
-    /// does when the participant is uninstalled: their evidence and removal
-    /// guards go too.
-    pub fn forgetParticipant(self: *Table, prefix: [12]u8) void {
+    /// The participant uninstalled `prefix`'s participant, and with it its
+    /// endpoints. What a source still holds stays, guards included, so that
+    /// it cannot revive an older version; the rest is forgotten.
+    pub fn uninstallParticipant(self: *Table, prefix: [12]u8) void {
         var it = self.entries.iterator();
         while (it.next()) |kv| {
             if (!std.mem.eql(u8, kv.key_ptr[0..12], &prefix)) continue;
-            // Removal leaves the slot behind as a tombstone: the iteration
-            // goes on over the rest.
-            self.entries.removeByPtr(kv.key_ptr);
+            kv.value_ptr.installed = null;
+            // Removal leaves a tombstone in the slot: iteration goes on.
+            if (kv.value_ptr.held[0] == null and kv.value_ptr.held[1] == null) self.entries.removeByPtr(kv.key_ptr);
         }
     }
 
@@ -305,9 +305,17 @@ test "an origin removal defeats lower revisions from every source" {
     const g2: [16]u8 = .{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 2, 2 };
     try testing.expectEqual(Decision.none, try t.remove(g2, .writer, removal));
     try testing.expectEqual(Decision.none, try t.put(g2, .writer, .direct, at(5, 0x1), true));
-    // Forgetting the participant drops the guards with it.
-    t.forgetParticipant(writer_guid[0..12].*);
-    try testing.expectEqual(@as(usize, 0), t.entries.count());
+    // A newer revision than the removal installs (a fresh incarnation's
+    // endpoint would; v1 origins never reuse the GUID).
+    try testing.expectEqual(Decision.install, try t.put(writer_guid, .writer, .broker, at(10, 0xb), true));
+    // Uninstalling the participant keeps what a source holds, with its
+    // guard, and forgets the rest.
+    t.uninstallParticipant(writer_guid[0..12].*);
+    try testing.expectEqual(@as(usize, 1), t.entries.count());
+    try testing.expect(!t.isInstalled(writer_guid));
+    try testing.expectEqual(Decision.none, try t.put(writer_guid, .writer, .direct, at(8, 0xa), true));
+    // Put again by its source, it is installed anew.
+    try testing.expectEqual(Decision.install, try t.put(writer_guid, .writer, .broker, at(10, 0xb), true));
 }
 
 test "unauthorized evidence installs nothing and no longer sustains what it held" {
