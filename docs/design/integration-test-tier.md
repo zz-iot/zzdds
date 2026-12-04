@@ -176,6 +176,11 @@ Proposed build order — highest-value first:
 9. **`on_liveliness_lost` / AUTOMATIC / MANUAL_BY_PARTICIPANT** — the narrow slice
    deliberately left out of `presence` to keep it a single-scenario example. Candidate to
    fold in here instead of a second example, since it's a terminal/negative case.
+10. **Payloads by reference over shared memory** (`shmem-payloads`, added with
+   `shmem-payload-segments.md`) — large samples between processes on one host, through
+   the writer's payload segment; a reader killed while it holds frames, and its
+   accounting reset; a writer killed while its reader holds its frames. Not from the
+   audit: the transport has no other multi-process coverage.
 
 Not a commitment to build all nine before shipping anything — land #1, get the harness
 conventions right, then proceed down the list, re-ranking as needed once one is actually

@@ -1,0 +1,10 @@
+// integration-tests/shmem-payloads -- shared type: a frame large enough to
+// go by reference through the writer's shared-memory payload segment.
+// Byte-identical copy required in every language's own idl/ dir, matching
+// every other integration-tests scenario's convention. See
+// docs/design/integration-test-tier.md.
+@final
+struct PayloadFrame {
+    int32 seq;
+    sequence<octet> data;
+};

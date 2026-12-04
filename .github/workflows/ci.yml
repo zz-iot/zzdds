@@ -587,10 +587,10 @@ jobs:
   # integration-tests/c/<scenario>/CMakeLists.txt -- so this parallelizes
   # cleanly with no shared-build/artifact-download plumbing needed). See
   # docs/design/integration-test-tier.md for what this tier is and how it
-  # differs from `examples` above. 9 scenarios today (coherent-sets,
+  # differs from `examples` above. 10 scenarios today (coherent-sets,
   # delete-contained-entities, sample-rejected-lost, enable-defer,
   # wait-for-historical-data, ignore-entities, cft-reconfigure,
-  # source-timestamp, liveliness-lost).
+  # source-timestamp, liveliness-lost, shmem-payloads).
   #
   # Previously one job ran all 9 sequentially via run_all.py (~21.5 min
   # wall-clock, and climbing every time a scenario is added); matrixing cuts
@@ -626,6 +626,7 @@ jobs:
           - cft-reconfigure
           - source-timestamp
           - liveliness-lost
+          - shmem-payloads
     # Generous, uniform per-scenario headroom -- comfortably covers even
     # ignore-entities (the heaviest: 3-process, up to a 240s internal
     # deadline chain per triple, 8 triples run sequentially within this one
@@ -1484,9 +1485,12 @@ jobs:
             report: interop-debug-allocator-results
           # The normal binary with transport.shmem enabled, so each pair on
           # this runner sends its user data through shared memory
-          # (docs/design/shmem-inbox-transport.md). Tests that give the shape
-          # binary a fragment size or announcement period start its
-          # participant from the IDL defaults instead, without it.
+          # (docs/design/shmem-inbox-transport.md), and every payload by
+          # reference through the writer's segment, however small
+          # (inline_below = 0; docs/design/shmem-payload-segments.md).
+          # Tests that give the shape binary a fragment size or
+          # announcement period start its participant from the IDL defaults
+          # instead, without it.
           - name: shmem
             binary: normal
             suffix: " + shared memory"
@@ -1533,6 +1537,8 @@ jobs:
           cat > zzdds.toml <<'TOML'
           [default_participant_config.transport.shmem]
           enabled = true
+          payloads = true
+          inline_below = 0
           TOML
 
       - name: Run self-interop suite
