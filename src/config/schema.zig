@@ -121,7 +121,7 @@ pub const TransportConfig = struct {
 /// (docs/design/shmem-inbox-transport.md), beside UDP or TCP. Discovery
 /// stays on UDP. A participant that can't create its inbox runs without it.
 pub const ShmemConfig = struct {
-    /// Opt-in until it has run in CI and the interop suite for a while.
+    /// Opt-in: docs/design/shmem-inbox-transport.md, decision 3.
     enabled: bool = false,
     /// The most same-host participants sending to this one at once
     /// (1 to 1024). Past that, the others use the network transport.

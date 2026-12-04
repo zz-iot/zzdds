@@ -135,7 +135,8 @@ What the code gives a transport today, and what that decides:
 
 ### Locator
 
-The `shmem` locator kind, with its layout redefined (nothing uses it yet):
+The `shmem` locator kind, `0x011B0001`, with its layout redefined (nothing
+uses it yet):
 
 | Field | Holds |
 |---|---|
@@ -146,6 +147,15 @@ The `shmem` locator kind, with its layout redefined (nothing uses it yet):
 
 Layout version 2 is the revision's. A participant of an earlier release
 announces version 1, and the two talk UDP.
+
+The kind is in the range RTPS 2.5 reserves for vendors (0x00000003 to
+0x01ffffff, §9.3.2.4), with zzdds's vendor ID, 0x011B, in its upper half. Every
+vendor picks its own kinds from that range (Connext's shared memory is
+0x01000000, Fast DDS's 0x10), so a `shmem` locator is zzdds's only when a zzdds
+participant announced it: SPDP and SEDP read one from any other vendor as that
+vendor's own (`LocatorWire.toLocatorFrom`). zzdds's TCP kinds, 0x011B0002 and
+0x011B0003, are vendor-specific the same way, since no OMG specification
+defines RTPS over TCP.
 
 `shmem_zc` goes away. Phase 5's payload references travel in inline QoS, not
 locators.
@@ -660,8 +670,12 @@ with it copies 4 to 6.
    - UDP let any local user ring;
    - it failed across network namespaces;
    - it said nothing about liveness, which then needed probing and a timer.
-3. **Opt-in** (`enabled = false`) until it has run in CI and the interop suite
-   for a while. Confirmed in review of #226.
+3. **Opt-in** (`enabled = false`). Confirmed in review of #226, then made
+   indefinite (2026-12-04): a full payload segment fails large writes, every
+   participant commits an inbox, so a small `/dev/shm` holds few of them,
+   same-host traffic no longer shows in packet captures, and a crashed
+   participant leaves shared objects until a sweep. Making it the default
+   waits for real-world use and performance measurements.
 4. **Atomics of 32 bits or less** in shared memory, so that 32-bit targets
    with shared memory are supported. Following from it:
    - the participant key is 32 bits, so one compare-and-swap still claims a
@@ -674,15 +688,3 @@ with it copies 4 to 6.
    - the ring counts are 32 bits, over lanes whose size is a power of two;
    - the inbox's layout version becomes 2, and the transport's 64-bit-only
      gate goes.
-
-## Open questions
-
-- **The `shmem` kind's value.** `0x01000000` was chosen without checking RTPS's
-  rules for vendor-specific locator kinds, or which values other vendors use
-  and whether their parsers ignore kinds they don't know. The host token means
-  zzdds itself never mistakes another vendor's locator for its own. The risk is
-  the reverse, and the interop suite on one host is where it would show.
-- **A related finding to verify:** `LocatorKind.tcp_v4` is `0x10`. As far as
-  I know that is also Fast DDS's shared-memory locator kind. With TCP enabled,
-  zzdds may take a same-host Fast DDS participant's shared-memory locator for
-  a TCP one.

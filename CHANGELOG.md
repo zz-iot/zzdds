@@ -10,6 +10,14 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-04
 
+- Locator kinds: zzdds's shared-memory and TCP kinds become 0x011B0001 (shared memory),
+  0x011B0002 (TCP/IPv4) and 0x011B0003 (TCP/IPv6), with zzdds's vendor ID in the upper
+  half, in the range RTPS 2.5 reserves for vendors (§9.3.2.4). They were 0x01000000,
+  Connext's shared-memory kind, and 0x10 and 0x11, the first of them Fast DDS's: every
+  vendor picks its kinds from that range. SPDP and SEDP now read a locator of one of these
+  kinds as zzdds's transport only from a zzdds participant; from any other vendor it stays
+  that vendor's own. Participants of earlier releases no longer reach zzdds over shared
+  memory or TCP.
 - Shared-memory payloads by reference (`docs/design/shmem-payload-segments.md`): with
   `transport.shmem.enabled`, each participant creates a payload segment, and a writer's
   loans and copies of payloads of `transport.shmem.inline_below` (4 KiB) and more come

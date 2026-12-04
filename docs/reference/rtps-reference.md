@@ -512,7 +512,7 @@ bit 1 = I (Invalidate): 1=timestamp is invalid (no timestamp field present)
 
 ---
 
-## Locator Kind Values (§9.3.2 Table 9.19)
+## Locator Kind Values (§9.3.2.4)
 
 | Kind value  | Name             |
 |-------------|------------------|
@@ -520,6 +520,22 @@ bit 1 = I (Invalidate): 1=timestamp is invalid (no timestamp field present)
 | 0           | LOCATOR_KIND_RESERVED |
 | 1           | LOCATOR_KIND_UDPv4 |
 | 2           | LOCATOR_KIND_UDPv6 |
+
+Ranges (RTPS 2.5 §9.3.2.4): 0x00000003–0x01ffffff vendor-specific; 0x02000000–0x02ffffff
+reserved for the specification; 0x03000000 and up for third-party transports. Vendors pick
+their own kinds from the vendor range, so a vendor-specific kind means a transport only in the
+context of the announcing participant's vendorId (Connext's shared memory is 0x01000000,
+Fast DDS's 0x10). zzdds's, with its vendor ID 0x011B in the upper half, read only from
+zzdds participants (`LocatorWire.toLocatorFrom`):
+
+| Kind value  | zzdds transport |
+|-------------|-----------------|
+| 0x011B0001  | shared-memory inbox |
+| 0x011B0002  | TCP over IPv4 |
+| 0x011B0003  | TCP over IPv6 |
+
+DDSI-RTPS defines no TCP kind (it mentions TCP only as needing the HeaderExtension's message
+length), and OMG has an RFP for an RTPS TCP PSM but no adopted specification for one.
 
 UDPv4 address encoding in Locator_t: bytes 0–11 = zero, bytes 12–15 = IPv4 address.
 UDPv6 address encoding: all 16 bytes = IPv6 address.
