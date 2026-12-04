@@ -63,6 +63,9 @@ const Entry = struct {
     authorized: [2]bool = .{ false, false },
     /// What the participant installed, or null.
     installed: ?Held = null,
+    /// The highest version ever installed: evidence older than it does not
+    /// install again once the entity is uninstalled.
+    high: ?Held = null,
     /// The origin's highest removal, which lower revisions cannot pass.
     removed: ?Version = null,
 };
@@ -109,7 +112,13 @@ pub const Table = struct {
             // Versioned and unversioned evidence for one entity: neither is
             // installed over the other.
             if (mixed(e)) return .conflict;
-            e.installed = put_held;
+            // Not older than what was once installed: no rollback after the
+            // newer evidence went.
+            if (put_held.version) |v| if (e.high) |h| if (h.version) |hv| if (comparable(v, hv)) {
+                if (v.revision < hv.revision) return .none;
+                if (v.revision == hv.revision and !sameContent(put_held, h)) return .conflict;
+            };
+            install(e, put_held);
             return .install;
         };
         if (!put_authorized) {
@@ -121,19 +130,32 @@ pub const Table = struct {
         }
         const iv = installed.version orelse {
             if (put_held.version != null) return .conflict;
-            e.installed = put_held;
+            install(e, put_held);
             return .install;
         };
         const v = put_held.version orelse return .conflict;
         if (!comparable(v, iv)) return .conflict;
         if (v.revision > iv.revision) {
-            e.installed = put_held;
+            install(e, put_held);
             return .install;
         }
         if (v.revision < iv.revision) return .none;
         // The same revision: the same content, or a conflict.
-        if (put_held.digest != 0 and installed.digest != 0 and put_held.digest != installed.digest) return .conflict;
+        if (!sameContent(put_held, installed)) return .conflict;
         return .none;
+    }
+
+    fn install(e: *Entry, held: Held) void {
+        e.installed = held;
+        if (raises(held, e.high)) e.high = held;
+    }
+
+    /// Whether `held` is a new high: newer, or of another incarnation.
+    fn raises(held: Held, high: ?Held) bool {
+        const h = high orelse return true;
+        const v = held.version orelse return false;
+        const hv = h.version orelse return true;
+        return !comparable(v, hv) or v.revision > hv.revision;
     }
 
     /// A source no longer holds evidence of `guid`: its view withdrew it, or
@@ -212,7 +234,8 @@ fn sustained(e: *const Entry, installed: Held) bool {
         if (!a) continue;
         if (installed.version) |iv| {
             const v = held.version orelse continue;
-            if (comparable(v, iv) and v.revision == iv.revision) return true;
+            // The same version, with the same content.
+            if (comparable(v, iv) and v.revision == iv.revision and sameContent(held, installed)) return true;
         } else if (held.version == null) return true;
     }
     return false;
@@ -228,6 +251,12 @@ fn mixed(e: *const Entry) bool {
         if (held.version != null) versioned = true else unversioned = true;
     }
     return versioned and unversioned;
+}
+
+/// Whether two records of one version can be the same content: a zero
+/// digest, which a source could not give, matches any.
+fn sameContent(a: Held, b: Held) bool {
+    return a.digest == 0 or b.digest == 0 or a.digest == b.digest;
 }
 
 /// Revisions compare only within one incarnation.
@@ -354,4 +383,27 @@ test "the entities a source holds under a participant" {
     defer testing.allocator.free(direct);
     try testing.expectEqual(@as(usize, 1), direct.len);
     try testing.expectEqual(Kind.participant, direct[0][1]);
+}
+
+test "with the newest evidence gone, older evidence does not install again" {
+    var t = Table.init(testing.allocator);
+    defer t.deinit();
+    // Broker 7, replaced by direct 10, which then expires.
+    try testing.expectEqual(Decision.install, try t.put(writer_guid, .writer, .broker, at(7, 0x7), true));
+    try testing.expectEqual(Decision.install, try t.put(writer_guid, .writer, .direct, at(10, 0xa), true));
+    try testing.expectEqual(Decision.uninstall, t.withdraw(writer_guid, .direct));
+    // The broker catches up only to 8: still older than what was installed.
+    try testing.expectEqual(Decision.none, try t.put(writer_guid, .writer, .broker, at(8, 0x8), true));
+    try testing.expect(!t.isInstalled(writer_guid));
+    // At 10, other content: a conflict. The same content installs.
+    try testing.expectEqual(Decision.conflict, try t.put(writer_guid, .writer, .broker, at(10, 0xb), true));
+    try testing.expectEqual(Decision.install, try t.put(writer_guid, .writer, .broker, at(10, 0xa), true));
+}
+
+test "evidence of the same version with other content does not keep the installed record" {
+    var t = Table.init(testing.allocator);
+    defer t.deinit();
+    try testing.expectEqual(Decision.install, try t.put(writer_guid, .writer, .direct, at(8, 0xa), true));
+    try testing.expectEqual(Decision.conflict, try t.put(writer_guid, .writer, .broker, at(8, 0xb), true));
+    try testing.expectEqual(Decision.uninstall, t.withdraw(writer_guid, .direct));
 }

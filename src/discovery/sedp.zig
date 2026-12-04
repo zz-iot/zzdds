@@ -218,6 +218,19 @@ fn DecodedEndpoint(comptime T: type) type {
 
 const wireLocatorsOwned = wire_codec.wireLocatorsOwned;
 
+/// Whether `payload` is an endpoint announcement SEDP would deliver, its
+/// locators aside: it decodes, and names its topic and type.
+pub fn isAnnouncement(alloc: std.mem.Allocator, payload: []const u8, is_writer: bool) bool {
+    if (is_writer) {
+        var ep = decodeEndpointT(Disc.DiscoveredWriterData, alloc, payload) catch return false;
+        defer ep.deinit();
+        return ep.data.topicName.len != 0 and ep.data.typeName.len != 0;
+    }
+    var ep = decodeEndpointT(Disc.DiscoveredReaderData, alloc, payload) catch return false;
+    defer ep.deinit();
+    return ep.data.topicName.len != 0 and ep.data.typeName.len != 0;
+}
+
 fn decodeEndpointT(comptime T: type, alloc: std.mem.Allocator, payload: []const u8) !DecodedEndpoint(T) {
     if (payload.len < 4) return error.TooShort;
     var r = try zidl_cdr.CdrReader.init(payload);

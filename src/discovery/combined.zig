@@ -128,12 +128,14 @@ pub const SpdpSedpDiscovery = struct {
             .wlp = undefined,
             .disc_fanout = undefined,
         };
-        try self.initParts();
+        try self.initParts(.fresh);
         return self;
     }
 
     /// Creates and wires SPDP, SEDP and WLP.
-    fn initParts(self: *Self) !void {
+    /// The gate is `.fresh` (undefined) on init, or `.replace`d on reset:
+    /// released once the new parts exist.
+    fn initParts(self: *Self, gate: enum { fresh, replace }) !void {
         const alloc = self.alloc;
         const sp = try spdp.SpdpEndpoints.init(
             alloc,
@@ -154,6 +156,7 @@ pub const SpdpSedpDiscovery = struct {
         self.sedp = se;
         self.wlp = wl;
         self.disc_fanout = .{ .sedp = se, .wlp = wl };
+        if (gate == .replace) self.gate.deinit();
         self.gate.init(alloc, sp, se);
         if (self.tracer) |t| {
             sp.setTracer(t);
@@ -215,7 +218,7 @@ pub const SpdpSedpDiscovery = struct {
         const sp = self.spdp;
         const se = self.sedp;
         const wl = self.wlp;
-        try self.initParts();
+        try self.initParts(.replace);
         wl.deinit();
         se.deinit();
         sp.deinit();
@@ -550,3 +553,55 @@ pub const SpdpSedpDiscovery = struct {
         self.deinit();
     }
 };
+
+test "a reset releases the gate it replaces" {
+    const alloc = std.testing.allocator;
+    const mock = @import("../transport/mock.zig");
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt = try mock.MockTransport.init(alloc, net, &.{});
+    defer mt.deinit();
+    const d = try SpdpSedpDiscovery.init(alloc, mt.transport(), 0, 1000);
+    defer d.deinit();
+
+    const Silent = struct {
+        fn participant(_: *anyopaque, _: *const iface.ParticipantData) void {}
+        fn guid(_: *anyopaque, _: iface.Guid) void {}
+        fn writer(_: *anyopaque, _: *const iface.WriterData) void {}
+        fn reader(_: *anyopaque, _: *const iface.ReaderData) void {}
+        fn wlp(_: *anyopaque, _: iface.GuidPrefix, _: u8) void {}
+    };
+    var ctx: u8 = 0;
+    const cbs: Callbacks = .{
+        .ctx = &ctx,
+        .on_participant_discovered = Silent.participant,
+        .on_participant_lost = Silent.guid,
+        .on_writer_discovered = Silent.writer,
+        .on_writer_lost = Silent.guid,
+        .on_reader_discovered = Silent.reader,
+        .on_reader_lost = Silent.guid,
+        .on_wlp_alive = Silent.wlp,
+    };
+    // The gate keeps a broker endpoint record, and its evidence.
+    const prefix: iface.GuidPrefix = .{ .bytes = @splat(0x33) };
+    const w: iface.Guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } };
+    const record = try sedp.encodeWriterData(alloc, &.{
+        .guid = w,
+        .participant_guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0xc1 } },
+        .topic_name = "T",
+        .type_name = "Ty",
+        .qos = .{},
+        .type_object = &.{},
+        .type_info_cdr = &.{},
+    });
+    defer alloc.free(record);
+    _ = d.gate.start(&cbs);
+    d.gate.broker(&.{ .kind = .writer, .guid = std.mem.toBytes(w), .change = .{ .upsert = .{
+        .version = .{ .incarnation = @splat(1), .revision = 1 },
+        .vendor_id = @import("../rtps/message/header.zig").VENDOR_ID,
+        .payload = record,
+    } } });
+    d.gate.stop();
+    d.phase = .stopped;
+    try d.reset(null);
+}

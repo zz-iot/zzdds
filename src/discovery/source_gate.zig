@@ -4,13 +4,18 @@
 //! `broker`, and the participant hears one reconciled account of each remote
 //! entity, as `evidence.Table` decides it.
 //!
-//! Evidence is admitted per source before it counts (`authorize`): today
-//! all of it, as it arrives. Authentication and permissions decide it
-//! here, for direct and broker evidence alike.
+//! Evidence counts only once admitted. Admission is per source
+//! (`Authorizer`): today all of it, as it arrives; authentication and
+//! permissions decide it here, for direct and broker evidence alike. An
+//! endpoint's evidence is admitted, too, only while its participant is
+//! installed, and a broker record only if it can be delivered.
 //!
 //! A participant known only through the broker is told to the participant
 //! with the locators its record announces; SPDP and SEDP do not learn it,
-//! so no direct discovery traffic starts toward it.
+//! so no direct discovery traffic starts toward it. Its endpoints fall back
+//! to the installed participant's locators, from whichever source installed
+//! it. The broker's endpoint records are kept: when their participant is
+//! installed again they are, too, as the view repeats nothing it holds.
 //!
 //! Lock order: a source's own locks, then the gate's, then the
 //! participant's. Broker participant records are decoded before the gate's
@@ -29,11 +34,20 @@ const Callbacks = iface.Callbacks;
 const Guid = iface.Guid;
 const GuidPrefix = iface.GuidPrefix;
 const Locator = @import("../transport/interface.zig").Locator;
+const DataLocators = spdp.SpdpEndpoints.DataLocators;
 
 /// Admits a source's evidence of an entity. Null admits all of it.
 pub const Authorizer = struct {
     ctx: *anyopaque,
     admit: *const fn (ctx: *anyopaque, source: evidence.Source, kind: evidence.Kind, guid: [16]u8) bool,
+};
+
+/// A broker endpoint record, kept for its participant's return.
+const Kept = struct {
+    is_writer: bool,
+    version: origin.Version,
+    /// The SEDP sample, owned.
+    payload: []u8,
 };
 
 pub const Gate = struct {
@@ -45,8 +59,10 @@ pub const Gate = struct {
     /// The participant's callbacks, while discovery runs.
     down: ?Callbacks = null,
     table: evidence.Table,
-    /// Broker participants' data locators, for their endpoints' records.
-    broker_locators: std.AutoHashMapUnmanaged([12]u8, spdp.SpdpEndpoints.DataLocators) = .empty,
+    /// Each installed participant's data locators, as installed.
+    locators: std.AutoHashMapUnmanaged([12]u8, DataLocators) = .empty,
+    /// The broker view's endpoint records.
+    kept: std.AutoHashMapUnmanaged([16]u8, Kept) = .empty,
     /// What sources report to: the gate.
     up: Callbacks,
 
@@ -73,14 +89,18 @@ pub const Gate = struct {
     pub fn deinit(self: *Gate) void {
         self.clear();
         self.table.deinit();
-        self.broker_locators.deinit(self.alloc);
+        self.locators.deinit(self.alloc);
+        self.kept.deinit(self.alloc);
         self.mu.deinit();
     }
 
     fn clear(self: *Gate) void {
-        var it = self.broker_locators.valueIterator();
-        while (it.next()) |l| l.deinit(self.alloc);
-        self.broker_locators.clearRetainingCapacity();
+        var locs = self.locators.valueIterator();
+        while (locs.next()) |l| l.deinit(self.alloc);
+        self.locators.clearRetainingCapacity();
+        var kept = self.kept.valueIterator();
+        while (kept.next()) |k| self.alloc.free(k.payload);
+        self.kept.clearRetainingCapacity();
         self.table.deinit();
         self.table = .init(self.alloc);
     }
@@ -108,6 +128,11 @@ pub const Gate = struct {
         return a.admit(a.ctx, source, kind, guid);
     }
 
+    /// An endpoint's evidence counts only while its participant is installed.
+    fn endpointAdmitted(self: *const Gate, source: evidence.Source, kind: evidence.Kind, guid: [16]u8) bool {
+        return self.table.isInstalled(participantOf(guid[0..12].*)) and self.admitted(source, kind, guid);
+    }
+
     fn fromCtx(ctx: *anyopaque) *Gate {
         return @ptrCast(@alignCast(ctx));
     }
@@ -121,9 +146,7 @@ pub const Gate = struct {
         const down = self.down orelse return;
         const guid = bytesOf(data.guid);
         const d = self.table.put(guid, .participant, .direct, heldOf(data.origin, data.raw_parameter_list), self.admitted(.direct, .participant, guid)) catch return;
-        self.told(d, .participant, guid);
-        if (d == .install) down.on_participant_discovered(down.ctx, data);
-        if (d == .uninstall) self.participantGone(down, data.guid);
+        self.participantDecided(down, d, data);
     }
 
     fn onParticipantLost(ctx: *anyopaque, guid: Guid) void {
@@ -140,8 +163,8 @@ pub const Gate = struct {
         defer self.mu.unlock();
         const down = self.down orelse return;
         const guid = bytesOf(data.guid);
-        const d = self.table.put(guid, .writer, .direct, heldOf(data.origin, data.raw_parameter_list), self.admitted(.direct, .writer, guid)) catch return;
-        self.told(d, .writer, guid);
+        const d = self.table.put(guid, .writer, .direct, heldOf(data.origin, data.raw_parameter_list), self.endpointAdmitted(.direct, .writer, guid)) catch return;
+        told(d, .writer, guid);
         if (d == .install) down.on_writer_discovered(down.ctx, data);
         if (d == .uninstall) down.on_writer_lost(down.ctx, data.guid);
     }
@@ -152,8 +175,8 @@ pub const Gate = struct {
         defer self.mu.unlock();
         const down = self.down orelse return;
         const guid = bytesOf(data.guid);
-        const d = self.table.put(guid, .reader, .direct, heldOf(data.origin, data.raw_parameter_list), self.admitted(.direct, .reader, guid)) catch return;
-        self.told(d, .reader, guid);
+        const d = self.table.put(guid, .reader, .direct, heldOf(data.origin, data.raw_parameter_list), self.endpointAdmitted(.direct, .reader, guid)) catch return;
+        told(d, .reader, guid);
         if (d == .install) down.on_reader_discovered(down.ctx, data);
         if (d == .uninstall) down.on_reader_lost(down.ctx, data.guid);
     }
@@ -187,55 +210,32 @@ pub const Gate = struct {
     /// A change to what the broker's view holds. Not under a lock the
     /// sources' callbacks take.
     pub fn broker(self: *Gate, ev: *const iface.BrokerEvidence) void {
-        const prefix: [12]u8 = ev.guid[0..12].*;
         const guid = guidOf(ev.guid);
+        if (ev.kind == .participant) if (ev.change == .upsert) {
+            const u = ev.change.upsert;
+            return self.brokerParticipant(guid, u.payload, u.vendor_id, u.version);
+        };
+        self.mu.lock();
+        defer self.mu.unlock();
+        const down = self.down orelse return;
+        const is_writer = ev.kind == .writer;
         switch (ev.change) {
-            .upsert => |u| switch (ev.kind) {
-                .participant => self.brokerParticipant(guid, u.payload, u.vendor_id, u.version),
+            .upsert => |u| self.brokerEndpoint(down, ev.guid, is_writer, u.version, u.payload),
+            .remove => |removal| switch (ev.kind) {
+                // A participant's removal is its departure: as a withdrawal
+                // of all the broker holds of it.
+                .participant => self.withdrawParticipant(down, ev.guid[0..12].*, .broker),
                 .writer, .reader => {
-                    self.mu.lock();
-                    defer self.mu.unlock();
-                    const down = self.down orelse return;
-                    const kind: evidence.Kind = if (ev.kind == .writer) .writer else .reader;
-                    // Its participant's record comes first in the view.
-                    const locs = self.broker_locators.get(prefix) orelse return;
-                    const d = self.table.put(ev.guid, kind, .broker, .{ .version = u.version, .digest = digest(u.payload) }, self.admitted(.broker, kind, ev.guid)) catch return;
-                    self.told(d, kind, ev.guid);
-                    switch (d) {
-                        .install => {
-                            var sink: Delivered = .{ .down = down };
-                            self.sedp.deliverBrokerEndpoint(u.payload, kind == .writer, .{ .broker = .{
-                                .version = u.version,
-                                .unicast_for_data = locs.unicast,
-                                .multicast_for_data = locs.multicast,
-                            } }, &sink.callbacks());
-                            // A record its decoder drops is no evidence.
-                            if (!sink.delivered) _ = self.table.withdraw(ev.guid, .broker);
-                        },
-                        .uninstall => if (kind == .writer) down.on_writer_lost(down.ctx, guid) else down.on_reader_lost(down.ctx, guid),
-                        .none, .conflict => {},
-                    }
+                    self.forget(ev.guid);
+                    self.endpointRemovedLocked(down, guid, is_writer, removal);
                 },
-            },
-            .remove => |removal| {
-                self.mu.lock();
-                defer self.mu.unlock();
-                const down = self.down orelse return;
-                switch (ev.kind) {
-                    // A participant's removal is its departure: as a
-                    // withdrawal of all the broker holds of it.
-                    .participant => self.withdrawParticipant(down, prefix, .broker),
-                    .writer, .reader => self.endpointRemovedLocked(down, guid, ev.kind == .writer, removal),
-                }
             },
             .withdraw => switch (ev.kind) {
-                .participant => {
-                    self.mu.lock();
-                    defer self.mu.unlock();
-                    const down = self.down orelse return;
-                    self.withdrawParticipant(down, prefix, .broker);
+                .participant => self.withdrawParticipant(down, ev.guid[0..12].*, .broker),
+                .writer, .reader => {
+                    self.forget(ev.guid);
+                    self.endpointWithdrawnLocked(down, guid, is_writer, .broker);
                 },
-                .writer, .reader => self.endpointWithdrawn(guid, ev.kind == .writer, .broker),
             },
         }
     }
@@ -244,33 +244,112 @@ pub const Gate = struct {
         // Decoded before the gate's lock: decoding takes SPDP's.
         var kp = self.spdp.decodeBrokerParticipant(guid.prefix, payload, vendor_id, version) orelse return;
         defer kp.deinit();
-        const locs: spdp.SpdpEndpoints.DataLocators = blk: {
-            const uc = self.alloc.dupe(Locator, kp.data.default_unicast_locators_for_data) catch return;
-            const mc = self.alloc.dupe(Locator, kp.data.default_multicast_locators_for_data) catch {
-                self.alloc.free(uc);
-                return;
-            };
-            break :blk .{ .unicast = uc, .multicast = mc };
-        };
         self.mu.lock();
         defer self.mu.unlock();
-        const down = self.down orelse return locs.deinit(self.alloc);
-        const gop = self.broker_locators.getOrPut(self.alloc, guid.prefix.bytes) catch return locs.deinit(self.alloc);
-        if (gop.found_existing) gop.value_ptr.deinit(self.alloc);
-        gop.value_ptr.* = locs;
+        const down = self.down orelse return;
         const bytes = bytesOf(guid);
         const d = self.table.put(bytes, .participant, .broker, .{ .version = version, .digest = digest(payload) }, self.admitted(.broker, .participant, bytes)) catch return;
-        self.told(d, .participant, bytes);
-        if (d == .install) down.on_participant_discovered(down.ctx, &kp.data);
-        if (d == .uninstall) self.participantGone(down, guid);
+        self.participantDecided(down, d, &kp.data);
+    }
+
+    /// A broker endpoint record: kept, and put as evidence if it decodes.
+    fn brokerEndpoint(self: *Gate, down: Callbacks, guid: [16]u8, is_writer: bool, version: origin.Version, payload: []const u8) void {
+        // What SEDP would not deliver is no evidence.
+        if (!sedp.isAnnouncement(self.alloc, payload, is_writer)) {
+            log.sedp.warn("discovery: dropped a broker endpoint record that is not an announcement", .{});
+            return;
+        }
+        const copy = self.alloc.dupe(u8, payload) catch return;
+        const gop = self.kept.getOrPut(self.alloc, guid) catch {
+            self.alloc.free(copy);
+            return;
+        };
+        if (gop.found_existing) self.alloc.free(gop.value_ptr.payload);
+        gop.value_ptr.* = .{ .is_writer = is_writer, .version = version, .payload = copy };
+        self.putKept(down, guid, gop.value_ptr.*);
+    }
+
+    /// Puts a kept record as the broker's evidence, admitted if its
+    /// participant is installed and it can be delivered there.
+    fn putKept(self: *Gate, down: Callbacks, guid: [16]u8, k: Kept) void {
+        const kind: evidence.Kind = if (k.is_writer) .writer else .reader;
+        const locs = self.locators.get(guid[0..12].*);
+        const deliverable = if (locs) |l| self.deliver(null, k, l) else false;
+        const admit = deliverable and self.endpointAdmitted(.broker, kind, guid);
+        const d = self.table.put(guid, kind, .broker, .{ .version = k.version, .digest = digest(k.payload) }, admit) catch return;
+        told(d, kind, guid);
+        switch (d) {
+            // Delivered as it was checked: under the same lock, with the
+            // same locators.
+            .install => _ = self.deliver(down, k, locs.?),
+            .uninstall => if (k.is_writer) down.on_writer_lost(down.ctx, guidOf(guid)) else down.on_reader_lost(down.ctx, guidOf(guid)),
+            .none, .conflict => {},
+        }
+    }
+
+    /// Decodes a kept record as SEDP does, with its participant's locators,
+    /// and tells `down` of it, if given. Whether it was deliverable.
+    fn deliver(self: *Gate, down: ?Callbacks, k: Kept, locs: DataLocators) bool {
+        var sink: Delivered = .{ .down = down };
+        self.sedp.deliverBrokerEndpoint(k.payload, k.is_writer, .{ .broker = .{
+            .version = k.version,
+            .unicast_for_data = locs.unicast,
+            .multicast_for_data = locs.multicast,
+        } }, &sink.callbacks());
+        return sink.delivered;
+    }
+
+    fn forget(self: *Gate, guid: [16]u8) void {
+        if (self.kept.fetchRemove(guid)) |kv| self.alloc.free(kv.value.payload);
     }
 
     // ── Shared ───────────────────────────────────────────────────────────
+
+    /// A participant's evidence was put: `data` is what installs.
+    fn participantDecided(self: *Gate, down: Callbacks, d: evidence.Decision, data: *const iface.ParticipantData) void {
+        told(d, .participant, bytesOf(data.guid));
+        switch (d) {
+            .install => {
+                self.setLocators(data);
+                down.on_participant_discovered(down.ctx, data);
+                // The broker's endpoints of it, which its view does not
+                // repeat.
+                self.replay(down, data.guid.prefix.bytes);
+            },
+            .uninstall => self.participantGone(down, data.guid),
+            .none, .conflict => {},
+        }
+    }
+
+    fn setLocators(self: *Gate, data: *const iface.ParticipantData) void {
+        const uc = self.alloc.dupe(Locator, data.default_unicast_locators_for_data) catch return;
+        const mc = self.alloc.dupe(Locator, data.default_multicast_locators_for_data) catch return self.alloc.free(uc);
+        const gop = self.locators.getOrPut(self.alloc, data.guid.prefix.bytes) catch {
+            self.alloc.free(uc);
+            self.alloc.free(mc);
+            return;
+        };
+        if (gop.found_existing) gop.value_ptr.deinit(self.alloc);
+        gop.value_ptr.* = .{ .unicast = uc, .multicast = mc };
+    }
+
+    /// Installs the kept broker endpoints of `prefix` not installed.
+    fn replay(self: *Gate, down: Callbacks, prefix: [12]u8) void {
+        var it = self.kept.iterator();
+        while (it.next()) |kv| {
+            if (!std.mem.eql(u8, kv.key_ptr[0..12], &prefix) or self.table.isInstalled(kv.key_ptr.*)) continue;
+            self.putKept(down, kv.key_ptr.*, kv.value_ptr.*);
+        }
+    }
 
     fn endpointWithdrawn(self: *Gate, guid: Guid, is_writer: bool, source: evidence.Source) void {
         self.mu.lock();
         defer self.mu.unlock();
         const down = self.down orelse return;
+        self.endpointWithdrawnLocked(down, guid, is_writer, source);
+    }
+
+    fn endpointWithdrawnLocked(self: *Gate, down: Callbacks, guid: Guid, is_writer: bool, source: evidence.Source) void {
         if (self.table.withdraw(bytesOf(guid), source) == .uninstall) {
             if (is_writer) down.on_writer_lost(down.ctx, guid) else down.on_reader_lost(down.ctx, guid);
         }
@@ -278,8 +357,7 @@ pub const Gate = struct {
 
     fn endpointRemovedLocked(self: *Gate, down: Callbacks, guid: Guid, is_writer: bool, removal: origin.Version) void {
         const d = self.table.remove(bytesOf(guid), if (is_writer) .writer else .reader, removal) catch {
-            // Without room for its guard, its source's evidence goes all
-            // the same.
+            // Without room for its guard, its evidence goes all the same.
             if (is_writer) down.on_writer_lost(down.ctx, guid) else down.on_reader_lost(down.ctx, guid);
             return;
         };
@@ -292,7 +370,15 @@ pub const Gate = struct {
     /// endpoints: those no other source holds are lost, the participant
     /// last.
     fn withdrawParticipant(self: *Gate, down: Callbacks, prefix: [12]u8, source: evidence.Source) void {
-        if (source == .broker) if (self.broker_locators.fetchRemove(prefix)) |kv| kv.value.deinit(self.alloc);
+        if (source == .broker) {
+            var it = self.kept.iterator();
+            while (it.next()) |kv| {
+                if (!std.mem.eql(u8, kv.key_ptr[0..12], &prefix)) continue;
+                self.alloc.free(kv.value_ptr.payload);
+                // Removal leaves a tombstone in the slot: iteration goes on.
+                self.kept.removeByPtr(kv.key_ptr);
+            }
+        }
         const held = self.table.heldBy(self.alloc, prefix, source) catch &.{};
         defer self.alloc.free(held);
         var participant: ?[16]u8 = null;
@@ -312,40 +398,60 @@ pub const Gate = struct {
     /// The participant is uninstalled: told, and its endpoints with it.
     fn participantGone(self: *Gate, down: Callbacks, guid: Guid) void {
         self.table.uninstallParticipant(guid.prefix.bytes);
+        if (self.locators.fetchRemove(guid.prefix.bytes)) |kv| kv.value.deinit(self.alloc);
         down.on_participant_lost(down.ctx, guid);
-    }
-
-    fn told(self: *const Gate, d: evidence.Decision, kind: evidence.Kind, guid: [16]u8) void {
-        _ = self;
-        if (d == .conflict) log.spdp.warn("discovery: conflicting evidence of {s} {x}: keeping what is installed", .{ @tagName(kind), guid });
     }
 };
 
-/// Learns whether a broker record's decoder delivered it.
+fn told(d: evidence.Decision, kind: evidence.Kind, guid: [16]u8) void {
+    if (d == .conflict) log.spdp.warn("discovery: conflicting evidence of {s} {x}: keeping what is installed", .{ @tagName(kind), guid });
+}
+
+/// Learns whether a broker record's decoder delivered it, telling `down`
+/// if given. Only endpoint deliveries reach it.
 const Delivered = struct {
-    down: Callbacks,
+    down: ?Callbacks,
     delivered: bool = false,
 
     fn callbacks(self: *Delivered) Callbacks {
-        var c = self.down;
-        c.ctx = self;
-        c.on_writer_discovered = writer;
-        c.on_reader_discovered = reader;
-        return c;
+        return .{
+            .ctx = self,
+            .on_participant_discovered = unexpectedParticipant,
+            .on_participant_lost = unexpectedLoss,
+            .on_writer_discovered = writer,
+            .on_writer_lost = unexpectedLoss,
+            .on_reader_discovered = reader,
+            .on_reader_lost = unexpectedLoss,
+            .on_wlp_alive = unexpectedWlp,
+        };
     }
 
     fn writer(ctx: *anyopaque, data: *const iface.WriterData) void {
         const self: *Delivered = @ptrCast(@alignCast(ctx));
         self.delivered = true;
-        self.down.on_writer_discovered(self.down.ctx, data);
+        if (self.down) |d| d.on_writer_discovered(d.ctx, data);
     }
 
     fn reader(ctx: *anyopaque, data: *const iface.ReaderData) void {
         const self: *Delivered = @ptrCast(@alignCast(ctx));
         self.delivered = true;
-        self.down.on_reader_discovered(self.down.ctx, data);
+        if (self.down) |d| d.on_reader_discovered(d.ctx, data);
+    }
+
+    fn unexpectedParticipant(_: *anyopaque, _: *const iface.ParticipantData) void {
+        unreachable;
+    }
+    fn unexpectedLoss(_: *anyopaque, _: Guid) void {
+        unreachable;
+    }
+    fn unexpectedWlp(_: *anyopaque, _: GuidPrefix, _: u8) void {
+        unreachable;
     }
 };
+
+fn participantOf(prefix: [12]u8) [16]u8 {
+    return prefix ++ [4]u8{ 0, 0, 1, 0xc1 };
+}
 
 fn heldOf(version: ?origin.Version, raw: []const u8) evidence.Held {
     return .{ .version = version, .digest = digest(raw) };
@@ -363,4 +469,233 @@ fn bytesOf(g: Guid) [16]u8 {
 
 fn guidOf(b: [16]u8) Guid {
     return std.mem.bytesToValue(Guid, &b);
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+const mock = @import("../transport/mock.zig");
+const VENDOR_ID = @import("../rtps/message/header.zig").VENDOR_ID;
+
+/// A gate over real SPDP and SEDP on a mock network, and what it told.
+const Harness = struct {
+    net: *mock.MockNetwork,
+    mt: *mock.MockTransport,
+    sp: *spdp.SpdpEndpoints,
+    se: *sedp.SedpEndpoints,
+    gate: Gate,
+    up: *const Callbacks,
+    heard: Heard = .{},
+    down: Callbacks = undefined,
+
+    const Heard = struct {
+        participants: u32 = 0,
+        participants_lost: u32 = 0,
+        writers: u32 = 0,
+        writers_lost: u32 = 0,
+        writer_port: u32 = 0,
+    };
+
+    const prefix: GuidPrefix = .{ .bytes = @splat(0x71) };
+    const participant: Guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0xc1 } };
+    const writer: Guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } };
+    const incarnation: [16]u8 = @splat(0x5a);
+
+    fn init(self: *Harness) !void {
+        const alloc = testing.allocator;
+        self.net = try mock.MockNetwork.init(alloc);
+        self.mt = try mock.MockTransport.init(alloc, self.net, &.{});
+        self.sp = try spdp.SpdpEndpoints.init(alloc, self.mt.transport(), 0, 3000);
+        self.se = try sedp.SedpEndpoints.init(alloc, self.mt.transport());
+        self.gate.init(alloc, self.sp, self.se);
+        self.heard = .{};
+        self.down = .{
+            .ctx = self,
+            .on_participant_discovered = onParticipant,
+            .on_participant_lost = onParticipantLost,
+            .on_writer_discovered = onWriter,
+            .on_writer_lost = onWriterLost,
+            .on_reader_discovered = ignoreReader,
+            .on_reader_lost = ignoreGuid,
+            .on_wlp_alive = ignoreWlp,
+        };
+        self.up = self.gate.start(&self.down);
+    }
+
+    fn deinit(self: *Harness) void {
+        self.gate.stop();
+        self.gate.deinit();
+        self.se.deinit();
+        self.sp.deinit();
+        self.mt.deinit();
+        self.net.deinit();
+    }
+
+    fn version(revision: u64) origin.Version {
+        return .{ .incarnation = incarnation, .revision = revision };
+    }
+
+    /// The participant's SPDP record, its data at `port`.
+    fn participantRecord(port: u16) ![]u8 {
+        const data = [_]Locator{Locator.udp4(.{ 127, 0, 0, 1 }, port)};
+        return spdp.encodeSpdpParticipant(testing.allocator, &.{
+            .guid = participant,
+            .domain_id = 0,
+            .name = "",
+            .metatraffic_unicast_locators = &.{},
+            .metatraffic_multicast_locators = &.{},
+            .default_unicast_locators = &data,
+            .default_multicast_locators = &.{},
+            .lease_duration_ms = 10_000,
+            .builtin_endpoint_set = 0,
+        });
+    }
+
+    fn writerRecord(topic: []const u8) ![]u8 {
+        return sedp.encodeWriterData(testing.allocator, &.{
+            .guid = writer,
+            .participant_guid = participant,
+            .topic_name = topic,
+            .type_name = if (topic.len == 0) "" else "Ty",
+            .qos = .{},
+            .type_object = &.{},
+            .type_info_cdr = &.{},
+        });
+    }
+
+    fn brokerParticipant(self: *Harness, revision: u64, record: []const u8) void {
+        self.gate.broker(&.{ .kind = .participant, .guid = bytesOf(participant), .change = .{ .upsert = .{ .version = version(revision), .vendor_id = VENDOR_ID, .payload = record } } });
+    }
+
+    fn brokerWriter(self: *Harness, revision: u64, record: []const u8) void {
+        self.gate.broker(&.{ .kind = .writer, .guid = bytesOf(writer), .change = .{ .upsert = .{ .version = version(revision), .vendor_id = VENDOR_ID, .payload = record } } });
+    }
+
+    /// Direct SPDP's announcement of the participant, at `revision`, with
+    /// the content of `record` and its data at `port`.
+    fn directParticipant(self: *Harness, revision: u64, record: []const u8, port: u16) void {
+        const data = [_]Locator{Locator.udp4(.{ 127, 0, 0, 1 }, port)};
+        self.up.on_participant_discovered(self.up.ctx, &.{
+            .guid = participant,
+            .domain_id = 0,
+            .name = "",
+            .metatraffic_unicast_locators = &.{},
+            .metatraffic_multicast_locators = &.{},
+            .default_unicast_locators = &data,
+            .default_multicast_locators = &.{},
+            .default_unicast_locators_for_data = &data,
+            .lease_duration_ms = 10_000,
+            .builtin_endpoint_set = 0,
+            .vendor_id = VENDOR_ID,
+            .origin = version(revision),
+            .raw_parameter_list = record,
+        });
+    }
+
+    fn directWriter(self: *Harness, revision: u64, record: []const u8) void {
+        const qos: iface.DiscoveredWriterData = .{};
+        self.up.on_writer_discovered(self.up.ctx, &.{
+            .guid = writer,
+            .participant_guid = participant,
+            .topic_name = "T",
+            .type_name = "Ty",
+            .qos = &qos,
+            .unicast_locators = &.{},
+            .multicast_locators = &.{},
+            .origin = version(revision),
+            .raw_parameter_list = record,
+        });
+    }
+
+    fn of(ctx: *anyopaque) *Harness {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn onParticipant(ctx: *anyopaque, _: *const iface.ParticipantData) void {
+        of(ctx).heard.participants += 1;
+    }
+    fn onParticipantLost(ctx: *anyopaque, _: Guid) void {
+        of(ctx).heard.participants_lost += 1;
+    }
+    fn onWriter(ctx: *anyopaque, data: *const iface.WriterData) void {
+        const self = of(ctx);
+        self.heard.writers += 1;
+        self.heard.writer_port = if (data.unicast_locators.len > 0 and data.unicast_locators[0] == .udp_v4) data.unicast_locators[0].udp_v4.port else 0;
+    }
+    fn onWriterLost(ctx: *anyopaque, _: Guid) void {
+        of(ctx).heard.writers_lost += 1;
+    }
+    fn ignoreReader(_: *anyopaque, _: *const iface.ReaderData) void {}
+    fn ignoreGuid(_: *anyopaque, _: Guid) void {}
+    fn ignoreWlp(_: *anyopaque, _: GuidPrefix, _: u8) void {}
+};
+
+test "a participant installed again brings back the broker's endpoints of it" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const p7 = try Harness.participantRecord(7400);
+    defer testing.allocator.free(p7);
+    const p10 = try Harness.participantRecord(7410);
+    defer testing.allocator.free(p10);
+    const w = try Harness.writerRecord("T");
+    defer testing.allocator.free(w);
+
+    h.brokerParticipant(7, p7);
+    try testing.expectEqual(@as(u32, 1), h.heard.participants);
+    h.brokerWriter(8, w);
+    try testing.expectEqual(@as(u32, 1), h.heard.writers);
+    // Direct discovery brings revision 10, then its lease ends: the broker
+    // holds only 7, and the participant goes, its writer with it (the
+    // participant's loss is its endpoints').
+    h.directParticipant(10, p10, 7410);
+    h.up.on_participant_lost(h.up.ctx, Harness.participant);
+    try testing.expectEqual(@as(u32, 1), h.heard.participants_lost);
+    try testing.expect(!h.gate.table.isInstalled(bytesOf(Harness.writer)));
+    // The broker catches up. Its view does not repeat the unchanged writer.
+    h.brokerParticipant(10, p10);
+    try testing.expectEqual(@as(u32, 3), h.heard.participants);
+    try testing.expectEqual(@as(u32, 2), h.heard.writers);
+}
+
+test "a broker participant record not installed does not give its endpoints its locators" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const p7 = try Harness.participantRecord(7400);
+    defer testing.allocator.free(p7);
+    const p10 = try Harness.participantRecord(7410);
+    defer testing.allocator.free(p10);
+    const w = try Harness.writerRecord("T");
+    defer testing.allocator.free(w);
+
+    h.directParticipant(10, p10, 7410);
+    // A delayed, older record: not installed.
+    h.brokerParticipant(7, p7);
+    try testing.expectEqual(@as(u32, 1), h.heard.participants);
+    h.brokerWriter(8, w);
+    try testing.expectEqual(@as(u32, 1), h.heard.writers);
+    try testing.expectEqual(@as(u32, 7410), h.heard.writer_port);
+}
+
+test "a broker endpoint record that is no announcement leaves what is installed, and its loss told" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const p10 = try Harness.participantRecord(7410);
+    defer testing.allocator.free(p10);
+    const w = try Harness.writerRecord("T");
+    defer testing.allocator.free(w);
+    const bad = try Harness.writerRecord("");
+    defer testing.allocator.free(bad);
+
+    h.directParticipant(10, p10, 7410);
+    h.directWriter(8, w);
+    try testing.expectEqual(@as(u32, 1), h.heard.writers);
+    // Newer, but without its topic and type: dropped.
+    h.brokerWriter(9, bad);
+    try testing.expectEqual(@as(u32, 1), h.heard.writers);
+    try testing.expectEqual(@as(u32, 0), h.heard.writers_lost);
+    // Direct discovery's writer goes: nothing else holds it.
+    h.up.on_writer_lost(h.up.ctx, Harness.writer);
+    try testing.expectEqual(@as(u32, 1), h.heard.writers_lost);
 }
