@@ -90,6 +90,33 @@ pub const Result = union(enum) {
     reject: Reject,
 };
 
+/// A committed change to what the store holds, as views follow it: told
+/// after the store holds it.
+pub const Change = struct {
+    key: Key,
+    kind: Kind,
+    /// The record's, or the removed or withdrawn one's last.
+    revision: u64,
+    /// An upsert's encoded record, valid for the call; empty otherwise.
+    bytes: []const u8 = &.{},
+
+    pub const Kind = enum {
+        upsert,
+        /// The origin removed it, at `revision`.
+        remove,
+        /// Gone without the origin removing it: left out of a replacement
+        /// inventory.
+        omitted,
+        /// Gone with its origin's session.
+        withdrawn,
+    };
+};
+
+pub const Observer = struct {
+    ctx: *anyopaque,
+    changed: *const fn (ctx: *anyopaque, change: Change) void,
+};
+
 /// One entity's committed record.
 const Entry = struct {
     revision: u64,
@@ -106,6 +133,8 @@ pub const Store = struct {
     entries: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
     /// Counts committed changes.
     cut: u64 = 0,
+    /// Told of each change to a live record.
+    observer: ?Observer = null,
 
     pub fn init(alloc: std.mem.Allocator) Store {
         return .{ .alloc = alloc };
@@ -125,7 +154,18 @@ pub const Store = struct {
 
     /// Drops every record of `identity`'s origin: its session is gone.
     pub fn withdraw(self: *Store, identity: Identity) void {
+        if (self.observer) |o| {
+            var it = self.entries.iterator();
+            while (it.next()) |e| {
+                if (!identity.owns(e.key_ptr.*) or e.value_ptr.change != .upsert) continue;
+                o.changed(o.ctx, .{ .key = e.key_ptr.*, .kind = .withdrawn, .revision = e.value_ptr.revision });
+            }
+        }
         if (self.drop(identity)) self.cut += 1;
+    }
+
+    fn tell(self: *const Store, change: Change) void {
+        if (self.observer) |o| o.changed(o.ctx, change);
     }
 
     /// Whether `identity` had records, which are dropped.
@@ -150,6 +190,19 @@ pub const Store = struct {
         return n;
     }
 };
+
+/// The index of `key` in `items`, staged records in inventory order.
+fn indexOf(items: []const ?[]u8, key: Key) ?usize {
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const k = (record.decode(items[mid].?) catch unreachable).key;
+        if (k.eql(key)) return mid;
+        if (k.lessThan(key)) lo = mid + 1 else hi = mid;
+    }
+    return null;
+}
 
 /// A session's origin side.
 pub const Session = struct {
@@ -301,6 +354,29 @@ pub const Session = struct {
                     return rejectInventory(request, gen, schema.ERROR_REVISION_CONFLICT);
             }
         }
+        // What views see change: live records left out, and records not
+        // already held as they are.
+        var omitted: std.ArrayList(struct { Key, u64 }) = .empty;
+        defer omitted.deinit(self.alloc);
+        const unchanged = self.alloc.alloc(bool, st.items.len) catch return rejectInventory(request, gen, schema.ERROR_LIMIT);
+        defer self.alloc.free(unchanged);
+        if (store.observer != null) {
+            var entries = store.entries.iterator();
+            while (entries.next()) |e| {
+                if (!self.identity.owns(e.key_ptr.*) or e.value_ptr.change != .upsert) continue;
+                if (indexOf(st.items, e.key_ptr.*) == null)
+                    omitted.append(self.alloc, .{ e.key_ptr.*, e.value_ptr.revision }) catch return rejectInventory(request, gen, schema.ERROR_LIMIT);
+            }
+            for (st.items, unchanged) |it, *same| {
+                const r = record.decode(it.?) catch unreachable;
+                const e = store.entries.get(r.key) orelse {
+                    same.* = false;
+                    continue;
+                };
+                same.* = e.change == .upsert and std.mem.eql(u8, e.bytes, it.?);
+            }
+        }
+
         // Reserve, then install: nothing past here fails.
         store.entries.ensureUnusedCapacity(store.alloc, @intCast(st.items.len)) catch return rejectInventory(request, gen, schema.ERROR_LIMIT);
         const copies = store.alloc.alloc([]u8, st.items.len) catch return rejectInventory(request, gen, schema.ERROR_LIMIT);
@@ -317,6 +393,14 @@ pub const Session = struct {
             store.entries.putAssumeCapacityNoClobber(r.key, .{ .revision = r.revision, .change = .upsert, .bytes = c });
         }
         store.cut += 1;
+        if (store.observer != null) {
+            for (omitted.items) |o| store.tell(.{ .key = o[0], .kind = .omitted, .revision = o[1] });
+            for (copies, unchanged) |c, same| {
+                if (same) continue;
+                const r = record.decode(c) catch unreachable;
+                store.tell(.{ .key = r.key, .kind = .upsert, .revision = r.revision, .bytes = c });
+            }
+        }
         self.committed_generation = gen;
         self.held_records = st.items.len;
         self.held_bytes = st.received_bytes;
@@ -355,6 +439,7 @@ pub const Session = struct {
             return reject(request, r, schema.ERROR_LIMIT, schema.RECOVERY_NEW_INVENTORY);
         if (existing == null) store.entries.ensureUnusedCapacity(store.alloc, 1) catch return reject(request, r, schema.ERROR_LIMIT, schema.RECOVERY_RETRY_SAME);
         const copy = store.alloc.dupe(u8, bytes) catch return reject(request, r, schema.ERROR_LIMIT, schema.RECOVERY_RETRY_SAME);
+        const was_live = if (existing) |e| e.change == .upsert else false;
         if (existing) |e| {
             store.alloc.free(e.bytes);
             e.* = .{ .revision = r.revision, .change = r.change, .bytes = copy };
@@ -362,6 +447,11 @@ pub const Session = struct {
             store.entries.putAssumeCapacityNoClobber(r.key, .{ .revision = r.revision, .change = r.change, .bytes = copy });
         }
         store.cut += 1;
+        switch (r.change) {
+            .upsert => store.tell(.{ .key = r.key, .kind = .upsert, .revision = r.revision, .bytes = copy }),
+            // Removing what views never saw changes nothing for them.
+            .remove => if (was_live) store.tell(.{ .key = r.key, .kind = .remove, .revision = r.revision }),
+        }
         self.held_records = records;
         self.held_bytes = held_bytes;
         var c = commit;
