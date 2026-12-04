@@ -24,6 +24,7 @@ pub const Key = record.Key;
 pub const Limits = struct {
     max_records: u64,
     max_view_bytes: u64,
+    max_record_bytes: u64 = std.math.maxInt(u64),
 };
 
 /// What the caller does next.
@@ -66,6 +67,9 @@ pub const Stage = struct {
     /// Whether `installed` is the requested generation's, and following its
     /// deltas; until then, or once abandoned, it is kept as it was.
     live: bool = false,
+    /// The requested generation was abandoned: none of its frames count,
+    /// though its snapshot may still arrive.
+    abandoned: bool = false,
     cut: u64 = 0,
     applied: u64 = 0,
     observer: ?Observer = null,
@@ -102,6 +106,7 @@ pub const Stage = struct {
     pub fn newSession(self: *Stage) void {
         self.dropStaging();
         self.live = false;
+        self.abandoned = false;
         self.generation = 0;
     }
 
@@ -109,6 +114,7 @@ pub const Stage = struct {
     pub fn request(self: *Stage) u64 {
         self.dropStaging();
         self.live = false;
+        self.abandoned = false;
         self.generation += 1;
         return self.generation;
     }
@@ -119,11 +125,12 @@ pub const Stage = struct {
         if (generation != self.generation) return;
         self.dropStaging();
         self.live = false;
+        self.abandoned = true;
     }
 
     /// SNAPSHOT_BEGIN.
     pub fn onBegin(self: *Stage, begin: schema.ViewBegin) Action {
-        if (begin.view_generation != self.generation) return .none;
+        if (begin.view_generation != self.generation or self.abandoned) return .none;
         if (self.staging) |st| {
             // A retransmission; another BEGIN for the generation conflicts.
             if (st.cut == begin.store_cut and st.items.len == begin.record_count and st.total == begin.total_record_bytes) return .none;
@@ -140,7 +147,7 @@ pub const Stage = struct {
 
     /// SNAPSHOT_RECORD.
     pub fn onRecord(self: *Stage, view_generation: u64, store_cut: u64, index: u64, bytes: []const u8) Action {
-        if (view_generation != self.generation) return .none;
+        if (view_generation != self.generation or self.abandoned) return .none;
         const st = &(self.staging orelse return if (self.live) .none else self.fail(schema.ERROR_MALFORMED));
         if (store_cut != st.cut or index >= st.items.len) return self.fail(schema.ERROR_MALFORMED);
         if (st.items[@intCast(index)]) |held| {
@@ -148,6 +155,7 @@ pub const Stage = struct {
             return self.fail(schema.ERROR_MALFORMED);
         }
         if (bytes.len > st.total - st.received_bytes) return self.fail(schema.ERROR_MALFORMED);
+        if (bytes.len > self.limits.max_record_bytes) return self.fail(schema.ERROR_LIMIT);
         const r = record.decode(bytes) catch return self.fail(schema.ERROR_MALFORMED);
         if (r.change != .upsert) return self.fail(schema.ERROR_MALFORMED);
         const copy = self.alloc.dupe(u8, bytes) catch return self.fail(schema.ERROR_LIMIT);
@@ -160,7 +168,7 @@ pub const Stage = struct {
     /// SNAPSHOT_END: the whole snapshot, in order, replaces the installed
     /// view at once.
     pub fn onEnd(self: *Stage, end: schema.ViewEnd) Action {
-        if (end.view_generation != self.generation) return .none;
+        if (end.view_generation != self.generation or self.abandoned) return .none;
         const st = self.staging orelse return if (self.live) .none else self.fail(schema.ERROR_MALFORMED);
         if (end.store_cut != st.cut or end.record_count != st.items.len or st.received != st.items.len or st.received_bytes != st.total)
             return self.fail(schema.ERROR_MALFORMED);
@@ -221,7 +229,7 @@ pub const Stage = struct {
 
     /// DELTA: the next in sequence applies; an earlier one is a duplicate.
     pub fn onDelta(self: *Stage, d: Delta) Action {
-        if (d.view_generation != self.generation or !self.live) return .none;
+        if (d.view_generation != self.generation or !self.live or self.abandoned) return .none;
         if (d.delivery_seq <= self.applied) return .none;
         // A gap: what fills it is not coming on this ordered stream.
         if (d.delivery_seq != self.applied + 1) return self.fail(schema.ERROR_MALFORMED);
@@ -230,6 +238,7 @@ pub const Stage = struct {
                 if (d.removal_reason != 0) return self.fail(schema.ERROR_MALFORMED);
                 const r = record.decode(d.record_bytes) catch return self.fail(schema.ERROR_MALFORMED);
                 if (r.change != .upsert or !r.key.eql(d.entity) or r.revision != d.origin_revision) return self.fail(schema.ERROR_MALFORMED);
+                if (d.record_bytes.len > self.limits.max_record_bytes) return self.fail(schema.ERROR_LIMIT);
                 const existing = self.installed.getPtr(d.entity);
                 if (existing) |e| if (r.revision <= e.revision) return self.fail(schema.ERROR_MALFORMED);
                 const old_len = if (existing) |e| e.bytes.len else 0;
@@ -465,4 +474,26 @@ test "a broken snapshot or delta abandons the generation, keeping what was insta
     _ = tight.request();
     _ = sendSnapshot(&tight, 1, 5, &.{ p, w });
     try testing.expectEqual(Action{ .resync = schema.ERROR_LIMIT }, tight.onDelta(upsert(1, 1, try made.make(.reader, guidOf(2, 7), 3, 0))));
+}
+
+test "a generation abandoned before its snapshot arrives does not install it" {
+    var made: Made = .{};
+    defer made.deinit();
+    const p = try made.make(.participant, owner, 1, 0);
+    var stage = Stage.init(testing.allocator, roomy);
+    defer stage.deinit();
+    _ = stage.request();
+    // The broker's RESYNC_REQUIRED overtakes the snapshot still queued.
+    stage.abandon(1);
+    try testing.expectEqual(Action.none, sendSnapshot(&stage, 1, 5, &.{p}));
+    try testing.expect(!stage.live);
+    try testing.expectEqual(@as(usize, 0), stage.installed.count());
+    // The newer generation's installs.
+    _ = stage.request();
+    try testing.expectEqual(Action{ .applied = 0 }, sendSnapshot(&stage, 2, 6, &.{p}));
+    // A record past the client's own limit abandons the generation.
+    var tight = Stage.init(testing.allocator, .{ .max_records = 8, .max_view_bytes = 1 << 16, .max_record_bytes = p.len - 1 });
+    defer tight.deinit();
+    _ = tight.request();
+    try testing.expectEqual(Action{ .resync = schema.ERROR_LIMIT }, sendSnapshot(&tight, 1, 5, &.{p}));
 }

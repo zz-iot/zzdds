@@ -174,7 +174,7 @@ pub const Client = struct {
             .participant_guid = participant_guid,
             .incarnation = params.incarnation,
             .upload = .init(alloc, request_prefix, max_held_changes, max_outstanding_mutations),
-            .view = .init(alloc, .{ .max_records = max_view_records, .max_view_bytes = max_view_bytes }),
+            .view = .init(alloc, .{ .max_records = max_view_records, .max_view_bytes = max_view_bytes, .max_record_bytes = max_frame }),
         };
         errdefer self.upload.deinit();
         const transport: tr.Transport = switch (address.transport) {

@@ -42,6 +42,7 @@ pub const Limits = struct {
     /// The client's receive limits: a view past them is refused.
     max_records: u64,
     max_view_bytes: u64,
+    max_record_bytes: u64,
     max_frame_bytes: u64,
     /// Deltas sent and not yet APPLIED; past either, the view is resynced.
     max_pending_deltas: u32,
@@ -52,8 +53,8 @@ pub const Limits = struct {
 pub const Request = struct {
     view_mode: u16,
     request_resume: bool,
-    /// Whether the resume cursor is all zero, as it must be without resume.
-    cursor_zero: bool,
+    /// All zero, as it must be without resume.
+    cursor: schema.ResumeCursor.View = .{},
     view_generation: u64,
 };
 
@@ -71,8 +72,10 @@ pub const Feed = struct {
     next_request: u64 = 1,
     /// The highest view generation requested; an older one starts nothing.
     high_water: u64 = 0,
-    /// The request that set `high_water`, which a retransmission repeats.
+    /// The request that set `high_water`, which a retransmission repeats,
+    /// under its request ID.
     last_request: schema.Id128 = @splat(0),
+    last_body: ?Request = null,
     view: ?View = null,
 
     const View = struct {
@@ -119,17 +122,19 @@ pub const Feed = struct {
     pub fn onRequest(self: *Feed, store: *const origin_store.Store, request_id: schema.Id128, req: Request, out: Out) error{OutOfMemory}!void {
         if (req.view_generation == 0) return self.fail(request_id, schema.ERROR_MALFORMED, schema.RECOVERY_NEW_VIEW, out);
         if (req.view_generation == self.high_water) {
-            // A retransmission; under another request ID, a conflict.
-            if (std.mem.eql(u8, &request_id, &self.last_request)) return;
+            // A retransmission; under another request ID, or changed, a
+            // conflict.
+            if (std.mem.eql(u8, &request_id, &self.last_request) and std.meta.eql(self.last_body, @as(?Request, req))) return;
             return self.fail(request_id, schema.ERROR_MALFORMED, schema.RECOVERY_NEW_VIEW, out);
         }
         // An older generation cannot start work again.
         if (req.view_generation < self.high_water) return;
         self.high_water = req.view_generation;
         self.last_request = request_id;
+        self.last_body = req;
         // The newer request retires the current view, whatever comes of it.
         self.drop();
-        if (req.view_mode != schema.VIEW_ALL or req.request_resume or !req.cursor_zero)
+        if (req.view_mode != schema.VIEW_ALL or req.request_resume or !std.meta.eql(req.cursor, schema.ResumeCursor.View{}))
             return self.fail(request_id, schema.ERROR_UNSUPPORTED, schema.RECOVERY_TERMINAL, out);
         try self.snapshot(store, request_id, req.view_generation, out);
     }
@@ -143,7 +148,7 @@ pub const Feed = struct {
             if (!self.shows(e.key_ptr.*) or e.value_ptr.change != .upsert) continue;
             try keys.append(self.alloc, e.key_ptr.*);
             total += e.value_ptr.bytes.len;
-            if (recordFrameLen(e.value_ptr.bytes.len) > self.limits.max_frame_bytes)
+            if (e.value_ptr.bytes.len > self.limits.max_record_bytes or recordFrameLen(e.value_ptr.bytes.len) > self.limits.max_frame_bytes)
                 return self.fail(request_id, schema.ERROR_LIMIT, schema.RECOVERY_NEW_VIEW, out);
         }
         if (keys.items.len > self.limits.max_records or total > self.limits.max_view_bytes)
@@ -204,7 +209,7 @@ pub const Feed = struct {
             .withdrawn => .{ schema.DELTA_VIEW_WITHDRAW, schema.REASON_PARTICIPANT_CLOSE },
         };
         const len = deltaFrameLen(change.bytes.len);
-        if (len > self.limits.max_frame_bytes or v.pending.items.len >= self.limits.max_pending_deltas or
+        if (change.bytes.len > self.limits.max_record_bytes or len > self.limits.max_frame_bytes or v.pending.items.len >= self.limits.max_pending_deltas or
             v.pending_bytes + len > self.limits.max_pending_bytes)
             return self.invalidate(schema.ERROR_LIMIT, resync_retry_ns, out);
 
@@ -233,16 +238,18 @@ pub const Feed = struct {
     }
 
     /// The view can no longer be delivered (the stream refused it, or its
-    /// bounds were passed): RESYNC_REQUIRED, and the client requests anew.
+    /// bounds were passed): it is dropped, and RESYNC_REQUIRED tells the
+    /// client to request anew. Without memory for that, the caller closes
+    /// the session: the client would wait on a view that is gone.
     pub fn invalidate(self: *Feed, reason: u16, retry_after_ns: u64, out: Out) error{OutOfMemory}!void {
         const v = self.view orelse return;
+        self.drop();
         try out.control.ensureUnusedCapacity(self.alloc, 1);
         out.control.appendAssumeCapacity(try self.fixed(.resync_required, schema.ResyncRequired{
             .view_generation = v.generation,
             .reason = reason,
             .retry_after_ns = retry_after_ns,
         }));
-        self.drop();
     }
 
     /// APPLIED: the client installed the view through `seq`. A claim for
@@ -423,10 +430,10 @@ const Relay = struct {
     }
 };
 
-const roomy: Limits = .{ .max_records = 16, .max_view_bytes = 1 << 16, .max_frame_bytes = 8192, .max_pending_deltas = 8, .max_pending_bytes = 1 << 16 };
+const roomy: Limits = .{ .max_records = 16, .max_view_bytes = 1 << 16, .max_record_bytes = 4096, .max_frame_bytes = 8192, .max_pending_deltas = 8, .max_pending_bytes = 1 << 16 };
 
 fn viewAll(generation: u64) Request {
-    return .{ .view_mode = schema.VIEW_ALL, .request_resume = false, .cursor_zero = true, .view_generation = generation };
+    return .{ .view_mode = schema.VIEW_ALL, .request_resume = false, .view_generation = generation };
 }
 
 test "a store change reports only what views see change: no lost and found for identical records" {
@@ -646,9 +653,9 @@ test "a view past the client's limits is refused" {
     var sent: Sent = .{};
     defer sent.deinit();
     for ([_]Limits{
-        .{ .max_records = 1, .max_view_bytes = 1 << 16, .max_frame_bytes = 8192, .max_pending_deltas = 8, .max_pending_bytes = 1 << 16 },
-        .{ .max_records = 16, .max_view_bytes = 64, .max_frame_bytes = 8192, .max_pending_deltas = 8, .max_pending_bytes = 1 << 16 },
-        .{ .max_records = 16, .max_view_bytes = 1 << 16, .max_frame_bytes = 96, .max_pending_deltas = 8, .max_pending_bytes = 1 << 16 },
+        .{ .max_records = 1, .max_view_bytes = 1 << 16, .max_record_bytes = 4096, .max_frame_bytes = 8192, .max_pending_deltas = 8, .max_pending_bytes = 1 << 16 },
+        .{ .max_records = 16, .max_view_bytes = 64, .max_record_bytes = 4096, .max_frame_bytes = 8192, .max_pending_deltas = 8, .max_pending_bytes = 1 << 16 },
+        .{ .max_records = 16, .max_view_bytes = 1 << 16, .max_record_bytes = 4096, .max_frame_bytes = 96, .max_pending_deltas = 8, .max_pending_bytes = 1 << 16 },
     }) |limits| {
         var feed = Feed.init(testing.allocator, participantOf(2), limits, @splat(9));
         defer feed.deinit();
@@ -684,4 +691,46 @@ test "a DELTA reads as the generated Delta whatever its record's length" {
         try testing.expectEqual(@as(u16, 0), d.removal_reason);
         try testing.expectEqual(deltaFrameLen(bytes.len), sent.state.items[0].len);
     }
+}
+
+test "a record past the client's record limit refuses the view, or resyncs it; a changed retransmission conflicts" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    const p = try oa.make(.participant, a, 1, .upsert, 0);
+    try oa.inventory(&store, 1, &.{p});
+    var sent: Sent = .{};
+    defer sent.deinit();
+    var limits = roomy;
+    limits.max_record_bytes = p.len - 1;
+    var feed = Feed.init(testing.allocator, participantOf(2), limits, @splat(9));
+    defer feed.deinit();
+    try feed.onRequest(&store, @splat(1), viewAll(1), sent.out());
+    var err: schema.ErrorBody.View = .{};
+    try Sent.decode(schema.ErrorBody, sent.control.items[0], &err);
+    try testing.expectEqual(schema.ERROR_LIMIT, err.error_code);
+    try testing.expectEqual(@as(?u64, null), feed.generation());
+
+    // Within the limit, a later record past it resyncs the view.
+    sent.clear();
+    feed.limits.max_record_bytes = p.len;
+    try feed.onRequest(&store, @splat(2), viewAll(2), sent.out());
+    try testing.expectEqual(@as(?u64, 2), feed.generation());
+    sent.clear();
+    try feed.onChange(.{ .key = (try record.decode(p)).key, .kind = .upsert, .revision = 2, .bytes = &@as([4096]u8, @splat(0)) }, sent.out());
+    try testing.expectEqual(@as(usize, 0), sent.state.items.len);
+    try testing.expectEqual(wire.Operation.resync_required, try Sent.op(sent.control.items[0]));
+    try testing.expectEqual(@as(?u64, null), feed.generation());
+
+    // The same request ID and generation with another body: a conflict.
+    sent.clear();
+    var changed = viewAll(2);
+    changed.request_resume = true;
+    try feed.onRequest(&store, @splat(2), changed, sent.out());
+    try testing.expectEqual(wire.Operation.@"error", try Sent.op(sent.control.items[0]));
+    sent.clear();
+    try feed.onRequest(&store, @splat(2), viewAll(2), sent.out());
+    try testing.expectEqual(@as(usize, 0), sent.state.items.len + sent.control.items.len);
 }

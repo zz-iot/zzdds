@@ -741,6 +741,7 @@ pub const ServerDriver = struct {
         session.feed = .init(self.alloc, reg.participant_guid, .{
             .max_records = theirs.maximum_records,
             .max_view_bytes = theirs.maximum_view_bytes,
+            .max_record_bytes = theirs.maximum_record_bytes,
             .max_frame_bytes = theirs.maximum_frame_bytes,
             .max_pending_deltas = self.config.max_pending_deltas,
             .max_pending_bytes = theirs.maximum_view_bytes,
@@ -758,8 +759,11 @@ pub const ServerDriver = struct {
             var state: view_feed.Frames = .empty;
             var control: view_feed.Frames = .empty;
             feed.onChange(change, .{ .state = &state, .control = &control }) catch {
-                // The delta cannot be made: the view cannot go on.
-                feed.invalidate(wire.schema.ERROR_BACKEND_FAILURE, view_feed.resync_retry_ns, .{ .state = &state, .control = &control }) catch {};
+                // The delta cannot be made: the view cannot go on, and
+                // without its RESYNC_REQUIRED, neither can the session.
+                feed.invalidate(wire.schema.ERROR_BACKEND_FAILURE, view_feed.resync_retry_ns, .{ .state = &state, .control = &control }) catch {
+                    _ = self.server.close(session.token);
+                };
             };
             self.deliver(session, &state, &control);
         }
@@ -797,11 +801,10 @@ pub const ServerDriver = struct {
             .view_request => blk: {
                 var v: wire.schema.ViewRequest.View = .{};
                 env.decodeBody(wire.schema.ViewRequest, &v, std.mem.Allocator.failing) catch break :blk true;
-                const zero: wire.schema.ResumeCursor.View = .{};
                 break :blk if (feed.onRequest(&self.store, env.request_id, .{
                     .view_mode = v.view_mode,
                     .request_resume = v.request_resume,
-                    .cursor_zero = std.meta.eql(v.cursor, zero),
+                    .cursor = v.cursor,
                     .view_generation = v.view_generation,
                 }, out)) |_| true else |_| false;
             },
