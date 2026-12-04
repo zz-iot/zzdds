@@ -601,6 +601,7 @@ test "a reset releases the gate it replaces" {
         .vendor_id = @import("../rtps/message/header.zig").VENDOR_ID,
         .payload = record,
     } } });
+    try std.testing.expectEqual(@as(u32, 1), d.gate.kept.count());
     d.gate.stop();
     d.phase = .stopped;
     try d.reset(null);
