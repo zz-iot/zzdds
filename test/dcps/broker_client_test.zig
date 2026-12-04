@@ -544,6 +544,160 @@ test "an admitted participant installs the broker's view of other origins, and f
     try testing.expectEqual(@as(usize, 2), client.view.installed.count());
 }
 
+/// A zzdds participant known only to the broker: its real SPDP and SEDP
+/// samples, put in the broker's store as its session would.
+const Remote = struct {
+    session: broker.origin_store.Session,
+    clock: zzdds.discovery.origin.Clock,
+    prefix: [12]u8,
+    made: std.ArrayList([]u8) = .empty,
+    next_request: u8 = 1,
+
+    const incarnation: [16]u8 = @splat(0x5e);
+
+    fn init(self: *Remote, domain: u32) void {
+        self.* = .{
+            .prefix = @splat(0x66),
+            .clock = .init(incarnation),
+            .session = .init(testing.allocator, .{ .participant_guid = guidAt(@splat(0x66), .{ 0, 0, 1, 0xc1 }), .incarnation = incarnation }, .{ .domain_id = domain, .domain_tag = "" }, .{
+                .max_records = 8,
+                .max_record_bytes = 4096,
+                .max_inventory_bytes = 16384,
+            }),
+        };
+    }
+
+    fn deinit(self: *Remote) void {
+        self.session.deinit();
+        for (self.made.items) |m| testing.allocator.free(m);
+        self.made.deinit(testing.allocator);
+    }
+
+    fn guidAt(prefix: [12]u8, entity: [4]u8) [16]u8 {
+        return prefix ++ entity;
+    }
+
+    fn participantGuid(self: *const Remote) [16]u8 {
+        return guidAt(self.prefix, .{ 0, 0, 1, 0xc1 });
+    }
+
+    fn writerGuid(self: *const Remote) [16]u8 {
+        return guidAt(self.prefix, .{ 0, 0, 1, 2 });
+    }
+
+    fn key(self: *const Remote, kind: broker.origin_record.RecordKind, guid: [16]u8) broker.origin_record.Key {
+        return .{ .participant_guid = self.participantGuid(), .incarnation = incarnation, .kind = kind, .entity_guid = guid };
+    }
+
+    fn keep(self: *Remote, bytes: []u8) ![]u8 {
+        try self.made.append(testing.allocator, bytes);
+        return bytes;
+    }
+
+    fn participantRecord(self: *Remote) ![]u8 {
+        const loc = [_]Locator{Locator.udp4(.{ 127, 0, 0, 1 }, 7911)};
+        const sample = try zzdds.spdp_discovery.encodeSpdpParticipant(testing.allocator, &.{
+            .guid = std.mem.bytesToValue(zzdds.discovery.Guid, &self.participantGuid()),
+            .domain_id = test_domain.get(),
+            .name = "remote",
+            .metatraffic_unicast_locators = &loc,
+            .metatraffic_multicast_locators = &.{},
+            .default_unicast_locators = &loc,
+            .default_multicast_locators = &.{},
+            .lease_duration_ms = 10_000,
+            .builtin_endpoint_set = 0,
+            .origin_clock = &self.clock,
+        });
+        defer testing.allocator.free(sample);
+        const v = try broker.inventory.participantVersion(sample);
+        return self.keep(try broker.inventory.encodeUpsert(testing.allocator, self.key(.participant, self.participantGuid()), v, sample));
+    }
+
+    fn writerRecord(self: *Remote) ![]u8 {
+        const v = self.clock.next();
+        const sample = try zzdds.sedp_discovery.encodeWriterData(testing.allocator, &.{
+            .guid = std.mem.bytesToValue(zzdds.discovery.Guid, &self.writerGuid()),
+            .participant_guid = std.mem.bytesToValue(zzdds.discovery.Guid, &self.participantGuid()),
+            .topic_name = "BrokerOrigin",
+            .type_name = "OriginType",
+            .qos = .{},
+            .type_object = &.{},
+            .type_info_cdr = &.{},
+            .origin = v,
+        });
+        defer testing.allocator.free(sample);
+        return self.keep(try broker.inventory.encodeUpsert(testing.allocator, self.key(.writer, self.writerGuid()), v, sample));
+    }
+
+    fn writerRemoval(self: *Remote) ![]u8 {
+        return self.keep(try broker.inventory.encodeRemove(testing.allocator, self.key(.writer, self.writerGuid()), self.clock.next()));
+    }
+
+    fn inventory(self: *Remote, store: *broker.origin_store.Store, items: []const []const u8) !void {
+        var total: u64 = 0;
+        for (items) |it| total += it.len;
+        try testing.expectEqual(.none, std.meta.activeTag(self.session.onBegin(@splat(1), .{ .inventory_generation = 1, .local_cut = 1, .record_count = items.len, .total_record_bytes = total })));
+        for (items, 0..) |it, i| _ = self.session.onRecord(@splat(2), 1, i, it);
+        try testing.expectEqual(.commit, std.meta.activeTag(self.session.onEnd(store, @splat(3), .{ .inventory_generation = 1, .record_count = items.len })));
+    }
+
+    fn mutate(self: *Remote, store: *broker.origin_store.Store, bytes: []const u8) !void {
+        self.next_request += 1;
+        try testing.expectEqual(.commit, std.meta.activeTag(self.session.onMutate(store, @splat(self.next_request), bytes)));
+    }
+};
+
+/// What the participant has discovered of the remote.
+const Discovered = struct {
+    p: *DomainParticipantImpl,
+    remote: *const Remote,
+
+    fn participant(self: Discovered) bool {
+        self.p.mu.lock();
+        defer self.p.mu.unlock();
+        return self.p.discovered_participants.contains(.{ .bytes = self.remote.prefix });
+    }
+    fn writer(self: Discovered) bool {
+        self.p.mu.lock();
+        defer self.p.mu.unlock();
+        return self.p.discovered_writers.contains(std.mem.bytesToValue(zzdds.discovery.Guid, &self.remote.writerGuid()));
+    }
+    fn both(self: Discovered) bool {
+        return self.participant() and self.writer();
+    }
+    fn writerGone(self: Discovered) bool {
+        return self.participant() and !self.writer();
+    }
+    fn gone(self: Discovered) bool {
+        return !self.participant() and !self.writer();
+    }
+};
+
+test "a participant discovers through the broker's view what it cannot discover directly, and loses it with the view" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init();
+    const held = try fx.admit(16);
+    defer fx.deinit();
+    var remote: Remote = undefined;
+    remote.init(test_domain.get());
+    defer remote.deinit();
+    const discovered: Discovered = .{ .p = fx.p, .remote = &remote };
+    try driveUntil(&fx.mp, held, Held.hasParticipant);
+
+    // Its participant and writer, from the broker alone.
+    try remote.inventory(&held.server.store, &.{ try remote.participantRecord(), try remote.writerRecord() });
+    try driveUntil(&fx.mp, discovered, Discovered.both);
+
+    // The origin removes its writer: lost.
+    try remote.mutate(&held.server.store, try remote.writerRemoval());
+    try driveUntil(&fx.mp, discovered, Discovered.writerGone);
+
+    // The origin's session ends: its participant goes with the view.
+    held.server.store.withdraw(remote.session.identity);
+    try driveUntil(&fx.mp, discovered, Discovered.gone);
+}
+
 fn serverAdmission(domain: u32, sample: []const u8) @FieldType(ServerDriver.Config, "admission") {
     return .{
         .domain_id = domain,

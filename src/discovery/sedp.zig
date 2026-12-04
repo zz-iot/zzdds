@@ -1341,6 +1341,10 @@ pub const SedpEndpoints = struct {
             // 0 (an invalid wire value); re-seed the spec default so QoS matching
             // doesn't read it as BEST_EFFORT.
             if (ep.data.reliability.kind == 0) ep.data.reliability.kind = 2;
+            // A sample without its topic and type, which have no default,
+            // is no announcement: a disposal's key-only payload, say, which
+            // the reliable reader takes to consume its sequence number.
+            if (ep.data.topicName.len == 0 or ep.data.typeName.len == 0) return;
             const g = guidFromBytes(&ep.data.writerGuid);
             const version = self.versionOf(g.prefix, source, ep.data.unknown_params, ep.little_endian) catch {
                 log.sedp.warn("sedp: dropped a writer announcement with a malformed origin version", .{});
@@ -1378,6 +1382,10 @@ pub const SedpEndpoints = struct {
             // PID_RELIABILITY (RTPS §8.5.4.3). Re-seed so 0 (invalid) isn't
             // read as "weaker than BEST_EFFORT".
             if (ep.data.reliability.kind == 0) ep.data.reliability.kind = 1;
+            // A sample without its topic and type, which have no default,
+            // is no announcement: a disposal's key-only payload, say, which
+            // the reliable reader takes to consume its sequence number.
+            if (ep.data.topicName.len == 0 or ep.data.typeName.len == 0) return;
             const g = guidFromBytes(&ep.data.readerGuid);
             const version = self.versionOf(g.prefix, source, ep.data.unknown_params, ep.little_endian) catch {
                 log.sedp.warn("sedp: dropped a reader announcement with a malformed origin version", .{});
@@ -1878,6 +1886,16 @@ test "handleEndpointChange: a too-short payload is dropped, not delivered to the
     sedp.handleEndpointChange(&bad, true);
     try testing.expect(!ctx.fired);
     sedp.handleEndpointChange(&bad, false);
+    try testing.expect(!ctx.fired);
+
+    // A disposal's key-only payload, taken as a change to consume its
+    // sequence number, announces nothing.
+    const key_only = try encodeEndpointDisposalPayload(a, .{ .prefix = .{ .bytes = @splat(4) }, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 2 } });
+    defer a.free(key_only);
+    var disposal = bad;
+    disposal.data = key_only;
+    sedp.handleEndpointChange(&disposal, true);
+    sedp.handleEndpointChange(&disposal, false);
     try testing.expect(!ctx.fired);
 }
 
