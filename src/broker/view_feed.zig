@@ -735,3 +735,31 @@ test "a record past the client's record limit refuses the view, or resyncs it; a
     try feed.onRequest(&store, @splat(2), viewAll(2), sent.out());
     try testing.expectEqual(@as(usize, 0), sent.state.items.len + sent.control.items.len);
 }
+
+test "a delta that cannot be made, nor its RESYNC_REQUIRED, leaves no view to continue past it" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    const p = try oa.make(.participant, a, 1, .upsert, 0);
+    try oa.inventory(&store, 1, &.{p});
+    var feed = Feed.init(testing.allocator, participantOf(2), roomy, @splat(9));
+    defer feed.deinit();
+    var sent: Sent = .{};
+    defer sent.deinit();
+    try feed.onRequest(&store, @splat(1), viewAll(1), sent.out());
+    sent.clear();
+    const key = (try record.decode(p)).key;
+
+    // Out of memory for the delta, then for the view's RESYNC_REQUIRED.
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    feed.alloc = failing.allocator();
+    try testing.expectError(error.OutOfMemory, feed.onChange(.{ .key = key, .kind = .upsert, .revision = 2, .bytes = p }, sent.out()));
+    try testing.expectError(error.OutOfMemory, feed.invalidate(schema.ERROR_BACKEND_FAILURE, resync_retry_ns, sent.out()));
+    feed.alloc = testing.allocator;
+    // The view is gone: a later change sends nothing in its sequence.
+    try testing.expectEqual(@as(?u64, null), feed.generation());
+    try feed.onChange(.{ .key = key, .kind = .upsert, .revision = 3, .bytes = p }, sent.out());
+    try testing.expectEqual(@as(usize, 0), sent.state.items.len + sent.control.items.len);
+}
