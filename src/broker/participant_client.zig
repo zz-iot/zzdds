@@ -440,15 +440,16 @@ pub const Client = struct {
             .view_mode = schema.VIEW_ALL,
             .view_generation = generation,
         }) catch unreachable;
-        streams.send(.control, frame) catch self.viewLost(0);
+        streams.send(.control, frame) catch |err| self.viewLost(0, "cannot request its broker view ({s})", .{@errorName(err)});
     }
 
     /// The view's generation is abandoned: a newer one is requested after
-    /// `after_ns`, or a delay that grows with each loss in a row.
-    fn viewLost(self: *Client, after_ns: u64) void {
+    /// `after_ns`, or a delay that grows with each loss in a row, the first
+    /// of which is logged.
+    fn viewLost(self: *Client, after_ns: u64, comptime why: []const u8, args: anytype) void {
         self.view.abandon(self.view.generation);
         if (self.view_retry_at != null) return;
-        if (self.view_delay_ns == 0) log_mod.dcps.warn("participant: lost its broker view; requesting it again", .{});
+        if (self.view_delay_ns == 0) log_mod.dcps.warn("participant: " ++ why ++ "; requesting its broker view again", args);
         self.view_delay_ns = std.math.clamp(self.view_delay_ns *| 2, min_retry_delay_ns, max_retry_delay_ns);
         self.view_retry_at = self.driver.nowNs() +| @max(after_ns, self.view_delay_ns);
         // Not in a turn: one requests it when due.
@@ -471,7 +472,7 @@ pub const Client = struct {
                     .snapshot_cut = self.view.cut,
                     .applied_delivery_seq = seq,
                 }) catch unreachable;
-                streams.send(.control, frame) catch self.viewLost(0);
+                streams.send(.control, frame) catch |err| self.viewLost(0, "cannot acknowledge its broker view ({s})", .{@errorName(err)});
             },
             .resync => |reason| {
                 const generation = self.view.generation;
@@ -480,7 +481,7 @@ pub const Client = struct {
                     .reason = reason,
                 }) catch unreachable;
                 streams.send(.control, frame) catch {};
-                self.viewLost(0);
+                self.viewLost(0, "its broker view broke (error {d})", .{reason});
             },
         }
     }
@@ -538,15 +539,14 @@ pub const Client = struct {
                 var v: schema.ResyncRequired.View = .{};
                 env.decodeBody(schema.ResyncRequired, &v, std.mem.Allocator.failing) catch return;
                 if (v.view_generation != self.view.generation) return;
-                self.viewLost(@min(v.retry_after_ns, max_retry_delay_ns));
+                self.viewLost(@min(v.retry_after_ns, max_retry_delay_ns), "the broker invalidated its view (reason {d})", .{v.reason});
                 return;
             },
             .@"error" => {
                 var v: schema.ErrorBody.View = .{};
                 env.decodeBody(schema.ErrorBody, &v, std.mem.Allocator.failing) catch return;
                 if (!std.mem.eql(u8, &v.related_request, &self.view_request)) return;
-                if (self.view_delay_ns == 0) log_mod.dcps.warn("participant: the broker refused its view (error {d})", .{v.error_code});
-                self.viewLost(0);
+                self.viewLost(0, "the broker refused its view (error {d})", .{v.error_code});
                 return;
             },
             .commit => {

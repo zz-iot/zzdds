@@ -495,6 +495,53 @@ test "an admitted participant installs the broker's view of other origins, and f
         }
     };
     try driveUntil(&fx.mp, Withdrawn{ .installed = installed }, Withdrawn.done);
+
+    // Each loss of the view is recovered with a newer generation.
+    var again = Foreign.init(test_domain.get());
+    defer again.deinit();
+    const Recovered = struct {
+        client: *broker.participant_client.Client,
+        past: u64,
+        fn done(self: @This()) bool {
+            return self.client.view.generation > self.past and self.client.view.live and self.client.view_retry_at == null;
+        }
+    };
+    const feed = for (held.server.sessions) |*sn| {
+        if (sn.feed) |*f| break f;
+    } else return error.NoSession;
+    // The broker invalidates it: past its bound of unacknowledged deltas.
+    feed.limits.max_pending_deltas = 0;
+    const g3 = client.view.generation;
+    try again.inventory(&held.server.store, &.{try again.make(.participant, 1, .upsert)});
+    try driveUntil(&fx.mp, Recovered{ .client = client, .past = g3 }, Recovered.done);
+    try testing.expectEqual(@as(usize, 1), client.view.installed.count());
+    feed.limits.max_pending_deltas = 8;
+
+    // The client finds a gap in its deltas.
+    const g4 = client.view.generation;
+    try again.mutate(&held.server.store, try again.make(.writer, 2, .upsert));
+    const Applied = struct {
+        client: *broker.participant_client.Client,
+        fn done(self: @This()) bool {
+            return self.client.view.applied == 1;
+        }
+    };
+    try driveUntil(&fx.mp, Applied{ .client = client }, Applied.done);
+    client.view.applied = 0;
+    try again.mutate(&held.server.store, try again.make(.writer, 3, .upsert));
+    try driveUntil(&fx.mp, Recovered{ .client = client, .past = g4 }, Recovered.done);
+    try testing.expectEqual(@as(usize, 2), client.view.installed.count());
+
+    // The broker refuses its request: correlated, it is requested anew.
+    const g5 = client.view.generation;
+    var buf: [256]u8 = undefined;
+    const refused = try broker.wire.writeEnvelope(&buf, .view_request, client.view_request, &.{}, schema.ViewRequest{
+        .view_mode = schema.VIEW_TOPIC_CANDIDATES,
+        .view_generation = g5 + 1,
+    });
+    try client.driver.streams.?.send(.control, refused);
+    try driveUntil(&fx.mp, Recovered{ .client = client, .past = g5 + 1 }, Recovered.done);
+    try testing.expectEqual(@as(usize, 2), client.view.installed.count());
 }
 
 fn serverAdmission(domain: u32, sample: []const u8) @FieldType(ServerDriver.Config, "admission") {

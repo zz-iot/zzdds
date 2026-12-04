@@ -752,7 +752,8 @@ pub const ServerDriver = struct {
     fn onStoreChange(ctx: *anyopaque, change: origin_store.Change) void {
         const self: *ServerDriver = @ptrCast(@alignCast(ctx));
         for (self.sessions) |*session| {
-            if (session.streams == null) continue;
+            // A closed session is dropped later: nothing more for it.
+            if (session.streams == null or self.server.registration(session.token) == null) continue;
             const feed = &(session.feed orelse continue);
             var state: view_feed.Frames = .empty;
             var control: view_feed.Frames = .empty;
