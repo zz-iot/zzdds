@@ -729,6 +729,7 @@ test "a record past the client's record limit refuses the view, or resyncs it; a
     var changed = viewAll(2);
     changed.request_resume = true;
     try feed.onRequest(&store, @splat(2), changed, sent.out());
+    try testing.expectEqual(@as(usize, 1), sent.control.items.len);
     try testing.expectEqual(wire.Operation.@"error", try Sent.op(sent.control.items[0]));
     sent.clear();
     try feed.onRequest(&store, @splat(2), viewAll(2), sent.out());
