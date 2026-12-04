@@ -24,6 +24,8 @@ const Mutex = @import("../../util/mutex.zig").Mutex;
 const log = @import("../../log.zig");
 const platform = @import("platform.zig");
 const inbox_mod = @import("inbox.zig");
+const payloads_mod = @import("payloads.zig");
+pub const Payloads = payloads_mod.Payloads;
 
 const Locator = iface.Locator;
 const Transport = iface.Transport;
@@ -48,6 +50,10 @@ pub const Options = struct {
     /// How often to sweep up after crashed participants, and to forget
     /// refused peers that have since died. 0: only when created.
     sweep_interval_ms: u32 = 10_000,
+    /// Payloads by reference (docs/design/shmem-payload-segments.md): taken
+    /// as a reader, and lent from its own segment when `payloads.payloads`
+    /// is set. Null: neither, and the transport carries messages only.
+    payloads: ?payloads_mod.Options = null,
 };
 
 /// Records the inbox hands on per unit of its service's budget. A consumer
@@ -71,6 +77,9 @@ pub const ShmemTransport = struct {
     mapping: platform.Mapping,
     listener: platform.Listener,
     sweep_interval_ns: i64,
+    /// Its own references and holds: counted, so it may outlive the
+    /// transport, and with it the lock file.
+    payloads: ?*payloads_mod.Payloads = null,
 
     /// Guards the fields that follow, up to `source`.
     mu: Mutex = .{},
@@ -142,6 +151,8 @@ pub const ShmemTransport = struct {
         }
         const listener = try platform.Listener.open(&dir, key, @intCast(@min(config.lanes + 8, 4096)));
         errdefer listener.close(&dir);
+        const payloads: ?*payloads_mod.Payloads = if (options.payloads) |o| try payloads_mod.Payloads.create(alloc, &dir, key, o) else null;
+        errdefer if (payloads) |p| p.release();
         const self = try alloc.create(Self);
         self.* = .{
             .alloc = alloc,
@@ -152,6 +163,7 @@ pub const ShmemTransport = struct {
             .mapping = mapping,
             .listener = listener,
             .sweep_interval_ns = @as(i64, options.sweep_interval_ms) * std.time.ns_per_ms,
+            .payloads = payloads,
             .consumer = .init(inbox_mod.Inbox.format(mapping.bytes, config)),
         };
         return self;
@@ -191,7 +203,8 @@ pub const ShmemTransport = struct {
         platform.removeObject(&self.dir, self.key, .inbox);
         self.mapping.unmap();
         // Last: a sweep that finds the lock gone finds nothing else either.
-        self.lock.release(&self.dir);
+        // Payloads release it once nothing holds them.
+        if (self.payloads) |p| p.close(self.lock) else self.lock.release(&self.dir);
         self.room_mu.deinit();
         self.mu.deinit();
         self.alloc.destroy(self);
@@ -272,7 +285,8 @@ pub const ShmemTransport = struct {
 
     /// Copies the message into the peer's lane. A full lane drops it, as a
     /// full socket buffer at a UDP reader drops a datagram, and a reliable
-    /// writer repairs it: it is never `would_block`.
+    /// writer repairs it: it is never `would_block`. A message dropped so,
+    /// or to a peer gone or never reached, is `dropped`.
     fn vtSendGather(ctx: *anyopaque, loc: *const Locator, iovecs: []const IoVec) anyerror!SendOutcome {
         const self = of(ctx);
         const s = switch (loc.*) {
@@ -288,15 +302,18 @@ pub const ShmemTransport = struct {
         } orelse {
             // Never reached, or its owner has hung up: lost, as a datagram
             // to a participant that is gone.
-            return .completed;
+            return .dropped;
         };
         defer peer.release();
         peer.send_mu.lock();
         defer peer.send_mu.unlock();
-        if (peer.gone) return .completed;
+        if (peer.gone) return .dropped;
         switch (try peer.producer.publish(iovecs)) {
             .published => {},
-            .full => _ = self.full.fetchAdd(1, .monotonic),
+            .full => {
+                _ = self.full.fetchAdd(1, .monotonic);
+                return .dropped;
+            },
             .ring => {
                 _ = self.rings.fetchAdd(1, .monotonic);
                 // A ring that would block isn't needed: bytes already wait
@@ -318,6 +335,10 @@ pub const ShmemTransport = struct {
     /// transport.
     fn peerHungUp(self: *Self, peer: *Peer) void {
         self.backend.?.unregister(&peer.source);
+        // A reader that left or died, whose accounting in this
+        // participant's segment is reset if it is dead. Without `mu`: it
+        // probes the file system.
+        if (self.payloads) |p| p.readerHungUp(peer.key);
         self.mu.lock();
         defer self.mu.unlock();
         const mine = if (self.peers.get(peer.key)) |p| p == peer else false;
@@ -610,6 +631,7 @@ pub const ShmemTransport = struct {
     pub fn sweepNow(self: *Self) void {
         _ = platform.sweep(&self.dir, self.key);
         self.reclaimLanes();
+        if (self.payloads) |p| p.sweep(Reached{ .t = self });
         const keys = blk: {
             self.mu.lock();
             defer self.mu.unlock();
@@ -720,6 +742,17 @@ const vtable: Transport.Vtable = .{
 };
 
 /// A producer's connection to this participant's doorbell.
+/// Which reader participants a transport reaches, for its payloads' sweep.
+const Reached = struct {
+    t: *ShmemTransport,
+
+    pub fn has(self: Reached, key: Key) bool {
+        self.t.mu.lock();
+        defer self.t.mu.unlock();
+        return self.t.peers.contains(key);
+    }
+};
+
 const Incoming = struct {
     transport: *ShmemTransport,
     fd: posix.socket_t,
@@ -1120,7 +1153,8 @@ test "a full lane drops what doesn't fit, and the send still completes" {
     var big: [inbox_mod.max_message]u8 = undefined;
     for (0..5) |i| {
         @memset(&big, @intCast(i));
-        try sendTo(b, a, &big);
+        const outcome = try b.transport().sendGather(&a.locator(), &.{piece(&big)});
+        try testing.expectEqual(if (i < 3) SendOutcome.completed else SendOutcome.dropped, outcome);
     }
     try testing.expectEqual(@as(u32, 2), b.full.load(.monotonic));
     try host.driveUntil(&r, Recorder.has(3));
@@ -1205,7 +1239,7 @@ test "a consumer that leaves is forgotten, and sends to it are lost" {
     try testing.expect(b.transport().canReach(&to_a));
     a.deinit();
     try host.driveUntil(b, noPeers);
-    try testing.expectEqual(SendOutcome.completed, try b.transport().sendGather(&to_a, &.{piece("anyone?")}));
+    try testing.expectEqual(SendOutcome.dropped, try b.transport().sendGather(&to_a, &.{piece("anyone?")}));
     try testing.expectEqual(@as(u32, 0), b.full.load(.monotonic));
     try testing.expect(!b.transport().canReach(&to_a));
 }

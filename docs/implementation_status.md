@@ -16,7 +16,7 @@ design decisions with rationale.
 | `LossyTransport` (wraps any transport, fault injection) | Complete | `src/transport/lossy.zig` |
 | `InterfaceMonitor` (polling) | Complete | `src/transport/monitor/polling.zig` |
 | `TcpTransport` (IPv4 + IPv6, length-prefix framing) | Complete | `src/transport/tcp.zig` |
-| `ShmemTransport` (same-host inboxes, payloads copied; opt-in, `transport.shmem.enabled`) | Complete | `src/transport/shmem/`, `src/transport/composite.zig` |
+| `ShmemTransport` (same-host inboxes; payloads of `transport.shmem.inline_below` (4 KiB) and more by reference through the writer participant's segment; opt-in, `transport.shmem.enabled`) | Complete | `src/transport/shmem/`, `src/transport/composite.zig` |
 
 ## Discovery
 

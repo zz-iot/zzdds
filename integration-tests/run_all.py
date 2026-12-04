@@ -214,6 +214,15 @@ def main() -> int:
     else:
         skip_or_fail("interop/liveliness-lost-cross-binding", all_bindings_reason, strict)
 
+    # ── Shmem-payloads cross-binding interop ─────────────────────────────
+    if all_bindings:
+        run_section(
+            "interop/shmem-payloads-cross-binding",
+            lambda: run_script(SCRIPT_DIR / "interop" / "shmem_payloads_cross_binding_test.py", env=env),
+        )
+    else:
+        skip_or_fail("interop/shmem-payloads-cross-binding", all_bindings_reason, strict)
+
     # ── Summary ──────────────────────────────────────────────────────────
     print("======================================")
     print(f"Passed:  {' '.join(PASSED) if PASSED else '(none)'}")

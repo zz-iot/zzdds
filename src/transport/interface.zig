@@ -424,6 +424,13 @@ pub const SendOutcome = enum {
     /// the message as lost, and a reliable writer repairs it as for any lost
     /// datagram.
     would_block,
+    /// The adapter has finished with the bytes, and knows the message was
+    /// lost at its receiver, as a datagram a full socket buffer drops: a
+    /// full shared-memory lane, or a peer that has hung up. Every caller
+    /// treats it as `completed`, except a send of a payload reference, which
+    /// takes back what lending the payload took
+    /// (docs/design/shmem-payload-segments.md, Sending a reference).
+    dropped,
 };
 
 /// A producer waiting for a transport's sends to stop blocking

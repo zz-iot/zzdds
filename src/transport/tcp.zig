@@ -1209,7 +1209,7 @@ pub const TcpTransport = struct {
     fn vtSend(ctx: *anyopaque, loc: *const Locator, data: []const u8) anyerror!void {
         const iov = [_]IoVec{.{ .base = data.ptr, .len = data.len }};
         switch (try vtSendGather(ctx, loc, &iov)) {
-            .completed => {},
+            .completed, .dropped => {},
             .would_block => return error.WouldBlock,
         }
     }
@@ -1302,7 +1302,7 @@ pub const TcpTransport = struct {
         }
 
         switch (try self.sendFrame(conn, &iov)) {
-            .completed => {},
+            .completed, .dropped => {},
             .would_block => return error.WouldBlock,
         }
     }

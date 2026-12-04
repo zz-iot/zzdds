@@ -764,7 +764,7 @@ test "sub data: a sample delivered when its writer is matched already resolves i
     // DATA from a writer this reader has not matched yet: ignored by the
     // reader, held (as the participant would) for the match.
     const pr = @as(*zzdds.dcps.DataReaderImpl, @ptrCast(@alignCast(dr.ptr))).proto_reader;
-    pr.handleIncomingChange(writer_guid, 1, .{ .seconds = 0, .fraction = 0 }, std.mem.zeroes([16]u8), &.{ 0x00, 0x01, 0x00, 0x00 }, .alive, null, null, null, null);
+    pr.handleIncomingChange(writer_guid, 1, .{ .seconds = 0, .fraction = 0 }, std.mem.zeroes([16]u8), .borrowed(&.{ 0x00, 0x01, 0x00, 0x00 }), .alive, null, null, null, null);
     fx.settle();
     try testing.expectEqual(@as(usize, 0), check.calls);
     var held = zzdds.rtps.unmatched_cache.UnmatchedCache.init(alloc, .{ .max_bytes = 1 << 20, .max_writers = 8, .max_samples_per_writer = 64, .max_partials_per_writer = 4 });

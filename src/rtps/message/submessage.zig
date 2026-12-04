@@ -211,9 +211,55 @@ pub const ParameterId = enum(u16) {
     status_info = 0x0071,
     type_max_size_serialized = 0x0060,
     entity_name = 0x0062,
-    // Vendor-specific IDs use the 0x8000+ range and remain unmodeled unless
-    // a future extension explicitly claims them.
+    /// Zenzen DDS: a payload by reference into the writer participant's
+    /// shared-memory segment (`PayloadRefParam`). Vendor-specific (0x8000)
+    /// and must-understand (0x4000), so a receiver that doesn't know it
+    /// ignores the DATA rather than taking it for an end-of-coherent-set
+    /// marker.
+    zzdds_payload_ref = 0xC003,
+    // Other vendor-specific IDs use the 0x8000+ range and remain unmodeled
+    // unless a future extension explicitly claims them.
     _,
+};
+
+/// The value of PID_ZZDDS_PAYLOAD_REF: a chunk of a writer participant's
+/// shared-memory segment (docs/design/shmem-payload-segments.md, Sending a
+/// reference). Six u32s, in the submessage's byte order. Only travels in a
+/// shared-memory lane.
+pub const PayloadRefParam = struct {
+    /// The writer participant's key.
+    segment: u32,
+    extent: u32,
+    /// The chunk's offset in its extent.
+    offset: u32,
+    /// The payload's bytes.
+    length: u32,
+    generation: u32,
+    /// What lending it added to the reader's outstanding bytes: what the
+    /// reader gives back.
+    charge: u32,
+
+    pub const wire_len = 24;
+
+    /// Little-endian, as the builder writes.
+    pub fn encode(self: PayloadRefParam) [wire_len]u8 {
+        var out: [wire_len]u8 = undefined;
+        inline for (.{ "segment", "extent", "offset", "length", "generation", "charge" }, 0..) |f, i| {
+            std.mem.writeInt(u32, out[i * 4 ..][0..4], @field(self, f), .little);
+        }
+        return out;
+    }
+
+    /// Null when `v` is too short to be one.
+    pub fn decode(v: []const u8, little_endian: bool) ?PayloadRefParam {
+        if (v.len < wire_len) return null;
+        const order: std.builtin.Endian = if (little_endian) .little else .big;
+        var self: PayloadRefParam = undefined;
+        inline for (.{ "segment", "extent", "offset", "length", "generation", "charge" }, 0..) |f, i| {
+            @field(self, f) = std.mem.readInt(u32, v[i * 4 ..][0..4], order);
+        }
+        return self;
+    }
 };
 
 /// A single inline QoS parameter (PID + value bytes).
@@ -280,6 +326,14 @@ pub const DataSubmessage = struct {
 
     pub fn isKey(self: DataSubmessage) bool {
         return (self.flags & DataFlags.key_flag) != 0;
+    }
+
+    /// Its PID_ZZDDS_PAYLOAD_REF, if it carries one. A DATA that does
+    /// carries no serialized payload: the reference stands for it.
+    pub fn payloadRef(self: DataSubmessage) ?PayloadRefParam {
+        const iqos = self.inline_qos orelse return null;
+        const v = iqos.get(.zzdds_payload_ref) orelse return null;
+        return PayloadRefParam.decode(v, self.isLittleEndian());
     }
 };
 

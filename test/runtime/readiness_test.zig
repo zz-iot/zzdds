@@ -693,6 +693,8 @@ const NetPair = struct {
         tcp: bool = false,
         /// Shared memory beside the network transport, per participant.
         shmem: [2]bool = .{ false, false },
+        /// Payloads by reference, with shared memory.
+        payloads: bool = true,
     };
 
     /// The participants take `runtime`'s only owner references. A null
@@ -707,6 +709,7 @@ const NetPair = struct {
         if (opts.tcp) config.transport.tcp = .{ .enabled = true, .bind_address = "127.0.0.1" };
         for (0..2) |i| {
             config.transport.shmem.enabled = opts.shmem[i];
+            config.transport.shmem.payloads = opts.payloads;
             self.udp[i] = try UdpTransport.init(alloc, .{ .participant_id = pid_base + @as(u32, @intCast(i)) }, test_domain.get(), null);
             self.disc[i] = try self.delivery.newDiscovery();
             self.factory[i] = try DomainParticipantFactoryImpl.init(alloc, self.udp[i].transport(), self.disc[i].toDiscovery(), noop_security, .spec_random, .{});
@@ -2142,6 +2145,7 @@ const Stalled = struct {
             switch (try t.sendGather(&self.to, &parts)) {
                 .completed => try self.record(&parts),
                 .would_block => return error.BlockedWithoutTail,
+                .dropped => return error.TcpDropped,
             }
             if (self.conn.tail.len > 0) return i + 1;
         }
@@ -2300,4 +2304,130 @@ test "a TCP transport refuses a backend that waits on no sockets, a second backe
     defer unattached.deinit();
     try testing.expectError(error.NoProgressBackend, unattached.transport().listen(&loopback, frames.handler()));
     try testing.expectError(error.NoProgressBackend, unattached.transport().send(&loopback, "ping"));
+}
+
+/// Takes every sample `pair`'s reader has, checking each is `len` bytes of
+/// writeSized's pattern, and appends its index to `got`.
+fn takeSizedInto(pair: *NetPair, got: *std.ArrayListUnmanaged(u8), len: usize) !void {
+    while (pair.dr.takeRaw()) |sample| {
+        defer alloc.free(sample.data);
+        if (!sample.info.valid_data) continue;
+        try testing.expectEqual(len, sample.data.len);
+        const i = sample.data[4];
+        for (sample.data[5..]) |v| try testing.expectEqual(i, v);
+        try got.append(alloc, i);
+    }
+}
+
+/// Writes samples_n samples of `len` bytes on `pair` and drives `runtime`
+/// until they are all read, intact and in order.
+fn exchangeSizedOn(runtime: *rt.Runtime, b: *Backend, pair: *NetPair, len: usize) !void {
+    for (0..samples_n) |i| try pair.writeSized(i, len);
+    var got: std.ArrayListUnmanaged(u8) = .empty;
+    defer got.deinit(alloc);
+    const deadline = b.now() + 10 * SEC;
+    while (got.items.len < samples_n and b.now() < deadline) {
+        _ = try runtime.drive(64, 100 * std.time.ns_per_ms);
+        try takeSizedInto(pair, &got, len);
+    }
+    try expectInOrder(got.items);
+}
+
+test "a reliable pair with shared memory sends large samples by reference into the writer's segment, and small ones inline" {
+    if (!rt.poll_backend.supported or !zzdds.shmem_transport.supported) return error.SkipZigTest;
+    var b: Backend = undefined;
+    try b.init();
+    defer b.deinit();
+    var runtime = rt.Runtime.init(b.pb.clock(), b.backend(), .{ .mode = .manual });
+    defer runtime.deinit();
+
+    var pair: NetPair = undefined;
+    try pair.initWith(&runtime, 70, .{ .shmem = .{ true, true } });
+    defer pair.deinit();
+    const w = pair.shmem(0).?.payloads.?;
+    const r = pair.shmem(1).?.payloads.?;
+    try testing.expect(w.segment != null);
+
+    // Larger than a fragment: it would otherwise go in DATA_FRAGs.
+    try exchangeSizedOn(&runtime, &b, &pair, 100 * 1024);
+    try testing.expect(w.lent.load(.monotonic) >= samples_n);
+    try testing.expect(r.resolved.load(.monotonic) >= samples_n);
+    try testing.expectEqual(@as(u32, 0), r.refused.load(.monotonic));
+
+    // Below inline_below: inline, as before.
+    const lent = w.lent.load(.monotonic);
+    try exchangeOn(&runtime, &b, &pair);
+    try testing.expectEqual(lent, w.lent.load(.monotonic));
+
+    try pair.deleteParticipants();
+    try testing.expectEqual(@as(usize, 0), b.pb.sourceCount());
+    while (runtime.getState() != .backend_stopped) _ = try runtime.drive(64, 0);
+}
+
+test "a reliable pair with shared memory but payloads off sends large samples inline" {
+    if (!rt.poll_backend.supported or !zzdds.shmem_transport.supported) return error.SkipZigTest;
+    var b: Backend = undefined;
+    try b.init();
+    defer b.deinit();
+    var runtime = rt.Runtime.init(b.pb.clock(), b.backend(), .{ .mode = .manual });
+    defer runtime.deinit();
+
+    var pair: NetPair = undefined;
+    try pair.initWith(&runtime, 72, .{ .shmem = .{ true, true }, .payloads = false });
+    defer pair.deinit();
+    try testing.expect(pair.shmem(0).?.payloads.?.segment == null);
+    try exchangeSizedOn(&runtime, &b, &pair, 100 * 1024);
+    try testing.expect(holds(pair.shmem(1).?, pair.shmem(0).?));
+    try testing.expectEqual(@as(u32, 0), pair.shmem(1).?.payloads.?.resolved.load(.monotonic));
+
+    try pair.deleteParticipants();
+    try testing.expectEqual(@as(usize, 0), b.pb.sourceCount());
+    while (runtime.getState() != .backend_stopped) _ = try runtime.drive(64, 0);
+}
+
+test "a best-effort pair with shared memory sends large samples by reference" {
+    if (!rt.poll_backend.supported or !zzdds.shmem_transport.supported) return error.SkipZigTest;
+    var b: Backend = undefined;
+    try b.init();
+    defer b.deinit();
+    var runtime = rt.Runtime.init(b.pb.clock(), b.backend(), .{ .mode = .manual });
+    defer runtime.deinit();
+
+    var pair: NetPair = undefined;
+    try pair.initWith(&runtime, 74, .{ .shmem = .{ true, true }, .reliability = .BEST_EFFORT_RELIABILITY_QOS });
+    defer pair.deinit();
+    const deadline = b.now() + 10 * SEC;
+    while (pair.dw.matchedReaderCount() == 0 and b.now() < deadline) _ = try runtime.drive(64, 10 * std.time.ns_per_ms);
+    // Its claim in the writer's segment comes with the match: until the
+    // writer sees it, samples go inline.
+    try exchangeSizedOn(&runtime, &b, &pair, 64 * 1024);
+    try exchangeSizedOn(&runtime, &b, &pair, 64 * 1024);
+    try testing.expect(pair.shmem(1).?.payloads.?.resolved.load(.monotonic) >= samples_n);
+
+    try pair.deleteParticipants();
+    try testing.expectEqual(@as(usize, 0), b.pb.sourceCount());
+    while (runtime.getState() != .backend_stopped) _ = try runtime.drive(64, 0);
+}
+
+test "participants with shared memory close while the reader still holds samples by reference" {
+    if (!rt.poll_backend.supported or !zzdds.shmem_transport.supported) return error.SkipZigTest;
+    var b: Backend = undefined;
+    try b.init();
+    defer b.deinit();
+    var runtime = rt.Runtime.init(b.pb.clock(), b.backend(), .{ .mode = .manual });
+    defer runtime.deinit();
+
+    var pair: NetPair = undefined;
+    try pair.initWith(&runtime, 76, .{ .shmem = .{ true, true } });
+    defer pair.deinit();
+    const r = pair.shmem(1).?.payloads.?;
+    for (0..samples_n) |i| try pair.writeSized(i, 64 * 1024);
+    const deadline = b.now() + 10 * SEC;
+    while (r.resolved.load(.monotonic) < samples_n and b.now() < deadline) _ = try runtime.drive(64, 100 * std.time.ns_per_ms);
+    try testing.expect(r.resolved.load(.monotonic) >= samples_n);
+
+    // Never taken: the reader's cache holds them as both close.
+    try pair.deleteParticipants();
+    try testing.expectEqual(@as(usize, 0), b.pb.sourceCount());
+    while (runtime.getState() != .backend_stopped) _ = try runtime.drive(64, 0);
 }

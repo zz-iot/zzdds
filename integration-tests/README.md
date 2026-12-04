@@ -427,3 +427,35 @@ Cross-binding matrix: the standard 4 same-binding self-tests plus a 4-pair cross
 rotation, 8 pairs total, matching every other 2-process scenario's sizing. This was the
 last scenario in the Integration-tier backlog to land, closing out the whole spec doc's
 list.
+
+### `shmem-payloads`
+
+Tests large samples between processes on one host sent by reference through the
+writer participant's shared-memory payload segment
+(`docs/design/shmem-payload-segments.md`), and what happens when one end dies
+while the other holds its frames. The runner writes each run's own `zzdds.toml`
+enabling shared memory with payloads by reference, with a 2s lease so a killed
+participant's matches end quickly. Every frame is 256 KiB, its byte `i` being
+`(seq + i) % 251`, and every reader checks every byte: a reference resolved to
+the wrong chunk, offset or generation shows.
+
+- **reliable** and **best-effort**: 20 frames, the usual self + cross-binding
+  cycle for reliable, a 5-pair cycle for best-effort.
+- **a reader killed while it holds frames**: a publisher writes 60 frames over
+  6s; a `--hold 5` reader reads five without taking them and is killed; a
+  `--late` reader then joins and takes at least 10, the last among them. The
+  publisher carries on, and finishes once the dead reader's lease ends.
+- **a writer killed while its reader holds its frames**: an `--outlive` reader
+  reads all 20 without taking them, the `--hang` publisher is killed, and once
+  the writer is unmatched the reader takes the 20 and checks them again, from
+  the dead writer's segment.
+
+A reference that can't be had falls back to inline and leaves the data the same,
+so what proves frames went by reference is the Zig ports: they read their
+participant's payload counters (a test-only peek at zzdds internals, as
+`test/runtime`'s readiness tests do) and assert that every frame was lent and
+resolved, and, with `--expect-reset`, that a killed reader's accounting in the
+writer's segment was reset. Every case puts a Zig port on the side that reports
+at least once. The type is `PayloadFrame`, in `payload_frame.idl`: Java names the
+generated outer class after the file, and a nested class can't share its
+enclosing class's name.

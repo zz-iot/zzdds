@@ -582,3 +582,42 @@ test "SequenceNumberSet MSB-first ordering" {
     sns.bitmap[1] = 0x8000_0000;
     try std.testing.expect(sns.contains(132));
 }
+
+test "a DATA carrying a payload reference parses with no payload, and its reference decodes" {
+    const MessageBuilder = @import("builder.zig").MessageBuilder;
+    var scratch: [@import("builder.zig").SCRATCH_SIZE]u8 = undefined;
+    var b = MessageBuilder.init(&scratch, GuidPrefix{ .bytes = @splat(3) });
+    const ref: sub.PayloadRefParam = .{ .segment = 0x1234_5678, .extent = 2, .offset = 0x3000, .length = 9000, .generation = 7, .charge = 16384 };
+    b.addData(.{
+        .reader_entity_id = EntityId{ .entity_key = .{ 0, 0, 0 }, .entity_kind = 0 },
+        .writer_entity_id = EntityId{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 2 },
+        .writer_sn = 5,
+        .key_hash = @splat(0xAB),
+        .payload_ref = ref,
+    }, &.{});
+    var buf: [256]u8 = undefined;
+    var n: usize = 0;
+    for (b.iovecs()) |io| {
+        @memcpy(buf[n..][0..io.len], io.base[0..io.len]);
+        n += io.len;
+    }
+    var it = try MessageIterator.init(buf[0..n]);
+    var params: [8]sub.InlineQosParam = undefined;
+    const sm = (try it.next(&params)).?;
+    const data = sm.data;
+    try std.testing.expect(!data.hasData());
+    try std.testing.expect(!data.isKey());
+    try std.testing.expectEqual(@as(usize, 0), data.serialized_payload.len);
+    try std.testing.expectEqual(ref, data.payloadRef().?);
+    try std.testing.expect(data.inline_qos.?.get(.key_hash) != null);
+    // On the wire: PID 0xC003, 24 bytes.
+    const v = data.inline_qos.?.get(.zzdds_payload_ref).?;
+    try std.testing.expectEqual(@as(usize, sub.PayloadRefParam.wire_len), v.len);
+    // Big-endian, as another submessage's byte order would have it.
+    var be: [sub.PayloadRefParam.wire_len]u8 = undefined;
+    inline for (.{ "segment", "extent", "offset", "length", "generation", "charge" }, 0..) |f, i| {
+        std.mem.writeInt(u32, be[i * 4 ..][0..4], @field(ref, f), .big);
+    }
+    try std.testing.expectEqual(ref, sub.PayloadRefParam.decode(&be, false).?);
+    try std.testing.expectEqual(@as(?sub.PayloadRefParam, null), sub.PayloadRefParam.decode(be[0..20], false));
+}

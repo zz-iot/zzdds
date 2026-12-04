@@ -552,6 +552,37 @@ pub const Segment = struct {
         return index;
     }
 
+    /// The chunk handed out whose bytes start at `ptr`: a loan coming back.
+    /// Null if `ptr` starts no chunk handed out.
+    pub fn chunkAt(self: *Segment, ptr: [*]const u8) ?Chunk {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const p = @intFromPtr(ptr);
+        for (self.extents.items, 0..) |*e, i| {
+            const base = @intFromPtr(e.mapping.bytes.ptr);
+            if (p < base or p >= base + e.size) continue;
+            const offset: u32 = @intCast(p - base);
+            const size: u32 = switch (e.kind) {
+                .dedicated => if (offset == 0 and e.busy) e.size else return null,
+                .regular => blk: {
+                    const slab = e.slabs[offset / slab_bytes];
+                    if (slab.class == Slab.none) return null;
+                    const cs = classSize(slab.class);
+                    if (offset % cs != 0 or slab.isFree((offset % slab_bytes) / cs)) return null;
+                    break :blk cs;
+                },
+                _ => unreachable,
+            };
+            return .{ .extent = @intCast(i), .offset = offset, .size = size, .bytes = e.mapping.bytes[offset..][0..size] };
+        }
+        return null;
+    }
+
+    /// Reader-table entries: the most readers lent to at once.
+    pub fn entries(self: *const Segment) u32 {
+        return self.config.readers;
+    }
+
     /// Records the payload's length in `chunk`'s header, once it is written.
     pub fn setLength(self: *Segment, chunk: Chunk, len: u32) void {
         std.debug.assert(len <= chunk.size);
@@ -693,6 +724,20 @@ pub const Segment = struct {
         return null;
     }
 
+    /// The bytes lent to entry `e` and not given back.
+    pub fn outstandingOf(self: *const Segment, e: u32) u32 {
+        return self.control.outstanding(e).load(.acquire);
+    }
+
+    /// The reader-table entry `key` holds, whatever its state.
+    pub fn entryHeldBy(self: *const Segment, key: Key) ?u32 {
+        var e: u32 = 0;
+        while (e < self.config.readers) : (e += 1) {
+            if (self.control.holder(e).load(.acquire) == key) return e;
+        }
+        return null;
+    }
+
     /// Entry `e`'s holder, 0 when free: for probing whether it lives.
     pub fn holderOf(self: *const Segment, e: u32) Key {
         return self.control.holder(e).load(.acquire);
@@ -719,8 +764,16 @@ pub const Segment = struct {
         const h = self.headerOf(chunk.extent, chunk.offset);
         const count = ctl.count(h, entry);
         if (count.load(.monotonic) == std.math.maxInt(u16)) return null;
-        _ = count.fetchAdd(1, .monotonic);
-        _ = out.fetchAdd(chunk.size, .monotonic);
+        _ = count.fetchAdd(1, .seq_cst);
+        _ = out.fetchAdd(chunk.size, .seq_cst);
+        // Its reader marks the entry departing before it reads
+        // `outstanding`, to know whether anything is still on its way: so
+        // either it sees this charge, or this sees the entry departing.
+        if (Word.state(ctl.state(entry).load(.seq_cst)) != .active) {
+            _ = count.fetchSub(1, .monotonic);
+            _ = out.fetchSub(chunk.size, .monotonic);
+            return null;
+        }
         return .{
             .extent = chunk.extent,
             .offset = chunk.offset,
@@ -772,6 +825,10 @@ const Slab = struct {
             return @as(u32, @intCast(i)) * 32 + b;
         }
         unreachable;
+    }
+
+    fn isFree(self: *const Slab, i: u32) bool {
+        return self.free[i / 32] & (@as(u32, 1) << @intCast(i % 32)) != 0;
     }
 
     fn put(self: *Slab, i: u32) void {
@@ -900,12 +957,19 @@ pub const Remote = struct {
         self.setState(entry, .copies_only);
     }
 
+    /// The bytes lent to `entry` and not yet given back. Read after
+    /// `depart`, it can only shrink: see `Segment.lend`.
+    pub fn outstandingOf(self: *const Remote, entry: u32) u32 {
+        return self.control.outstanding(entry).load(.seq_cst);
+    }
+
     fn setState(self: *Remote, entry: u32, to: State) void {
         const st = self.control.state(entry);
         var cur = st.load(.acquire);
-        // Never out of `freeing`, which is the owner's.
+        // Never out of `freeing`, which is the owner's. Sequentially
+        // consistent, for `depart` against `Segment.lend`.
         while (Word.state(cur) != .freeing) {
-            cur = st.cmpxchgWeak(cur, Word.with(cur, to), .acq_rel, .acquire) orelse return;
+            cur = st.cmpxchgWeak(cur, Word.with(cur, to), .seq_cst, .acquire) orelse return;
         }
     }
 

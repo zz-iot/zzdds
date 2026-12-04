@@ -35,6 +35,12 @@ pub fn toRuntimeConfig(allocator: std.mem.Allocator, cfg: *const ext.DomainParti
     runtime.transport.shmem.lane_bytes = cfg.transport.shmem.lane_bytes;
     runtime.transport.shmem.directory = try dupeString(allocator, cfg.transport.shmem.directory);
     runtime.transport.shmem.sweep_interval_ms = cfg.transport.shmem.sweep_interval_ms;
+    runtime.transport.shmem.payloads = cfg.transport.shmem.payloads;
+    runtime.transport.shmem.inline_below = cfg.transport.shmem.inline_below;
+    runtime.transport.shmem.segment_extent_bytes = cfg.transport.shmem.segment_extent_bytes;
+    runtime.transport.shmem.segment_max_bytes = cfg.transport.shmem.segment_max_bytes;
+    runtime.transport.shmem.reader_quota_bytes = cfg.transport.shmem.reader_quota_bytes;
+    runtime.transport.shmem.readers = cfg.transport.shmem.readers;
     runtime.rtps.fragment_size = cfg.rtps.fragment_size;
     runtime.rtps.reassembly_max_samples = cfg.rtps.reassembly_max_samples;
     runtime.rtps.reassembly_max_bytes = cfg.rtps.reassembly_max_bytes;
@@ -381,6 +387,12 @@ test "generated DomainParticipantConfig adapter maps the shared-memory config" {
     generated.transport.shmem.lane_bytes = 1 << 20;
     generated.transport.shmem.directory = "/run/user/1000/zzdds";
     generated.transport.shmem.sweep_interval_ms = 0;
+    generated.transport.shmem.payloads = false;
+    generated.transport.shmem.inline_below = 8192;
+    generated.transport.shmem.segment_extent_bytes = 2 << 20;
+    generated.transport.shmem.segment_max_bytes = 64 << 20;
+    generated.transport.shmem.reader_quota_bytes = 16 << 20;
+    generated.transport.shmem.readers = 8;
 
     var runtime = try toRuntimeConfig(std.testing.allocator, &generated);
     defer deinitRuntimeConfig(std.testing.allocator, &runtime);
@@ -390,6 +402,12 @@ test "generated DomainParticipantConfig adapter maps the shared-memory config" {
     try std.testing.expectEqual(@as(u32, 1 << 20), shmem.lane_bytes);
     try std.testing.expectEqualStrings("/run/user/1000/zzdds", shmem.directory);
     try std.testing.expectEqual(@as(u32, 0), shmem.sweep_interval_ms);
+    try std.testing.expect(!shmem.payloads);
+    try std.testing.expectEqual(@as(u32, 8192), shmem.inline_below);
+    try std.testing.expectEqual(@as(u32, 2 << 20), shmem.segment_extent_bytes);
+    try std.testing.expectEqual(@as(u32, 64 << 20), shmem.segment_max_bytes);
+    try std.testing.expectEqual(@as(u32, 16 << 20), shmem.reader_quota_bytes);
+    try std.testing.expectEqual(@as(u32, 8), shmem.readers);
     // Its own copy, freed with the rest.
     try std.testing.expect(shmem.directory.ptr != generated.transport.shmem.directory.ptr);
 }

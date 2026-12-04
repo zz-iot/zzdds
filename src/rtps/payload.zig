@@ -154,6 +154,75 @@ pub const PayloadRef = struct {
     }
 };
 
+/// Where a writer's large payloads come from, and how they go to same-host
+/// readers by reference (docs/design/shmem-payload-segments.md): the
+/// participant's shared-memory segment, implemented by the shared-memory
+/// transport. A writer without one keeps its payloads on the heap and sends
+/// them inline.
+pub const Lender = struct {
+    ctx: *anyopaque,
+    vtable: *const VTable,
+
+    pub const LoanError = error{
+        /// No chunk fits under the segment's cap.
+        OutOfResources,
+        OutOfMemory,
+    };
+
+    pub const VTable = struct {
+        /// A chunk to serialize a payload of `size` bytes into, at least
+        /// `size` long; null for a payload the heap should hold.
+        loan: *const fn (ctx: *anyopaque, size: usize) LoanError!?[]align(chunk_alignment) u8,
+        /// `buf`, if it is a chunk `loan` gave and nothing has adopted, as a
+        /// handle whose payload is its first `len` bytes. Null if it isn't
+        /// one. On failure the chunk is given back.
+        adopt: *const fn (ctx: *anyopaque, buf: []u8, len: usize) error{OutOfMemory}!?PayloadRef,
+        /// Gives back `buf`, a chunk `loan` gave and nothing adopted; false
+        /// if it isn't one.
+        unloan: *const fn (ctx: *anyopaque, buf: []u8) bool,
+        /// Lends `payload` to the reader participant at `loc`, and returns
+        /// the reference to send instead of its bytes; null to send them
+        /// inline. Each reference carries a hold of its own.
+        lend: *const fn (ctx: *anyopaque, payload: PayloadRef, loc: *const Locator) ?PayloadRefParam,
+        /// Takes back a lent reference whose message was dropped.
+        take_back: *const fn (ctx: *anyopaque, loc: *const Locator, ref: PayloadRefParam) void,
+    };
+
+    /// A chunk's alignment: a page, more than a heap loan's.
+    pub const chunk_alignment = 4096;
+
+    pub fn loan(self: Lender, size: usize) LoanError!?[]align(chunk_alignment) u8 {
+        return self.vtable.loan(self.ctx, size);
+    }
+
+    pub fn adopt(self: Lender, buf: []u8, len: usize) error{OutOfMemory}!?PayloadRef {
+        return self.vtable.adopt(self.ctx, buf, len);
+    }
+
+    pub fn unloan(self: Lender, buf: []u8) bool {
+        return self.vtable.unloan(self.ctx, buf);
+    }
+
+    pub fn lend(self: Lender, payload: PayloadRef, loc: *const Locator) ?PayloadRefParam {
+        return self.vtable.lend(self.ctx, payload, loc);
+    }
+
+    pub fn takeBack(self: Lender, loc: *const Locator, ref: PayloadRefParam) void {
+        self.vtable.take_back(self.ctx, loc, ref);
+    }
+
+    /// A payload of `bytes` in a chunk, when the lender takes one that size:
+    /// copied in and adopted. Null for one the heap should hold.
+    pub fn copy(self: Lender, bytes: []const u8) LoanError!?PayloadRef {
+        const buf = try self.loan(bytes.len) orelse return null;
+        @memcpy(buf[0..bytes.len], bytes);
+        return try self.adopt(buf, bytes.len) orelse unreachable;
+    }
+};
+
+const Locator = @import("../transport/interface.zig").Locator;
+pub const PayloadRefParam = @import("message/submessage.zig").PayloadRefParam;
+
 const testing = std.testing;
 
 test "PayloadRef: the last release frees a copy" {

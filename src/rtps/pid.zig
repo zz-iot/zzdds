@@ -78,12 +78,6 @@ pub const PidTable = struct {
 
     // ── Entity name (Wireshark-visible participant/endpoint name) ─────────────
     pub const ENTITY_NAME: u16 = 0x0062;
-
-    // ── Zenzen DDS vendor-specific PIDs (0x8000+ range, vendor bit set) ──────────
-    /// SHMEM Mode-1 (RTPS-over-SHMEM) unicast locator for an endpoint.
-    pub const ZZDDS_SHMEM_UNICAST_LOCATOR: u16 = 0x8001;
-    /// SHMEM Mode-2 (zero-copy fast path) channel descriptor for a writer.
-    pub const ZZDDS_SHMEM_ZC_LOCATOR: u16 = 0x8002;
 };
 
 // ── Built-in endpoint set bit flags ──────────────────────────────────────────

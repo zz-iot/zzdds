@@ -8,6 +8,34 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-04
+
+- Shared-memory payloads by reference (`docs/design/shmem-payload-segments.md`): with
+  `transport.shmem.enabled`, each participant creates a payload segment, and a writer's
+  loans and copies of payloads of `transport.shmem.inline_below` (4 KiB) and more come
+  from it. A DATA to a same-host reader reached through its inbox carries a reference
+  (`PID_ZZDDS_PAYLOAD_REF`, 0xC003) instead of the payload, decided per reader on every
+  send path, so the same chunk can go by reference to one reader and inline or in
+  DATA_FRAGs to another. The reader resolves each reference into a held payload before
+  dispatching the message, and its history keeps the hold, not a copy. A reference is
+  sent only while the reader holds an entry in the writer's segment, claimed when one of
+  its readers matches the writer, and within `transport.shmem.reader_quota_bytes`;
+  otherwise the payload goes inline. A reference whose message is dropped (a full lane,
+  a message too large for ingress, one discarded at close) is given back. A reader that
+  dies has its accounting reset when its connection hangs up or a sweep finds it dead; a
+  reader that keeps a dead writer's samples keeps its segment mapped. With no chunk free
+  under `transport.shmem.segment_max_bytes`, a large write fails with
+  `OUT_OF_RESOURCES`, as `shmem-zero-copy.md` decided. New settings: `payloads`,
+  `inline_below`, `segment_extent_bytes`, `segment_max_bytes`, `reader_quota_bytes` and
+  `readers`, under `transport.shmem`. The unused shared-memory locator PIDs 0x8001 and 0x8002 are gone.
+- `SendOutcome.dropped`: a transport reports a message lost at its receiver (a
+  shared-memory lane full, or its reader gone); senders treat it as sent, except a
+  reference, which is taken back.
+- Integration tests: `shmem-payloads`, in every binding, sends 256 KiB frames between
+  processes by reference, reliable and best-effort, and kills a reader holding frames
+  and a writer whose reader holds them. The interop suite's shared-memory lane sends
+  every payload by reference.
+
 ## 2026-12-03
 
 - Reliable writers pace repairs: a NACK of SNs just repaired to the same reader is not

@@ -46,9 +46,9 @@ test "generated checked callbacks validate keyed and keyless samples before actu
         const pr = protocol.?;
         const writer = makeGuid(66, if (case.keyed == 1) 2 else 3);
         _ = try pr.addMatchedWriter(&.{ .guid = writer, .unicast_locators = &.{}, .multicast_locators = &.{}, .reliability = .best_effort });
-        pr.handleIncomingChange(writer, 1, .zero, @splat(0xcc), case.invalid, .alive, null, null, null, null);
+        pr.handleIncomingChange(writer, 1, .zero, @splat(0xcc), .borrowed(case.invalid), .alive, null, null, null, null);
         try testing.expectEqual(@as(usize, 0), impl.pending.items.len);
-        pr.handleIncomingChange(writer, 1, .zero, @splat(0xcc), case.valid, .alive, null, null, null, null);
+        pr.handleIncomingChange(writer, 1, .zero, @splat(0xcc), .borrowed(case.valid), .alive, null, null, null, null);
         try testing.expectEqual(@as(usize, 1), impl.pending.items.len);
     }
 }

@@ -376,7 +376,7 @@ Both must be nonzero under the zzdds extension contract. Parameter body is CDR u
 the containing ParameterList's byte order, with alignment origin at its value start:
 incarnation at offset 0 and revision at offset 16, total 24 bytes. No nested encapsulation.
 The key remains the standard participant/endpoint GUID; no GUID is duplicated here.
-The provisional assignment 0x8003 avoids existing zzdds locator PIDs 0x8001/0x8002.
+The provisional assignment 0x8003 avoids 0x8001/0x8002, once reserved for shared-memory locators.
 Its vendor bit is set and must-understand bit clear, allowing legacy readers to ignore
 the extension. Interpretation is scoped to the zzdds vendor/profile, not arbitrary
 vendors reusing the same vendor-specific PID. This is not an OMG allocation.

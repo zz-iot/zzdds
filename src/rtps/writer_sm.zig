@@ -31,6 +31,8 @@ const IoVec = msg.builder.IoVec;
 
 pub const HistoryCache = history_mod.HistoryCache;
 pub const PayloadRef = history_mod.PayloadRef;
+pub const Lender = history_mod.Lender;
+const PayloadRefParam = msg.submessage.PayloadRefParam;
 pub const Payload = history_mod.Payload;
 pub const PayloadLoan = history_mod.PayloadLoan;
 pub const CacheChange = history_mod.CacheChange;
@@ -135,7 +137,8 @@ fn sendDataIovecs(transport: Transport, locs: []const Locator, iovecs: []const I
             continue;
         };
         switch (outcome) {
-            .completed => took = true,
+            // Lost at the reader: as a datagram sent and then dropped.
+            .completed, .dropped => took = true,
             .would_block => blocked = true,
         }
     }
@@ -143,6 +146,42 @@ fn sendDataIovecs(transport: Transport, locs: []const Locator, iovecs: []const I
 }
 
 // ── StatelessWriter ───────────────────────────────────────────────────────────
+
+/// Sends a DATA carrying `ref` to `loc`, and takes the reference back
+/// unless the transport took the message: a message dropped at its receiver,
+/// or not sent, gives back what lending it took
+/// (docs/design/shmem-payload-segments.md, Sending a reference).
+fn sendRef(transport: Transport, lender: Lender, loc: *const Locator, iovecs: []const IoVec, ref: PayloadRefParam) void {
+    const outcome = transport.sendGather(loc, iovecs) catch |err| blk: {
+        log.rtps.warn("StatefulWriter: DATA send error: {}", .{err});
+        break :blk .dropped;
+    };
+    if (outcome != .completed) lender.takeBack(loc, ref);
+}
+
+/// The DATA parameters for change `ch`, its payload apart.
+fn changeDataParams(
+    reader: EntityId,
+    writer: EntityId,
+    keyed: bool,
+    lifespan: ?time_mod.RtpsDuration,
+    ch: *const CacheChange,
+) MessageBuilder.DataParams {
+    return .{
+        .reader_entity_id = reader,
+        .writer_entity_id = writer,
+        .writer_sn = ch.sequence_number,
+        .key_hash = inlineKeyHash(keyed, ch.key_hash),
+        .is_key = ch.kind != .alive,
+        .status_info = statusInfoFromKind(ch.kind),
+        .coherent_set_sn = ch.coherent_set_sn,
+        .group_seq_num = ch.group_seq_num,
+        .group_coherent_sn = ch.group_coherent_sn,
+        .writer_group_info = ch.writer_group_info,
+        .inline_qos_params = ch.inline_qos,
+        .lifespan = if (ch.kind == .alive) lifespan else null,
+    };
+}
 
 /// A reader endpoint for the stateless writer to deliver data to.
 pub const ReaderLocator = struct {
@@ -698,6 +737,11 @@ pub const StatefulWriter = struct {
     /// Set once at creation via `setKeyed`, before any reader match; read
     /// without the lock, like `guid`.
     keyed: bool,
+    /// The participant's shared-memory segment, which loans payloads and
+    /// lends them to same-host readers by reference
+    /// (docs/design/shmem-payload-segments.md). Set once, before any match,
+    /// by `setLender`.
+    lender: ?Lender = null,
 
     const Self = @This();
 
@@ -929,6 +973,48 @@ pub const StatefulWriter = struct {
             };
         }
         self.trimAckedLocked();
+    }
+
+    /// Payloads from now on come from `l` when it takes them, and go to
+    /// same-host readers by reference when it lends them. Before any write
+    /// or match.
+    pub fn setLender(self: *Self, l: Lender) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.lender = l;
+        self.cache.lender = l;
+    }
+
+    /// The reference to send `ch` to `rp` by, lent from the participant's
+    /// segment; null to send its bytes. A reference goes to one shared-memory
+    /// locator, and only for a sample. Under `mu`.
+    fn lendLocked(self: *Self, rp: *const ReaderProxy, ch: *const CacheChange) ?PayloadRefParam {
+        const l = self.lender orelse return null;
+        if (ch.kind != .alive) return null;
+        const locs = rp.effectiveLocators();
+        if (locs.len != 1) return null;
+        return l.lend(ch.payload(), &locs[0]);
+    }
+
+    /// Whether samples to `rp` may go by reference: it is reached through
+    /// one shared-memory locator, and the writer has a segment. Then it
+    /// needs no fragment layout primed. Under `mu`.
+    fn byReferenceLocked(self: *const Self, rp: *const ReaderProxy) bool {
+        if (self.lender == null) return false;
+        const locs = rp.effectiveLocators();
+        return locs.len == 1 and locs[0] == .shmem;
+    }
+
+    /// Sends `ch` to `rp` as a DATA carrying `ref`, under `mu`: a
+    /// shared-memory send copies into a lane and never re-enters a reader.
+    fn sendRefToProxyLocked(self: *Self, rp: *const ReaderProxy, ch: *const CacheChange, ref: PayloadRefParam, scratch: *[SCRATCH_SIZE]u8) void {
+        var b = MessageBuilder.init(scratch, self.guid.prefix);
+        b.addInfoDst(rp.guid.prefix);
+        b.addInfoTs(ch.source_timestamp);
+        var params = changeDataParams(rp.guid.entity_id, self.guid.entity_id, self.keyed, self.lifespan, ch);
+        params.payload_ref = ref;
+        b.addData(params, &.{});
+        sendRef(self.transport, self.lender.?, &rp.effectiveLocators()[0], b.iovecs(), ref);
     }
 
     pub fn setLifespan(self: *Self, ls: ?time_mod.RtpsDuration) void {
@@ -1615,7 +1701,7 @@ pub const StatefulWriter = struct {
         if (rp.reliable) {
             var scratch: [SCRATCH_SIZE]u8 = undefined;
             for (self.cache.changes.items) |*ch| {
-                if (ch.data.len <= self.frag_size) continue;
+                if (ch.data.len <= self.frag_size or self.byReferenceLocked(rp)) continue;
                 self.hb_count += 1;
                 _ = self.sendFrag1ToProxyLocked(rp, ch, self.hb_count, &scratch);
                 break; // only the first fragmented change needs priming
@@ -1649,7 +1735,9 @@ pub const StatefulWriter = struct {
                 .key_hash = ch.key_hash,
                 .data_len = @intCast(ch.data.len),
             } });
-            if (ch.data.len > self.frag_size) {
+            if (self.lendLocked(rp, ch)) |ref| {
+                self.sendRefToProxyLocked(rp, ch, ref, &scratch);
+            } else if (ch.data.len > self.frag_size) {
                 self.hb_count += 1;
                 _ = self.sendFragsToProxyLocked(rp, ch, self.hb_count, &scratch, 1);
             } else {
@@ -1721,7 +1809,7 @@ pub const StatefulWriter = struct {
             self.sendHeartbeatToProxyLockedWithLastSn(rp, false, self.lastSentSnLocked());
             var scratch: [SCRATCH_SIZE]u8 = undefined;
             for (self.cache.changes.items) |*ch| {
-                if (ch.data.len <= self.frag_size) continue;
+                if (ch.data.len <= self.frag_size or self.byReferenceLocked(rp)) continue;
                 self.hb_count += 1;
                 _ = self.sendFrag1ToProxyLocked(rp, ch, self.hb_count, &scratch);
                 break; // only the first fragmented change needs priming
@@ -1851,12 +1939,16 @@ pub const StatefulWriter = struct {
             /// Held by `payload`.
             inline_qos: []const u8 = &.{},
             marker: ?EndMarker = null,
+            /// Lent: sent by reference, or taken back if it isn't sent.
+            ref: ?PayloadRefParam = null,
         };
         var changes: std.ArrayListUnmanaged(ChangeSnapshot) = .empty;
         defer {
             for (changes.items) |c| c.payload.release();
             changes.deinit(self.alloc);
         }
+        // A batch that can't be built sends nothing: what it lent goes back.
+        errdefer for (changes.items) |c| if (c.ref) |r| self.lender.?.takeBack(&locs[0], r);
         const markers = self.end_markers.items;
         var next_marker: usize = 0;
         while (next_marker < markers.len and markers[next_marker].sn <= after) next_marker += 1;
@@ -1873,7 +1965,8 @@ pub const StatefulWriter = struct {
                 stopped = true;
                 break;
             }
-            if (ch.data.len > self.frag_size) {
+            const ref = self.lendLocked(rp, ch);
+            if (ref == null and ch.data.len > self.frag_size) {
                 if (changes.items.len > 0) {
                     stopped = true;
                     break;
@@ -1915,8 +2008,10 @@ pub const StatefulWriter = struct {
                 .group_coherent_sn = ch.group_coherent_sn,
                 .writer_group_info = ch.writer_group_info,
                 .inline_qos = ch.inline_qos,
+                .ref = ref,
             }) catch |err| {
                 held.release();
+                if (ref) |r| self.lender.?.takeBack(&locs[0], r);
                 return err;
             };
             self.tracer.submit(.{ .send_data = .{
@@ -1946,6 +2041,7 @@ pub const StatefulWriter = struct {
         const rp_needs_marker_pid = rp.needs_pid_coherent_set_marker;
         const self_guid = self.guid;
         const self_lifespan = self.lifespan;
+        const self_lender = self.lender;
         const self_transport = self.transport;
         const self_keyed = self.keyed;
         const self_hold = self.resume_held;
@@ -1962,7 +2058,7 @@ pub const StatefulWriter = struct {
         }
 
         var sent: Batch = .{ .through = after, .blocked = false };
-        for (changes.items) |c| {
+        for (changes.items, 0..) |c, ci| {
             var b_scratch: [SCRATCH_SIZE]u8 = undefined;
             var b = MessageBuilder.init(&b_scratch, self_guid.prefix);
             b.addInfoDst(rp_guid.prefix);
@@ -1982,11 +2078,17 @@ pub const StatefulWriter = struct {
                     .group_coherent_sn = c.group_coherent_sn,
                     .writer_group_info = c.writer_group_info,
                     .inline_qos_params = c.inline_qos,
+                    .payload_ref = c.ref,
                     .lifespan = if (c.kind == .alive) self_lifespan else null,
-                }, c.payload.bytes);
+                }, if (c.ref == null) c.payload.bytes else &.{});
             }
-            if (!sendDataIovecs(self_transport, locs_buf[0..n_locs], b.iovecs(), self_hold)) {
+            if (c.ref) |r| {
+                sendRef(self_transport, self_lender.?, &locs_buf[0], b.iovecs(), r);
+            } else if (!sendDataIovecs(self_transport, locs_buf[0..n_locs], b.iovecs(), self_hold)) {
                 sent.blocked = true;
+                // What was lent for the rest goes back: it is sent again
+                // from the resume.
+                for (changes.items[ci + 1 ..]) |rest| if (rest.ref) |r| self_lender.?.takeBack(&locs_buf[0], r);
                 break;
             }
             sent.through = c.sn;
@@ -2250,7 +2352,7 @@ pub const StatefulWriter = struct {
     /// A buffer for a payload to serialize in place, then hand to
     /// `writeAdmitted` as a loan, which adopts it, or to `returnPayload`.
     /// Needs no lock: it only allocates, from the history's allocator.
-    pub fn loanPayload(self: *const Self, size: usize) error{OutOfMemory}!PayloadLoan {
+    pub fn loanPayload(self: *const Self, size: usize) Lender.LoanError!PayloadLoan {
         return self.cache.loanPayload(size);
     }
 
@@ -2565,6 +2667,12 @@ pub const StatefulWriter = struct {
                         .key_hash = ch.key_hash,
                         .data_len = @intCast(ch.data.len),
                     } });
+                    // A repair by reference is a new reference, with a hold
+                    // of its own.
+                    if (w.lendLocked(proxy, ch)) |ref| {
+                        w.sendRefToProxyLocked(proxy, ch, ref, s);
+                        return;
+                    }
                     if (ch.data.len > w.frag_size) {
                         const num_frags: u32 = @intCast(
                             (ch.data.len + @as(usize, w.frag_size) - 1) / @as(usize, w.frag_size),
@@ -2751,6 +2859,13 @@ pub const StatefulWriter = struct {
                     .key_hash = ch.key_hash,
                     .data_len = @intCast(ch.data.len),
                 } });
+                // A same-host reader lent the payload gets one DATA, however
+                // large the sample.
+                if (self.lendLocked(rp, ch)) |ref| {
+                    self.sendRefToProxyLocked(rp, ch, ref, &scratch);
+                    if (rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
+                    continue;
+                }
                 // Reliable readers: send only frag 1 + HEARTBEAT_FRAG.  The reader
                 // NACK_FRAGs the remaining fragments on demand.  Sending all N frags
                 // in the live path would saturate the reader's UDP recv buffer when
@@ -2828,6 +2943,14 @@ pub const StatefulWriter = struct {
                     .key_hash = ch.key_hash,
                     .data_len = @intCast(ch.data.len),
                 } });
+                // By reference, under the lock: a shared-memory send never
+                // re-enters a reader.
+                if (self.lendLocked(rp, ch)) |ref| {
+                    var scratch: [SCRATCH_SIZE]u8 = undefined;
+                    self.sendRefToProxyLocked(rp, ch, ref, &scratch);
+                    if (rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
+                    continue;
+                }
                 var s = &snaps[n_snaps];
                 s.* = .{ .guid = rp.guid, .match_id = rp.match_id, .start_sn = rp.start_sn };
                 s.n_locs = @min(locs.len, s.locs.len);
@@ -3625,4 +3748,176 @@ test "ReaderProxy primaryLocator" {
     defer rp.deinit(testing.allocator);
     const primary = rp.primaryLocator().?;
     try testing.expect(loc.eql(primary));
+}
+
+/// A transport that records what each send carried, and answers with
+/// `outcome`.
+const Capture = struct {
+    alloc: std.mem.Allocator,
+    outcome: iface.SendOutcome = .completed,
+    /// Per send: the locator and the message's bytes.
+    sends: std.ArrayListUnmanaged(struct { loc: Locator, bytes: []u8 }) = .empty,
+
+    fn deinit(self: *Capture) void {
+        for (self.sends.items) |s| self.alloc.free(s.bytes);
+        self.sends.deinit(self.alloc);
+    }
+
+    fn canReach(_: *anyopaque, _: *const Locator) bool {
+        return true;
+    }
+    fn sendGather(ctx: *anyopaque, loc: *const Locator, iovecs: []const IoVec) anyerror!iface.SendOutcome {
+        const self: *Capture = @ptrCast(@alignCast(ctx));
+        var n: usize = 0;
+        for (iovecs) |io| n += io.len;
+        const bytes = try self.alloc.alloc(u8, n);
+        n = 0;
+        for (iovecs) |io| {
+            @memcpy(bytes[n..][0..io.len], io.base[0..io.len]);
+            n += io.len;
+        }
+        try self.sends.append(self.alloc, .{ .loc = loc.*, .bytes = bytes });
+        return self.outcome;
+    }
+    fn send(ctx: *anyopaque, loc: *const Locator, data: []const u8) anyerror!void {
+        _ = try sendGather(ctx, loc, &.{.{ .base = data.ptr, .len = data.len }});
+    }
+
+    const vtable = Transport.Vtable{
+        .capabilities = .{},
+        .can_reach = canReach,
+        .send = send,
+        .send_gather = sendGather,
+        .listen = NullCtx.listen,
+        .join_multicast = NullCtx.joinMulticast,
+        .leave_multicast = NullCtx.leaveMulticast,
+        .unlisten = NullCtx.unlisten,
+        .unicast_locators = NullCtx.unicastLocators,
+        .set_locator_change_handler = NullCtx.setLocatorChangeHandler,
+        .close = NullCtx.close,
+    };
+
+    fn transport(self: *Capture) Transport {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    /// The DATA and DATA_FRAG submessages sent to `loc`, and the DATAs
+    /// among them that carried a reference.
+    fn countTo(self: *const Capture, loc: Locator) struct { data: usize = 0, frags: usize = 0, refs: usize = 0 } {
+        var out: @TypeOf(self.countTo(loc)) = .{};
+        for (self.sends.items) |s| {
+            if (!s.loc.eql(loc)) continue;
+            var it = msg.parser.MessageIterator.init(s.bytes) catch continue;
+            var params: [16]msg.submessage.InlineQosParam = undefined;
+            while (it.next(&params) catch null) |sm| switch (sm) {
+                .data => |d| {
+                    out.data += 1;
+                    if (d.payloadRef() != null) out.refs += 1;
+                },
+                .data_frag => out.frags += 1,
+                else => {},
+            };
+        }
+        return out;
+    }
+};
+
+/// Lends any payload to a shared-memory locator, and counts what it lends
+/// and takes back; loans stay on the heap.
+const FakeLender = struct {
+    lent: usize = 0,
+    taken_back: usize = 0,
+
+    fn loan(_: *anyopaque, _: usize) Lender.LoanError!?[]align(Lender.chunk_alignment) u8 {
+        return null;
+    }
+    fn adopt(_: *anyopaque, _: []u8, _: usize) error{OutOfMemory}!?PayloadRef {
+        return null;
+    }
+    fn unloan(_: *anyopaque, _: []u8) bool {
+        return false;
+    }
+    fn lend(ctx: *anyopaque, p: PayloadRef, loc: *const Locator) ?PayloadRefParam {
+        const self: *FakeLender = @ptrCast(@alignCast(ctx));
+        if (loc.* != .shmem) return null;
+        self.lent += 1;
+        return .{ .segment = loc.shmem.key, .extent = 0, .offset = 0, .length = @intCast(p.bytes.len), .generation = 0, .charge = 4096 };
+    }
+    fn takeBack(ctx: *anyopaque, _: *const Locator, _: PayloadRefParam) void {
+        const self: *FakeLender = @ptrCast(@alignCast(ctx));
+        self.taken_back += 1;
+    }
+
+    const vtable: Lender.VTable = .{ .loan = loan, .adopt = adopt, .unloan = unloan, .lend = lend, .take_back = takeBack };
+
+    fn lender(self: *FakeLender) Lender {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+};
+
+test "StatefulWriter: a same-host reader gets one DATA by reference, a remote one fragments, and a dropped reference is taken back" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    var fake: FakeLender = .{};
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0x02), cap.transport(), .keep_last, 4, guid_mod.EntityIds.unknown, 1024, false);
+    defer w.deinit();
+    w.setLender(fake.lender());
+    const shm: Locator = .{ .shmem = .{ .host = 7, .key = 9, .version = 2 } };
+    const udp = Locator.udp4(.{ 10, 0, 0, 2 }, 7411);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, makeGuid(2, 0x07), &.{shm}, &.{}, false, false));
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, makeGuid(3, 0x07), &.{udp}, &.{}, false, false));
+
+    var big: [5000]u8 = undefined;
+    @memset(&big, 0xAB);
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, &big);
+    const to_shm = cap.countTo(shm);
+    try testing.expectEqual(@as(usize, 1), to_shm.data);
+    try testing.expectEqual(@as(usize, 1), to_shm.refs);
+    try testing.expectEqual(@as(usize, 0), to_shm.frags);
+    const to_udp = cap.countTo(udp);
+    try testing.expectEqual(@as(usize, 0), to_udp.data);
+    try testing.expectEqual(@as(usize, 5), to_udp.frags);
+    // A small sample goes by reference too, under the lock.
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "small");
+    try testing.expectEqual(@as(usize, 2), cap.countTo(shm).refs);
+    try testing.expectEqual(@as(usize, 1), cap.countTo(udp).data);
+    try testing.expectEqual(@as(usize, 0), fake.taken_back);
+
+    // Dropped at the reader: what lending took goes back.
+    cap.outcome = .dropped;
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, &big);
+    try testing.expectEqual(@as(usize, 3), fake.lent);
+    try testing.expectEqual(@as(usize, 1), fake.taken_back);
+    // A disposal never goes by reference.
+    cap.outcome = .completed;
+    _ = try w.write(.not_alive_disposed, ZERO_TS, NIL_IH, NIL_KH, &.{});
+    try testing.expectEqual(@as(usize, 3), fake.lent);
+}
+
+test "StatefulWriter: a replay batch that runs out of memory takes back every reference it lent" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    var fake: FakeLender = .{};
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const w = try StatefulWriter.init(fa.allocator(), makeGuid(1, 0x02), cap.transport(), .keep_last, 4, guid_mod.EntityIds.unknown, 1024, false);
+    defer w.deinit();
+    w.setLender(fake.lender());
+    const shm: Locator = .{ .shmem = .{ .host = 7, .key = 9, .version = 2 } };
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, makeGuid(2, 0x07), &.{shm}, &.{}, false, false));
+    for (0..3) |_| _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "sample");
+    const lent = fake.lent;
+    const taken_back = fake.taken_back;
+
+    // Growing the batch past its first allocation fails.
+    fa.fail_index = fa.alloc_index + 1;
+    fa.resize_fail_index = fa.resize_index;
+    w.mu.lock();
+    const result = w.replayBatchUnlocked(&w.reader_proxies.items[0], 0, std.math.maxInt(usize));
+    w.mu.unlock();
+    fa.fail_index = std.math.maxInt(usize);
+    fa.resize_fail_index = std.math.maxInt(usize);
+    try testing.expectError(error.OutOfMemory, result);
+    // Earlier entries were lent too, not only the one that failed.
+    try testing.expect(fake.lent - lent > 1);
+    try testing.expectEqual(fake.lent - lent, fake.taken_back - taken_back);
 }

@@ -234,8 +234,10 @@ Discovery data is serialized as a **ParameterList** (PL_CDR_LE encoding): a sequ
 | 0x0075 | PID_TYPE_INFORMATION              | CDR-encoded XTypes TypeInformation blob         |
 | 0x0077 | PID_BUILTIN_ENDPOINT_QOS          | Builtin endpoint QoS                            |
 
-Vendor-specific Zenzen DDS PIDs use the vendor range: `0x8001`
-(`ZZDDS_SHMEM_UNICAST_LOCATOR`) and `0x8002` (`ZZDDS_SHMEM_ZC_LOCATOR`).
+Vendor-specific Zenzen DDS PIDs use the vendor range: `0x8003`
+(`ZZDDS_ORIGIN_VERSION`, discovery) and `0xC003` (`ZZDDS_PAYLOAD_REF`, inline QoS
+of a DATA in a shared-memory lane; must-understand). `0x8001` and `0x8002` are
+no longer used.
 
 Locator_t wire format (Table 9.19, 24 bytes, **big-endian** for kind and port):
 ```
