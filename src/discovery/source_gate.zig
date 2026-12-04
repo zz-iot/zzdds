@@ -355,6 +355,11 @@ pub const Gate = struct {
     }
 
     fn endpointRemovedLocked(self: *Gate, down: Callbacks, guid: Guid, is_writer: bool, removal: origin.Version) void {
+        // A kept broker record the removal defeats is not replayed, even
+        // after the removal's guard goes with its participant.
+        if (self.kept.get(bytesOf(guid))) |k| {
+            if (std.mem.eql(u8, &k.version.incarnation, &removal.incarnation) and k.version.revision <= removal.revision) self.forget(bytesOf(guid));
+        }
         const d = self.table.remove(bytesOf(guid), if (is_writer) .writer else .reader, removal) catch {
             // Without room for its guard, its evidence goes all the same.
             if (is_writer) down.on_writer_lost(down.ctx, guid) else down.on_reader_lost(down.ctx, guid);
@@ -693,4 +698,27 @@ test "a broker endpoint record that is no announcement leaves what is installed,
     // Direct discovery's writer goes: nothing else holds it.
     h.up.on_writer_lost(h.up.ctx, Harness.writer);
     try testing.expectEqual(@as(u32, 1), h.heard.writers_lost);
+}
+
+test "a broker endpoint record its origin removed is not replayed when its participant returns" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const p7 = try Harness.participantRecord(7400);
+    defer testing.allocator.free(p7);
+    const p10 = try Harness.participantRecord(7410);
+    defer testing.allocator.free(p10);
+    const w = try Harness.writerRecord("T");
+    defer testing.allocator.free(w);
+
+    h.brokerParticipant(7, p7);
+    h.brokerWriter(8, w);
+    h.directParticipant(10, p10, 7410);
+    // Direct discovery hears the origin dispose the writer at 11.
+    h.up.on_endpoint_removed.?(h.up.ctx, Harness.writer, true, Harness.version(11));
+    try testing.expectEqual(@as(u32, 1), h.heard.writers_lost);
+    // Its lease ends, and the broker catches up to the participant's 10.
+    h.up.on_participant_lost(h.up.ctx, Harness.participant);
+    h.brokerParticipant(10, p10);
+    try testing.expectEqual(@as(u32, 1), h.heard.writers);
 }
