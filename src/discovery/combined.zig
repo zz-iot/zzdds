@@ -17,6 +17,7 @@ const iface = @import("interface.zig");
 const spdp = @import("spdp.zig");
 const sedp = @import("sedp.zig");
 const wlp_mod = @import("wlp.zig");
+const source_gate = @import("source_gate.zig");
 const tr = @import("../transport/interface.zig");
 const trace = @import("../trace.zig");
 const header_mod = @import("../rtps/message/header.zig");
@@ -67,6 +68,9 @@ pub const SpdpSedpDiscovery = struct {
     sedp: *sedp.SedpEndpoints,
     wlp: *wlp_mod.WlpEndpoints,
     disc_fanout: DiscoveredFanout,
+    /// Between the sources, SPDP and SEDP and the broker's view, and the
+    /// participant's callbacks: one reconciled account of each entity.
+    gate: source_gate.Gate = undefined,
     /// What the participant's endpoints prepared, announced by `sedp`. Kept
     /// across `reset`: a participant prepares its endpoints before it
     /// starts, and its start makes the parts new after a stopped one.
@@ -150,6 +154,7 @@ pub const SpdpSedpDiscovery = struct {
         self.sedp = se;
         self.wlp = wl;
         self.disc_fanout = .{ .sedp = se, .wlp = wl };
+        self.gate.init(alloc, sp, se);
         if (self.tracer) |t| {
             sp.setTracer(t);
             se.setTracer(t);
@@ -182,6 +187,7 @@ pub const SpdpSedpDiscovery = struct {
 
     /// Frees SPDP, SEDP and WLP and, with a runtime, its closed contexts.
     fn deinitParts(self: *Self) void {
+        self.gate.deinit();
         self.wlp.deinit();
         self.sedp.deinit();
         self.spdp.deinit();
@@ -294,7 +300,20 @@ pub const SpdpSedpDiscovery = struct {
         .copy_local_sample = vtCopyLocalSample,
         .committed_endpoints = vtCommittedEndpoints,
         .set_endpoint_observer = vtSetEndpointObserver,
+        .broker_evidence = vtBrokerEvidence,
     };
+
+    /// Only while discovery runs: the participant stops what feeds this
+    /// before it stops discovery.
+    fn vtBrokerEvidence(ctx: *anyopaque, ev: *const iface.BrokerEvidence) void {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (self.phase != .started) return;
+        }
+        self.gate.broker(ev);
+    }
 
     fn vtCommittedEndpoints(ctx: *anyopaque, alloc: std.mem.Allocator) error{OutOfMemory}![]iface.CommittedEndpoint {
         const self: *Self = @ptrCast(@alignCast(ctx));
@@ -375,8 +394,11 @@ pub const SpdpSedpDiscovery = struct {
         // This participant's tracer, replacing the one a previous
         // participant's start installed.
         self.setTracer(local.tracer orelse trace.Tracer.noop());
-        try self.wlp.start(local, cbs);
-        try self.sedp.start(local, cbs);
+        // The sources report through the gate.
+        const up = self.gate.start(cbs);
+        errdefer self.gate.stop();
+        try self.wlp.start(local, up);
+        try self.sedp.start(local, up);
 
         // SPDP deliberately never "discovers" this participant itself (see
         // spdp.zig's processSpdpPayload "ignore our own announcements" check --
@@ -430,7 +452,7 @@ pub const SpdpSedpDiscovery = struct {
         };
         DiscoveredFanout.onParticipantDiscovered(&self.disc_fanout, &self_data);
 
-        try self.spdp.start(local, cbs);
+        try self.spdp.start(local, up);
     }
 
     fn vtStop(ctx: *anyopaque) void {
@@ -455,6 +477,7 @@ pub const SpdpSedpDiscovery = struct {
         self.spdp.stop();
         self.wlp.stop();
         self.sedp.stop();
+        self.gate.stop();
         if (self.runtime != null) {
             // Unlistened and disarmed above: what is queued is dropped, and a
             // turn running elsewhere finishes first. Never stopped from

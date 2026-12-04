@@ -252,6 +252,7 @@ test {
     _ = @import("discovery/sedp.zig");
     _ = @import("discovery/origin.zig");
     _ = @import("discovery/evidence.zig");
+    _ = @import("discovery/source_gate.zig");
     _ = @import("discovery/qos_adapter.zig");
     _ = @import("discovery/wlp.zig");
     _ = @import("discovery/combined.zig");

@@ -1165,7 +1165,11 @@ pub const SedpEndpoints = struct {
                                             guidFromDisposalPayload(d.serialized_payload);
                                         // A zzdds participant's disposal with a malformed
                                         // origin version is not applied.
-                                        const ep_guid = if (self.originOf(src_prefix, iqos.raw, d.flags & 1 != 0)) |_| decoded else |_| blk: {
+                                        var removal: ?origin.Version = null;
+                                        const ep_guid = if (self.originOf(src_prefix, iqos.raw, d.flags & 1 != 0)) |v| blk: {
+                                            removal = v;
+                                            break :blk decoded;
+                                        } else |_| blk: {
                                             log.sedp.warn("sedp: dropped an endpoint disposal with a malformed origin version", .{});
                                             break :blk null;
                                         };
@@ -1182,15 +1186,18 @@ pub const SedpEndpoints = struct {
                                         // deliver buffered ALIVE changes.  Apply the loss notification
                                         // afterwards so one of those older changes cannot resurrect
                                         // the endpoint that this disposal removes.
-                                        if (ep_guid) |g| {
-                                            if (wid.eql(EntityIds.sedp_builtin_publications_writer)) {
-                                                if (self.callbacks) |cbs|
-                                                    cbs.on_writer_lost(cbs.ctx, g);
-                                            } else if (wid.eql(EntityIds.sedp_builtin_subscriptions_writer)) {
-                                                if (self.callbacks) |cbs|
+                                        if (ep_guid) |g| if (self.callbacks) |cbs| {
+                                            const is_writer = wid.eql(EntityIds.sedp_builtin_publications_writer);
+                                            if (is_writer or wid.eql(EntityIds.sedp_builtin_subscriptions_writer)) {
+                                                // The origin's removal, at its version.
+                                                if (cbs.on_endpoint_removed != null and removal != null)
+                                                    cbs.on_endpoint_removed.?(cbs.ctx, g, is_writer, removal.?)
+                                                else if (is_writer)
+                                                    cbs.on_writer_lost(cbs.ctx, g)
+                                                else
                                                     cbs.on_reader_lost(cbs.ctx, g);
                                             }
-                                        }
+                                        };
                                     }
                                     continue; // disposal handled; skip alive processing
                                 }
@@ -1292,8 +1299,39 @@ pub const SedpEndpoints = struct {
     fn handleEndpointChange(self: *Self, ch: *const CacheChange, is_writer: bool) void {
         if (ch.kind != .alive) return;
         const cbs = self.callbacks orelse return;
+        self.emitEndpoint(ch.data, is_writer, .direct, self.fromZzdds(ch.writer_guid.prefix), cbs);
+    }
+
+    /// Where an endpoint announcement came from, which decides its origin
+    /// version and its participant's locators.
+    pub const EndpointSource = union(enum) {
+        /// SEDP: as the participant made itself known over SPDP.
+        direct,
+        /// The broker's view: its record's version, and its participant's
+        /// locators from the participant's record.
+        broker: struct {
+            version: origin.Version,
+            unicast_for_data: []const Locator,
+            multicast_for_data: []const Locator,
+            /// Whether its origin is a zzdds participant.
+            zzdds: bool,
+        },
+    };
+
+    /// A broker record of an endpoint, as SEDP's own announcements are:
+    /// decoded and handed to `cbs`.
+    pub fn deliverBrokerEndpoint(self: *Self, payload: []const u8, is_writer: bool, source: EndpointSource, cbs: *const Callbacks) void {
+        self.emitEndpoint(payload, is_writer, source, switch (source) {
+            .direct => false,
+            .broker => |b| b.zzdds,
+        }, cbs);
+    }
+
+    /// `zzdds`: whether the sample comes from a zzdds participant, whose
+    /// own locator kinds it reads.
+    fn emitEndpoint(self: *Self, payload: []const u8, is_writer: bool, source: EndpointSource, zzdds: bool, cbs: *const Callbacks) void {
         if (is_writer) {
-            var ep = decodeEndpointT(Disc.DiscoveredWriterData, self.alloc, ch.data, self.fromZzdds(ch.writer_guid.prefix)) catch |err| {
+            var ep = decodeEndpointT(Disc.DiscoveredWriterData, self.alloc, payload, zzdds) catch |err| {
                 log.sedp.warn("sedp: failed to decode writer announcement: {s}", .{@errorName(err)});
                 return;
             };
@@ -1304,11 +1342,11 @@ pub const SedpEndpoints = struct {
             // doesn't read it as BEST_EFFORT.
             if (ep.data.reliability.kind == 0) ep.data.reliability.kind = 2;
             const g = guidFromBytes(&ep.data.writerGuid);
-            const version = self.originOf(g.prefix, ep.data.unknown_params, ep.little_endian) catch {
+            const version = self.versionOf(g.prefix, source, ep.data.unknown_params, ep.little_endian) catch {
                 log.sedp.warn("sedp: dropped a writer announcement with a malformed origin version", .{});
                 return;
             };
-            var eff = self.resolveEffectiveLocators(g.prefix, ep.unicast, ep.multicast);
+            var eff = self.locatorsFor(g.prefix, source, ep.unicast, ep.multicast);
             defer eff.deinit(self.alloc);
             if (!eff.reachable) return;
             const pnames = partitionNamesOwned(self.alloc, ep.data.unknown_params, ep.data.partition, ep.little_endian) catch |err| {
@@ -1327,11 +1365,11 @@ pub const SedpEndpoints = struct {
                 .multicast_locators = eff.mc,
                 .type_object = typeInfoBlob(ep.data.unknown_params),
                 .origin = version,
-                .raw_parameter_list = ch.data,
+                .raw_parameter_list = payload,
             };
             cbs.on_writer_discovered(cbs.ctx, &wd);
         } else {
-            var ep = decodeEndpointT(Disc.DiscoveredReaderData, self.alloc, ch.data, self.fromZzdds(ch.writer_guid.prefix)) catch |err| {
+            var ep = decodeEndpointT(Disc.DiscoveredReaderData, self.alloc, payload, zzdds) catch |err| {
                 log.sedp.warn("sedp: failed to decode reader announcement: {s}", .{@errorName(err)});
                 return;
             };
@@ -1341,11 +1379,11 @@ pub const SedpEndpoints = struct {
             // read as "weaker than BEST_EFFORT".
             if (ep.data.reliability.kind == 0) ep.data.reliability.kind = 1;
             const g = guidFromBytes(&ep.data.readerGuid);
-            const version = self.originOf(g.prefix, ep.data.unknown_params, ep.little_endian) catch {
+            const version = self.versionOf(g.prefix, source, ep.data.unknown_params, ep.little_endian) catch {
                 log.sedp.warn("sedp: dropped a reader announcement with a malformed origin version", .{});
                 return;
             };
-            var eff = self.resolveEffectiveLocators(g.prefix, ep.unicast, ep.multicast);
+            var eff = self.locatorsFor(g.prefix, source, ep.unicast, ep.multicast);
             defer eff.deinit(self.alloc);
             if (!eff.reachable) return;
             const pnames = partitionNamesOwned(self.alloc, ep.data.unknown_params, ep.data.partition, ep.little_endian) catch |err| {
@@ -1363,10 +1401,24 @@ pub const SedpEndpoints = struct {
                 .unicast_locators = eff.uc,
                 .multicast_locators = eff.mc,
                 .origin = version,
-                .raw_parameter_list = ch.data,
+                .raw_parameter_list = payload,
             };
             cbs.on_reader_discovered(cbs.ctx, &rd);
         }
+    }
+
+    fn versionOf(self: *Self, prefix: GuidPrefix, source: EndpointSource, params: anytype, little_endian: bool) error{InvalidOriginVersion}!?origin.Version {
+        return switch (source) {
+            .direct => self.originOf(prefix, params, little_endian),
+            .broker => |b| b.version,
+        };
+    }
+
+    fn locatorsFor(self: *Self, prefix: GuidPrefix, source: EndpointSource, ep_uc: []const Locator, ep_mc: []const Locator) EffectiveLocators {
+        return switch (source) {
+            .direct => self.resolveEffectiveLocators(prefix, ep_uc, ep_mc),
+            .broker => |b| self.effectiveLocators(ep_uc, ep_mc, b.unicast_for_data, b.multicast_for_data),
+        };
     }
 
     const EffectiveLocators = struct {
@@ -1422,7 +1474,18 @@ pub const SedpEndpoints = struct {
         self.participant_locs_mu.unlock();
         defer if (pl_uc) |s| self.alloc.free(s);
         defer if (pl_mc) |s| self.alloc.free(s);
+        return self.effectiveLocators(ep_uc_raw, ep_mc_raw, pl_uc, pl_mc);
+    }
 
+    /// An endpoint's own reachable locators, or failing those, its
+    /// participant's.
+    fn effectiveLocators(
+        self: *Self,
+        ep_uc_raw: []const Locator,
+        ep_mc_raw: []const Locator,
+        pl_uc: ?[]const Locator,
+        pl_mc: ?[]const Locator,
+    ) EffectiveLocators {
         var uc = if (self.data_reachable) |dr|
             iface.filterReachableLocatorsForData(self.alloc, ep_uc_raw, dr)
         else

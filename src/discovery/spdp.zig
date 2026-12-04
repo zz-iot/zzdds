@@ -976,6 +976,47 @@ pub const SpdpEndpoints = struct {
         }
     }
 
+    /// A participant's data locators, owned: its endpoints' fallback.
+    pub const DataLocators = struct {
+        unicast: []Locator,
+        multicast: []Locator,
+
+        pub fn deinit(self: DataLocators, alloc: std.mem.Allocator) void {
+            alloc.free(self.unicast);
+            alloc.free(self.multicast);
+        }
+    };
+
+    /// A participant's record from the broker's view, decoded and checked as
+    /// its SPDP announcement is, at the record's version; the caller deinits
+    /// it. Not made known to SPDP: no lease, and no direct traffic of its
+    /// own. Null for a record dropped. Takes SPDP's lock: not under a lock
+    /// SPDP's callbacks take.
+    pub fn decodeBrokerParticipant(
+        self: *Self,
+        prefix: GuidPrefix,
+        payload: []const u8,
+        vendor_id: header_mod.VendorId,
+        version: origin.Version,
+    ) ?KnownParticipant {
+        var kp = decodeSpdpParticipant(self.alloc, prefix, self.domain_id, payload, vendor_id) catch |err| {
+            log.spdp.warn("spdp: dropped a broker participant record: {}", .{err});
+            return null;
+        };
+        const same_domain = blk: {
+            self.mu.lock();
+            defer self.mu.unlock();
+            break :blk iface.sameDomain(kp.data.domain_id, kp.data.domain_tag, self.domain_id, self.domain_tag);
+        };
+        if (!same_domain) {
+            kp.deinit();
+            return null;
+        }
+        self.filterKnownParticipantLocators(&kp);
+        kp.data.origin = version;
+        return kp;
+    }
+
     fn filterKnownParticipantLocators(self: *Self, kp: *KnownParticipant) void {
         const old_meta_uc = kp.data.metatraffic_unicast_locators;
         kp.data.metatraffic_unicast_locators = self.filterReachableLocators(old_meta_uc, "metatraffic unicast");
