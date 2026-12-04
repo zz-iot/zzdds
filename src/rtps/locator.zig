@@ -99,6 +99,33 @@ test "LocatorWire preserves unknown locator kinds as custom" {
     try std.testing.expectEqual(wire, loc.toRtpsWire());
 }
 
+test "zzdds's vendor-specific locator kinds are its transports only from a zzdds participant" {
+    // Inside the spec's vendor range (RTPS 2.5 9.3.2.4).
+    for ([_]i32{ LocatorKind.shmem, LocatorKind.tcp_v4, LocatorKind.tcp_v6 }) |k| {
+        try std.testing.expect(k >= 0x0000_0003 and k <= 0x01ff_ffff);
+    }
+    const ours = [_]Locator{
+        .{ .shmem = .{ .host = 0x1122_3344_5566_7788, .key = 9, .version = 2 } },
+        Locator.tcp4(.{ 10, 0, 0, 1 }, 7410),
+        Locator.tcp6(.{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, 7410),
+    };
+    for (ours) |loc| {
+        const wire = loc.toRtpsWire();
+        try std.testing.expect(LocatorKind.isZzdds(wire.kind));
+        try std.testing.expect(wire.toLocatorFrom(true).eql(loc));
+        // The same kind from another vendor is that vendor's own.
+        const foreign = wire.toLocatorFrom(false);
+        try std.testing.expect(foreign == .custom);
+        try std.testing.expectEqual(wire, foreign.toRtpsWire());
+    }
+    // Other vendors' kinds in the range stay theirs, whoever sent them:
+    // Connext's shared memory, and Fast DDS's.
+    for ([_]i32{ 0x0100_0000, 0x10 }) |k| {
+        const wire = LocatorWire{ .kind = k, .port = 7411, .address = @splat(1) };
+        try std.testing.expect(wire.toLocatorFrom(true) == .custom);
+    }
+}
+
 test "Locator reserved and invalid classification" {
     const invalid: Locator = .invalid;
     try std.testing.expect(invalid.isInvalidOrReserved());

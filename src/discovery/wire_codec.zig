@@ -46,8 +46,10 @@ pub fn emitPlCdr(comptime T: type, alloc: std.mem.Allocator, value: T) ![]u8 {
 
 /// Convert a decoded `@pl_repeated sequence<Locator_t>` member (an
 /// `?extern struct {_release,_maximum,_length,_buffer}`) to owned transport
-/// `Locator`s. `&.{}` (never heap-allocated) when absent or empty.
-pub fn wireLocatorsOwned(alloc: std.mem.Allocator, opt_seq: anytype) ![]Locator {
+/// `Locator`s. `&.{}` (never heap-allocated) when absent or empty. `zzdds`:
+/// a zzdds participant announced them, so its vendor-specific kinds are
+/// zzdds's transports (`LocatorWire.toLocatorFrom`).
+pub fn wireLocatorsOwned(alloc: std.mem.Allocator, opt_seq: anytype, zzdds: bool) ![]Locator {
     const s = opt_seq orelse return alloc.alloc(Locator, 0);
     const b = s._buffer orelse return alloc.alloc(Locator, 0);
     const n: usize = s._length;
@@ -55,7 +57,7 @@ pub fn wireLocatorsOwned(alloc: std.mem.Allocator, opt_seq: anytype) ![]Locator 
     errdefer alloc.free(out);
     for (0..n) |i| {
         const lw = LocatorWire{ .kind = b[i].kind, .port = b[i].port_number, .address = b[i].address };
-        out[i] = lw.toLocator();
+        out[i] = lw.toLocatorFrom(zzdds);
     }
     return out;
 }

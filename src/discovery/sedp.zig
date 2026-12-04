@@ -218,7 +218,9 @@ fn DecodedEndpoint(comptime T: type) type {
 
 const wireLocatorsOwned = wire_codec.wireLocatorsOwned;
 
-fn decodeEndpointT(comptime T: type, alloc: std.mem.Allocator, payload: []const u8) !DecodedEndpoint(T) {
+/// `zzdds`: the announcing participant is zzdds, so its locators' vendor-
+/// specific kinds are zzdds's transports.
+fn decodeEndpointT(comptime T: type, alloc: std.mem.Allocator, payload: []const u8, zzdds: bool) !DecodedEndpoint(T) {
     if (payload.len < 4) return error.TooShort;
     var r = try zidl_cdr.CdrReader.init(payload);
     var data: T = .{};
@@ -227,9 +229,9 @@ fn decodeEndpointT(comptime T: type, alloc: std.mem.Allocator, payload: []const 
     // misaligned length — matches the old hand parser's leniency. The native
     // path never uses `.strict` (reserved for a broker's ingress validation).
     try T.deserializeFromPlCdr(&data, &r, alloc, .lenient);
-    const uc = try wireLocatorsOwned(alloc, data.unicastLocatorList);
+    const uc = try wireLocatorsOwned(alloc, data.unicastLocatorList, zzdds);
     errdefer alloc.free(uc);
-    const mc = try wireLocatorsOwned(alloc, data.multicastLocatorList);
+    const mc = try wireLocatorsOwned(alloc, data.multicastLocatorList, zzdds);
     return .{
         .data = data,
         .unicast = uc,
@@ -1235,6 +1237,9 @@ pub const SedpEndpoints = struct {
         is_writer: bool,
         kind: history_mod.ChangeKind,
         data: []u8,
+        /// The announcing participant's built-in writer: says whose locators
+        /// these are.
+        writer_guid: Guid,
     };
 
     fn onPubData(ctx: *anyopaque, ch: *const CacheChange) history_mod.Delivery {
@@ -1256,7 +1261,7 @@ pub const SedpEndpoints = struct {
             log.sedp.warn("sedp: out of memory queueing an endpoint announcement; dropped", .{});
             return;
         };
-        self.deferred.push(self.alloc, .{ .is_writer = is_writer, .kind = ch.kind, .data = data }) catch {
+        self.deferred.push(self.alloc, .{ .is_writer = is_writer, .kind = ch.kind, .data = data, .writer_guid = ch.writer_guid }) catch {
             self.alloc.free(data);
             log.sedp.warn("sedp: out of memory queueing an endpoint announcement; dropped", .{});
         };
@@ -1275,6 +1280,7 @@ pub const SedpEndpoints = struct {
         var ch = std.mem.zeroes(CacheChange);
         ch.kind = d.kind;
         ch.data = d.data;
+        ch.writer_guid = d.writer_guid;
         self.handleEndpointChange(&ch, d.is_writer);
     }
 
@@ -1287,7 +1293,7 @@ pub const SedpEndpoints = struct {
         if (ch.kind != .alive) return;
         const cbs = self.callbacks orelse return;
         if (is_writer) {
-            var ep = decodeEndpointT(Disc.DiscoveredWriterData, self.alloc, ch.data) catch |err| {
+            var ep = decodeEndpointT(Disc.DiscoveredWriterData, self.alloc, ch.data, self.fromZzdds(ch.writer_guid.prefix)) catch |err| {
                 log.sedp.warn("sedp: failed to decode writer announcement: {s}", .{@errorName(err)});
                 return;
             };
@@ -1325,7 +1331,7 @@ pub const SedpEndpoints = struct {
             };
             cbs.on_writer_discovered(cbs.ctx, &wd);
         } else {
-            var ep = decodeEndpointT(Disc.DiscoveredReaderData, self.alloc, ch.data) catch |err| {
+            var ep = decodeEndpointT(Disc.DiscoveredReaderData, self.alloc, ch.data, self.fromZzdds(ch.writer_guid.prefix)) catch |err| {
                 log.sedp.warn("sedp: failed to decode reader announcement: {s}", .{@errorName(err)});
                 return;
             };
@@ -1377,11 +1383,16 @@ pub const SedpEndpoints = struct {
     /// The origin version of an endpoint announced or disposed by the
     /// participant with `prefix`, from its retained PL_CDR parameters or its
     /// whole inline QoS ParameterList: read only from a zzdds participant.
-    fn originOf(self: *Self, prefix: GuidPrefix, params: anytype, little_endian: bool) error{InvalidOriginVersion}!?origin.Version {
+    /// Whether the participant `prefix` names announced itself through SPDP
+    /// as zzdds.
+    fn fromZzdds(self: *Self, prefix: GuidPrefix) bool {
         self.participant_locs_mu.lock();
-        const zzdds = if (self.participant_locs.get(prefix)) |pl| pl.zzdds else false;
-        self.participant_locs_mu.unlock();
-        if (!zzdds) return null;
+        defer self.participant_locs_mu.unlock();
+        return if (self.participant_locs.get(prefix)) |pl| pl.zzdds else false;
+    }
+
+    fn originOf(self: *Self, prefix: GuidPrefix, params: anytype, little_endian: bool) error{InvalidOriginVersion}!?origin.Version {
+        if (!self.fromZzdds(prefix)) return null;
         const endian: std.builtin.Endian = if (little_endian) .little else .big;
         return if (@TypeOf(params) == []const u8) origin.findInList(params, endian) else origin.find(params, endian);
     }
@@ -1666,7 +1677,7 @@ test "decodeEndpointT: RTI Connext's vendor PID 0x8021 does not alias PID_PRESEN
     try w.writeRawParam(0x8021, &.{ 0x01, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00 });
     try w.writePlSentinel();
 
-    var ep = try decodeEndpointT(Disc.DiscoveredWriterData, a, w.bytes());
+    var ep = try decodeEndpointT(Disc.DiscoveredWriterData, a, w.bytes(), true);
     defer ep.deinit();
     try testing.expectEqualStrings("Square", ep.data.topicName);
     try testing.expectEqualStrings("ShapeType", ep.data.typeName);
@@ -1708,7 +1719,7 @@ test "decodeEndpointT: a peer's PID_UNICAST_LOCATOR/PID_MULTICAST_LOCATOR entrie
     try w.writeRawParam(PidTable.MULTICAST_LOCATOR, &mc1);
     try w.writePlSentinel();
 
-    var ep = try decodeEndpointT(Disc.DiscoveredWriterData, a, w.bytes());
+    var ep = try decodeEndpointT(Disc.DiscoveredWriterData, a, w.bytes(), true);
     defer ep.deinit();
     try testing.expectEqual(@as(usize, 2), ep.unicast.len);
     try testing.expectEqual(Locator{ .udp_v4 = .{ .addr = .{ 192, 168, 1, 10 }, .port = 7412 } }, ep.unicast[0]);
@@ -1733,7 +1744,7 @@ test "decodeEndpointT / typeInfoBlob: a decoded PID_TYPE_INFORMATION blob round-
     try w.writeRawParam(0x0075, &blob); // PID_TYPE_INFORMATION
     try w.writePlSentinel();
 
-    var ep = try decodeEndpointT(Disc.DiscoveredWriterData, a, w.bytes());
+    var ep = try decodeEndpointT(Disc.DiscoveredWriterData, a, w.bytes(), true);
     defer ep.deinit();
     try testing.expectEqualSlices(u8, &blob, typeInfoBlob(ep.data.unknown_params));
 }
@@ -1857,19 +1868,19 @@ test "an endpoint announcement carries its origin version, read only from a zzdd
         try self.participant_locs.put(p[0], .{ .alloc = alloc, .unicast = &.{}, .multicast = &.{}, .unicast_for_data = &.{}, .multicast_for_data = &.{}, .zzdds = p[1] });
     }
 
-    var we = try decodeEndpointT(Disc.DiscoveredWriterData, alloc, w);
+    var we = try decodeEndpointT(Disc.DiscoveredWriterData, alloc, w, true);
     defer we.deinit();
     try std.testing.expectEqual(@as(?origin.Version, version), try self.originOf(wprefix, we.data.unknown_params, we.little_endian));
     // Another vendor's 0x8003 is not ours to read.
     try std.testing.expectEqual(@as(?origin.Version, null), try self.originOf(other, we.data.unknown_params, we.little_endian));
-    var re = try decodeEndpointT(Disc.DiscoveredReaderData, alloc, r);
+    var re = try decodeEndpointT(Disc.DiscoveredReaderData, alloc, r, true);
     defer re.deinit();
     try std.testing.expectEqual(@as(?origin.Version, version), try self.originOf(wprefix, re.data.unknown_params, re.little_endian));
 
     // A zzdds participant's repeated version breaks the extension.
     const twice = try std.mem.concat(alloc, u8, &.{ w[0 .. w.len - 4], &version.encode(.little), w[w.len - 4 ..] });
     defer alloc.free(twice);
-    var te = try decodeEndpointT(Disc.DiscoveredWriterData, alloc, twice);
+    var te = try decodeEndpointT(Disc.DiscoveredWriterData, alloc, twice, true);
     defer te.deinit();
     try std.testing.expectError(error.InvalidOriginVersion, self.originOf(wprefix, te.data.unknown_params, te.little_endian));
 }
@@ -2108,4 +2119,97 @@ test "an endpoint's disposal carries the removal version of what it last adopted
     const none = try Disposal.encode(alloc, g, null);
     defer none.payload.release();
     try std.testing.expectEqual(@as(usize, 0), none.inline_qos.len);
+}
+
+/// A writer announcement from `prefix` with one PID_UNICAST_LOCATOR of zzdds's
+/// TCP kind, as another vendor's might carry: zzdds announces no endpoint
+/// locators.
+fn writerWithTcpLocator(alloc: std.mem.Allocator, prefix: GuidPrefix) ![]u8 {
+    const plain = try encodeWriterData(alloc, &.{
+        .guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } },
+        .participant_guid = .{ .prefix = prefix, .entity_id = EntityIds.participant },
+        .topic_name = "T",
+        .type_name = "Ty",
+        .qos = .{},
+        .type_object = &.{},
+        .type_info_cdr = &.{},
+    });
+    defer alloc.free(plain);
+    const wire = Locator.tcp4(.{ 10, 0, 0, 1 }, 7410).toRtpsWire();
+    var param: [28]u8 = undefined;
+    std.mem.writeInt(u16, param[0..2], 0x002f, .little);
+    std.mem.writeInt(u16, param[2..4], 24, .little);
+    std.mem.writeInt(i32, param[4..8], wire.kind, .little);
+    std.mem.writeInt(u32, param[8..12], wire.port, .little);
+    param[12..28].* = wire.address;
+    return std.mem.concat(alloc, u8, &.{ plain[0 .. plain.len - 4], &param, plain[plain.len - 4 ..] });
+}
+
+test "an endpoint's locators of zzdds's vendor-specific kinds are its transports only from zzdds" {
+    const alloc = std.testing.allocator;
+    const w = try writerWithTcpLocator(alloc, .{ .bytes = @splat(0x63) });
+    defer alloc.free(w);
+    const wire = Locator.tcp4(.{ 10, 0, 0, 1 }, 7410).toRtpsWire();
+
+    var ours = try decodeEndpointT(Disc.DiscoveredWriterData, alloc, w, true);
+    defer ours.deinit();
+    try std.testing.expect(ours.unicast[0] == .tcp_v4);
+    var foreign = try decodeEndpointT(Disc.DiscoveredWriterData, alloc, w, false);
+    defer foreign.deinit();
+    try std.testing.expect(foreign.unicast[0] == .custom);
+    try std.testing.expectEqual(wire, foreign.unicast[0].toRtpsWire());
+}
+
+test "a queued endpoint announcement is read as its announcing participant's" {
+    const alloc = std.testing.allocator;
+    const mock = @import("../transport/mock.zig");
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt = try mock.MockTransport.init(alloc, net, &.{});
+    defer mt.deinit();
+    const self = try SedpEndpoints.init(alloc, mt.transport());
+    defer self.deinit();
+    const Count = struct {
+        writers: u32 = 0,
+        fn participant(_: *anyopaque, _: *const ParticipantData) void {}
+        fn lost(_: *anyopaque, _: Guid) void {}
+        fn writer(ctx: *anyopaque, _: *const WriterData) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.writers += 1;
+        }
+        fn reader(_: *anyopaque, _: *const ReaderData) void {}
+        fn wlp(_: *anyopaque, _: GuidPrefix, _: u8) void {}
+    };
+    var count: Count = .{};
+    const cbs: Callbacks = .{
+        .ctx = &count,
+        .on_participant_discovered = Count.participant,
+        .on_participant_lost = Count.lost,
+        .on_writer_discovered = Count.writer,
+        .on_writer_lost = Count.lost,
+        .on_reader_discovered = Count.reader,
+        .on_reader_lost = Count.lost,
+        .on_wlp_alive = Count.wlp,
+    };
+    self.callbacks = &cbs;
+    const zz: GuidPrefix = .{ .bytes = @splat(0x64) };
+    const other: GuidPrefix = .{ .bytes = @splat(0x65) };
+    inline for (.{ .{ zz, true }, .{ other, false } }) |p| {
+        try self.participant_locs.put(p[0], .{ .alloc = alloc, .unicast = &.{}, .multicast = &.{}, .unicast_for_data = &.{}, .multicast_for_data = &.{}, .zzdds = p[1] });
+    }
+
+    // This transport reaches no TCP: a locator read as zzdds's TCP is
+    // reported unsupported, one read as another vendor's is ignored.
+    for ([_]GuidPrefix{ other, zz }, [_]bool{ false, true }) |prefix, tcp| {
+        const w = try writerWithTcpLocator(alloc, prefix);
+        defer alloc.free(w);
+        var ch = std.mem.zeroes(CacheChange);
+        ch.kind = .alive;
+        ch.data = w;
+        ch.writer_guid = .{ .prefix = prefix, .entity_id = EntityIds.sedp_builtin_publications_writer };
+        self.deferChange(&ch, true);
+        SedpEndpoints.onFlush(self);
+        try std.testing.expectEqual(tcp, self.unsupported_locator_kinds.contains(LocatorKind.tcp_v4));
+    }
+    try std.testing.expectEqual(@as(u32, 2), count.writers);
 }

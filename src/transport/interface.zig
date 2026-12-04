@@ -14,19 +14,35 @@ const Runtime = @import("../runtime/core.zig").Runtime;
 
 // ── LocatorKind ───────────────────────────────────────────────────────────────
 
-/// RTPS locator kind constants (RTPS §9.3.2 Table 9.19).
-/// Stored as i32 in the wire format (LocatorWire) and in IfAddr.kind.
+/// RTPS locator kinds (RTPS 2.5 §9.3.2.4). Stored as i32 in the wire format
+/// (LocatorWire) and in IfAddr.kind.
+///
+/// Beyond the spec's own, zzdds's kinds are vendor-specific: the spec reserves
+/// 0x00000003 - 0x01ffffff for vendors, and every vendor picks its own there
+/// (Connext's shared memory is 0x01000000, Fast DDS's 0x10). So they mean
+/// zzdds's transports only on locators a zzdds participant announced; see
+/// `LocatorWire.toLocatorFrom`. No OMG specification defines RTPS over TCP, so
+/// TCP is zzdds's own too.
 pub const LocatorKind = struct {
     pub const invalid: i32 = -1;
     pub const reserved: i32 = 0;
     pub const udp_v4: i32 = 1;
     pub const udp_v6: i32 = 2;
     /// A participant's shared-memory inbox (transport/shmem/transport.zig).
-    pub const shmem: i32 = 0x01000000;
-    /// Vendor-specific TCP/IPv4 locator kind (not yet IANA/OMG assigned).
-    pub const tcp_v4: i32 = 0x00000010;
-    /// Vendor-specific TCP/IPv6 locator kind (not yet IANA/OMG assigned).
-    pub const tcp_v6: i32 = 0x00000011;
+    pub const shmem: i32 = vendor | 1;
+    /// TCP over IPv4 (transport/tcp.zig).
+    pub const tcp_v4: i32 = vendor | 2;
+    /// TCP over IPv6.
+    pub const tcp_v6: i32 = vendor | 3;
+
+    /// zzdds's vendor ID, 0x011B, in the upper half of each of its kinds,
+    /// which keeps them clear of other vendors' and inside the vendor range.
+    const vendor: i32 = 0x011B_0000;
+
+    /// Whether `kind` is one of zzdds's vendor-specific kinds.
+    pub fn isZzdds(kind: i32) bool {
+        return kind == shmem or kind == tcp_v4 or kind == tcp_v6;
+    }
 };
 
 // ── LocatorTier ───────────────────────────────────────────────────────────────
@@ -62,7 +78,22 @@ pub const LocatorWire = extern struct {
         .address = std.mem.zeroes([16]u8),
     };
 
-    /// Convert the wire representation to a rich Locator union.
+    /// A locator a participant announced: one of zzdds's vendor-specific
+    /// kinds is its transport only from a zzdds participant (`zzdds`), and
+    /// from another vendor stays `.custom`, that vendor's own.
+    pub fn toLocatorFrom(self: LocatorWire, zzdds: bool) Locator {
+        if (!zzdds and LocatorKind.isZzdds(self.kind)) return .{ .custom = .{
+            .kind = self.kind,
+            .port = self.port,
+            .address = self.address,
+        } };
+        return self.toLocator();
+    }
+
+    /// Convert the wire representation to a rich Locator union, reading
+    /// zzdds's vendor-specific kinds as its own: for a locator zzdds itself
+    /// wrote. One another participant announced goes through
+    /// `toLocatorFrom`.
     pub fn toLocator(self: LocatorWire) Locator {
         return switch (self.kind) {
             LocatorKind.invalid => .invalid,

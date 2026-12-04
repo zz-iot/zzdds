@@ -1391,7 +1391,8 @@ pub fn decodeSpdpParticipant(
     // A zzdds peer's origin version; one that breaks the extension's rules
     // drops the announcement. Another vendor's 0x8003 means something else.
     const endian: std.builtin.Endian = if (payload[1] & 1 != 0) .little else .big;
-    const version: ?origin.Version = if (vendor_id.eql(header_mod.VENDOR_ID)) try origin.find(data.unknown_params, endian) else null;
+    const zzdds = vendor_id.eql(header_mod.VENDOR_ID);
+    const version: ?origin.Version = if (zzdds) try origin.find(data.unknown_params, endian) else null;
 
     // `guid_prefix` is the RTPS message header's own source prefix -- transport-verified,
     // in the sense that it's what our own receive path extracted from the datagram that
@@ -1426,13 +1427,13 @@ pub fn decodeSpdpParticipant(
     const user_data: []u8 = try alloc.dupe(u8, iface.discUserData(&data));
     errdefer alloc.free(user_data);
 
-    const meta_uc = try wire_codec.wireLocatorsOwned(alloc, data.metatrafficUnicastLocatorList);
+    const meta_uc = try wire_codec.wireLocatorsOwned(alloc, data.metatrafficUnicastLocatorList, zzdds);
     errdefer alloc.free(meta_uc);
-    const meta_mc = try wire_codec.wireLocatorsOwned(alloc, data.metatrafficMulticastLocatorList);
+    const meta_mc = try wire_codec.wireLocatorsOwned(alloc, data.metatrafficMulticastLocatorList, zzdds);
     errdefer alloc.free(meta_mc);
-    const data_uc = try wire_codec.wireLocatorsOwned(alloc, data.defaultUnicastLocatorList);
+    const data_uc = try wire_codec.wireLocatorsOwned(alloc, data.defaultUnicastLocatorList, zzdds);
     errdefer alloc.free(data_uc);
-    const data_mc = try wire_codec.wireLocatorsOwned(alloc, data.defaultMulticastLocatorList);
+    const data_mc = try wire_codec.wireLocatorsOwned(alloc, data.defaultMulticastLocatorList, zzdds);
     errdefer alloc.free(data_mc);
 
     log.spdp.debug("spdp: decoded data_uc={d} data_mc={d}", .{ data_uc.len, data_mc.len });
@@ -1702,4 +1703,39 @@ test "each participant sample built takes the next origin version; only a zzdds 
     const at = std.mem.indexOf(u8, zero, &v.encode(.little)).?;
     @memset(zero[at + 20 .. at + 28], 0);
     try std.testing.expectError(error.InvalidOriginVersion, decodeSpdpParticipant(alloc, prefix, 7, zero, header_mod.VENDOR_ID));
+}
+
+test "a participant's locators of zzdds's vendor-specific kinds are its transports only from zzdds" {
+    const alloc = std.testing.allocator;
+    const prefix: GuidPrefix = .{ .bytes = @splat(0x26) };
+    const locs = [_]Locator{
+        Locator.tcp4(.{ 10, 0, 0, 1 }, 7410),
+        .{ .shmem = .{ .host = 0x1122_3344_5566_7788, .key = 9, .version = 2 } },
+    };
+    const ann: ParticipantAnnouncement = .{
+        .guid = .{ .prefix = prefix, .entity_id = EntityIds.participant },
+        .domain_id = 7,
+        .name = "p",
+        .metatraffic_unicast_locators = &.{},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &locs,
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+    };
+    const bytes = try encodeSpdpParticipant(alloc, &ann);
+    defer alloc.free(bytes);
+
+    var ours = try decodeSpdpParticipant(alloc, prefix, 7, bytes, header_mod.VENDOR_ID);
+    defer ours.deinit();
+    try std.testing.expect(ours.data.default_unicast_locators[0] == .tcp_v4);
+    try std.testing.expect(ours.data.default_unicast_locators[1] == .shmem);
+
+    // Another vendor's are its own transports, whatever their kind.
+    var foreign = try decodeSpdpParticipant(alloc, prefix, 7, bytes, header_mod.VENDOR_ID_ECLIPSE_CYCLONE);
+    defer foreign.deinit();
+    for (foreign.data.default_unicast_locators, locs) |got, sent| {
+        try std.testing.expect(got == .custom);
+        try std.testing.expectEqual(sent.toRtpsWire(), got.toRtpsWire());
+    }
 }
