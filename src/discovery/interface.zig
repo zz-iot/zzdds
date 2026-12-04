@@ -21,6 +21,7 @@ const header_mod = @import("../rtps/message/header.zig");
 const Runtime = @import("../runtime/core.zig").Runtime;
 const trace = @import("../trace.zig");
 pub const origin = @import("origin.zig");
+const PayloadRef = @import("../rtps/payload.zig").PayloadRef;
 const Locator = transport.Locator;
 const Transport = transport.Transport;
 
@@ -574,6 +575,14 @@ pub const Discovery = struct {
         /// introduction can carry it. Null from the call before `start`, and
         /// the field null for a plugin that announces no such payload.
         copy_local_sample: ?*const fn (ctx: *anyopaque, alloc: std.mem.Allocator) error{OutOfMemory}!?[]u8 = null,
+
+        /// Every local endpoint's last committed announcement, in `alloc`,
+        /// for a broker inventory cut. Null for a plugin that keeps none.
+        committed_endpoints: ?*const fn (ctx: *anyopaque, alloc: std.mem.Allocator) error{OutOfMemory}![]CommittedEndpoint = null,
+
+        /// Tells `observer` of each local endpoint change committed from
+        /// now on; null to stop. Null for a plugin that keeps none.
+        set_endpoint_observer: ?*const fn (ctx: *anyopaque, observer: ?EndpointObserver) void = null,
     };
 
     // Forwarding helpers
@@ -651,6 +660,44 @@ pub const Discovery = struct {
         const f = self.vtable.copy_local_sample orelse return null;
         return f(self.ctx, alloc);
     }
+
+    /// The caller deinits each and frees the slice. Empty for a plugin that
+    /// keeps none.
+    pub fn committedEndpoints(self: Discovery, alloc: std.mem.Allocator) error{OutOfMemory}![]CommittedEndpoint {
+        const f = self.vtable.committed_endpoints orelse return &.{};
+        return f(self.ctx, alloc);
+    }
+
+    pub fn setEndpointObserver(self: Discovery, observer: ?EndpointObserver) void {
+        if (self.vtable.set_endpoint_observer) |f| f(self.ctx, observer);
+    }
+};
+
+/// A local endpoint's committed announcement, as a broker inventory cut
+/// takes it.
+pub const CommittedEndpoint = struct {
+    kind: Kind,
+    /// The endpoint's GUID, as bytes.
+    guid: [16]u8,
+    version: ?origin.Version,
+    /// The SEDP sample, encapsulation included: held, released by `deinit`.
+    payload: PayloadRef,
+
+    pub const Kind = enum { writer, reader };
+
+    pub fn deinit(self: CommittedEndpoint) void {
+        self.payload.release();
+    }
+};
+
+/// Told of each local endpoint change as it commits, outside discovery's
+/// locks: for a broker client to follow.
+pub const EndpointObserver = struct {
+    ctx: *anyopaque,
+    /// An announcement committed: its SEDP sample, valid for the call.
+    committed: *const fn (ctx: *anyopaque, kind: CommittedEndpoint.Kind, guid: [16]u8, version: ?origin.Version, sample: []const u8) void,
+    /// A committed endpoint retracted, with its removal's version.
+    retracted: *const fn (ctx: *anyopaque, kind: CommittedEndpoint.Kind, guid: [16]u8, removal: ?origin.Version) void,
 };
 
 // ── Shared discovery utilities ────────────────────────────────────────────────

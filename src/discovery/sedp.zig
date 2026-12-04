@@ -334,6 +334,8 @@ const ParticipantLocators = struct {
 const Disposal = struct {
     payload: PayloadRef,
     inline_qos: []const u8 = &.{},
+    /// The removal's origin version.
+    version: ?origin.Version = null,
 
     fn encode(alloc: std.mem.Allocator, guid: Guid, version: ?origin.Version) !Disposal {
         const bytes = try encodeEndpointDisposalPayload(alloc, guid);
@@ -348,9 +350,11 @@ const Disposal = struct {
             alloc.free(buf);
             return err;
         };
-        return .{ .payload = payload, .inline_qos = buf[len..] };
+        return .{ .payload = payload, .inline_qos = buf[len..], .version = v };
     }
 };
+
+pub const Observer = iface.EndpointObserver;
 
 /// The local endpoints one built-in writer announces, each with what its
 /// announcement and its disposal need made ahead, so neither can fail for
@@ -360,6 +364,12 @@ const Disposal = struct {
 /// writer's history, where the disposal later replaces the announcement.
 const Announcements = struct {
     mu: Mutex = .{},
+    kind: CommittedEndpoint.Kind,
+    /// Guarded by `mu`.
+    observer: ?Observer = null,
+    /// Taken under `mu`, and held past it while the observer is told, so it
+    /// hears the changes in the order they committed.
+    observer_mu: Mutex = .{},
     /// Guarded by `mu`. Null until `start` makes it: slots are then
     /// reserved for what was prepared before.
     writer: ?*StatefulWriter = null,
@@ -369,11 +379,17 @@ const Announcements = struct {
     const Prepared = struct {
         /// To write on the next announce, until written.
         payload: ?PayloadRef,
+        /// The origin version of what the next announce writes.
+        version: ?origin.Version = null,
         /// Prepared to replace `payload` and `disposal`, until adopted or
         /// abandoned.
         staged: ?PayloadRef = null,
+        staged_version: ?origin.Version = null,
         staged_disposal: ?Disposal = null,
         disposal: Disposal,
+        /// What the last announce committed, held for a broker inventory,
+        /// until retracted.
+        committed: ?Committed = null,
         /// A slot is reserved in `writer`'s history.
         slot: bool,
         announced: bool = false,
@@ -382,6 +398,7 @@ const Announcements = struct {
     fn deinit(self: *Announcements, alloc: std.mem.Allocator) void {
         var it = self.endpoints.valueIterator();
         while (it.next()) |p| {
+            if (p.committed) |c| c.payload.release();
             if (p.payload) |pl| pl.release();
             if (p.staged) |st| st.release();
             if (p.staged_disposal) |sd| sd.payload.release();
@@ -389,6 +406,7 @@ const Announcements = struct {
         }
         self.endpoints.deinit(alloc);
         self.mu.deinit();
+        self.observer_mu.deinit();
     }
 
     /// Reserves a slot for each endpoint prepared without one.
@@ -418,11 +436,11 @@ const Announcements = struct {
         }
     }
 
-    /// Takes `payload` and `disposal` on success; frees nothing on failure.
-    /// For an endpoint prepared already, they are staged to replace what it
-    /// has, until `adopt` or `abandon`: its disposal carries the version
-    /// that follows its announcement's.
-    fn prepare(self: *Announcements, alloc: std.mem.Allocator, kh: [16]u8, payload: PayloadRef, disposal: Disposal) !void {
+    /// Takes `payload`, of origin version `version`, and `disposal` on
+    /// success; frees nothing on failure. For an endpoint prepared already,
+    /// they are staged to replace what it has, until `adopt` or `abandon`:
+    /// its disposal carries the version that follows its announcement's.
+    fn prepare(self: *Announcements, alloc: std.mem.Allocator, kh: [16]u8, payload: PayloadRef, version: ?origin.Version, disposal: Disposal) !void {
         self.mu.lock();
         defer self.mu.unlock();
         const gop = try self.endpoints.getOrPut(alloc, kh);
@@ -431,6 +449,7 @@ const Announcements = struct {
             if (p.staged) |old| old.release();
             if (p.staged_disposal) |old| old.payload.release();
             p.staged = payload;
+            p.staged_version = version;
             p.staged_disposal = disposal;
             return;
         }
@@ -438,7 +457,7 @@ const Announcements = struct {
             self.endpoints.removeByPtr(gop.key_ptr);
             return err;
         };
-        gop.value_ptr.* = .{ .payload = payload, .disposal = disposal, .slot = self.writer != null };
+        gop.value_ptr.* = .{ .payload = payload, .version = version, .disposal = disposal, .slot = self.writer != null };
     }
 
     /// The staged replacement becomes what the next announce writes.
@@ -449,6 +468,7 @@ const Announcements = struct {
         const staged = p.staged orelse return;
         if (p.payload) |old| old.release();
         p.payload = staged;
+        p.version = p.staged_version;
         p.staged = null;
         p.disposal.payload.release();
         p.disposal = p.staged_disposal.?;
@@ -469,30 +489,53 @@ const Announcements = struct {
         var payload: PayloadRef = undefined;
         var first = false;
         var writer: ?*StatefulWriter = null;
+        var observer: ?Observer = null;
+        var version: ?origin.Version = null;
         {
             self.mu.lock();
             defer self.mu.unlock();
             const p = self.endpoints.getPtr(kh) orelse return;
             payload = p.payload orelse return;
             p.payload = null;
+            // Committed now, whether or not discovery has started.
+            if (p.committed) |c| c.payload.release();
+            p.committed = .{ .payload = payload.retain(), .version = p.version };
             first = !p.announced;
             p.announced = true;
             writer = self.writer;
+            observer = self.observer;
+            version = p.version;
+            if (observer != null) self.observer_mu.lock();
+        }
+        if (observer) |o| {
+            defer self.observer_mu.unlock();
+            o.committed(o.ctx, self.kind, kh, version, payload.bytes);
         }
         // Not started: nothing is written, nor disposed later.
-        const w = writer orelse return payload.release();
-        _ = w.writeReserved(.alive, RtpsTimestamp.now(), kh, kh, payload, first, &.{});
+        if (writer) |w| {
+            _ = w.writeReserved(.alive, RtpsTimestamp.now(), kh, kh, payload, first, &.{});
+        } else payload.release();
     }
 
     fn retract(self: *Announcements, kh: [16]u8) void {
         var writer: ?*StatefulWriter = null;
+        var observer: ?Observer = null;
         const kv = blk: {
             self.mu.lock();
             defer self.mu.unlock();
             writer = self.writer;
-            break :blk self.endpoints.fetchRemove(kh);
-        } orelse return;
+            const removed = self.endpoints.fetchRemove(kh) orelse return;
+            // Only what was committed is withdrawn.
+            if (removed.value.committed != null) observer = self.observer;
+            if (observer != null) self.observer_mu.lock();
+            break :blk removed;
+        };
         const p = kv.value;
+        if (observer) |o| {
+            defer self.observer_mu.unlock();
+            o.retracted(o.ctx, self.kind, kh, p.disposal.version);
+        }
+        if (p.committed) |c| c.payload.release();
         if (p.payload) |pl| pl.release();
         if (p.staged) |st| st.release();
         if (p.staged_disposal) |sd| sd.payload.release();
@@ -505,14 +548,47 @@ const Announcements = struct {
             p.disposal.payload.release();
         }
     }
+
+    /// Appends what each endpoint last committed to `out`, the payloads
+    /// held for the caller.
+    fn appendCommitted(self: *Announcements, alloc: std.mem.Allocator, out: *std.ArrayList(CommittedEndpoint), kind: CommittedEndpoint.Kind) error{OutOfMemory}!void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        try out.ensureUnusedCapacity(alloc, self.endpoints.count());
+        var it = self.endpoints.iterator();
+        while (it.next()) |e| if (e.value_ptr.committed) |c| out.appendAssumeCapacity(.{
+            .kind = kind,
+            .guid = e.key_ptr.*,
+            .version = c.version,
+            .payload = c.payload.retain(),
+        });
+    }
 };
+
+/// What an announce committed: the sample written, and its origin version.
+const Committed = struct {
+    payload: PayloadRef,
+    version: ?origin.Version,
+};
+
+pub const CommittedEndpoint = iface.CommittedEndpoint;
 
 /// What the publications and subscriptions writers announce. It can outlive
 /// the writers (`SedpEndpoints.useAnnouncements`): endpoints are prepared
 /// before discovery starts, and a plugin that restarts makes new writers.
 pub const LocalAnnouncements = struct {
-    publications: Announcements = .{},
-    subscriptions: Announcements = .{},
+    publications: Announcements = .{ .kind = .writer },
+    subscriptions: Announcements = .{ .kind = .reader },
+
+    /// Tells `observer` of every local endpoint change committed from now
+    /// on; null to stop.
+    pub fn setObserver(self: *LocalAnnouncements, observer: ?Observer) void {
+        inline for (.{ &self.publications, &self.subscriptions }) |set| {
+            set.mu.lock();
+            defer set.mu.unlock();
+            set.observer = observer;
+        }
+    }
 
     pub fn deinit(self: *LocalAnnouncements, alloc: std.mem.Allocator) void {
         self.publications.deinit(alloc);
@@ -529,7 +605,7 @@ pub const LocalAnnouncements = struct {
         errdefer payload.release();
         const disposal = try Disposal.encode(alloc, ann.guid, ann.removal_origin);
         errdefer disposal.payload.release();
-        try self.publications.prepare(alloc, guidToKeyHash(ann.guid), payload, disposal);
+        try self.publications.prepare(alloc, guidToKeyHash(ann.guid), payload, ann.origin, disposal);
     }
 
     pub fn adoptWriter(self: *LocalAnnouncements, guid: Guid) void {
@@ -553,7 +629,7 @@ pub const LocalAnnouncements = struct {
         errdefer payload.release();
         const disposal = try Disposal.encode(alloc, ann.guid, ann.removal_origin);
         errdefer disposal.payload.release();
-        try self.subscriptions.prepare(alloc, guidToKeyHash(ann.guid), payload, disposal);
+        try self.subscriptions.prepare(alloc, guidToKeyHash(ann.guid), payload, ann.origin, disposal);
     }
 
     pub fn adoptReader(self: *LocalAnnouncements, guid: Guid) void {
@@ -570,6 +646,20 @@ pub const LocalAnnouncements = struct {
 
     pub fn retractReader(self: *LocalAnnouncements, guid: Guid) void {
         self.subscriptions.retract(guidToKeyHash(guid));
+    }
+
+    /// Every local endpoint's last committed announcement, writers then
+    /// readers, for a broker inventory cut. The caller deinits each and
+    /// frees the slice.
+    pub fn committed(self: *LocalAnnouncements, alloc: std.mem.Allocator) error{OutOfMemory}![]CommittedEndpoint {
+        var out: std.ArrayList(CommittedEndpoint) = .empty;
+        errdefer {
+            for (out.items) |c| c.deinit();
+            out.deinit(alloc);
+        }
+        try self.publications.appendCommitted(alloc, &out, .writer);
+        try self.subscriptions.appendCommitted(alloc, &out, .reader);
+        return out.toOwnedSlice(alloc);
     }
 };
 
@@ -1871,6 +1961,125 @@ test "a zzdds participant's endpoint disposal is applied only with a well-formed
     }
 }
 
+test "local announcements hold what each announce committed, with its version, until retracted" {
+    const alloc = std.testing.allocator;
+    const prefix: GuidPrefix = .{ .bytes = @splat(0x66) };
+    const pg: Guid = .{ .prefix = prefix, .entity_id = EntityIds.participant };
+    const wg: Guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } };
+    const rg: Guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 2 }, .entity_kind = 0x07 } };
+    const v = struct {
+        fn of(revision: u64) origin.Version {
+            return .{ .incarnation = @splat(0x6d), .revision = revision };
+        }
+    };
+    var w_ann: WriterAnnouncement = .{ .guid = wg, .participant_guid = pg, .topic_name = "T", .type_name = "Ty", .qos = .{}, .type_object = &.{}, .type_info_cdr = &.{}, .origin = v.of(1), .removal_origin = v.of(2) };
+    const r_ann: ReaderAnnouncement = .{ .guid = rg, .participant_guid = pg, .topic_name = "T", .type_name = "Ty", .qos = .{}, .type_info_cdr = &.{}, .origin = v.of(3), .removal_origin = v.of(4) };
+    var la: LocalAnnouncements = .{};
+    defer la.deinit(alloc);
+    const Check = struct {
+        fn committed(set: *LocalAnnouncements, want: []const struct { CommittedEndpoint.Kind, Guid, u64, []const u8 }) !void {
+            const got = try set.committed(std.testing.allocator);
+            defer {
+                for (got) |c| c.deinit();
+                std.testing.allocator.free(got);
+            }
+            try std.testing.expectEqual(want.len, got.len);
+            for (got, want) |g, w| {
+                try std.testing.expectEqual(w[0], g.kind);
+                try std.testing.expectEqual(guidToKeyHash(w[1]), g.guid);
+                try std.testing.expectEqual(w[2], g.version.?.revision);
+                try std.testing.expectEqualSlices(u8, w[3], g.payload.bytes);
+            }
+        }
+    };
+    const w1 = try encodeWriterData(alloc, &w_ann);
+    defer alloc.free(w1);
+    // Prepared is not committed; announced is, even before discovery starts.
+    try la.prepareWriter(alloc, &w_ann);
+    try Check.committed(&la, &.{});
+    la.announceWriter(wg);
+    try Check.committed(&la, &.{.{ .writer, wg, 1, w1 }});
+    // A replacement commits when announced, not when staged or adopted.
+    w_ann.origin = v.of(5);
+    w_ann.removal_origin = v.of(6);
+    const w5 = try encodeWriterData(alloc, &w_ann);
+    defer alloc.free(w5);
+    try la.prepareWriter(alloc, &w_ann);
+    try Check.committed(&la, &.{.{ .writer, wg, 1, w1 }});
+    la.adoptWriter(wg);
+    try Check.committed(&la, &.{.{ .writer, wg, 1, w1 }});
+    la.announceWriter(wg);
+    try Check.committed(&la, &.{.{ .writer, wg, 5, w5 }});
+    // An abandoned replacement commits nothing.
+    w_ann.origin = v.of(7);
+    try la.prepareWriter(alloc, &w_ann);
+    la.abandonWriter(wg);
+    la.announceWriter(wg);
+    try Check.committed(&la, &.{.{ .writer, wg, 5, w5 }});
+    const r3 = try encodeReaderData(alloc, &r_ann);
+    defer alloc.free(r3);
+    try la.prepareReader(alloc, &r_ann);
+    la.announceReader(rg);
+    try Check.committed(&la, &.{ .{ .writer, wg, 5, w5 }, .{ .reader, rg, 3, r3 } });
+    // Retracted, it is gone.
+    la.retractWriter(wg);
+    try Check.committed(&la, &.{.{ .reader, rg, 3, r3 }});
+    // Out of memory, nothing is held.
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, la.committed(failing.allocator()));
+}
+
+test "the observer hears each committed announcement and each retraction of a committed endpoint, with their versions" {
+    const alloc = std.testing.allocator;
+    const prefix: GuidPrefix = .{ .bytes = @splat(0x67) };
+    const pg: Guid = .{ .prefix = prefix, .entity_id = EntityIds.participant };
+    const wg: Guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } };
+    const rg: Guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 2 }, .entity_kind = 0x07 } };
+    const v = struct {
+        fn of(revision: u64) origin.Version {
+            return .{ .incarnation = @splat(0x6e), .revision = revision };
+        }
+    };
+    const Heard = struct {
+        log: [8]struct { CommittedEndpoint.Kind, [16]u8, u64, bool } = undefined,
+        n: usize = 0,
+        sample_len: usize = 0,
+        fn committed(ctx: *anyopaque, kind: CommittedEndpoint.Kind, guid: [16]u8, version: ?origin.Version, sample: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.log[self.n] = .{ kind, guid, version.?.revision, true };
+            self.n += 1;
+            self.sample_len = sample.len;
+        }
+        fn retracted(ctx: *anyopaque, kind: CommittedEndpoint.Kind, guid: [16]u8, removal: ?origin.Version) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.log[self.n] = .{ kind, guid, removal.?.revision, false };
+            self.n += 1;
+        }
+    };
+    var heard: Heard = .{};
+    var la: LocalAnnouncements = .{};
+    defer la.deinit(alloc);
+    la.setObserver(.{ .ctx = &heard, .committed = Heard.committed, .retracted = Heard.retracted });
+    const w_ann: WriterAnnouncement = .{ .guid = wg, .participant_guid = pg, .topic_name = "T", .type_name = "Ty", .qos = .{}, .type_object = &.{}, .type_info_cdr = &.{}, .origin = v.of(1), .removal_origin = v.of(2) };
+    const r_ann: ReaderAnnouncement = .{ .guid = rg, .participant_guid = pg, .topic_name = "T", .type_name = "Ty", .qos = .{}, .type_info_cdr = &.{}, .origin = v.of(3), .removal_origin = v.of(4) };
+    try la.prepareWriter(alloc, &w_ann);
+    try std.testing.expectEqual(@as(usize, 0), heard.n);
+    la.announceWriter(wg);
+    try la.prepareReader(alloc, &r_ann);
+    // Retracted before it committed: nothing was advertised, nothing heard.
+    la.retractReader(rg);
+    la.retractWriter(wg);
+    try std.testing.expectEqual(@as(usize, 2), heard.n);
+    try std.testing.expectEqual(.{ CommittedEndpoint.Kind.writer, guidToKeyHash(wg), @as(u64, 1), true }, heard.log[0]);
+    try std.testing.expectEqual(.{ CommittedEndpoint.Kind.writer, guidToKeyHash(wg), @as(u64, 2), false }, heard.log[1]);
+    try std.testing.expect(heard.sample_len > 0);
+    // Stopped, nothing more is heard.
+    la.setObserver(null);
+    try la.prepareReader(alloc, &r_ann);
+    la.announceReader(rg);
+    try std.testing.expectEqual(@as(usize, 2), heard.n);
+}
+
 test "an endpoint's disposal carries the removal version of what it last adopted" {
     const alloc = std.testing.allocator;
     const v = struct {
@@ -1879,15 +2088,15 @@ test "an endpoint's disposal carries the removal version of what it last adopted
         }
     };
     const g: Guid = .{ .prefix = .{ .bytes = @splat(0x64) }, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } };
-    var set: Announcements = .{};
+    var set: Announcements = .{ .kind = .writer };
     defer set.deinit(alloc);
     const kh = guidToKeyHash(g);
-    try set.prepare(alloc, kh, .empty, try Disposal.encode(alloc, g, v.of(2)));
+    try set.prepare(alloc, kh, .empty, null, try Disposal.encode(alloc, g, v.of(2)));
     // A replacement abandoned keeps the disposal; one adopted replaces it.
-    try set.prepare(alloc, kh, .empty, try Disposal.encode(alloc, g, v.of(4)));
+    try set.prepare(alloc, kh, .empty, null, try Disposal.encode(alloc, g, v.of(4)));
     set.abandon(kh);
     try std.testing.expectEqualSlices(u8, &v.of(2).encode(.little), set.endpoints.get(kh).?.disposal.inline_qos);
-    try set.prepare(alloc, kh, .empty, try Disposal.encode(alloc, g, v.of(6)));
+    try set.prepare(alloc, kh, .empty, null, try Disposal.encode(alloc, g, v.of(6)));
     set.adopt(kh);
     const d = set.endpoints.get(kh).?.disposal;
     try std.testing.expectEqualSlices(u8, &v.of(6).encode(.little), d.inline_qos);

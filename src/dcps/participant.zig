@@ -44,6 +44,7 @@ const IngressBudget = @import("../transport/ingress_budget.zig").IngressBudget;
 const TcpTransport = @import("../transport/tcp.zig").TcpTransport;
 const shmem_transport = @import("../transport/shmem/transport.zig");
 const broker_client = @import("../broker/participant_client.zig");
+const broker_inventory = @import("../broker/inventory.zig");
 const guid_gen = @import("../util/guid_gen.zig");
 const ShmemTransport = shmem_transport.ShmemTransport;
 const Composite = @import("../transport/composite.zig").Composite;
@@ -1076,8 +1077,11 @@ pub const DomainParticipantImpl = struct {
     /// the locator timer, so atomic.
     shmem_listening: std.atomic.Value(bool) = .init(false),
     /// While started with the broker enabled: the client taking this
-    /// participant to the broker's ACCEPT, beside ordinary SPDP.
+    /// participant to the broker's ACCEPT, beside ordinary SPDP, and its
+    /// origin state there. Set and cleared under `broker_mu`, which local
+    /// changes forwarded to it hold.
     broker_client: ?*broker_client.Client = null,
+    broker_mu: Mutex = .{},
     /// Routes `shmem` locators to `owned_shmem_transport`, the others to the
     /// network transport. Set only with it.
     composite: Composite = undefined,
@@ -1834,6 +1838,7 @@ pub const DomainParticipantImpl = struct {
             .metatraffic = meta,
             .tcp = self.config.transport.tcp,
             .lease_duration_ms = self.config.participant.lease_duration_ms,
+            .source = .{ .ctx = self, .cut = takeBrokerCut },
         }) catch |err| {
             const limits = broker.bootstrap.resolve() catch unreachable;
             switch (err) {
@@ -1849,13 +1854,75 @@ pub const DomainParticipantImpl = struct {
             }
             return err;
         };
+        // Local endpoint changes follow to the broker from here; what
+        // committed before is in the inventory cut.
+        self.broker_mu.lock();
+        self.broker_client = client;
+        self.broker_mu.unlock();
+        self.discovery.setEndpointObserver(.{ .ctx = self, .committed = brokerEndpointCommitted, .retracted = brokerEndpointRetracted });
         client.start() catch |err| {
             log_mod.dcps.warn("participant: cannot start its broker client ({s})", .{@errorName(err)});
-            client.stop();
-            client.destroy();
+            self.dropBrokerClient();
             return err;
         };
-        self.broker_client = client;
+    }
+
+    /// Stops the broker client, once nothing can reach it.
+    fn dropBrokerClient(self: *Self) void {
+        self.discovery.setEndpointObserver(null);
+        const client = blk: {
+            self.broker_mu.lock();
+            defer self.broker_mu.unlock();
+            const c = self.broker_client orelse return;
+            self.broker_client = null;
+            break :blk c;
+        };
+        client.stop();
+        client.destroy();
+    }
+
+    /// The broker inventory cut: this participant's SPDP sample and its
+    /// endpoints' committed announcements. In the broker client's context.
+    fn takeBrokerCut(ctx: *anyopaque, alloc: std.mem.Allocator) anyerror!broker_inventory.Cut {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        const sample = (try self.discovery.copyLocalSample(alloc)) orelse return error.NoParticipantSample;
+        defer alloc.free(sample);
+        const endpoints = try self.discovery.committedEndpoints(alloc);
+        defer {
+            for (endpoints) |e| e.deinit();
+            alloc.free(endpoints);
+        }
+        return broker_inventory.take(alloc, guidBytes(self.guid), self.origin_clock.incarnation, sample, endpoints);
+    }
+
+    fn guidBytes(g: Guid) [16]u8 {
+        return g.prefix.bytes ++ g.entity_id.entity_key ++ [_]u8{g.entity_id.entity_kind};
+    }
+
+    fn brokerEndpointCommitted(ctx: *anyopaque, kind: disc.CommittedEndpoint.Kind, guid: [16]u8, version: ?disc.origin.Version, sample: []const u8) void {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        self.broker_mu.lock();
+        defer self.broker_mu.unlock();
+        const client = self.broker_client orelse return;
+        client.noteEndpoint(if (kind == .writer) .writer else .reader, guid, version, sample);
+    }
+
+    fn brokerEndpointRetracted(ctx: *anyopaque, kind: disc.CommittedEndpoint.Kind, guid: [16]u8, removal: ?disc.origin.Version) void {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        self.broker_mu.lock();
+        defer self.broker_mu.unlock();
+        const client = self.broker_client orelse return;
+        client.noteRemoved(if (kind == .writer) .writer else .reader, guid, removal);
+    }
+
+    /// SPDP announces a new sample of this participant: the broker follows.
+    fn noteBrokerParticipant(self: *Self) void {
+        self.broker_mu.lock();
+        defer self.broker_mu.unlock();
+        const client = self.broker_client orelse return;
+        const sample = (self.discovery.copyLocalSample(self.alloc) catch return) orelse return;
+        defer self.alloc.free(sample);
+        client.noteParticipant(sample);
     }
 
     /// This participant's user-data unicast locators, given its metatraffic
@@ -1922,6 +1989,7 @@ pub const DomainParticipantImpl = struct {
         self.discovery_transport.unicastLocators(&meta, self.alloc) catch |err| return logLocatorsFailed(err);
         self.appendDataLocators(meta.items, &data) catch |err| return logLocatorsFailed(err);
         self.discovery.updateLocators(meta.items, data.items) catch |err| return logLocatorsFailed(err);
+        self.noteBrokerParticipant();
     }
 
     fn logLocatorsFailed(err: anyerror) void {
@@ -1931,11 +1999,7 @@ pub const DomainParticipantImpl = struct {
     /// Stops discovery and the receives `start` began, those it got to.
     fn stopReceiving(self: *Self) void {
         // Before discovery stops listening on the port it shares.
-        if (self.broker_client) |client| {
-            client.stop();
-            client.destroy();
-            self.broker_client = null;
-        }
+        self.dropBrokerClient();
         // Before discovery stops: the transport calls it under its lock, so
         // once this returns, it is not running.
         if (self.locator_handler_set) self.discovery_transport.setLocatorChangeHandler(null);
@@ -6379,6 +6443,7 @@ pub const DomainParticipantImpl = struct {
                 new_qos.deinit(self.alloc);
                 return DDS.RETCODE_OUT_OF_RESOURCES;
             };
+            self.noteBrokerParticipant();
         }
         self.qos.deinit(self.alloc);
         self.qos = new_qos;

@@ -376,14 +376,10 @@ pub const Participant = struct {
     }
 };
 
-/// Parses a canonical SPDP payload for broker admission: its GUID, its scope
-/// (which must be `domain_id` and `domain_tag`; an absent tag is ""), and a
-/// broker discovery descriptor with `role`. A malformed or other-scope
-/// sample is `Invalid`; one without the service or role, or with another
-/// descriptor version, is `Incompatible`.
-pub fn parseParticipant(payload: []const u8, domain_id: u32, domain_tag: []const u8, role: u16) error{ Invalid, Incompatible }!Participant {
-    const guid = (findPayloadParameter(payload, pid_participant_guid) catch return error.Invalid) orelse return error.Invalid;
-    if (guid.value.len != 16) return error.Invalid;
+/// An SPDP payload names exactly `domain_id` and `domain_tag` (an absent
+/// tag is ""), as protocol.md "Domain scope checks at record boundaries"
+/// requires of a broker client's.
+pub fn checkScope(payload: []const u8, domain_id: u32, domain_tag: []const u8) error{Invalid}!void {
     const domain = (findPayloadParameter(payload, pid_domain_id) catch return error.Invalid) orelse return error.Invalid;
     if (domain.value.len != 4 or std.mem.readInt(u32, domain.value[0..4], domain.endian) != domain_id) return error.Invalid;
     const tag: []const u8 = if (findPayloadParameter(payload, pid_domain_tag) catch return error.Invalid) |t| blk: {
@@ -393,6 +389,17 @@ pub fn parseParticipant(payload: []const u8, domain_id: u32, domain_tag: []const
         break :blk t.value[4..][0 .. n - 1];
     } else "";
     if (!std.mem.eql(u8, tag, domain_tag)) return error.Invalid;
+}
+
+/// Parses a canonical SPDP payload for broker admission: its GUID, its scope
+/// (which must be `domain_id` and `domain_tag`; an absent tag is ""), and a
+/// broker discovery descriptor with `role`. A malformed or other-scope
+/// sample is `Invalid`; one without the service or role, or with another
+/// descriptor version, is `Incompatible`.
+pub fn parseParticipant(payload: []const u8, domain_id: u32, domain_tag: []const u8, role: u16) error{ Invalid, Incompatible }!Participant {
+    const guid = (findPayloadParameter(payload, pid_participant_guid) catch return error.Invalid) orelse return error.Invalid;
+    if (guid.value.len != 16) return error.Invalid;
+    try checkScope(payload, domain_id, domain_tag);
 
     var out: Participant = .{ .guid = guid.value[0..16].*, .capabilities = .{}, .service_index = 0, .incarnation_id = null };
     // OriginVersion: the incarnation, then the revision aligned to eight.
