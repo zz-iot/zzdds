@@ -1494,15 +1494,20 @@ release notes).
 - **SHMEM transport** — not in v1; UDP covers current use cases. Possible later, alongside
   UDP/TCP. Using SHMEM for the RTPS History Cache *storage* (with RTPS/UDP scaffolding, as
   Connext does) is also possible future work; neither implies zero serialization. Locator
-  kinds, PIDs, and protocol-interface hooks exist as scaffolding
-  (`src/transport/interface.zig`, `src/rtps/pid.zig`, `src/protocol/interface.zig`).
+  kinds and protocol-interface hooks exist as scaffolding
+  (`src/transport/interface.zig`, `src/protocol/interface.zig`).
   Accepted design (RTPS over shared-memory inboxes with payloads by reference, plus
   zidl-generated loaned view types): [`design/shmem-zero-copy.md`](design/shmem-zero-copy.md).
   Its phase 4, the inbox transport with payloads still copied, is designed in
   [`design/shmem-inbox-transport.md`](design/shmem-inbox-transport.md) and implemented
   (`src/transport/shmem/`): a participant with `transport.shmem.enabled` sends user data
-  to same-host participants through their inboxes, beside UDP or TCP. It stays opt-in
-  until it has run in CI and the interop suite for a while.
+  to same-host participants through their inboxes, beside UDP or TCP. Its phase 5,
+  payloads by reference, is designed in
+  [`design/shmem-payload-segments.md`](design/shmem-payload-segments.md) and implemented
+  (`segment.zig`, `payloads.zig`): each participant lends payloads of
+  `transport.shmem.inline_below` (4 KiB) and more from its own segment, and a same-host
+  reader's DATA carries a reference (`PID_ZZDDS_PAYLOAD_REF`) instead of the bytes.
+  Shared memory stays opt-in until it has run in CI and the interop suite for a while.
 - **Reliability traffic on reliable transports (SHMEM, TCP)** — the RTPS state machines
   don't know their transport: over TCP and the planned SHMEM inboxes they still send
   periodic HEARTBEATs and ACKNACKs and still fragment at the writer's `frag_size` (16 KB
