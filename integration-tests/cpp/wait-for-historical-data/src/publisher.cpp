@@ -94,9 +94,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (HistoryEventTypeSupport::register_type(dp_handle) != 0) {
+    if (HistoryEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -130,7 +129,7 @@ int main(int argc, char **argv) {
     }
     std::printf("Create writer for topic: HistoryEvent\n");
 
-    HistoryEventDataWriter writer(dw->native_handle());
+    HistoryEventDataWriter writer(dw);
 
     // -- Historical batch: written immediately, no reader matched yet. --
     int seq = 0;

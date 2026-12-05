@@ -92,9 +92,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (TimestampEventTypeSupport::register_type(dp_handle) != 0) {
+    if (TimestampEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -129,7 +128,7 @@ int main(int argc, char **argv) {
     std::printf("Create writer for topic: TimestampEvent\n");
     std::fflush(stdout);
 
-    TimestampEventDataWriter writer(dw->native_handle());
+    TimestampEventDataWriter writer(dw);
 
     for (int waited_ms = 0; state.matched_current_count.load() < 1; waited_ms += POLL_PERIOD_MS) {
         if (waited_ms >= MATCH_TIMEOUT_MS) {

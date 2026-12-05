@@ -70,9 +70,7 @@ public:
     void on_data_available(std::shared_ptr<::DDS::DataReader> /*the_reader*/) override {
         for (;;) {
             CftEventDataReader::Sample sample{};
-            uint8_t buf[256];
-            size_t cdr_len = 0;
-            int rc = state_->reader->take(sample, buf, sizeof(buf), &cdr_len);
+            int rc = state_->reader->take(sample, nullptr, 0, nullptr);
             if (rc == DDS_RETCODE_NO_DATA) break;
             if (rc != DDS_RETCODE_OK) {
                 std::fprintf(stderr, "FAIL: take() CDR error (rc=%d)\n", rc);
@@ -134,9 +132,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (CftEventTypeSupport::register_type(dp_handle) != 0) {
+    if (CftEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -229,8 +226,8 @@ int main(int argc, char **argv) {
     std::fflush(stdout);
 
     ReaderState witness_state, filtered_state;
-    CftEventDataReader witness_reader(witness_dr->native_handle());
-    CftEventDataReader filtered_reader(filtered_dr->native_handle());
+    CftEventDataReader witness_reader(witness_dr);
+    CftEventDataReader filtered_reader(filtered_dr);
     witness_state.reader = &witness_reader;
     filtered_state.reader = &filtered_reader;
 
@@ -242,7 +239,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    CftEventDataWriter go_writer(go_dw->native_handle());
+    CftEventDataWriter go_writer(go_dw);
 
     std::printf("Subscriber: ready.\n");
     std::fflush(stdout);

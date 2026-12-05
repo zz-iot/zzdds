@@ -81,13 +81,10 @@ public:
     }
 
     void on_data_available(std::shared_ptr<::DDS::DataReader> the_reader) override {
-        PresenceBeaconDataReader reader(the_reader->native_handle());
+        PresenceBeaconDataReader reader(the_reader);
         for (;;) {
             PresenceBeaconDataReader::Sample sample{};
-            uint8_t buf[512];
-            size_t cdr_len = 0;
-
-            int rc = reader.take(sample, buf, sizeof(buf), &cdr_len);
+            int rc = reader.take(sample, nullptr, 0, nullptr);
             if (rc == DDS_RETCODE_NO_DATA) break;
             if (rc != DDS_RETCODE_OK) {
                 std::fprintf(stderr, "FAIL: take() CDR error (rc=%d)\n", rc);
@@ -128,9 +125,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (PresenceBeaconTypeSupport::register_type(dp_handle) != 0) {
+    if (PresenceBeaconTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }

@@ -45,6 +45,5 @@ parameter, resolving it internally. `_w_handle` variants exist for when
 you already have one and want to skip that lookup; this example uses the
 plain forms throughout except where it needs the handle explicitly
 (`register_instance()`'s own return value, used for the `get_key_value()`
-round-trip check). `get_key_value(handle, key_out)` takes the handle
-*first*, key output *second* — the reverse parameter order from
-`zig/registry`'s `get_key_value(key_holder_ptr, handle)`.
+round-trip check). `get_key_value(key_holder, handle)` fills the key fields
+and returns a DDS return code.

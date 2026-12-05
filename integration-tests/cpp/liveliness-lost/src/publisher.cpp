@@ -135,9 +135,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (LivelinessEventTypeSupport::register_type(dp_handle) != 0) {
+    if (LivelinessEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -160,8 +159,8 @@ int main(int argc, char **argv) {
     auto manual_dw = create_writer(dp, pub, "ManualByParticipantLivelinessTopic", ::DDS::LivelinessQosPolicyKind::MANUAL_BY_PARTICIPANT_LIVELINESS_QOS, manual_listener);
     if (!manual_dw) return 1;
 
-    LivelinessEventDataWriter auto_writer(auto_dw->native_handle());
-    LivelinessEventDataWriter manual_writer(manual_dw->native_handle());
+    LivelinessEventDataWriter auto_writer(auto_dw);
+    LivelinessEventDataWriter manual_writer(manual_dw);
 
     for (int waited_ms = 0; auto_state.matched_current_count.load() < 1 || manual_state.matched_current_count.load() < 1; waited_ms += POLL_PERIOD_MS) {
         if (waited_ms >= MATCH_TIMEOUT_MS) {

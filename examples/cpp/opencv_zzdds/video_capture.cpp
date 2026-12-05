@@ -121,7 +121,7 @@ static void write_thread(const std::atomic<bool>&           run,
                          std::shared_ptr<::DDS::DataWriter>  dw,
                          VideoCapture*                       capture)
 {
-    ovidds::FrameDataWriter frame_dw(dw->native_handle());
+    ovidds::FrameDataWriter frame_dw(dw);
 
     std::stringstream ss;
     size_t thread_id;
@@ -246,7 +246,6 @@ int main(int /*argc*/, char** /*argv*/)
         std::cerr << "Failed to create participant." << std::endl;
         return 1;
     }
-    DDS_DomainParticipant raw_part = participant->native_handle();
 
     // D3: get_qos now has out-direction C→C++ adaptation — quick sanity check.
     {
@@ -257,10 +256,7 @@ int main(int /*argc*/, char** /*argv*/)
 
     // A1: register_type now uses the IDL-scoped name "ovidds::Frame" by default.
     // A2: ovidds::FrameTypeSupport is now namespace-qualified (was ovidds_FrameTypeSupport).
-    // register_type() is a zidl-generated per-type helper, not itself part of
-    // the DDS::DomainParticipant interface, so it still takes the raw C-ABI
-    // participant handle -- that's its own documented, intended surface.
-    if (ovidds::FrameTypeSupport::register_type(raw_part, FRAME_TYPE_NAME) != 0) {
+    if (ovidds::FrameTypeSupport::register_type(participant, FRAME_TYPE_NAME) != 0) {
         std::cerr << "Failed to register Frame type." << std::endl;
         return 1;
     }

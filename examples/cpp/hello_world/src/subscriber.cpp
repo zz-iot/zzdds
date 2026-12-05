@@ -51,10 +51,7 @@ public:
     void on_data_available(std::shared_ptr<::DDS::DataReader> /*the_reader*/) override {
         for (;;) {
             HelloWorldDataReader::Sample sample{};
-            uint8_t buf[512];
-            size_t cdr_len = 0;
-
-            int rc = state_->reader->take(sample, buf, sizeof(buf), &cdr_len);
+            int rc = state_->reader->take(sample, nullptr, 0, nullptr);
             if (rc == DDS_RETCODE_NO_DATA) break;
             if (rc != DDS_RETCODE_OK) {
                 std::fprintf(stderr, "FAIL: take() CDR error (rc=%d)\n", rc);
@@ -115,9 +112,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (HelloWorldTypeSupport::register_type(dp_handle) != 0) {
+    if (HelloWorldTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -156,8 +152,7 @@ int main(int argc, char **argv) {
     }
     std::printf("Create reader for topic: HelloWorld\n");
 
-    auto dr_handle = dr->native_handle();
-    HelloWorldDataReader reader(dr_handle);
+    HelloWorldDataReader reader(dr);
     state.reader = &reader;
 
     std::printf("Subscriber: waiting for %d samples...\n", EXPECTED_SAMPLES);

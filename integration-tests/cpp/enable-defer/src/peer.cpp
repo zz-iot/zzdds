@@ -66,9 +66,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (ConfigEventTypeSupport::register_type(dp_handle) != 0) {
+    if (ConfigEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register ConfigEventTypeSupport failed\n");
         return 1;
     }
@@ -99,7 +98,7 @@ int main(int argc, char **argv) {
     }
     std::printf("Create reader for topic: ConfigTopic\n");
 
-    ConfigEventDataReader reader(dr->native_handle());
+    ConfigEventDataReader reader(dr);
 
     // Core assertion: for a window comfortably inside the configurer's own
     // pre-enable delay, matched-current-count must stay exactly 0 -- direct

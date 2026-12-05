@@ -50,13 +50,12 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (PositionTypeSupport::register_type(dp_handle) != 0) {
+    if (PositionTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register PositionTypeSupport failed\n");
         return 1;
     }
-    if (VelocityTypeSupport::register_type(dp_handle) != 0) {
+    if (VelocityTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register VelocityTypeSupport failed\n");
         return 1;
     }
@@ -111,8 +110,8 @@ int main(int argc, char **argv) {
     }
     std::printf("Create reader for topic: Velocity\n");
 
-    PositionDataReader position_reader(position_dr->native_handle());
-    VelocityDataReader velocity_reader(velocity_dr->native_handle());
+    PositionDataReader position_reader(position_dr);
+    VelocityDataReader velocity_reader(velocity_dr);
 
     auto ws = ::DDS::WaitSet::create();
     if (!ws) {

@@ -123,9 +123,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (SessionEventTypeSupport::register_type(dp_handle) != 0) {
+    if (SessionEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register SessionEventTypeSupport failed\n");
         return 1;
     }
@@ -225,9 +224,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    SessionEventDataWriter out1_writer(out1_dw->native_handle());
-    SessionEventDataWriter out2_writer(out2_dw->native_handle());
-    SessionEventDataReader in_reader(in_dr->native_handle());
+    SessionEventDataWriter out1_writer(out1_dw);
+    SessionEventDataWriter out2_writer(out2_dw);
+    SessionEventDataReader in_reader(in_dr);
 
     // Gate writes on the peer's reader actually being registered, not just
     // matched -- see docs/design/integration-test-tier.md's raw-loan/

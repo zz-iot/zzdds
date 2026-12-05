@@ -44,7 +44,6 @@ for the example scenario files.
 
 ## Notes
 
-Every entity's `native_handle()` (used throughout to bridge into the
-generated `ShapeTypeDataWriter`/`ShapeTypeDataReader` wrapper classes) is a
-plain virtual on the abstract interface — call it directly on whatever
-`shared_ptr<DDS::...>` a factory method returned, no cast needed.
+Type registration takes the participant object directly.
+`ShapeTypeDataWriter` and `ShapeTypeDataReader` take the C++ entities returned by
+the publisher and subscriber.

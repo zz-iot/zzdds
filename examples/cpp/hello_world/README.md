@@ -45,7 +45,7 @@ Entities returned by zzdds's factory methods (`create_topic`,
 (used in `publisher.cpp` to install `on_reliable_reader_ready`) a real,
 valid upcast rather than a cast between unrelated types — `set_listener_ex`
 is a zzdds extension not part of the plain `DDS::DataWriter` interface, so
-reaching it needs that cast. `native_handle()` (used to get the raw handle
-each generated `HelloWorldDataWriter`/`HelloWorldDataReader` wrapper
-constructor needs) is a plain virtual on every entity interface and doesn't
-need any cast at all.
+reaching it needs that cast.
+
+The generated type registration and typed reader and writer constructors
+accept the C++ entity objects returned by the factory methods directly.
