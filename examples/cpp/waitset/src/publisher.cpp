@@ -140,9 +140,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (WaitsetSampleTypeSupport::register_type(dp_handle) != 0) {
+    if (WaitsetSampleTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -234,7 +233,7 @@ int main(int argc, char **argv) {
 
     // ── Write samples: priority = count ──────────────────────────────────
 
-    WaitsetSampleDataWriter writer(dw->native_handle());
+    WaitsetSampleDataWriter writer(dw);
     for (int i = 0; i < SAMPLE_COUNT; i++) {
         WaitsetSample sample;
         sample.count = i;
