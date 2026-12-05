@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    if (PayloadFrameTypeSupport::register_type(dp->native_handle()) != 0) {
+    if (PayloadFrameTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
     }
     std::printf("Create writer for topic: PayloadFrame\n");
     std::fflush(stdout);
-    PayloadFrameDataWriter writer(dw->native_handle());
+    PayloadFrameDataWriter writer(dw);
 
     for (int waited_ms = 0; writer_matched(dw) < 1; waited_ms += POLL_PERIOD_MS) {
         if (waited_ms >= MATCH_TIMEOUT_MS) {

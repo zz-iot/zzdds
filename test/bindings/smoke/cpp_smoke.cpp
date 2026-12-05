@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 
 static void check(int rc) {
@@ -43,6 +44,15 @@ int main() {
     DDS_DataReader null_reader{};
     BindingSmokeStatusDataReader typed_reader(null_reader);
     (void)typed_reader;
+
+    std::shared_ptr<DDS::DomainParticipant> no_participant;
+    assert(BindingSmokeStatusTypeSupport::register_type(no_participant) == DDS_RETCODE_BAD_PARAMETER);
+
+    BindingSmokeStatusDataWriter object_writer(std::shared_ptr<DDS::DataWriter>{});
+    assert(object_writer.write(sample) == DDS_RETCODE_BAD_PARAMETER);
+    BindingSmokeStatusDataReader object_reader(std::shared_ptr<DDS::DataReader>{});
+    BindingSmokeStatusDataReader::Sample absent{};
+    assert(object_reader.take(absent, nullptr, 0, nullptr) == DDS_RETCODE_BAD_PARAMETER);
 
     return 0;
 }

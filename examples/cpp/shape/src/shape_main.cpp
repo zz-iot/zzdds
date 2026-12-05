@@ -357,8 +357,7 @@ int run_publisher(std::shared_ptr<::DDS::DomainParticipant> dp, std::shared_ptr<
             std::fprintf(stderr, "FAIL: create_datawriter returned null\n");
             return 1;
         }
-        auto dw_handle = dw_handles[i]->native_handle();
-        typed_writers[i] = std::make_unique<ShapeTypeDataWriter>(dw_handle, xcdr_version);
+        typed_writers[i] = std::make_unique<ShapeTypeDataWriter>(dw_handles[i], xcdr_version);
         std::printf("Create writer for topic: %s color: %s\n", tn.c_str(), base_color.c_str());
     }
 
@@ -578,8 +577,7 @@ int run_subscriber(std::shared_ptr<::DDS::DomainParticipant> dp, std::shared_ptr
             std::fprintf(stderr, "FAIL: create_datareader returned null\n");
             return 1;
         }
-        auto dr_handle = dr_handles[i]->native_handle();
-        typed_readers[i] = std::make_unique<ShapeTypeDataReader>(dr_handle);
+        typed_readers[i] = std::make_unique<ShapeTypeDataReader>(dr_handles[i]);
     }
 
     /* Maps instance_handle -> color for recovering key identity from
@@ -675,12 +673,9 @@ int run_subscriber(std::shared_ptr<::DDS::DomainParticipant> dp, std::shared_ptr
                 for (;;) {
                     ShapeTypeDataReader::Sample sample;
                     sample.info = DDS_SampleInfo{};
-                    uint8_t buf[512];
-                    size_t cdr_len = 0;
-
                     int rc = opts.take_read
-                        ? typed_readers[ti]->take(sample, buf, sizeof(buf), &cdr_len)
-                        : typed_readers[ti]->take_next_instance(sample, DDS_HANDLE_NIL, buf, sizeof(buf), &cdr_len);
+                        ? typed_readers[ti]->take(sample, nullptr, 0, nullptr)
+                        : typed_readers[ti]->take_next_instance(sample, DDS_HANDLE_NIL, nullptr, 0, nullptr);
 
                     if (rc != DDS_RETCODE_OK || !sample.info.valid_data) {
                         if (rc == DDS_RETCODE_OK && !sample.info.valid_data &&
@@ -960,9 +955,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "failed to create participant on domain %u\n", opts.domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (ShapeTypeTypeSupport::register_type(dp_handle) != 0) {
+    if (ShapeTypeTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "registerTypeSupport() failed\n");
         return 1;
     }

@@ -95,13 +95,12 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (PositionTypeSupport::register_type(dp_handle) != 0) {
+    if (PositionTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register PositionTypeSupport failed\n");
         return 1;
     }
-    if (VelocityTypeSupport::register_type(dp_handle) != 0) {
+    if (VelocityTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register VelocityTypeSupport failed\n");
         return 1;
     }
@@ -172,8 +171,8 @@ int main(int argc, char **argv) {
         usleep(POLL_PERIOD_MS * 1000);
     }
 
-    PositionDataWriter position_writer(position_dw->native_handle());
-    VelocityDataWriter velocity_writer(velocity_dw->native_handle());
+    PositionDataWriter position_writer(position_dw);
+    VelocityDataWriter velocity_writer(velocity_dw);
 
     for (int group_id = 0; group_id < GROUP_COUNT; group_id++) {
         if (pub->begin_coherent_changes() != ::DDS::RETCODE_OK) {

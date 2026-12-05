@@ -66,7 +66,6 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
     std::printf("Bystander: ready.\n");
     std::fflush(stdout);
 
@@ -75,7 +74,7 @@ int main(int argc, char **argv) {
     // and ignore this participant before the writer below ever announces.
     sleep(PRE_WRITER_DELAY_S);
 
-    if (IgnoreEventTypeSupport::register_type(dp_handle) != 0) {
+    if (IgnoreEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -101,7 +100,7 @@ int main(int argc, char **argv) {
     }
     std::printf("Bystander: created writer for ParticipantIgnoredTopic.\n");
 
-    IgnoreEventDataWriter writer(dw->native_handle());
+    IgnoreEventDataWriter writer(dw);
     for (int seq = 0; seq < SAMPLE_COUNT; seq++) {
         ::IgnoreEvent ev;
         ev.seq = seq;

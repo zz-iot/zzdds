@@ -65,9 +65,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (StatusEventTypeSupport::register_type(dp_handle) != 0) {
+    if (StatusEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register StatusEventTypeSupport failed\n");
         return 1;
     }
@@ -113,8 +112,8 @@ int main(int argc, char **argv) {
     }
     std::printf("Create reader for topic: SyncTopic\n");
 
-    ::StatusEventDataReader rejected_reader(rejected_dr->native_handle());
-    ::StatusEventDataReader sync_reader(sync_dr->native_handle());
+    ::StatusEventDataReader rejected_reader(rejected_dr);
+    ::StatusEventDataReader sync_reader(sync_dr);
 
     std::vector<::StatusEvent> values(MAX_SAMPLES);
     std::vector<DDS_SampleInfo> infos(MAX_SAMPLES);
@@ -148,7 +147,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     std::printf("Create reader for topic: LostTopic\n");
-    ::StatusEventDataReader lost_reader(lost_dr->native_handle());
+    ::StatusEventDataReader lost_reader(lost_dr);
 
     // RejectedTopic: deliberately never drained until now. Confirm
     // rejection happened, then take whatever made it through.

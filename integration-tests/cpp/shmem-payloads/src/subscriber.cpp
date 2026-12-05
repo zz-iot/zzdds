@@ -128,7 +128,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    if (PayloadFrameTypeSupport::register_type(dp->native_handle()) != 0) {
+    if (PayloadFrameTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -154,7 +154,7 @@ int main(int argc, char **argv) {
     std::printf("Create reader for topic: PayloadFrame\n");
     std::printf("Subscriber: ready.\n");
     std::fflush(stdout);
-    PayloadFrameDataReader reader(dr->native_handle());
+    PayloadFrameDataReader reader(dr);
 
     const int want = mode == Mode::late ? LATE_MIN : mode == Mode::hold ? hold : count;
     const bool take = mode == Mode::normal || mode == Mode::late;

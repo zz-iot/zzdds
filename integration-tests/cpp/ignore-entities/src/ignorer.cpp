@@ -74,9 +74,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (IgnoreEventTypeSupport::register_type(dp_handle) != 0) {
+    if (IgnoreEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -242,7 +241,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_datawriter(real, SubscriptionIgnoredTopic) failed\n");
         return 1;
     }
-    IgnoreEventDataWriter sub_ignored_writer(sub_ignored_dw->native_handle());
+    IgnoreEventDataWriter sub_ignored_writer(sub_ignored_dw);
     for (int seq = 0; seq < SAMPLE_COUNT; seq++) {
         ::IgnoreEvent ev;
         ev.seq = seq;
@@ -282,17 +281,15 @@ int main(int argc, char **argv) {
     // consider *themselves* matched from their own side. What must never
     // happen is this reader's own take() ever surfacing one of their
     // samples.
-    IgnoreEventDataReader topic_ignored_reader(topic_ignored_dr->native_handle());
-    IgnoreEventDataReader pub_ignored_reader(pub_ignored_dr->native_handle());
+    IgnoreEventDataReader topic_ignored_reader(topic_ignored_dr);
+    IgnoreEventDataReader pub_ignored_reader(pub_ignored_dr);
     for (int which = 0; which < 2; which++) {
         IgnoreEventDataReader &reader = which == 0 ? topic_ignored_reader : pub_ignored_reader;
         const char *label = which == 0 ? "TopicIgnoredTopic" : "PublicationIgnoredTopic";
         int taken_count = 0;
         for (;;) {
             IgnoreEventDataReader::Sample sample{};
-            uint8_t buf[512];
-            size_t cdr_len = 0;
-            int rc = reader.take(sample, buf, sizeof(buf), &cdr_len);
+            int rc = reader.take(sample, nullptr, 0, nullptr);
             if (rc == DDS_RETCODE_NO_DATA) break;
             if (rc != DDS_RETCODE_OK) {
                 std::fprintf(stderr, "FAIL: take(%s) CDR error (rc=%d)\n", label, rc);
@@ -324,7 +321,7 @@ int main(int argc, char **argv) {
         if (control_status.current_count > 0) control_matched = true; else usleep(POLL_PERIOD_MS * 1000);
     }
 
-    IgnoreEventDataReader control_reader(control_dr->native_handle());
+    IgnoreEventDataReader control_reader(control_dr);
     int received = 0;
     int32_t last_seq = -1;
     for (int waited_ms = 0; received < SAMPLE_COUNT; waited_ms += POLL_PERIOD_MS) {
@@ -333,9 +330,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         IgnoreEventDataReader::Sample sample{};
-        uint8_t buf[512];
-        size_t cdr_len = 0;
-        int rc = control_reader.take(sample, buf, sizeof(buf), &cdr_len);
+        int rc = control_reader.take(sample, nullptr, 0, nullptr);
         if (rc == DDS_RETCODE_OK && sample.info.valid_data) {
             if (sample.value.seq != last_seq + 1) {
                 std::fprintf(stderr, "FAIL: ControlTopic out-of-order sample, expected seq=%d got seq=%d\n", last_seq + 1, sample.value.seq);

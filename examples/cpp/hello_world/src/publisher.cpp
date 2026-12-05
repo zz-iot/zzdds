@@ -94,9 +94,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (HelloWorldTypeSupport::register_type(dp_handle) != 0) {
+    if (HelloWorldTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -136,8 +135,7 @@ int main(int argc, char **argv) {
     }
     std::printf("Create writer for topic: HelloWorld\n");
 
-    auto dw_handle = dw->native_handle();
-    HelloWorldDataWriter writer(dw_handle);
+    HelloWorldDataWriter writer(dw);
 
     // Wait for a reliable reader to complete the AckNack/Heartbeat handshake
     // before writing anything -- the whole point of the extension.

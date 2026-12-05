@@ -16,9 +16,8 @@
  *  - Entity creation: via the generated C++ DDS::DomainParticipant/DDS::Subscriber
  *    create_* methods (default-value() QoS structs, not nullptr)
  *
- * To get the ovidds::FrameDataReader typed wrapper inside on_data_available,
- * we call native_handle() directly on the shared_ptr<DDS::DataReader> — it is
- * now declared as a pure virtual on the abstract DataReader interface.
+ * The listener passes its DDS::DataReader object directly to the generated
+ * ovidds::FrameDataReader adapter.
  *
  * No display in CI: imshow()/waitKey() need a real GUI backend (X11/Wayland),
  * which aborts rather than failing gracefully when $DISPLAY isn't set. This
@@ -82,7 +81,7 @@ public:
     }
 
     void on_data_available(std::shared_ptr<::DDS::DataReader> the_reader) override {
-        ovidds::FrameDataReader frame_dr(the_reader->native_handle());
+        ovidds::FrameDataReader frame_dr(the_reader);
 
         ovidds::FrameDataReader::Loan loan;
         if (frame_dr.take_loaned(loan) != DDS_RETCODE_OK)
@@ -163,13 +162,8 @@ int main(int /*argc*/, char** /*argv*/)
         std::cerr << "Failed to create participant." << std::endl;
         return 1;
     }
-    DDS_DomainParticipant raw_part = participant->native_handle();
 
-    // register_type() is a zidl-generated per-type helper, not itself part of
-    // the DDS::DomainParticipant interface, so it still takes the raw C-ABI
-    // participant handle -- that's its own documented, intended surface (see
-    // video_capture.cpp's matching comment).
-    if (ovidds::FrameTypeSupport::register_type(raw_part, FRAME_TYPE_NAME) != 0) {
+    if (ovidds::FrameTypeSupport::register_type(participant, FRAME_TYPE_NAME) != 0) {
         std::cerr << "Failed to register Frame type." << std::endl;
         return 1;
     }

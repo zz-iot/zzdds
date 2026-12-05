@@ -80,9 +80,8 @@ int main() {
         std::fprintf(stderr, "FAIL: create_participant returned null\n");
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    check(SensorSampleTypeSupport::register_type(dp_handle), "register_type");
+    check(SensorSampleTypeSupport::register_type(dp), "register_type");
 
     auto topic = dp->create_topic(
         "SensorTopic", "SensorSample", ::DDS::TopicQos::default_value(), nullptr, 0);
@@ -90,7 +89,6 @@ int main() {
         std::fprintf(stderr, "FAIL: create_topic returned null\n");
         return 1;
     }
-
 
     auto sub = dp->create_subscriber(::DDS::SubscriberQos::default_value(), nullptr, 0);
     if (!sub) {
@@ -103,11 +101,10 @@ int main() {
         std::fprintf(stderr, "FAIL: create_datareader returned null\n");
         return 1;
     }
-    auto dr_handle = dr->native_handle();
 
-    SensorSampleDataReader typed_reader(dr_handle);
+    SensorSampleDataReader typed_reader(dr);
 
-    check(SensorLogTypeSupport::register_type(dp_handle), "register_type (SensorLog)");
+    check(SensorLogTypeSupport::register_type(dp), "register_type (SensorLog)");
 
     auto log_topic = dp->create_topic(
         "SensorLogTopic", "SensorLog", ::DDS::TopicQos::default_value(), nullptr, 0);
@@ -121,9 +118,8 @@ int main() {
         std::fprintf(stderr, "FAIL: create_datareader (SensorLog) returned null\n");
         return 1;
     }
-    auto log_dr_handle = log_dr->native_handle();
 
-    SensorLogDataReader log_reader(log_dr_handle);
+    SensorLogDataReader log_reader(log_dr);
 
     // Wait for discovery to match both readers before arming the guard:
     // SPDP/SEDP built-in discovery endpoints spawn a heartbeat thread per
@@ -224,9 +220,7 @@ int main() {
         // (key data, no real payload) is never misread as one with real data.
         SensorSampleDataReader::Sample sample;
         sample.info = DDS_SampleInfo{};
-        uint8_t buf[256];
-        size_t cdr_len = 0;
-        int rc = typed_reader.take(sample, buf, sizeof(buf), &cdr_len);
+        int rc = typed_reader.take(sample, nullptr, 0, nullptr);
         if (rc == 0 && sample.info.valid_data) {
             std::printf("  received sample: id=%u temp=%.1fC label=%s\n",
                         sample.value.sensor_id, sample.value.temperature_c,
@@ -242,9 +236,7 @@ int main() {
          elapsed_ms += 50) {
         SensorLogDataReader::Sample sample;
         sample.info = DDS_SampleInfo{};
-        uint8_t buf[512];
-        size_t cdr_len = 0;
-        int rc = log_reader.take(sample, buf, sizeof(buf), &cdr_len);
+        int rc = log_reader.take(sample, nullptr, 0, nullptr);
         if (rc == 0 && sample.info.valid_data) {
             std::printf("  received log: id=%u message=\"%s\" readings=[",
                         sample.value.sensor_id, sample.value.log_message.c_str());

@@ -79,9 +79,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (IgnoreEventTypeSupport::register_type(dp_handle) != 0) {
+    if (IgnoreEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -123,8 +122,8 @@ int main(int argc, char **argv) {
     // Write a few samples on TopicIgnoredTopic and PublicationIgnoredTopic
     // right away -- both writers exist continuously from here on, giving
     // the ignorer's readers every real opportunity to (wrongly) match.
-    IgnoreEventDataWriter topic_ignored_writer(topic_ignored_dw->native_handle());
-    IgnoreEventDataWriter pub_ignored_writer(pub_ignored_dw->native_handle());
+    IgnoreEventDataWriter topic_ignored_writer(topic_ignored_dw);
+    IgnoreEventDataWriter pub_ignored_writer(pub_ignored_dw);
     for (int seq = 0; seq < SAMPLE_COUNT; seq++) {
         ::IgnoreEvent ev;
         ev.seq = seq;
@@ -145,13 +144,11 @@ int main(int argc, char **argv) {
     // (post-ignore) writer never adds this reader as a matched proxy --
     // meaning this reader, however its own SEDP match status reports
     // itself, must never actually receive any of that writer's samples.
-    IgnoreEventDataReader sub_ignored_reader(sub_ignored_dr->native_handle());
+    IgnoreEventDataReader sub_ignored_reader(sub_ignored_dr);
     int taken_count = 0;
     for (;;) {
         IgnoreEventDataReader::Sample sample{};
-        uint8_t buf[512];
-        size_t cdr_len = 0;
-        int rc = sub_ignored_reader.take(sample, buf, sizeof(buf), &cdr_len);
+        int rc = sub_ignored_reader.take(sample, nullptr, 0, nullptr);
         if (rc == DDS_RETCODE_NO_DATA) break;
         if (rc != DDS_RETCODE_OK) {
             std::fprintf(stderr, "FAIL: take(SubscriptionIgnoredTopic) CDR error (rc=%d)\n", rc);
@@ -185,7 +182,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    IgnoreEventDataWriter control_writer(control_dw->native_handle());
+    IgnoreEventDataWriter control_writer(control_dw);
     for (int seq = 0; seq < SAMPLE_COUNT; seq++) {
         ::IgnoreEvent ev;
         ev.seq = seq;

@@ -107,9 +107,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", opts.domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (DiscoveryPingTypeSupport::register_type(dp_handle) != 0) {
+    if (DiscoveryPingTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -179,8 +178,7 @@ int main(int argc, char **argv) {
     }
     std::printf("Create writer for topic: %s\n", TOPIC_NAME);
 
-    auto dw_handle = dw->native_handle();
-    DiscoveryPingDataWriter writer(dw_handle);
+    DiscoveryPingDataWriter writer(dw);
 
     for (int waited_ms = 0; !state.reader_ready.load(); waited_ms += POLL_PERIOD_MS) {
         if (waited_ms >= READER_READY_TIMEOUT_MS) {

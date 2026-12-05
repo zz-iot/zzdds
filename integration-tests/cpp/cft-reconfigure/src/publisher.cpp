@@ -100,9 +100,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (CftEventTypeSupport::register_type(dp_handle) != 0) {
+    if (CftEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register_type failed\n");
         return 1;
     }
@@ -157,8 +156,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    CftEventDataWriter writer(dw->native_handle());
-    CftEventDataReader go_reader(go_dr->native_handle());
+    CftEventDataWriter writer(dw);
+    CftEventDataReader go_reader(go_dr);
 
     // -- Wait for both of the subscriber's readers (witness + filtered) to
     // match before writing anything, so phase1 is guaranteed to actually
@@ -195,9 +194,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         CftEventDataReader::Sample sample{};
-        uint8_t buf[256];
-        size_t cdr_len = 0;
-        int rc = go_reader.take(sample, buf, sizeof(buf), &cdr_len);
+        int rc = go_reader.take(sample, nullptr, 0, nullptr);
         if (rc == DDS_RETCODE_OK && sample.info.valid_data) {
             got_go = true;
             break;

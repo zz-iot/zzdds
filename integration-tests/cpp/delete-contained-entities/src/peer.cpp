@@ -105,9 +105,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (SessionEventTypeSupport::register_type(dp_handle) != 0) {
+    if (SessionEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register SessionEventTypeSupport failed\n");
         return 1;
     }
@@ -175,9 +174,9 @@ int main(int argc, char **argv) {
     }
     std::printf("Create reader for topic: SessionOut2\n");
 
-    SessionEventDataWriter in_writer(in_dw->native_handle());
-    SessionEventDataReader out1_reader(out1_dr->native_handle());
-    SessionEventDataReader out2_reader(out2_dr->native_handle());
+    SessionEventDataWriter in_writer(in_dw);
+    SessionEventDataReader out1_reader(out1_dr);
+    SessionEventDataReader out2_reader(out2_dr);
 
     // Gate on the session's reader actually being registered, not just
     // matched -- see session.cpp's matching comment for why.

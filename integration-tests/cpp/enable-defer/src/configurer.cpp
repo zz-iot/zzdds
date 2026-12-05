@@ -100,7 +100,6 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
     // Get-mutate-set, not a from-scratch QoS literal -- avoids clobbering any
     // other participant QoS field (see examples/c/shape's shape_main.c fix
@@ -117,7 +116,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (ConfigEventTypeSupport::register_type(dp_handle) != 0) {
+    if (ConfigEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register ConfigEventTypeSupport failed\n");
         return 1;
     }
@@ -169,7 +168,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    ConfigEventDataWriter writer(dw->native_handle());
+    ConfigEventDataWriter writer(dw);
 
     // Core assertion #1: write() on a still-disabled writer must fail with
     // NOT_ENABLED, not silently succeed.

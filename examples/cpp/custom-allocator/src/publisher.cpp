@@ -92,9 +92,8 @@ int main() {
         std::fprintf(stderr, "FAIL: create_participant returned null\n");
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    check(SensorSampleTypeSupport::register_type(dp_handle), "register_type");
+    check(SensorSampleTypeSupport::register_type(dp), "register_type");
 
     auto topic = dp->create_topic(
         "SensorTopic", "SensorSample", ::DDS::TopicQos::default_value(), nullptr, 0);
@@ -102,7 +101,6 @@ int main() {
         std::fprintf(stderr, "FAIL: create_topic returned null\n");
         return 1;
     }
-
 
     auto pub = dp->create_publisher(::DDS::PublisherQos::default_value(), nullptr, 0);
     if (!pub) {
@@ -115,16 +113,15 @@ int main() {
         std::fprintf(stderr, "FAIL: create_datawriter returned null\n");
         return 1;
     }
-    auto dw_handle = dw->native_handle();
 
-    SensorSampleDataWriter typed_writer(dw_handle);
+    SensorSampleDataWriter typed_writer(dw);
 
     // Milestone 2: SensorLog has an unbounded string and sequence -- writing
     // it needs no heap at all (the fields just get assigned from this
     // process's own stack data), but it exercises the writer's CDR encoding
     // of unbounded fields on the wire, which the subscriber's decode side
     // then has to handle.
-    check(SensorLogTypeSupport::register_type(dp_handle), "register_type (SensorLog)");
+    check(SensorLogTypeSupport::register_type(dp), "register_type (SensorLog)");
 
     auto log_topic = dp->create_topic(
         "SensorLogTopic", "SensorLog", ::DDS::TopicQos::default_value(), nullptr, 0);
@@ -138,9 +135,8 @@ int main() {
         std::fprintf(stderr, "FAIL: create_datawriter (SensorLog) returned null\n");
         return 1;
     }
-    auto log_dw_handle = log_dw->native_handle();
 
-    SensorLogDataWriter log_writer(log_dw_handle);
+    SensorLogDataWriter log_writer(log_dw);
 
     std::printf("publisher: writing %d samples on domain %d...\n", SAMPLE_COUNT, DOMAIN_ID);
 

@@ -95,9 +95,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: create_participant() failed on domain %u\n", domain_id);
         return 1;
     }
-    auto dp_handle = dp->native_handle();
 
-    if (StatusEventTypeSupport::register_type(dp_handle) != 0) {
+    if (StatusEventTypeSupport::register_type(dp) != 0) {
         std::fprintf(stderr, "FAIL: register StatusEventTypeSupport failed\n");
         return 1;
     }
@@ -153,7 +152,7 @@ int main(int argc, char **argv) {
     std::printf("Create writer for topic: LostTopic\n");
 
     {
-        ::StatusEventDataWriter lost_writer(lost_dw->native_handle());
+        ::StatusEventDataWriter lost_writer(lost_dw);
         for (int seq = 0; seq < 5; seq++) {
             ::StatusEvent ev;
             ev.seq = seq;
@@ -198,7 +197,7 @@ int main(int argc, char **argv) {
         usleep(POLL_PERIOD_MS * 1000);
     }
 
-    ::StatusEventDataWriter rejected_writer(rejected_dw->native_handle());
+    ::StatusEventDataWriter rejected_writer(rejected_dw);
     // The subscriber deliberately does not drain RejectedTopic until it has
     // confirmed rejection happened, so no reader-side consumption race is
     // possible here regardless of exact write timing.
@@ -212,7 +211,7 @@ int main(int argc, char **argv) {
     }
     std::printf("Publisher: wrote 5 samples on RejectedTopic (up to 2 expected rejected).\n");
 
-    ::StatusEventDataWriter sync_writer(sync_dw->native_handle());
+    ::StatusEventDataWriter sync_writer(sync_dw);
     ::StatusEvent sync_ev;
     sync_ev.seq = 0;
     if (sync_writer.write(sync_ev) != 0) {
