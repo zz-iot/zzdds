@@ -1313,7 +1313,7 @@ pub const SedpEndpoints = struct {
     fn handleEndpointChange(self: *Self, ch: *const CacheChange, is_writer: bool) void {
         if (ch.kind != .alive) return;
         const cbs = self.callbacks orelse return;
-        self.emitEndpoint(ch.data, is_writer, .direct, self.fromZzdds(ch.writer_guid.prefix), cbs);
+        _ = self.emitEndpoint(ch.data, is_writer, .direct, self.fromZzdds(ch.writer_guid.prefix), cbs);
     }
 
     /// Where an endpoint announcement came from, which decides its origin
@@ -1321,33 +1321,33 @@ pub const SedpEndpoints = struct {
     pub const EndpointSource = union(enum) {
         /// SEDP: as the participant made itself known over SPDP.
         direct,
-        /// The broker's view: its record's version, and its participant's
-        /// locators from the participant's record.
-        broker: struct {
-            version: origin.Version,
-            unicast_for_data: []const Locator,
-            multicast_for_data: []const Locator,
-            /// Whether its origin is a zzdds participant.
-            zzdds: bool,
-        },
+        /// The broker's view.
+        broker: BrokerSource,
+    };
+
+    /// A broker record's version, and its participant's locators from the
+    /// participant's record.
+    pub const BrokerSource = struct {
+        version: origin.Version,
+        unicast_for_data: []const Locator,
+        multicast_for_data: []const Locator,
+        /// Whether its origin is a zzdds participant.
+        zzdds: bool,
     };
 
     /// A broker record of an endpoint, as SEDP's own announcements are:
-    /// decoded and handed to `cbs`.
-    pub fn deliverBrokerEndpoint(self: *Self, payload: []const u8, is_writer: bool, source: EndpointSource, cbs: *const Callbacks) void {
-        self.emitEndpoint(payload, is_writer, source, switch (source) {
-            .direct => false,
-            .broker => |b| b.zzdds,
-        }, cbs);
+    /// decoded and handed to `cbs`, if given. Whether SEDP would deliver it.
+    pub fn deliverBrokerEndpoint(self: *Self, payload: []const u8, is_writer: bool, source: BrokerSource, cbs: ?*const Callbacks) bool {
+        return self.emitEndpoint(payload, is_writer, .{ .broker = source }, source.zzdds, cbs);
     }
 
     /// `zzdds`: whether the sample comes from a zzdds participant, whose
     /// own locator kinds it reads.
-    fn emitEndpoint(self: *Self, payload: []const u8, is_writer: bool, source: EndpointSource, zzdds: bool, cbs: *const Callbacks) void {
+    fn emitEndpoint(self: *Self, payload: []const u8, is_writer: bool, source: EndpointSource, zzdds: bool, cbs: ?*const Callbacks) bool {
         if (is_writer) {
             var ep = decodeEndpointT(Disc.DiscoveredWriterData, self.alloc, payload, zzdds) catch |err| {
                 log.sedp.warn("sedp: failed to decode writer announcement: {s}", .{@errorName(err)});
-                return;
+                return false;
             };
             defer ep.deinit();
             // A writer keeping the DDS default (RELIABLE) MAY omit PID_RELIABILITY
@@ -1358,18 +1358,18 @@ pub const SedpEndpoints = struct {
             // A sample without its topic and type, which have no default,
             // is no announcement: a disposal's key-only payload, say, which
             // the reliable reader takes to consume its sequence number.
-            if (ep.data.topicName.len == 0 or ep.data.typeName.len == 0) return;
+            if (ep.data.topicName.len == 0 or ep.data.typeName.len == 0) return false;
             const g = guidFromBytes(&ep.data.writerGuid);
             const version = self.versionOf(g.prefix, source, ep.data.unknown_params, ep.little_endian) catch {
                 log.sedp.warn("sedp: dropped a writer announcement with a malformed origin version", .{});
-                return;
+                return false;
             };
             var eff = self.locatorsFor(g.prefix, source, ep.unicast, ep.multicast);
             defer eff.deinit(self.alloc);
-            if (!eff.reachable) return;
+            if (!eff.reachable) return false;
             const pnames = partitionNamesOwned(self.alloc, ep.data.unknown_params, ep.data.partition, ep.little_endian) catch |err| {
                 log.sedp.warn("sedp: writer partition-name decode failed: {s}", .{@errorName(err)});
-                return;
+                return false;
             };
             defer if (pnames.len > 0) self.alloc.free(pnames);
             const wd = WriterData{
@@ -1385,11 +1385,12 @@ pub const SedpEndpoints = struct {
                 .origin = version,
                 .raw_parameter_list = payload,
             };
-            cbs.on_writer_discovered(cbs.ctx, &wd);
+            if (cbs) |c| c.on_writer_discovered(c.ctx, &wd);
+            return true;
         } else {
             var ep = decodeEndpointT(Disc.DiscoveredReaderData, self.alloc, payload, zzdds) catch |err| {
                 log.sedp.warn("sedp: failed to decode reader announcement: {s}", .{@errorName(err)});
-                return;
+                return false;
             };
             defer ep.deinit();
             // Reader default is BEST_EFFORT; a reader that keeps it MAY omit
@@ -1399,18 +1400,18 @@ pub const SedpEndpoints = struct {
             // A sample without its topic and type, which have no default,
             // is no announcement: a disposal's key-only payload, say, which
             // the reliable reader takes to consume its sequence number.
-            if (ep.data.topicName.len == 0 or ep.data.typeName.len == 0) return;
+            if (ep.data.topicName.len == 0 or ep.data.typeName.len == 0) return false;
             const g = guidFromBytes(&ep.data.readerGuid);
             const version = self.versionOf(g.prefix, source, ep.data.unknown_params, ep.little_endian) catch {
                 log.sedp.warn("sedp: dropped a reader announcement with a malformed origin version", .{});
-                return;
+                return false;
             };
             var eff = self.locatorsFor(g.prefix, source, ep.unicast, ep.multicast);
             defer eff.deinit(self.alloc);
-            if (!eff.reachable) return;
+            if (!eff.reachable) return false;
             const pnames = partitionNamesOwned(self.alloc, ep.data.unknown_params, ep.data.partition, ep.little_endian) catch |err| {
                 log.sedp.warn("sedp: reader partition-name decode failed: {s}", .{@errorName(err)});
-                return;
+                return false;
             };
             defer if (pnames.len > 0) self.alloc.free(pnames);
             const rd = ReaderData{
@@ -1425,7 +1426,8 @@ pub const SedpEndpoints = struct {
                 .origin = version,
                 .raw_parameter_list = payload,
             };
-            cbs.on_reader_discovered(cbs.ctx, &rd);
+            if (cbs) |c| c.on_reader_discovered(c.ctx, &rd);
+            return true;
         }
     }
 
