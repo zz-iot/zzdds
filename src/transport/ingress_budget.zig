@@ -124,7 +124,12 @@ pub const IngressBudget = struct {
 
     /// The most bytes one peer may hold: larger data is never admitted.
     pub fn maxPeerBytes(self: *const IngressBudget) usize {
-        return self.byte_limit / 4 * 3 + self.byte_limit % 4 * 3 / 4;
+        return peerShare(self.byte_limit);
+    }
+
+    /// What one peer may hold of a budget of `byte_limit` bytes: three quarters.
+    pub fn peerShare(byte_limit: usize) usize {
+        return byte_limit / 4 * 3 + byte_limit % 4 * 3 / 4;
     }
 
     /// Records queued now, for diagnostics and tests.

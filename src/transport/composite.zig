@@ -56,6 +56,8 @@ pub const Composite = struct {
                 .close = vtClose,
                 .connection_generation = vtConnectionGeneration,
                 .reports_loss = vtReportsLoss,
+                .blocks_when_full = vtBlocksWhenFull,
+                .max_message = vtMaxMessage,
             },
         };
     }
@@ -147,6 +149,15 @@ pub const Composite = struct {
 
     fn vtReportsLoss(ctx: *anyopaque, loc: *const Locator) bool {
         return of(ctx).side(loc).reportsLoss(loc);
+    }
+
+    fn vtBlocksWhenFull(ctx: *anyopaque, loc: *const Locator) bool {
+        return of(ctx).side(loc).blocksWhenFull(loc);
+    }
+
+    /// 0 from a side with no limit of its own: the writer's governs.
+    fn vtMaxMessage(ctx: *anyopaque, loc: *const Locator) usize {
+        return of(ctx).side(loc).maxMessage(loc) orelse 0;
     }
 };
 

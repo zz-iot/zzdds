@@ -1491,6 +1491,11 @@ pub const DomainParticipantImpl = struct {
     /// Placeholders until measured and made configurable.
     pub const ingress_pending_limit: u32 = 256;
     pub const ingress_byte_limit: usize = 4 * 1024 * 1024;
+    comptime {
+        // A reliable writer sends a sample of up to TCP's max_message whole:
+        // ingress drops a message larger than one peer's share, on every retry.
+        std.debug.assert(TcpTransport.max_message <= IngressBudget.peerShare(ingress_byte_limit));
+    }
     /// One under the context's limit: the context still counts the datagram
     /// its turn is processing once the budget has released it.
     pub const ingress_record_limit: u32 = ingress_pending_limit - 1;

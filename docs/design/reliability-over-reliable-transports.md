@@ -1,7 +1,7 @@
 # Reliability over reliable transports
 
-Status: proposed. The roadmap item "Reliability traffic on reliable
-transports (SHMEM, TCP)".
+Status: built (2026-12-06). The roadmap item "Reliability traffic on reliable
+transports (SHMEM, TCP)". Measured below.
 
 ## Goal
 
@@ -154,9 +154,10 @@ comes. The periodic HEARTBEAT asks too, and counts as that one.
 The fragment size becomes the proxy's, set with its locators:
 
 - **UDP:** `rtps.fragment_size`, as today.
-- **TCP:** a sample of up to 1 MiB goes as one DATA. A larger one goes as
-  DATA_FRAGs of 65,532 bytes: the largest multiple of 4 that the 16-bit
-  fragment size field holds. The cutoff stays well below what a reader
+- **TCP:** a sample of up to 1 MiB, less 1 KiB for the message's headers and
+  inline QoS, goes as one DATA. A larger one goes as DATA_FRAGs of 64,512
+  bytes (64 KiB less the same 1 KiB), so that a DATA_FRAG's 16-bit length
+  always holds it. The cutoff stays well below what a reader
   accepts from one peer: it drops a stream message over `maxPeerBytes()`, 3
   MiB (three quarters of the 4 MiB ingress budget), on every retry. A
   compile-time check holds the cutoff, with message overhead, under that
@@ -164,23 +165,41 @@ The fragment size becomes the proxy's, set with its locators:
   waits until every release it could meet accepts the larger messages.
 - **Shared memory:** a lent payload goes by reference, as one DATA, as today.
   An inline one (below `inline_below`, or past the reader's quota) goes as one
-  DATA if its message fits a lane record (64 KiB, `max_message`), and
-  otherwise as DATA_FRAGs sized to fill a record.
+  DATA of up to 64,512 bytes, which with its headers fits a lane record (64
+  KiB, `max_message`), and otherwise as DATA_FRAGs of `rtps.fragment_size`,
+  fragment 1 and a HEARTBEAT_FRAG first, as over UDP.
 
-Whatever the size, a loss-reporting reader gets every fragment live, rather
-than fragment 1 and a HEARTBEAT_FRAG. A send that would block holds the
-reader from that fragment, as it does today for a best-effort reader. A
-dropped fragment ends the burst, since the rest would only meet the same full
-lane. The reader NACK_FRAGs the remainder at the next HEARTBEAT, which comes
-because the sample is still owed.
+A transport gives its limit as `Transport.maxMessage(locator)`, and the proxy
+records the sizes with `reportsLoss`. A path whose limit leaves no more than
+`rtps.fragment_size` keeps that size.
 
-The 16-bit submessage length can't describe a DATA over 64 KiB, nor a
-DATA_FRAG of 65,532 bytes: its fixed fields add 32 bytes, and any inline QoS
-more. For either, the builder writes 0, RTPS's "extends to the end of the
-message", which only the last submessage may use (RTPS 2.5 §9.4.5.1.3). A
-loss-reporting reader gets no HEARTBEAT or HEARTBEAT_FRAG after it, so the
-DATA or DATA_FRAG is always the last submessage, and the builder asserts it.
-The parser already reads the convention.
+Over TCP a reliable reader gets every fragment live, rather than fragment 1
+and a HEARTBEAT_FRAG. A send that would block holds the reader from that
+fragment, as it does today for a best-effort reader. The transport says so
+with `Transport.blocksWhenFull(locator)`: a full path makes a send block
+rather than drop it.
+
+A shared-memory lane drops what it has no room for, as a UDP receive buffer
+does, so its readers keep fragment 1 and NACK_FRAG, at the writer's fragment
+size. This was measured, not foreseen: a 1 MiB flood that outruns the
+reader's quota falls back to inline fragments. Sent all at once, 64,512-byte
+fragments overflowed the 256 KiB lane, each NACK_FRAG repaired only the three
+or four a lane holds, and throughput fell by 30%. With the writer's 16 KiB
+fragments it rose about 1.9× over the old behaviour (see Measured).
+
+A send that its transport reports dropped wasn't sent: the next sample to
+that reader doesn't follow it, and gets a HEARTBEAT, so the reader NACKs
+what it lost at once rather than at the next tick. A dropped fragment also
+ends that sample's fragments, since the rest would only meet the same full
+lane. Without this, drops waited for the 200 ms tick, which before came
+after every sample.
+
+The 16-bit submessage length can't describe a DATA over 64 KiB. For one, the
+builder writes 0, RTPS's "extends to the end of the message", which only the
+last submessage may use (RTPS 2.5 §9.4.5.1.3). Each DATA goes in a message of
+its own, with nothing after it, and the builder asserts that nothing follows.
+The parser already reads the convention. A DATA_FRAG never needs it, since
+its fragment leaves room for its header.
 
 A reader reassembles each sample at the fragment size its first fragment
 came at. The implementation checks that a fragment of another size is
@@ -197,8 +216,8 @@ dropped, not placed, in case a path changes mid-sample.
     at a drop.
 - **Loss.** The lossy transport wrapper over the mock, with drops both
   reported and silent (send errors). Every sample still arrives.
-- **Codec.** A DATA over 64 KiB and a 65,532-byte DATA_FRAG, with inline QoS,
-  are built with length 0 and parsed back.
+- **Codec.** A DATA over 64 KiB, with inline QoS, is built with length 0 and
+  parsed back.
 - **Limits.** A 1 MiB sample over TCP arrives as one DATA, and a 3.5 MiB one
   as fragments.
 - **Integration.** The multi-process shared-memory and TCP runs. The interop
@@ -218,7 +237,9 @@ One PR, one commit per concern:
 ## Decisions
 
 1. **Writer only.** The reader is unchanged, so no older zzdds release, and no
-   other vendor, has to agree to anything.
+   other vendor, has to agree to anything. Its one change, dropping a
+   fragment laid out otherwise than its sample's first, guards against any
+   writer.
 2. **The periodic HEARTBEAT, while a reader owes one, is the backstop for every
    loss.** A loss-reporting transport only has to deliver in order what it
    accepts and lose little without saying so. It doesn't have to report

@@ -73,11 +73,12 @@ fn inlineKeyHash(keyed: bool, kh: [16]u8) ?[16]u8 {
 
 // ── Message send helper ───────────────────────────────────────────────────────
 
-/// Largest RTPS message sent. Each DATA_FRAG fragment is sized by
-/// `StatefulWriter.frag_size` (default 16384) which is well under this limit,
-/// so fragmented writes never hit it. Unfragmented sends (payload ≤
-/// frag_size) still return error.MessageTooLarge if the total RTPS message
-/// exceeds 65536 bytes — that is the correct safety net.
+/// Largest RTPS message sent over a transport without a `maxMessage` of its
+/// own (UDP). A writer sends a reader there samples of up to its
+/// `frag_size` (default 16384) whole and larger ones in DATA_FRAGs of that
+/// size, well under it; a message past it fails with error.MessageTooLarge.
+/// Over shared memory and TCP, the transport's `maxMessage` sets the sizes
+/// (StatefulWriter.setPathLocked).
 pub const MAX_SEND_BYTES: usize = Transport.max_flattened_send;
 
 /// What a caller installs with a match of a remote endpoint, in the same
@@ -125,8 +126,23 @@ pub fn sendIovecs(transport: Transport, locator: *const Locator, iovecs: []const
 /// block is lost as for `sendIovecs`. Any other failure is logged and counts
 /// as sent: holding the reader would not help.
 fn sendDataIovecs(transport: Transport, locs: []const Locator, iovecs: []const IoVec, hold: bool) bool {
+    return sendData(transport, locs, iovecs, hold) != .blocked;
+}
+
+const DataSend = enum {
+    sent,
+    /// Not sent: hold the reader (sendDataIovecs).
+    blocked,
+    /// Sent, and the transport knows it was lost at the reader: a full
+    /// shared-memory lane, say.
+    dropped,
+};
+
+/// sendDataIovecs, telling a message lost at its receiver from one sent.
+fn sendData(transport: Transport, locs: []const Locator, iovecs: []const IoVec, hold: bool) DataSend {
     var took = false;
     var blocked = false;
+    var dropped = false;
     for (locs) |*loc| {
         const outcome = transport.sendGather(loc, iovecs) catch |err| {
             switch (err) {
@@ -137,12 +153,17 @@ fn sendDataIovecs(transport: Transport, locs: []const Locator, iovecs: []const I
             continue;
         };
         switch (outcome) {
+            .completed => took = true,
             // Lost at the reader: as a datagram sent and then dropped.
-            .completed, .dropped => took = true,
+            .dropped => {
+                took = true;
+                dropped = true;
+            },
             .would_block => blocked = true,
         }
     }
-    return took or !blocked or !hold;
+    if (!(took or !blocked or !hold)) return .blocked;
+    return if (dropped) .dropped else .sent;
 }
 
 // ── StatelessWriter ───────────────────────────────────────────────────────────
@@ -151,12 +172,15 @@ fn sendDataIovecs(transport: Transport, locs: []const Locator, iovecs: []const I
 /// unless the transport took the message: a message dropped at its receiver,
 /// or not sent, gives back what lending it took
 /// (docs/design/shmem-payload-segments.md, Sending a reference).
-fn sendRef(transport: Transport, lender: Lender, loc: *const Locator, iovecs: []const IoVec, ref: PayloadRefParam) void {
+/// False when the reader didn't get it: the reference is taken back.
+fn sendRef(transport: Transport, lender: Lender, loc: *const Locator, iovecs: []const IoVec, ref: PayloadRefParam) bool {
     const outcome = transport.sendGather(loc, iovecs) catch |err| blk: {
         log.rtps.warn("StatefulWriter: DATA send error: {}", .{err});
         break :blk .dropped;
     };
-    if (outcome != .completed) lender.takeBack(loc, ref);
+    if (outcome == .completed) return true;
+    lender.takeBack(loc, ref);
+    return false;
 }
 
 /// The DATA parameters for change `ch`, its payload apart.
@@ -503,6 +527,22 @@ pub const ReaderProxy = struct {
     /// loss-reporting path, the reader is ready (on_reliable_writer_ready)
     /// once it arrives, and until then the periodic HEARTBEAT keeps going.
     heard: bool = false,
+    /// The largest payload sent it as one DATA, and the fragment size of a
+    /// larger one, for its path (StatefulWriter.setPathLocked); null: the
+    /// writer's `frag_size` for both, as over UDP.
+    whole_max: ?usize = null,
+    frag_size: ?u16 = null,
+    /// Its path reports its losses and holds back what it has no room for
+    /// yet (TCP: Transport.blocksWhenFull): it is sent every fragment of a
+    /// sample at once, and no HEARTBEAT_FRAG. Over a path that drops what it
+    /// has no room for (a shared-memory lane), fragment 1 and a
+    /// HEARTBEAT_FRAG, and NACK_FRAG for the rest, as over UDP: a burst
+    /// larger than the lane would only be dropped.
+    bursts: bool = false,
+    /// A live sample sent it since its last was lost at it, as its transport
+    /// reported (a full shared-memory lane): the next one gets a HEARTBEAT
+    /// (StatefulWriter.trailingHeartbeatLocked).
+    live_lost: bool = false,
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -1029,14 +1069,14 @@ pub const StatefulWriter = struct {
 
     /// Sends `ch` to `rp` as a DATA carrying `ref`, under `mu`: a
     /// shared-memory send copies into a lane and never re-enters a reader.
-    fn sendRefToProxyLocked(self: *Self, rp: *const ReaderProxy, ch: *const CacheChange, ref: PayloadRefParam, scratch: *[SCRATCH_SIZE]u8) void {
+    fn sendRefToProxyLocked(self: *Self, rp: *const ReaderProxy, ch: *const CacheChange, ref: PayloadRefParam, scratch: *[SCRATCH_SIZE]u8) bool {
         var b = MessageBuilder.init(scratch, self.guid.prefix);
         b.addInfoDst(rp.guid.prefix);
         b.addInfoTs(ch.source_timestamp);
         var params = changeDataParams(rp.guid.entity_id, self.guid.entity_id, self.keyed, self.lifespan, ch);
         params.payload_ref = ref;
         b.addData(params, &.{});
-        sendRef(self.transport, self.lender.?, &rp.effectiveLocators()[0], b.iovecs(), ref);
+        return sendRef(self.transport, self.lender.?, &rp.effectiveLocators()[0], b.iovecs(), ref);
     }
 
     pub fn setLifespan(self: *Self, ls: ?time_mod.RtpsDuration) void {
@@ -1506,7 +1546,7 @@ pub const StatefulWriter = struct {
                 rp.unicast_locators = proxy.unicast_locators;
                 rp.multicast_locators = proxy.multicast_locators;
                 rp.selected_locators = proxy.selected_locators;
-                rp.reports_loss = self.reportsLossLocked(rp);
+                self.setPathLocked(rp);
                 rp.reliable = proxy.reliable;
                 // A reader no longer reliable owes no acknowledgment, even
                 // made reliable again.
@@ -1544,7 +1584,7 @@ pub const StatefulWriter = struct {
         self.last_match_id += 1;
         new_rp.match_id = self.last_match_id;
         new_rp.last_seen_connection_generation = self.connectionGenerationSumLocked(new_rp);
-        new_rp.reports_loss = self.reportsLossLocked(new_rp);
+        self.setPathLocked(new_rp);
         // Live data to it carries on from here; history goes by replay.
         new_rp.last_live_sn = self.lastSentSnLocked();
         // Replay only applies when BOTH the writer offers TRANSIENT_LOCAL+ AND
@@ -1632,12 +1672,61 @@ pub const StatefulWriter = struct {
         return true;
     }
 
+    /// Room a message keeps beside a payload sent whole or a fragment: the
+    /// RTPS header, INFO_DST, INFO_TS, the DATA or DATA_FRAG header and its
+    /// inline QoS.
+    const MESSAGE_HEADROOM: usize = 1024;
+    /// The largest fragment on a loss-reporting path: a DATA_FRAG's length,
+    /// 16 bits, still holds it with its header and inline QoS.
+    const MAX_PATH_FRAGMENT: usize = 64 * 1024 - MESSAGE_HEADROOM;
+
+    /// Sets what `rp`'s locators decide: whether its path reports its losses,
+    /// and so the sizes it is sent samples at. A loss-reporting path takes
+    /// samples whole up to its transport's largest message; one that also
+    /// holds back what it has no room for (ReaderProxy.bursts) takes
+    /// fragments of up to MAX_PATH_FRAGMENT. Never less than the writer's
+    /// `frag_size` (docs/design/reliability-over-reliable-transports.md,
+    /// Fragments).
+    fn setPathLocked(self: *Self, rp: *ReaderProxy) void {
+        rp.reports_loss = self.reportsLossLocked(rp);
+        rp.whole_max = null;
+        rp.frag_size = null;
+        rp.bursts = false;
+        if (!rp.reports_loss) return;
+        rp.bursts = for (rp.effectiveLocators()) |*loc| {
+            if (!self.transport.blocksWhenFull(loc)) break false;
+        } else true;
+        var limit: usize = std.math.maxInt(usize);
+        for (rp.effectiveLocators()) |*loc| limit = @min(limit, self.transport.maxMessage(loc) orelse return);
+        const room = limit -| MESSAGE_HEADROOM;
+        if (room <= self.frag_size) return;
+        rp.whole_max = room;
+        // A path that drops what it has no room for keeps the writer's
+        // fragments: a lane holds few larger ones, and each NACK_FRAG repairs
+        // only what it holds.
+        if (rp.bursts) rp.frag_size = @intCast(@min(room, MAX_PATH_FRAGMENT));
+    }
+
+    /// The largest payload `rp` is sent as one DATA.
+    fn wholeMaxOf(self: *const Self, rp: *const ReaderProxy) usize {
+        return rp.whole_max orelse self.frag_size;
+    }
+
+    /// The fragment size of a payload `rp` is sent in DATA_FRAGs.
+    fn fragSizeOf(self: *const Self, rp: *const ReaderProxy) usize {
+        return rp.frag_size orelse self.frag_size;
+    }
+
     /// Records a live send of `sn` to `rp`, and says whether a HEARTBEAT
     /// follows it: always, except to a loss-reporting reader when `sn`
     /// follows the last SN it was sent. Caller holds `mu`.
+    /// A send its transport reported lost at the reader wasn't sent: the
+    /// next sample doesn't follow it (ReaderProxy.live_lost), so the reader
+    /// NACKs what it lost at once rather than at the next tick.
     fn trailingHeartbeatLocked(rp: *ReaderProxy, sn: SequenceNumber) bool {
-        const follows = sn == rp.last_live_sn + 1;
+        const follows = sn == rp.last_live_sn + 1 and !rp.live_lost;
         rp.last_live_sn = @max(rp.last_live_sn, sn);
+        rp.live_lost = false;
         return !rp.reports_loss or !follows;
     }
 
@@ -1793,7 +1882,8 @@ pub const StatefulWriter = struct {
         if (rp.reliable) {
             var scratch: [SCRATCH_SIZE]u8 = undefined;
             for (self.cache.changes.items) |*ch| {
-                if (ch.data.len <= self.frag_size or self.byReferenceLocked(rp)) continue;
+                // A bursting path is repaired with every fragment.
+                if (rp.bursts or ch.data.len <= self.wholeMaxOf(rp) or self.byReferenceLocked(rp)) continue;
                 self.hb_count += 1;
                 _ = self.sendFrag1ToProxyLocked(rp, ch, self.hb_count, &scratch);
                 break; // only the first fragmented change needs priming
@@ -1828,8 +1918,8 @@ pub const StatefulWriter = struct {
                 .data_len = @intCast(ch.data.len),
             } });
             if (self.lendLocked(rp, ch)) |ref| {
-                self.sendRefToProxyLocked(rp, ch, ref, &scratch);
-            } else if (ch.data.len > self.frag_size) {
+                _ = self.sendRefToProxyLocked(rp, ch, ref, &scratch);
+            } else if (ch.data.len > self.wholeMaxOf(rp)) {
                 self.hb_count += 1;
                 _ = self.sendFragsToProxyLocked(rp, ch, self.hb_count, &scratch, 1);
             } else {
@@ -1901,7 +1991,8 @@ pub const StatefulWriter = struct {
             self.sendHeartbeatToProxyLockedWithLastSn(rp, false, self.lastSentSnLocked());
             var scratch: [SCRATCH_SIZE]u8 = undefined;
             for (self.cache.changes.items) |*ch| {
-                if (ch.data.len <= self.frag_size or self.byReferenceLocked(rp)) continue;
+                // A bursting path is repaired with every fragment.
+                if (rp.bursts or ch.data.len <= self.wholeMaxOf(rp) or self.byReferenceLocked(rp)) continue;
                 self.hb_count += 1;
                 _ = self.sendFrag1ToProxyLocked(rp, ch, self.hb_count, &scratch);
                 break; // only the first fragmented change needs priming
@@ -2058,7 +2149,7 @@ pub const StatefulWriter = struct {
                 break;
             }
             const ref = self.lendLocked(rp, ch);
-            if (ref == null and ch.data.len > self.frag_size) {
+            if (ref == null and ch.data.len > self.wholeMaxOf(rp)) {
                 if (changes.items.len > 0) {
                     stopped = true;
                     break;
@@ -2075,10 +2166,11 @@ pub const StatefulWriter = struct {
                 var scratch: [SCRATCH_SIZE]u8 = undefined;
                 self.hb_count += 1;
                 // A reliable reader NACK_FRAGs the rest, as on the live path.
-                // A best-effort one carries on from the fragment a held
-                // resume stopped at, so a send buffer that drains less than
-                // a whole sample at a time still gets it all out.
-                if (rp.reliable) {
+                // A best-effort one, or one on a bursting path, carries
+                // on from the fragment a held resume stopped at, so a send
+                // buffer that drains less than a whole sample at a time still
+                // gets it all out.
+                if (rp.reliable and !rp.bursts) {
                     const took = self.sendFrag1ToProxyLocked(rp, ch, self.hb_count, &scratch);
                     return .{ .through = if (took) ch.sequence_number else after, .blocked = !took, .count = @intFromBool(took) };
                 }
@@ -2175,7 +2267,7 @@ pub const StatefulWriter = struct {
                 }, if (c.ref == null) c.payload.bytes else &.{});
             }
             if (c.ref) |r| {
-                sendRef(self_transport, self_lender.?, &locs_buf[0], b.iovecs(), r);
+                _ = sendRef(self_transport, self_lender.?, &locs_buf[0], b.iovecs(), r);
             } else if (!sendDataIovecs(self_transport, locs_buf[0..n_locs], b.iovecs(), self_hold)) {
                 sent.blocked = true;
                 // What was lent for the rest goes back: it is sent again
@@ -2770,7 +2862,7 @@ pub const StatefulWriter = struct {
             // by one SN per cycle.  HEARTBEAT_FRAG for the rest lets the reader
             // request fragments it already has partial info for via NACK_FRAG.
             const retransmitChange = struct {
-                fn call(w: *Self, proxy: *const ReaderProxy, ch: *const CacheChange, s: *[SCRATCH_SIZE]u8, frag_budget: *usize) void {
+                fn call(w: *Self, proxy: *ReaderProxy, ch: *const CacheChange, s: *[SCRATCH_SIZE]u8, frag_budget: *usize) void {
                     w.tracer.submit(.{ .send_data = .{
                         .src_prefix = w.guid.prefix,
                         .dst_prefix = proxy.guid.prefix,
@@ -2783,14 +2875,17 @@ pub const StatefulWriter = struct {
                     // A repair by reference is a new reference, with a hold
                     // of its own.
                     if (w.lendLocked(proxy, ch)) |ref| {
-                        w.sendRefToProxyLocked(proxy, ch, ref, s);
+                        _ = w.sendRefToProxyLocked(proxy, ch, ref, s);
                         return;
                     }
-                    if (ch.data.len > w.frag_size) {
-                        const num_frags: u32 = @intCast(
-                            (ch.data.len + @as(usize, w.frag_size) - 1) / @as(usize, w.frag_size),
-                        );
-                        if (frag_budget.* > 0) {
+                    if (ch.data.len > w.wholeMaxOf(proxy)) {
+                        const frag_size = w.fragSizeOf(proxy);
+                        const num_frags: u32 = @intCast((ch.data.len + frag_size - 1) / frag_size);
+                        if (proxy.bursts) {
+                            // Every fragment: the path holds back what it can't take yet.
+                            w.hb_count += 1;
+                            _ = w.sendFragsToProxyLocked(proxy, ch, w.hb_count, s, 1);
+                        } else if (frag_budget.* > 0) {
                             frag_budget.* -= 1;
                             w.hb_count += 1;
                             _ = w.sendFrag1ToProxyLocked(proxy, ch, w.hb_count, s);
@@ -2956,17 +3051,25 @@ pub const StatefulWriter = struct {
         log.rtps.debug("StatefulWriter({x}): sendChangeToAll sn={} to {} readers", .{
             self.guid.entity_id.entity_key, ch.sequence_number, self.reader_proxies.items.len,
         });
-        const fragmented = ch.data.len > self.frag_size;
-        if (fragmented) {
+        // Each reader's path decides whether it gets the sample whole or in
+        // fragments (setPathLocked): those fragmented go first, under the
+        // lock, then those sent it whole.
+        var any_fragmented = false;
+        var any_whole = false;
+        for (self.reader_proxies.items) |*rp| {
+            if (ch.data.len > self.wholeMaxOf(rp)) any_fragmented = true else any_whole = true;
+        }
+        if (any_fragmented) {
             // Increment once; all proxies share the same HEARTBEAT_FRAG count for
             // this send event (mirrors how sendHeartbeat works for HEARTBEAT).
             self.hb_count += 1;
         }
         const hb_count_snap = self.hb_count;
 
-        if (fragmented) {
+        if (any_fragmented) {
             var scratch: [SCRATCH_SIZE]u8 = undefined;
             for (self.reader_proxies.items) |*rp| {
+                if (ch.data.len <= self.wholeMaxOf(rp)) continue;
                 // A held proxy gets this from its resume, in SN order.
                 if (rp.suppress_live_data or rp.unsent_from_sn != null) continue;
                 if (deferToSenderLocked(rp, ch.sequence_number)) continue;
@@ -2988,22 +3091,28 @@ pub const StatefulWriter = struct {
                 // A same-host reader lent the payload gets one DATA, however
                 // large the sample.
                 if (self.lendLocked(rp, ch)) |ref| {
-                    self.sendRefToProxyLocked(rp, ch, ref, &scratch);
-                    if (trailingHeartbeatLocked(rp, ch.sequence_number) and rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
+                    const trailing_hb = trailingHeartbeatLocked(rp, ch.sequence_number);
+                    if (!self.sendRefToProxyLocked(rp, ch, ref, &scratch)) rp.live_lost = true;
+                    if (trailing_hb and rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
                     continue;
                 }
-                _ = trailingHeartbeatLocked(rp, ch.sequence_number);
+                const trailing_hb = trailingHeartbeatLocked(rp, ch.sequence_number);
                 // Reliable readers: send only frag 1 + HEARTBEAT_FRAG.  The reader
                 // NACK_FRAGs the remaining fragments on demand.  Sending all N frags
                 // in the live path would saturate the reader's UDP recv buffer when
-                // a NACK_FRAG recovery burst (N-1 frags) is still in flight.
-                if (rp.reliable) {
+                // a NACK_FRAG recovery burst (N-1 frags) is still in flight; a
+                // shared-memory lane likewise. A path that holds back what it
+                // has no room for (ReaderProxy.bursts) gets every fragment.
+                if (rp.reliable and !rp.bursts) {
                     if (!self.sendFrag1ToProxyLocked(rp, ch, hb_count_snap, &scratch))
                         self.holdUnsentLocked(rp, ch.sequence_number);
                 } else if (self.sendFragsToProxyLocked(rp, ch, hb_count_snap, &scratch, 1)) |frag| {
                     // Its resume carries on from this fragment.
                     self.holdUnsentLocked(rp, ch.sequence_number);
                     rp.unsent_frag = frag;
+                } else if (rp.bursts and trailing_hb and rp.reliable and send_trailing_hb) {
+                    // Not the SN after its last: as for a sample sent whole.
+                    self.sendHeartbeatToProxyLocked(rp, false);
                 }
             }
             // self.mu is held throughout this branch (no unlock above), so
@@ -3012,7 +3121,9 @@ pub const StatefulWriter = struct {
             // its matching comment).
             if (ch.sequence_number > self.last_flushed_sn)
                 self.last_flushed_sn = ch.sequence_number;
-        } else {
+        }
+        // With no reader at all, this marks the change flushed.
+        if (any_whole or !any_fragmented) {
             // Snapshot everything this loop needs, then release self.mu before
             // touching the transport: MemoryTransport (used by
             // IntraProcessDelivery, zzdds's own DCPS conformance-testing
@@ -3035,6 +3146,8 @@ pub const StatefulWriter = struct {
                 hb: ?struct { last_sn: SequenceNumber, cache_first: SequenceNumber, count: i32 } = null,
                 /// The DATA would block: hold the proxy once relocked.
                 blocked: bool = false,
+                /// The DATA was lost at the reader (ReaderProxy.live_lost).
+                lost: bool = false,
             };
             const cache_last = self.lastAvailableSnLocked();
             const cache_first = self.firstAvailableSnLocked();
@@ -3053,6 +3166,7 @@ pub const StatefulWriter = struct {
             var n_snaps: usize = 0;
 
             for (self.reader_proxies.items) |*rp| {
+                if (ch.data.len > self.wholeMaxOf(rp)) continue;
                 if (rp.suppress_live_data or rp.unsent_from_sn != null) continue;
                 if (deferToSenderLocked(rp, ch.sequence_number)) continue;
                 const locs = rp.effectiveLocators();
@@ -3074,8 +3188,9 @@ pub const StatefulWriter = struct {
                 // re-enters a reader.
                 if (self.lendLocked(rp, ch)) |ref| {
                     var scratch: [SCRATCH_SIZE]u8 = undefined;
-                    self.sendRefToProxyLocked(rp, ch, ref, &scratch);
-                    if (trailingHeartbeatLocked(rp, ch.sequence_number) and rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
+                    const trailing_hb = trailingHeartbeatLocked(rp, ch.sequence_number);
+                    if (!self.sendRefToProxyLocked(rp, ch, ref, &scratch)) rp.live_lost = true;
+                    if (trailing_hb and rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
                     continue;
                 }
                 var s = &snaps[n_snaps];
@@ -3138,9 +3253,13 @@ pub const StatefulWriter = struct {
                     .inline_qos_params = ch_inline_qos,
                     .lifespan = if (ch_kind == .alive) self_lifespan else null,
                 }, held.bytes);
-                if (!sendDataIovecs(self_transport, s.locs[0..s.n_locs], b.iovecs(), self_hold)) {
-                    s.blocked = true;
-                    continue;
+                switch (sendData(self_transport, s.locs[0..s.n_locs], b.iovecs(), self_hold)) {
+                    .sent => {},
+                    .blocked => {
+                        s.blocked = true;
+                        continue;
+                    },
+                    .dropped => s.lost = true,
                 }
                 if (s.hb) |hb| {
                     self.sendHeartbeatUnlocked(s.guid, s.start_sn, s.locs[0..s.n_locs], false, hb.last_sn, hb.count, hb.cache_first);
@@ -3156,9 +3275,12 @@ pub const StatefulWriter = struct {
             // held again (Greptile PR #64 finding -- confirmed real).
             self.mu.lock();
             if (ch_sn > self.last_flushed_sn) self.last_flushed_sn = ch_sn;
-            if (self_hold) for (snaps[0..n_snaps]) |s| {
-                if (self.findMatchLocked(.{ .guid = s.guid, .id = s.match_id })) |rp| self.endSendLocked(rp, ch_sn, s.blocked);
-            };
+            for (snaps[0..n_snaps]) |s| {
+                if (!self_hold and !s.lost) continue;
+                const rp = self.findMatchLocked(.{ .guid = s.guid, .id = s.match_id }) orelse continue;
+                if (s.lost) rp.live_lost = true;
+                if (self_hold) self.endSendLocked(rp, ch_sn, s.blocked);
+            }
         }
     }
 
@@ -3235,12 +3357,13 @@ pub const StatefulWriter = struct {
 
     /// Send a fragmented change to a single reader proxy as DATA_FRAG
     /// datagrams, fragments `first_frag` to N, followed by one HEARTBEAT_FRAG
-    /// (§8.4.14).  Called under self.mu.  Returns the fragment that would
+    /// (§8.4.14), except on a bursting path, which needs none. On a
+    /// loss-reporting path it stops at a fragment lost.  Called under self.mu.  Returns the fragment that would
     /// block (sendDataIovecs), which the reader is to be sent from, with
     /// those after it; null once all are sent.
     fn sendFragsToProxyLocked(
         self: *Self,
-        rp: *const ReaderProxy,
+        rp: *ReaderProxy,
         ch: *const CacheChange,
         hb_count: i32,
         scratch: *[SCRATCH_SIZE]u8,
@@ -3249,7 +3372,7 @@ pub const StatefulWriter = struct {
         const locs = rp.effectiveLocators();
         if (locs.len == 0) return null;
 
-        const frag_size: usize = self.frag_size;
+        const frag_size: usize = self.fragSizeOf(rp);
         const data_size: u32 = @intCast(ch.data.len);
         const num_frags: u32 = @intCast((ch.data.len + frag_size - 1) / frag_size);
 
@@ -3281,9 +3404,21 @@ pub const StatefulWriter = struct {
                 .writer_group_info = if (frag_num == 1) ch.writer_group_info else null,
                 .lifespan = if (frag_num == 1 and ch.kind == .alive) self.lifespan else null,
             }, ch.data[offset..][0..this_len]);
-            if (!sendDataIovecs(self.transport, locs, b.iovecs(), self.resume_held)) return frag_num;
+            switch (sendData(self.transport, locs, b.iovecs(), self.resume_held)) {
+                .sent => {},
+                .blocked => return frag_num,
+                // The reader can't complete the sample: the rest would only
+                // fill its lane. A reliable one is repaired after the next
+                // HEARTBEAT, as for a sample sent whole.
+                .dropped => if (rp.reports_loss) {
+                    rp.live_lost = true;
+                    return null;
+                },
+            }
         }
 
+        // A bursting path delivered every fragment, or said it didn't.
+        if (rp.bursts) return null;
         // HEARTBEAT_FRAG tells the reader all fragments 1..num_frags are available.
         var b = MessageBuilder.init(scratch, self.guid.prefix);
         b.addInfoDst(rp.guid.prefix);
@@ -3299,7 +3434,7 @@ pub const StatefulWriter = struct {
     /// False when fragment 1 would block, as for sendFragsToProxyLocked.
     fn sendFrag1ToProxyLocked(
         self: *Self,
-        rp: *const ReaderProxy,
+        rp: *ReaderProxy,
         ch: *const CacheChange,
         hb_count: i32,
         scratch: *[SCRATCH_SIZE]u8,
@@ -3307,7 +3442,7 @@ pub const StatefulWriter = struct {
         const locs = rp.effectiveLocators();
         if (locs.len == 0) return true;
 
-        const frag_size: usize = self.frag_size;
+        const frag_size: usize = self.fragSizeOf(rp);
         const num_frags: u32 = @intCast((ch.data.len + frag_size - 1) / frag_size);
 
         {
@@ -3330,7 +3465,14 @@ pub const StatefulWriter = struct {
                 .writer_group_info = ch.writer_group_info,
                 .lifespan = if (ch.kind == .alive) self.lifespan else null,
             }, ch.data[0..@min(frag_size, ch.data.len)]);
-            if (!sendDataIovecs(self.transport, locs, b.iovecs(), self.resume_held)) return false;
+            switch (sendData(self.transport, locs, b.iovecs(), self.resume_held)) {
+                .sent => {},
+                .blocked => return false,
+                // As for sendFragsToProxyLocked.
+                .dropped => if (rp.reports_loss) {
+                    rp.live_lost = true;
+                },
+            }
         }
         {
             var hb = MessageBuilder.init(scratch, self.guid.prefix);
@@ -3354,11 +3496,12 @@ pub const StatefulWriter = struct {
         defer self.mu.unlock();
 
         const ch = self.cache.getChange(writer_sn) orelse return;
-        const frag_size: usize = self.frag_size;
-        if (ch.data.len <= frag_size) return; // not a fragmented change
 
         for (self.reader_proxies.items) |*rp| {
             if (!rp.guid.eql(reader_guid)) continue;
+            // Fragmented for this reader's path, at its fragment size.
+            const frag_size: usize = self.fragSizeOf(rp);
+            if (ch.data.len <= self.wholeMaxOf(rp)) return;
 
             // Stale NACK_FRAG suppression (§8.3.8.12): ignore if count is not
             // strictly greater than the last accepted count from this reader.
@@ -3399,7 +3542,12 @@ pub const StatefulWriter = struct {
                     .writer_group_info = if (frag_num == 1) ch.writer_group_info else null,
                     .lifespan = if (frag_num == 1 and ch.kind == .alive) self.lifespan else null,
                 }, ch.data[offset..][0..this_len]);
-                for (locs) |loc| sendIovecs(self.transport, &loc, b.iovecs()) catch {};
+                // A loss-reporting path that drops one has no room for the
+                // rest: the next sample's HEARTBEAT asks for them again.
+                if (sendData(self.transport, locs, b.iovecs(), false) == .dropped and rp.reports_loss) {
+                    rp.live_lost = true;
+                    break;
+                }
             }
 
             // Follow retransmit with a HEARTBEAT_FRAG.
@@ -3918,6 +4066,22 @@ const Capture = struct {
             else => false,
         };
     }
+    /// As the real transports answer: a shared-memory lane's record limit,
+    /// TCP's max_message, none of its own for UDP.
+    /// As TCP answers: a full connection blocks.
+    fn blocksWhenFull(_: *anyopaque, loc: *const Locator) bool {
+        return switch (loc.*) {
+            .tcp_v4, .tcp_v6 => true,
+            else => false,
+        };
+    }
+    fn maxMessage(_: *anyopaque, loc: *const Locator) usize {
+        return switch (loc.*) {
+            .shmem => 64 * 1024,
+            .tcp_v4, .tcp_v6 => 1024 * 1024,
+            else => 0,
+        };
+    }
 
     const vtable = Transport.Vtable{
         .capabilities = .{},
@@ -3925,6 +4089,8 @@ const Capture = struct {
         .send = send,
         .send_gather = sendGather,
         .reports_loss = reportsLoss,
+        .max_message = maxMessage,
+        .blocks_when_full = blocksWhenFull,
         .listen = NullCtx.listen,
         .join_multicast = NullCtx.joinMulticast,
         .leave_multicast = NullCtx.leaveMulticast,
@@ -3938,9 +4104,10 @@ const Capture = struct {
         return .{ .ctx = self, .vtable = &vtable };
     }
 
-    /// The DATA, DATA_FRAG and HEARTBEAT submessages sent to `loc`, and the
-    /// DATAs among them that carried a reference.
-    fn countTo(self: *const Capture, loc: Locator) struct { data: usize = 0, frags: usize = 0, refs: usize = 0, heartbeats: usize = 0 } {
+    /// The DATA, DATA_FRAG, HEARTBEAT and HEARTBEAT_FRAG submessages sent to
+    /// `loc`, the DATAs among them that carried a reference, and the largest
+    /// DATA payload and fragment size.
+    fn countTo(self: *const Capture, loc: Locator) struct { data: usize = 0, frags: usize = 0, refs: usize = 0, heartbeats: usize = 0, heartbeat_frags: usize = 0, largest_data: usize = 0, frag_size: u16 = 0 } {
         var out: @TypeOf(self.countTo(loc)) = .{};
         for (self.sends.items) |s| {
             if (!s.loc.eql(loc)) continue;
@@ -3950,9 +4117,14 @@ const Capture = struct {
                 .data => |d| {
                     out.data += 1;
                     if (d.payloadRef() != null) out.refs += 1;
+                    out.largest_data = @max(out.largest_data, d.serialized_payload.len);
                 },
-                .data_frag => out.frags += 1,
+                .data_frag => |f| {
+                    out.frags += 1;
+                    out.frag_size = @max(out.frag_size, f.fragment_size);
+                },
                 .heartbeat => out.heartbeats += 1,
+                .heartbeat_frag => out.heartbeat_frags += 1,
                 else => {},
             };
         }
@@ -4056,6 +4228,65 @@ test "StatefulWriter: a sample dropped on a loss-reporting path is repaired at t
     try testing.expectEqual(hb0 + 1, cap.countTo(tcp).heartbeats);
     w.handleAckNack(reader, 1, .{ .base = 2, .num_bits = 1, .bitmap = .{ 0x8000_0000, 0, 0, 0, 0, 0, 0, 0 } }, 2, false);
     try testing.expectEqual(data0 + 1, cap.countTo(tcp).data);
+}
+
+test "StatefulWriter: each reader's path sets whether a sample goes whole or in fragments, and their size" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0x02), cap.transport(), .keep_last, 16, guid_mod.EntityIds.unknown, 16384, false);
+    defer w.deinit();
+    const udp = Locator.udp4(.{ 10, 0, 0, 3 }, 7411);
+    const tcp: Locator = .{ .tcp_v4 = .{ .addr = .{ 10, 0, 0, 2 }, .port = 7410 } };
+    const shm: Locator = .{ .shmem = .{ .host = 7, .key = 9, .version = 2 } };
+    const shm_reader = makeGuid(4, 0x07);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, makeGuid(3, 0x07), &.{udp}, &.{}, false, true));
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, makeGuid(2, 0x07), &.{tcp}, &.{}, false, true));
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, shm_reader, &.{shm}, &.{}, false, true));
+    const path_frag: u16 = 64 * 1024 - 1024;
+
+    const big = try testing.allocator.alloc(u8, 2 * 1024 * 1024);
+    defer testing.allocator.free(big);
+    @memset(big, 0x5A);
+
+    // 100,000 bytes: whole over TCP. Over shared memory, whose lane drops
+    // what it has no room for, and UDP, fragment 1 and a HEARTBEAT_FRAG, the
+    // rest when NACK_FRAGed, at the writer's size: a lane holds few larger.
+    const sn1 = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, big[0..100_000]);
+    try testing.expectEqual(@as(usize, 1), cap.countTo(tcp).data);
+    try testing.expectEqual(@as(usize, 100_000), cap.countTo(tcp).largest_data);
+    try testing.expectEqual(@as(usize, 0), cap.countTo(tcp).frags);
+    try testing.expectEqual(@as(usize, 1), cap.countTo(shm).frags);
+    try testing.expectEqual(@as(u16, 16384), cap.countTo(shm).frag_size);
+    try testing.expectEqual(@as(usize, 1), cap.countTo(shm).heartbeat_frags);
+    try testing.expectEqual(@as(usize, 1), cap.countTo(udp).frags);
+    try testing.expectEqual(@as(u16, 16384), cap.countTo(udp).frag_size);
+    try testing.expectEqual(@as(usize, 1), cap.countTo(udp).heartbeat_frags);
+
+    // Past TCP's limit, every fragment at once, at the path's size.
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, big);
+    try testing.expectEqual(@as(usize, 33), cap.countTo(tcp).frags);
+    try testing.expectEqual(path_frag, cap.countTo(tcp).frag_size);
+    try testing.expectEqual(@as(usize, 0), cap.countTo(tcp).heartbeat_frags);
+
+    // A fragment NACK_FRAGed is resent at the size it was sent at.
+    var frag_set: msg.submessage.FragmentNumberSet = .{ .base = 2, .num_bits = 1, .bitmap = std.mem.zeroes([8]u32) };
+    frag_set.bitmap[0] = 0x8000_0000;
+    const shm_frags = cap.countTo(shm).frags;
+    w.handleNackFrag(shm_reader, sn1, frag_set, 1);
+    try testing.expectEqual(shm_frags + 1, cap.countTo(shm).frags);
+    try testing.expectEqual(@as(u16, 16384), cap.countTo(shm).frag_size);
+
+    // A fragment lost at the reader ends the sample's fragments there, and
+    // the next sample brings a HEARTBEAT, for the reader to NACK the rest.
+    cap.outcome = .dropped;
+    const before = cap.countTo(tcp);
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, big);
+    try testing.expectEqual(before.frags + 1, cap.countTo(tcp).frags);
+    cap.outcome = .completed;
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "after");
+    try testing.expectEqual(before.heartbeats + 1, cap.countTo(tcp).heartbeats);
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "and after");
+    try testing.expectEqual(before.heartbeats + 1, cap.countTo(tcp).heartbeats);
 }
 
 test "StatefulWriter: a writer that needs acknowledgments asks a loss-reporting reader once, until it answers" {

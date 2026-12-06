@@ -1516,6 +1516,22 @@ pub const TcpTransport = struct {
     fn vtReportsLoss(_: *anyopaque, loc: *const Locator) bool {
         return locatorToRemoteKey(loc) != null;
     }
+
+    /// A full socket buffer is `would_block`.
+    fn vtBlocksWhenFull(_: *anyopaque, loc: *const Locator) bool {
+        return locatorToRemoteKey(loc) != null;
+    }
+
+    /// The largest message a reliable writer sends whole over TCP. Well under
+    /// both MAX_MSG_LEN and what a receiving participant's ingress takes
+    /// from one peer, which drops anything larger on every retry
+    /// (DomainParticipantImpl asserts it). Raising it waits until every
+    /// zzdds release a writer could meet takes the larger messages.
+    pub const max_message: usize = 1024 * 1024;
+
+    fn vtMaxMessage(_: *anyopaque, _: *const Locator) usize {
+        return max_message;
+    }
 };
 
 // ── Vtable singleton ──────────────────────────────────────────────────────────
@@ -1540,6 +1556,8 @@ const tcp_vtable = Transport.Vtable{
     .close = TcpTransport.vtClose,
     .connection_generation = TcpTransport.vtConnectionGeneration,
     .reports_loss = TcpTransport.vtReportsLoss,
+    .blocks_when_full = TcpTransport.vtBlocksWhenFull,
+    .max_message = TcpTransport.vtMaxMessage,
 };
 
 // ── On a backend ──────────────────────────────────────────────────────────────

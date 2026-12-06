@@ -145,6 +145,8 @@ pub const MockTransport = struct {
     /// What `Transport.reportsLoss` answers for every locator: a test of a
     /// loss-reporting path (shared memory, TCP) over the mock.
     reports_loss: bool = false,
+    /// What `Transport.maxMessage` answers; 0: no limit of its own.
+    max_message: usize = 0,
 
     const Packet = struct {
         dest_port: u32,
@@ -359,6 +361,11 @@ pub const MockTransport = struct {
         return self.reports_loss;
     }
 
+    fn vtMaxMessage(ctx: *anyopaque, _: *const Locator) usize {
+        const self: *MockTransport = @ptrCast(@alignCast(ctx));
+        return self.max_message;
+    }
+
     fn vtClose(_: *anyopaque) void {}
 };
 
@@ -373,6 +380,7 @@ const mock_vtable = Transport.Vtable{
     .unicast_locators = MockTransport.vtUnicastLocators,
     .set_locator_change_handler = MockTransport.vtSetLocatorChangeHandler,
     .reports_loss = MockTransport.vtReportsLoss,
+    .max_message = MockTransport.vtMaxMessage,
     .close = MockTransport.vtClose,
 };
 

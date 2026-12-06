@@ -36,8 +36,8 @@ design decisions with rationale.
 | History cache (KEEP_LAST, KEEP_ALL) | Complete | `src/rtps/history.zig` |
 | `StatefulWriter` / `StatefulReader` (reliable) | Complete | `src/rtps/writer_sm.zig`, `reader_sm.zig` |
 | `StatelessWriter` / `StatelessReader` (best-effort) | Complete | Same files |
-| HEARTBEAT / ACKNACK / GAP | Complete | |
-| DATA_FRAG fragmentation + reassembly | Complete | `StatefulWriter` splits, `StatefulReader` reassembles |
+| HEARTBEAT / ACKNACK / GAP | Complete | To a reader reached only over shared memory or TCP, which report their losses: no HEARTBEAT per sample, and the periodic one only while it owes an acknowledgment (`docs/design/reliability-over-reliable-transports.md`) |
+| DATA_FRAG fragmentation + reassembly | Complete | `StatefulWriter` splits, `StatefulReader` reassembles. Sizes per reader's path: `rtps.fragment_size` over UDP; whole up to 63 KiB over shared memory and up to 1 MiB over TCP, past which TCP takes 64,512-byte fragments all sent at once |
 | HEARTBEAT_FRAG / NACK_FRAG | Complete | Fragment ACK/retransmit; per-proxy stale-count suppression (§8.3.8.12–13) |
 | `PID_COHERENT_SET` (0x0056) inline QoS | Complete | Emitted on coherent-set members; sets end on an end marker, a sample of another set or one outside any set; incomplete sets are discarded (RTPS 2.5 §8.7.6) |
 | `PID_GROUP_SEQ_NUM` (0x0064) inline QoS | Complete | Emitted by Publisher on every write under ordered/coherent access; used to sort on `begin_access` |

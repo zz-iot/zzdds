@@ -49,6 +49,9 @@ pub const SCRATCH_SIZE: usize = 6144;
 const ScratchWriter = struct {
     buf: []u8,
     pos: usize,
+    /// A submessage of length 0, extending to the end of the message, was
+    /// written: none may follow it.
+    ended: bool = false,
 
     fn init(buf: []u8) ScratchWriter {
         return .{ .buf = buf, .pos = 0 };
@@ -117,6 +120,7 @@ const ScratchWriter = struct {
 /// Write a submessage header with the given id, flags, and content length.
 /// All submessages are written little-endian (flags bit 0 = 1).
 fn writeSmHeader(w: *ScratchWriter, id: SubMessageId, flags: u8, content_len: usize) void {
+    std.debug.assert(!w.ended);
     w.writeU8(@backingInt(id));
     w.writeU8(flags | sub.FLAG_ENDIANNESS); // always LE
     w.writeU16Le(@intCast(content_len));
@@ -308,7 +312,11 @@ pub const MessageBuilder = struct {
         if (has_iqos) fixed_len += 4; // PID_SENTINEL
 
         const total_content = fixed_len + payload.len;
-        writeSmHeader(&self.scratch, .data, flags, total_content);
+        // Past 16 bits (a whole sample over TCP), length 0: the DATA extends to
+        // the end of the message, so it must be its last submessage (§9.4.2).
+        const too_long = total_content > std.math.maxInt(u16);
+        writeSmHeader(&self.scratch, .data, flags, if (too_long) 0 else total_content);
+        if (too_long) self.scratch.ended = true;
 
         // extraFlags = 0; octetsToInlineQos = 16 (reader 4 + writer 4 + SN 8)
         self.scratch.writeU16Le(0); // extraFlags
@@ -842,6 +850,42 @@ test "builder/parser round-trip: DATA (no inline QoS)" {
         },
         else => return error.WrongSubmessageType,
     }
+}
+
+test "builder/parser round-trip: a DATA past 64 KiB has length 0 and ends the message" {
+    const eid = @import("../guid.zig").EntityIds;
+    const alloc = std.testing.allocator;
+    const payload = try alloc.alloc(u8, 70_000);
+    defer alloc.free(payload);
+    for (payload, 0..) |*p, i| p.* = @truncate(i *% 7);
+    var scratch: [SCRATCH_SIZE]u8 = undefined;
+    var b = MessageBuilder.init(&scratch, GuidPrefix{ .bytes = @splat(0) });
+    b.addInfoTs(.{ .seconds = 1, .fraction = 0 });
+    b.addData(.{
+        .reader_entity_id = eid.unknown,
+        .writer_entity_id = EntityId{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 3 },
+        .writer_sn = 7,
+        .key_hash = @splat(0x11),
+    }, payload);
+    try std.testing.expect(b.scratch.ended);
+
+    const flat = try alloc.alloc(u8, b.totalLen());
+    defer alloc.free(flat);
+    const msg = flatten(b.iovecs(), flat);
+    // INFO_TS (header + 8), then the DATA's header: its length is 0.
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, msg[20 + 12 + 2 ..][0..2], .little));
+
+    var params: [32]sub.InlineQosParam = undefined;
+    var it = try parser.MessageIterator.init(msg);
+    try std.testing.expect((try it.next(&params)).? == .info_ts);
+    switch ((try it.next(&params)).?) {
+        .data => |d| {
+            try std.testing.expectEqual(@as(SequenceNumber, 7), d.writer_sn);
+            try std.testing.expectEqualSlices(u8, payload, d.serialized_payload);
+        },
+        else => return error.WrongSubmessageType,
+    }
+    try std.testing.expect((try it.next(&params)) == null);
 }
 
 test "builder/parser round-trip: INFO_DST" {

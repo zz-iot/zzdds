@@ -233,6 +233,20 @@ pub const LossyTransport = struct {
         const self: *LossyTransport = @ptrCast(@alignCast(ctx));
         return self.inner.reportsLoss(loc);
     }
+
+    fn vtBlocksWhenFull(ctx: *anyopaque, loc: *const Locator) bool {
+        const self: *LossyTransport = @ptrCast(@alignCast(ctx));
+        return self.inner.blocksWhenFull(loc);
+    }
+
+    /// As its inner transport says, up to what Transport.sendGather can
+    /// flatten: with no send_gather of its own, so that its policy sees each
+    /// message whole, this one sends nothing larger.
+    fn vtMaxMessage(ctx: *anyopaque, loc: *const Locator) usize {
+        const self: *LossyTransport = @ptrCast(@alignCast(ctx));
+        const inner = self.inner.maxMessage(loc) orelse return 0;
+        return @min(inner, Transport.max_flattened_send);
+    }
 };
 
 const lossy_vtable = Transport.Vtable{
@@ -251,6 +265,8 @@ const lossy_vtable = Transport.Vtable{
     .attach_backend = LossyTransport.vtAttachBackend,
     .attach_runtime = LossyTransport.vtAttachRuntime,
     .reports_loss = LossyTransport.vtReportsLoss,
+    .blocks_when_full = LossyTransport.vtBlocksWhenFull,
+    .max_message = LossyTransport.vtMaxMessage,
     .close = LossyTransport.vtClose,
 };
 
@@ -304,6 +320,38 @@ const RecordingCtx = struct {
 };
 
 const dummy_locator = Locator{ .udp_v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 1234 } };
+
+test "LossyTransport: the largest message is its inner transport's, up to what it can send whole" {
+    const Inner = struct {
+        var limit: usize = 0;
+        fn vtMaxMessage(_: *anyopaque, _: *const Locator) usize {
+            return limit;
+        }
+    };
+    var rec = RecordingCtx{};
+    defer rec.deinit(testing.allocator);
+    var vtable = RecordingCtx.vtable;
+    vtable.max_message = Inner.vtMaxMessage;
+    var policy = DropNone{};
+    const lossy = try LossyTransport.init(testing.allocator, .{ .ctx = &rec, .vtable = &vtable }, policy.packetPolicy());
+    defer lossy.deinit(testing.allocator);
+    const t = lossy.transport();
+
+    try testing.expectEqual(@as(?usize, null), t.maxMessage(&dummy_locator));
+    Inner.limit = 1000;
+    try testing.expectEqual(@as(?usize, 1000), t.maxMessage(&dummy_locator));
+    // An inner transport that takes 1 MiB: what it advertises, it sends.
+    Inner.limit = 1024 * 1024;
+    const max = t.maxMessage(&dummy_locator).?;
+    try testing.expectEqual(Transport.max_flattened_send, max);
+    const big = try testing.allocator.alloc(u8, max);
+    defer testing.allocator.free(big);
+    @memset(big, 0x5A);
+    const halves = [_]iface.IoVec{ .{ .base = big.ptr, .len = max / 2 }, .{ .base = big.ptr + max / 2, .len = max - max / 2 } };
+    _ = try t.sendGather(&dummy_locator, &halves);
+    try testing.expectEqual(@as(usize, 1), rec.sends.items.len);
+    try testing.expectEqual(max, rec.sends.items[0].len);
+}
 
 test "DropNone forwards all packets" {
     var rec = RecordingCtx{};

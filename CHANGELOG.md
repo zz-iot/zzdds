@@ -33,6 +33,17 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   write blocks on RESOURCE_LIMITS, a shared-memory loan fails for want of space, or the
   reader's unacknowledged changes reach half of RESOURCE_LIMITS, at most once until the
   reader answers. Readers are unchanged.
+- Fragments per path: a transport gives the largest message it takes to a locator
+  (`Transport.maxMessage`: 1 MiB over TCP, 64 KiB over shared memory, none of its own
+  over UDP), and a reliable writer sizes each reader's samples by its path. A sample of
+  up to that limit less 1 KiB goes as one DATA. Over TCP, whose full connection blocks a
+  send rather than drop it (`Transport.blocksWhenFull`), a larger one goes as
+  DATA_FRAGs of 64,512 bytes, every one sent at once, with no HEARTBEAT_FRAG. Over shared
+  memory and UDP, a larger one goes as before: fragment 1 and a HEARTBEAT_FRAG, then
+  NACK_FRAG, at `rtps.fragment_size`. A DATA over 64 KiB has length 0, extending to the
+  end of its message. A send reported dropped (a full lane) stops that sample's
+  fragments and brings a HEARTBEAT with the next sample, for a prompt NACK. A reader drops
+  a fragment laid out otherwise than its sample's first.
 - Perf: `perf/transport-bench` measures latency, throughput and messages per sample of
   one reliable writer and reader in two processes, over UDP, TCP or shared memory, and
   `perf/run_transport_bench.py` tabulates them across sample sizes (`perf/README.md`).
