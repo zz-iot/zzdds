@@ -210,10 +210,18 @@ const OriginFixture = struct {
     sample: []u8,
     admitted: Admitted,
     server: *ServerDriver,
+    server_view_modes: ?[]const u16,
+
+    const Options = struct {
+        /// Whether the factory enables the participant it creates.
+        autoenable: bool = true,
+        /// The view modes the broker serves; null for its default, all.
+        server_view_modes: ?[]const u16 = null,
+    };
 
     /// In place: the runtime must not move. Writers made before `admit` go
     /// in the participant's first inventory.
-    fn init(self: *OriginFixture) !void {
+    fn init(self: *OriginFixture, options: Options) !void {
         const alloc = testing.allocator;
         const domain = test_domain.get();
         try self.mp.init(alloc);
@@ -226,6 +234,12 @@ const OriginFixture = struct {
         errdefer self.disc.deinit();
         self.factory = try DomainParticipantFactoryImpl.init(alloc, self.udp.transport(), self.disc.toDiscovery(), noop_security, .spec_random, .{});
         errdefer self.factory.deinit();
+        self.server_view_modes = options.server_view_modes;
+        if (!options.autoenable) {
+            var factory_qos = DDS.DomainParticipantFactoryQos{};
+            factory_qos.entity_factory.autoenable_created_entities = false;
+            if (self.factory.toDDSFactory().set_qos(factory_qos) != DDS.RETCODE_OK) return error.FactoryQos;
+        }
         const address_text = try std.fmt.bufPrint(&self.address_buf, "udp://127.0.0.1:{d}", .{brokerPort()});
         self.addresses = .{try config_mod.BrokerAddress.parse(address_text)};
         var config = config_mod.Config{};
@@ -258,6 +272,7 @@ const OriginFixture = struct {
         self.admitted = .{};
         var admission = serverAdmission(domain, self.sample);
         admission.receive_limits.maximum_records = max_records;
+        if (self.server_view_modes) |modes| admission.view_modes = modes;
         self.server = try ServerDriver.create(alloc, self.server_udp.transport(), self.p.runtime.?, .{
             .admission = admission,
             .local = Locator.udp4(.{ 0, 0, 0, 0 }, brokerPort()),
@@ -270,6 +285,17 @@ const OriginFixture = struct {
         guid[0..12].* = self.p.guid.prefix.bytes;
         guid[12..16].* = .{ 0, 0, 1, 0xc1 };
         return .{ .server = self.server, .identity = .{ .participant_guid = guid, .incarnation = self.p.origin_clock.incarnation } };
+    }
+
+    /// Without `admit`: the participant, unless the test deleted it, and
+    /// the rest.
+    fn deinitUnadmitted(self: *OriginFixture, participant_deleted: bool) void {
+        if (!participant_deleted) _ = self.factory.toDDSFactory().delete_participant(self.dp);
+        self.factory.deinit();
+        self.disc.deinit();
+        self.udp.deinit();
+        zzdds.runtime.default_registry.global.clear();
+        self.mp.deinit();
     }
 
     /// After a successful `admit`.
@@ -290,7 +316,7 @@ const OriginFixture = struct {
 test "an admitted participant's inventory reaches the broker's store, and its endpoint and USER_DATA changes follow" {
     if (!ManualPoll.supported) return error.SkipZigTest;
     var fx: OriginFixture = undefined;
-    try fx.init();
+    try fx.init(.{});
     const mp = &fx.mp;
     const dp = fx.dp;
     const publisher = fx.publisher;
@@ -333,7 +359,7 @@ test "an admitted participant's inventory reaches the broker's store, and its en
 test "a participant whose inventory exceeds the broker's bounds is stored once it fits again" {
     if (!ManualPoll.supported) return error.SkipZigTest;
     var fx: OriginFixture = undefined;
-    try fx.init();
+    try fx.init(.{});
     const w1 = fx.publisher.create_datawriter(fx.topic, .{}, null, 0);
     const w2 = fx.publisher.create_datawriter(fx.topic, .{}, null, 0);
     try testing.expect(w1.ptr != nil.NIL_PTR and w2.ptr != nil.NIL_PTR);
@@ -347,6 +373,150 @@ test "a participant whose inventory exceeds the broker's bounds is stored once i
     try testing.expectEqual(DDS.RETCODE_OK, fx.publisher.delete_datawriter(w2));
     try driveUntil(&fx.mp, held, Held.hasWriter);
     try testing.expect(held.hasParticipant());
+}
+
+const zero_wait: DDS.Duration_t = .{ .sec = 0, .nanosec = 0 };
+const ten_seconds: DDS.Duration_t = .{ .sec = 10, .nanosec = 0 };
+
+test "wait_discovery_ready returns once the participant is READY, and its status reports the session" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init(.{});
+    // Before the broker answers: no session, and a zero wait only checks.
+    const before = fx.p.discoveryStatus();
+    try testing.expectEqual(zzdds.broker.discovery_status.Phase.connecting, before.phase);
+    try testing.expect(!before.ready and !before.has_session and !before.view_complete);
+    try testing.expect(before.revision != 0);
+    try testing.expectEqual(DDS.RETCODE_TIMEOUT, fx.p.waitDiscoveryReady(zero_wait));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, fx.p.waitDiscoveryReady(.{ .sec = -1, .nanosec = 0 }));
+
+    const held = try fx.admit(16);
+    defer fx.deinit();
+    // The wait itself runs the participant's manual runtime.
+    try testing.expectEqual(DDS.RETCODE_OK, fx.p.waitDiscoveryReady(ten_seconds));
+    const s = fx.p.discoveryStatus();
+    try testing.expectEqual(zzdds.broker.discovery_status.Phase.ready, s.phase);
+    try testing.expect(s.ready and s.has_session and s.view_complete);
+    try testing.expect(s.revision > before.revision);
+    try testing.expectEqual(zzdds.broker.discovery_status.Failure.no_failure, s.failure);
+    try testing.expectEqual(config_mod.BrokerViewPolicy.all, s.view);
+    try testing.expect(!std.mem.allEqual(u8, &s.session_id, 0));
+    try testing.expect(!std.mem.allEqual(u8, &s.broker_epoch, 0));
+    try testing.expectEqual(@as(u64, 1), s.view_generation);
+    try testing.expectEqual(@as(u64, 0), s.pending_local_records);
+    try testing.expectEqual(@as(u64, 0), s.rejected_local_records);
+    // Ready means its inventory committed at the broker.
+    try testing.expect(held.hasParticipant());
+    // Reading consumes nothing; a zero wait now succeeds at once.
+    try testing.expectEqual(s, fx.p.discoveryStatus());
+    try testing.expectEqual(DDS.RETCODE_OK, fx.p.waitDiscoveryReady(zero_wait));
+}
+
+test "a broker the participant cannot use fails its readiness wait, and its status says why" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    // It serves no view of everything, which the participant asks for.
+    try fx.init(.{ .server_view_modes = &.{schema.VIEW_TOPIC_CANDIDATES} });
+    _ = try fx.admit(16);
+    defer fx.deinit();
+    try testing.expectEqual(DDS.RETCODE_ERROR, fx.p.waitDiscoveryReady(ten_seconds));
+    const s = fx.p.discoveryStatus();
+    try testing.expectEqual(zzdds.broker.discovery_status.Phase.failed, s.phase);
+    try testing.expectEqual(zzdds.broker.discovery_status.Failure.incompatible, s.failure);
+    try testing.expect(!s.ready and !s.has_session and !s.retry_pending);
+    // It stays failed: a later wait returns at once.
+    try testing.expectEqual(DDS.RETCODE_ERROR, fx.p.waitDiscoveryReady(zero_wait));
+}
+
+const FailureSeen = struct {
+    p: *DomainParticipantImpl,
+    fn done(self: @This()) bool {
+        return self.p.discoveryStatus().failure == .local_resource_failure;
+    }
+};
+
+test "local changes lost before the client takes them are reported until a fresh inventory commits" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init(.{});
+    _ = try fx.admit(16);
+    defer fx.deinit();
+    try testing.expectEqual(DDS.RETCODE_OK, fx.p.waitDiscoveryReady(ten_seconds));
+    // Each a new participant sample, more than the client holds before its
+    // context takes them.
+    for (0..broker.participant_client.max_held_changes + 1) |i| {
+        var user_data = [_]u8{ @truncate(i), @truncate(i >> 8) };
+        var qos: DDS.DomainParticipantQos = .{};
+        qos.user_data.value = .{ ._buffer = &user_data, ._length = 2, ._maximum = 2, ._release = false };
+        try testing.expectEqual(DDS.RETCODE_OK, fx.dp.vtable.set_qos(fx.dp.ptr, &qos));
+    }
+    try driveUntil(&fx.mp, FailureSeen{ .p = fx.p }, FailureSeen.done);
+    const lost = fx.p.discoveryStatus();
+    try testing.expect(!lost.ready and lost.retry_pending);
+    try testing.expectEqual(zzdds.broker.discovery_status.Phase.synchronizing, lost.phase);
+    // The fresh inventory covers them, and clears the failure.
+    try testing.expectEqual(DDS.RETCODE_OK, fx.p.waitDiscoveryReady(ten_seconds));
+    try testing.expectEqual(zzdds.broker.discovery_status.Failure.no_failure, fx.p.discoveryStatus().failure);
+}
+
+const DeletedWait = struct {
+    p: *DomainParticipantImpl,
+    rc: DDS.ReturnCode_t = DDS.RETCODE_OK,
+
+    fn run(self: *DeletedWait) void {
+        self.rc = self.p.waitDiscoveryReady(DDS.Duration_t{ .sec = DDS.DURATION_INFINITE_SEC, .nanosec = DDS.DURATION_INFINITE_NSEC });
+    }
+
+    fn waiting(self: *const DeletedWait) bool {
+        const cell = &self.p.discovery_status;
+        cell.mu.lock();
+        defer cell.mu.unlock();
+        return cell.active != 0;
+    }
+};
+
+test "a participant not yet enabled waits for enable, and one deleted during a readiness wait ends it" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init(.{ .autoenable = false });
+    var deleted = false;
+    defer fx.deinitUnadmitted(deleted);
+    const idle = fx.p.discoveryStatus();
+    try testing.expectEqual(zzdds.broker.discovery_status.Phase.waiting_for_enable, idle.phase);
+    try testing.expectEqual(@as(u64, 0), idle.revision);
+    try testing.expectEqual(DDS.RETCODE_NOT_ENABLED, fx.p.waitDiscoveryReady(zero_wait));
+
+    try testing.expectEqual(DDS.RETCODE_OK, fx.dp.vtable.enable(fx.dp.ptr));
+    try testing.expectEqual(zzdds.broker.discovery_status.Phase.connecting, fx.p.discoveryStatus().phase);
+    // No broker answers: the wait, helping the runtime on its own thread,
+    // ends when the participant goes.
+    var w: DeletedWait = .{ .p = fx.p };
+    const t = try std.Thread.spawn(.{}, DeletedWait.run, .{&w});
+    while (!w.waiting()) std.Thread.yield() catch {};
+    try testing.expectEqual(DDS.RETCODE_OK, fx.dp.vtable.delete_contained_entities(fx.dp.ptr));
+    try testing.expectEqual(DDS.RETCODE_OK, fx.factory.toDDSFactory().delete_participant(fx.dp));
+    deleted = true;
+    t.join();
+    try testing.expectEqual(DDS.RETCODE_ALREADY_DELETED, w.rc);
+}
+
+test "without the broker, the status is DISABLED and the readiness wait UNSUPPORTED" {
+    const alloc = testing.allocator;
+    const domain = test_domain.get();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 7, .ipv6_enabled = false }, domain, null);
+    defer udp.deinit();
+    const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), domain, 1_000);
+    const factory = try DomainParticipantFactoryImpl.init(alloc, udp.transport(), disc.toDiscovery(), noop_security, .spec_random, .{});
+    defer {
+        factory.deinit();
+        disc.deinit();
+    }
+    const dp = factory.createParticipantWithConfig(domain, &.{}, null, 0, config_mod.Config{});
+    try testing.expect(dp.ptr != nil.NIL_PTR);
+    defer _ = factory.toDDSFactory().delete_participant(dp);
+    const p: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
+    try testing.expectEqual(zzdds.broker.discovery_status.Status{}, p.discoveryStatus());
+    try testing.expectEqual(DDS.RETCODE_UNSUPPORTED, p.waitDiscoveryReady(zero_wait));
 }
 
 /// Another origin, put in the broker's store directly, in the driver's
@@ -453,7 +623,7 @@ const Installed = struct {
 test "an admitted participant installs the broker's view of other origins, and follows its changes" {
     if (!ManualPoll.supported) return error.SkipZigTest;
     var fx: OriginFixture = undefined;
-    try fx.init();
+    try fx.init(.{});
     const held = try fx.admit(16);
     defer fx.deinit();
     var foreign = Foreign.init(test_domain.get());
@@ -676,7 +846,7 @@ const Discovered = struct {
 test "a participant discovers through the broker's view what it cannot discover directly, and loses it with the view" {
     if (!ManualPoll.supported) return error.SkipZigTest;
     var fx: OriginFixture = undefined;
-    try fx.init();
+    try fx.init(.{});
     const held = try fx.admit(16);
     defer fx.deinit();
     var remote: Remote = undefined;

@@ -1025,6 +1025,24 @@ JNIEXPORT jobject JNICALL Java_io_zzdds_runtime_ZzddsRuntime_asZzddsDataWriter(
     return (*env)->NewObject(env, cache.cls, cache.ctor, (jlong)(intptr_t)zw);
 }
 
+/* Same narrowing as asZzddsDataWriter above, for DomainParticipant (reaches
+ * get_discovery_status and wait_discovery_ready). */
+JNIEXPORT jobject JNICALL Java_io_zzdds_runtime_ZzddsRuntime_asZzddsParticipant(
+    JNIEnv *env, jclass self_cls, jobject participant)
+{
+    (void)self_cls;
+    static zzdds_java_class_cache type_check_cache = {0};
+    if (!zzdds_java_require_non_null(env, participant, "participant")) return NULL;
+    if (!zzdds_java_require_instance_of(env, participant, &type_check_cache, "io/zzdds/dcps/DomainParticipantImpl", "participant")) return NULL;
+    DDS_DomainParticipant d = (DDS_DomainParticipant)zzdds_java_require_unboxed(env, participant, "participant");
+    if (d == NULL) return NULL;
+    zzdds_DomainParticipant zd = DDS_DomainParticipant_as_zzdds_DomainParticipant(d);
+
+    static zzdds_java_class_cache cache = {0};
+    if (!zzdds_java_get_or_cache_class(env, &cache, "io/zzdds/ext/DomainParticipantImpl")) return NULL;
+    return (*env)->NewObject(env, cache.cls, cache.ctor, (jlong)(intptr_t)zd);
+}
+
 /* Same narrowing as asZzddsDataWriter above, for Publisher (reaches
  * create_datawriter_ex). */
 JNIEXPORT jobject JNICALL Java_io_zzdds_runtime_ZzddsRuntime_asZzddsPublisher(

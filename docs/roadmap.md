@@ -58,8 +58,12 @@ Forward-looking only: known gaps, planned features, and open design questions.
   IPv6 (`src/broker/participant_client.zig`), and the session's reliable CONTROL and STATE
   streams, on which the client confirms ACCEPT (`src/broker/established.zig`), and
   origin versions on SPDP and SEDP announcements and disposals
-  (`src/discovery/origin.zig`). Next: inventory, view and readiness, then reconnect
-  across addresses.
+  (`src/discovery/origin.zig`), and the origin inventory upload and the broker's view
+  (`src/broker/origin_upload.zig`, `src/broker/view_stage.zig`), reconciled with SPDP
+  and SEDP evidence in discovery (`src/discovery/source_gate.zig`), and the readiness
+  wait and discovery status (`src/broker/discovery_status.zig`). Next: the discovery
+  status listener and `BROKER_REQUIRE_READY` startup, then reconnect and leases, which
+  bring the freshness marker into READY.
 - **MTU-aware fragment sizing** — `rtps.fragment_size` is a static config value. Add an
   interface-MTU / path-MTU aware default (accounting for IP / UDP / RTPS / future security
   overhead) while keeping the explicit override for deterministic tests.

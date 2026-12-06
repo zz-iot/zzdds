@@ -65,6 +65,7 @@ pub const broker = struct {
     pub const view_feed = @import("broker/view_feed.zig");
     pub const view_stage = @import("broker/view_stage.zig");
     pub const participant_client = @import("broker/participant_client.zig");
+    pub const discovery_status = @import("broker/discovery_status.zig");
 };
 pub const protocol = @import("protocol/interface.zig");
 pub const security = @import("security/interface.zig");
@@ -210,6 +211,7 @@ test {
     _ = @import("broker/view_feed.zig");
     _ = @import("broker/view_stage.zig");
     _ = @import("broker/participant_client.zig");
+    _ = @import("broker/discovery_status.zig");
     _ = @import("security/interface.zig");
     _ = @import("security/noop.zig");
     _ = @import("rtps/guid.zig");

@@ -8,6 +8,28 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-06
+
+- Broker readiness: `zzdds::DomainParticipant` gains `wait_discovery_ready(max_wait)`
+  and `get_discovery_status(status)` (`docs/design/broker/api.md`), in every binding.
+  The status is one snapshot: phase (DISABLED, WAITING_FOR_ENABLE, CONNECTING,
+  INTRODUCING, REGISTERING, SYNCHRONIZING, READY, BACKOFF, FAILED), the current failure,
+  the session's broker epoch, session ID and owner generation, the view's generation and
+  completeness, and the local records with broker work outstanding or refused; a
+  revision advances with each change. READY means admitted, the participant's inventory
+  committed at the broker, and the broker's view installed whole and followed. The wait
+  returns OK once READY, TIMEOUT at its deadline, ERROR (OUT_OF_RESOURCES for a local
+  capacity failure) once FAILED, ALREADY_DELETED if the participant is deleted first,
+  NOT_ENABLED before enable and UNSUPPORTED without the broker; on a manual runtime it
+  runs the runtime meanwhile. Not yet: the freshness marker in READY, the status
+  listener and `BROKER_REQUIRE_READY`. A session whose path closes is FAILED until
+  reconnect is implemented.
+- Broker inventory and view: an admitted participant uploads its SPDP sample and
+  endpoint announcements to the broker, then each change, and installs the broker's view
+  of other participants. Discovery keeps each record's evidence by source, broker or
+  direct SPDP/SEDP, installs the newest by origin version, and matches participants it
+  learns only from the broker.
+
 ## 2026-12-04
 
 - Locator kinds: zzdds's shared-memory and TCP kinds become 0x011B0001 (shared memory),

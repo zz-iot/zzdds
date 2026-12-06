@@ -138,6 +138,13 @@ public final class ZzddsRuntime {
     public static native Object asZzddsPublisher(Object publisher);
 
     /**
+     * Same as {@link #asZzddsPublisher} for a {@code DomainParticipant}, to
+     * reach {@code get_discovery_status} and {@code wait_discovery_ready}.
+     * Returns an {@code io.zzdds.ext.DomainParticipantImpl}.
+     */
+    public static native Object asZzddsParticipant(Object participant);
+
+    /**
      * Same as {@link #asZzddsPublisher} for a {@code Subscriber}, to reach
      * {@code create_datareader_ex}. Returns an
      * {@code io.zzdds.ext.SubscriberImpl}.

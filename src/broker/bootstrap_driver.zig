@@ -190,6 +190,9 @@ pub const ClientDriver = struct {
         /// Called in the driver's context at the end of each timer turn;
         /// `wake` brings one forward.
         on_turn: ?TurnHandler = null,
+        /// Called in the driver's context at the end of everything it
+        /// runs there: timer turns, receives and channel closes.
+        on_settled: ?Notify = null,
         /// Frames each class queues past the writer's room, beyond an
         /// inventory's: the broker's `maximum_records`, its BEGIN and END.
         extra_queued: u32 = 0,
@@ -199,6 +202,11 @@ pub const ClientDriver = struct {
     pub const Callback = struct {
         ctx: *anyopaque,
         run: *const fn (ctx: *anyopaque, session: *const client_admission.Session) void,
+    };
+
+    pub const Notify = struct {
+        ctx: *anyopaque,
+        run: *const fn (ctx: *anyopaque) void,
     };
 
     pub const TurnHandler = struct {
@@ -341,6 +349,11 @@ pub const ClientDriver = struct {
         self.pump.takeWake();
         const wanted = if (self.config.on_turn) |h| h.run(h.ctx) else null;
         self.pump.arm(earlier(self.client.nextDeadline(), wanted));
+        self.settled();
+    }
+
+    fn settled(self: *ClientDriver) void {
+        if (self.config.on_settled) |h| h.run(h.ctx);
     }
 
     fn earlier(a: ?u64, b: ?u64) ?u64 {
@@ -382,6 +395,7 @@ pub const ClientDriver = struct {
         // An established session's streams go with its path. Nothing
         // reconnects it yet.
         self.dropStreams();
+        defer self.settled();
         if (self.client.phase == .idle) {
             // Before the first attempt: it opens another channel when its
             // timer, still armed, fires.
@@ -416,6 +430,7 @@ pub const ClientDriver = struct {
         }
         if (self.streams) |s| s.onMessage(data);
         self.pump.bringForward(self.client.nextDeadline());
+        self.settled();
     }
 
     /// Only the broker's replies, on the path the request took.

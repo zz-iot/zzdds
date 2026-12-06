@@ -1203,6 +1203,28 @@ test "extensions: DDS_ReadCondition_as_DDS_Condition with real ReadCondition" {
 
 // ── Extension serialized take via ZZDDS DataReader vtable ─────────────────────
 
+test "extensions: without the broker, discovery status is DISABLED and the readiness wait UNSUPPORTED" {
+    const alloc = testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit();
+    const zdp = zidl_bindings.unboxAsView(
+        ZZDDS.DomainParticipant,
+        extensions.DDS_DomainParticipant_as_zzdds_DomainParticipant(fx.dp_w.vtable.get_c_abi_handle(fx.dp_w.ptr)).?,
+    );
+    var status: ZZDDS.DiscoveryStatus = undefined;
+    @memset(std.mem.asBytes(&status), 0xaa);
+    try testing.expectEqual(DDS.RETCODE_OK, zdp.vtable.get_discovery_status(zdp.ptr, &status));
+    try testing.expectEqual(ZZDDS.DiscoveryPhase.DISCOVERY_DISABLED, status.phase);
+    try testing.expectEqual(ZZDDS.DiscoveryFailure.DISCOVERY_NO_FAILURE, status.current_failure);
+    try testing.expectEqual(ZZDDS.BrokerViewPolicy.BROKER_VIEW_ALL, status.view);
+    try testing.expect(!status.ready and !status.has_session and !status.view_complete and !status.retry_pending);
+    try testing.expect(std.mem.allEqual(u8, &status.session_id, 0) and std.mem.allEqual(u8, &status.broker_epoch, 0));
+    try testing.expectEqual(@as(u64, 0), status.revision);
+    try testing.expectEqual(@as(u64, 0), status.pending_local_records);
+    const zero: DDS.Duration_t = .{ .sec = 0, .nanosec = 0 };
+    try testing.expectEqual(DDS.RETCODE_UNSUPPORTED, zdp.vtable.wait_discovery_ready(zdp.ptr, &zero));
+}
+
 test "extensions: RTPS GUIDs identify participants and endpoints" {
     const alloc = testing.allocator;
     var fx = try Fixture.init(alloc);
