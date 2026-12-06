@@ -1,6 +1,6 @@
 # Shared-memory payload segments
 
-Status: proposed. Phase 5 of `shmem-zero-copy.md` (part A): a same-host
+Status: built. Phase 5 of `shmem-zero-copy.md` (part A): a same-host
 reader gets a large sample as a reference into its writer's shared memory,
 instead of a copy in its inbox. Builds on the inbox transport of phase 4
 (`shmem-inbox-transport.md`), as revised there: 32-bit participant keys, and

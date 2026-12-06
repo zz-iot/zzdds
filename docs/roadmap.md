@@ -1510,13 +1510,12 @@ release notes).
   Shared memory stays opt-in (the inbox design's decision 3): making it the default
   waits for real-world use and performance measurements.
 - **Reliability traffic on reliable transports (SHMEM, TCP)** — the RTPS state machines
-  don't know their transport: over TCP and the planned SHMEM inboxes they still send
-  periodic HEARTBEATs and ACKNACKs and still fragment at the writer's `frag_size` (16 KB
-  by default), paying for reliability twice. Design eliding it: a SHMEM reader's
-  consumption cursor as its acknowledgment, heartbeats on demand (gaps, late joiners,
-  `wait_for_acknowledgments`), and a per-transport fragment size so TCP stops cutting
-  payloads into 16 KB pieces. It must stay robust to deliberate drops (a full SHMEM inbox
-  drops and relies on RTPS repair) and to TCP reconnects.
+  don't know their transport: over TCP and the SHMEM inboxes they still send a
+  HEARTBEAT and ACKNACK per sample and every 200 ms, and still fragment at the writer's
+  `frag_size` (16 KB by default), paying for reliability twice. Designed in
+  `docs/design/reliability-over-reliable-transports.md`: the writer alone changes. It
+  sends HEARTBEATs only while a reader owes an acknowledgment or it needs one, and sizes
+  fragments for the transport.
 - **Blocking `loan_raw`** — wait up to `max_blocking_time` for a free buffer instead of
   failing with `OUT_OF_RESOURCES`. Deferred until a producer needs it: with per-reader
   quotas and a growable SHMEM segment, exhaustion means a cap is too small, and RELIABLE
