@@ -482,6 +482,27 @@ pub const ReaderProxy = struct {
     /// Which match of `guid` this is (ReaderMatch): given by
     /// addOrRefreshMatchedReaderWith, kept by a lease refresh.
     match_id: u64 = 0,
+    /// Every locator selected for it belongs to a transport that reports its
+    /// losses (`Transport.reportsLoss`: shared memory, TCP). Then the writer
+    /// sends it no HEARTBEAT after each sample, and the periodic one only
+    /// while it owes an acknowledgment
+    /// (docs/design/reliability-over-reliable-transports.md). Set with its
+    /// locators.
+    reports_loss: bool = false,
+    /// The last SN sent to it as live data, or its replay's last: a live
+    /// sample that doesn't follow it gets a HEARTBEAT even on a
+    /// loss-reporting path, so the reader learns of the SNs between.
+    last_live_sn: SequenceNumber = 0,
+    /// A HEARTBEAT asking for its acknowledgment went to it, on demand
+    /// (solicitAckLocked) or periodic, and no ACKNACK has answered it: an
+    /// on-demand one waits for the answer or the next tick.
+    solicited: bool = false,
+    /// An ACKNACK from it has been answered with a HEARTBEAT naming it.
+    /// Its ACKNACK shows it has matched this writer, so that HEARTBEAT
+    /// isn't ignored, as the one sent at the match may have been: on a
+    /// loss-reporting path, the reader is ready (on_reliable_writer_ready)
+    /// once it arrives, and until then the periodic HEARTBEAT keeps going.
+    heard: bool = false,
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -947,6 +968,7 @@ pub const StatefulWriter = struct {
                 };
                 const p = self.findMatchLocked(m) orelse break;
                 budget -|= @max(1, sent.count);
+                p.last_live_sn = @max(p.last_live_sn, sent.through);
                 // A live send to it begun before it was held, which would
                 // block too, may have lowered its start meanwhile.
                 if (p.unsent_from_sn) |cur| {
@@ -1185,6 +1207,9 @@ pub const StatefulWriter = struct {
                 return if (may_block) error.Timeout else error.OutOfResources;
             }
             waited = true;
+            // Loss-reporting readers are asked for acknowledgments only when
+            // the writer needs them, as it does now.
+            self.solicitAcksLocked();
             if (self.runtime) |rt| if (rt.helpsHere()) {
                 const Wait = struct {
                     writer: *Self,
@@ -1346,6 +1371,7 @@ pub const StatefulWriter = struct {
             if (owesAck(rp, target)) n += 1;
         }
         if (n == 0) return cap.waiter.satisfied();
+        self.solicitAcksLocked();
         const readers = try self.alloc.alloc(ack_wait.Capture.Reader, n);
         errdefer self.alloc.free(readers);
         try self.ack_waits.append(self.alloc, cap);
@@ -1480,6 +1506,7 @@ pub const StatefulWriter = struct {
                 rp.unicast_locators = proxy.unicast_locators;
                 rp.multicast_locators = proxy.multicast_locators;
                 rp.selected_locators = proxy.selected_locators;
+                rp.reports_loss = self.reportsLossLocked(rp);
                 rp.reliable = proxy.reliable;
                 // A reader no longer reliable owes no acknowledgment, even
                 // made reliable again.
@@ -1517,6 +1544,9 @@ pub const StatefulWriter = struct {
         self.last_match_id += 1;
         new_rp.match_id = self.last_match_id;
         new_rp.last_seen_connection_generation = self.connectionGenerationSumLocked(new_rp);
+        new_rp.reports_loss = self.reportsLossLocked(new_rp);
+        // Live data to it carries on from here; history goes by replay.
+        new_rp.last_live_sn = self.lastSentSnLocked();
         // Replay only applies when BOTH the writer offers TRANSIENT_LOCAL+ AND
         // this specific reader requested it. A VOLATILE-requesting reader has
         // no use for history and must not be held back waiting for an ACKNACK
@@ -1591,6 +1621,68 @@ pub const StatefulWriter = struct {
             sum +%= self.transport.connectionGeneration(&loc);
         }
         return sum;
+    }
+
+    /// Whether every locator selected for `rp` belongs to a transport that
+    /// reports its losses (ReaderProxy.reports_loss).
+    fn reportsLossLocked(self: *Self, rp: *const ReaderProxy) bool {
+        const locs = rp.effectiveLocators();
+        if (locs.len == 0) return false;
+        for (locs) |*loc| if (!self.transport.reportsLoss(loc)) return false;
+        return true;
+    }
+
+    /// Records a live send of `sn` to `rp`, and says whether a HEARTBEAT
+    /// follows it: always, except to a loss-reporting reader when `sn`
+    /// follows the last SN it was sent. Caller holds `mu`.
+    fn trailingHeartbeatLocked(rp: *ReaderProxy, sn: SequenceNumber) bool {
+        const follows = sn == rp.last_live_sn + 1;
+        rp.last_live_sn = @max(rp.last_live_sn, sn);
+        return !rp.reports_loss or !follows;
+    }
+
+    /// The changes `rp` has been sent and not acknowledged, counted from the
+    /// first it was eligible for.
+    fn unackedLocked(self: *Self, rp: *const ReaderProxy) SequenceNumber {
+        const floor = @max(rp.highest_acked_sn, rp.start_sn - 1);
+        return @max(0, self.lastSentSnLocked() - floor);
+    }
+
+    /// Sends `rp` a HEARTBEAT now, if the writer needs its acknowledgment
+    /// sooner than the next periodic one would bring it: a loss-reporting
+    /// reliable reader that owes one, not already sent such a HEARTBEAT
+    /// still unanswered. Caller holds `mu`.
+    fn solicitAckLocked(self: *Self, rp: *ReaderProxy) void {
+        if (!rp.reliable or !rp.reports_loss or rp.solicited) return;
+        if (rp.suppress_live_data or self.unackedLocked(rp) == 0) return;
+        rp.solicited = true;
+        self.sendHeartbeatToProxyLocked(rp, false);
+    }
+
+    /// solicitAckLocked for every reader: a write is waiting on
+    /// acknowledgments. Caller holds `mu`.
+    fn solicitAcksLocked(self: *Self) void {
+        for (self.reader_proxies.items) |*rp| self.solicitAckLocked(rp);
+    }
+
+    /// Asks a loss-reporting reader for its acknowledgment once its
+    /// unacknowledged changes reach half of what RESOURCE_LIMITS let the
+    /// history hold, so a streaming writer is acknowledged before a write has
+    /// to wait. A writer without limits never waits on acknowledgments.
+    /// Caller holds `mu`.
+    fn solicitIfHalfFullLocked(self: *Self) void {
+        const lim = self.write_limits;
+        const limit: u32 = if (lim.max_samples == 0)
+            lim.max_samples_per_instance
+        else if (lim.max_samples_per_instance == 0)
+            lim.max_samples
+        else
+            @min(lim.max_samples, lim.max_samples_per_instance);
+        if (limit == 0) return;
+        const half: SequenceNumber = @max(1, limit / 2);
+        for (self.reader_proxies.items) |*rp| {
+            if (self.unackedLocked(rp) >= half) self.solicitAckLocked(rp);
+        }
     }
 
     /// Detect a transport-level reconnect (e.g. a TCP connection that dropped
@@ -2322,6 +2414,7 @@ pub const StatefulWriter = struct {
             self.sendChangeToAllLocked(ch, true);
             // With no reliable reader to wait for, it is already acknowledged.
             self.trimAckedLocked();
+            self.solicitIfHalfFullLocked();
         }
         self.last_committed_sn = sn;
         return sn;
@@ -2352,8 +2445,17 @@ pub const StatefulWriter = struct {
     /// A buffer for a payload to serialize in place, then hand to
     /// `writeAdmitted` as a loan, which adopts it, or to `returnPayload`.
     /// Needs no lock: it only allocates, from the history's allocator.
-    pub fn loanPayload(self: *const Self, size: usize) Lender.LoanError!PayloadLoan {
-        return self.cache.loanPayload(size);
+    /// A shared-memory segment that is full asks loss-reporting readers for
+    /// their acknowledgments, which let the history free its chunks.
+    pub fn loanPayload(self: *Self, size: usize) Lender.LoanError!PayloadLoan {
+        return self.cache.loanPayload(size) catch |err| {
+            if (err == error.OutOfResources) {
+                self.mu.lock();
+                defer self.mu.unlock();
+                self.solicitAcksLocked();
+            }
+            return err;
+        };
     }
 
     /// Frees a `loanPayload` buffer never written.
@@ -2400,6 +2502,7 @@ pub const StatefulWriter = struct {
         if (self.cache.getChange(sn)) |ch| {
             self.sendChangeToAllLocked(ch, true);
             self.trimAckedLocked();
+            self.solicitIfHalfFullLocked();
         }
         return sn;
     }
@@ -2453,6 +2556,13 @@ pub const StatefulWriter = struct {
             // an earlier unconditional skip here could leave a same-participant
             // match hung forever if its one real send was lost, with no fallback).
             if (rp.is_local and rp.highest_acked_sn >= adj_last) continue;
+            // A loss-reporting reader gets the periodic HEARTBEAT likewise only
+            // while it owes an acknowledgment, which is also what repairs any
+            // loss on its path, reported or not
+            // (docs/design/reliability-over-reliable-transports.md). This
+            // HEARTBEAT, sent, is its one unanswered ask (`solicited`).
+            if (!liveliness) rp.solicited = false;
+            if (rp.reports_loss and !liveliness and rp.heard and rp.highest_acked_sn >= adj_last) continue;
             const locs = rp.effectiveLocators();
             if (locs.len == 0) continue;
             const last_sn = adj_last;
@@ -2508,6 +2618,8 @@ pub const StatefulWriter = struct {
                     else => log.rtps.warn("StatefulWriter.sendHeartbeat: {}", .{err}),
                 };
             }
+            // It asks for the acknowledgment, as solicitAckLocked would.
+            if (!liveliness) rp.solicited = true;
         }
     }
 
@@ -2575,6 +2687,7 @@ pub const StatefulWriter = struct {
             // last repair found it.
             if (highest_sn > rp.highest_acked_sn) rp.last_repair = null;
             rp.highest_acked_sn = @max(rp.highest_acked_sn, highest_sn);
+            rp.solicited = false;
             self.ack_cond.broadcast();
             self.settleAckWaitsLocked();
             self.trimAckedLocked();
@@ -2787,10 +2900,13 @@ pub const StatefulWriter = struct {
                 const effective_base = @max(nack_set.base, rp.start_sn);
                 const announce_to = @min(self.cache.maxSn(), self.lastSentSnLocked());
                 if (rp.reliable and !rp.suppress_live_data) {
-                    if (announce_to >= effective_base)
+                    if (announce_to >= effective_base) {
                         self.sendHeartbeatToProxyLocked(rp, false);
+                        rp.heard = true;
+                    }
                 } else if (rp.reliable and @min(announce_to, rp.history_floor_sn) >= effective_base) {
                     self.sendHeartbeatToProxyLockedCapped(rp, false, rp.history_floor_sn);
+                    rp.heard = true;
                 }
             }
             // When data was retransmitted, follow with a Heartbeat so the reader
@@ -2809,6 +2925,16 @@ pub const StatefulWriter = struct {
                 } else {
                     self.sendHeartbeatToProxyLocked(rp, false);
                 }
+                rp.heard = true;
+            }
+            // A loss-reporting reader's first ACKNACK that drew no HEARTBEAT
+            // above (an empty writer's, say) draws one now, so that it is
+            // ready, the one sent at the match having perhaps come before it
+            // had matched this writer. Its later ones need none: the reader
+            // has had one it couldn't ignore.
+            if (!rp.heard and rp.reports_loss and rp.reliable and !rp.suppress_live_data) {
+                self.sendHeartbeatToProxyLocked(rp, false);
+                rp.heard = true;
             }
             break; // GUIDs are unique; no need to scan further
         }
@@ -2863,9 +2989,10 @@ pub const StatefulWriter = struct {
                 // large the sample.
                 if (self.lendLocked(rp, ch)) |ref| {
                     self.sendRefToProxyLocked(rp, ch, ref, &scratch);
-                    if (rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
+                    if (trailingHeartbeatLocked(rp, ch.sequence_number) and rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
                     continue;
                 }
+                _ = trailingHeartbeatLocked(rp, ch.sequence_number);
                 // Reliable readers: send only frag 1 + HEARTBEAT_FRAG.  The reader
                 // NACK_FRAGs the remaining fragments on demand.  Sending all N frags
                 // in the live path would saturate the reader's UDP recv buffer when
@@ -2948,7 +3075,7 @@ pub const StatefulWriter = struct {
                 if (self.lendLocked(rp, ch)) |ref| {
                     var scratch: [SCRATCH_SIZE]u8 = undefined;
                     self.sendRefToProxyLocked(rp, ch, ref, &scratch);
-                    if (rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
+                    if (trailingHeartbeatLocked(rp, ch.sequence_number) and rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
                     continue;
                 }
                 var s = &snaps[n_snaps];
@@ -2959,12 +3086,13 @@ pub const StatefulWriter = struct {
                 // the current [first_sn, last_sn] range and replies with ACKNACK.
                 // Required for reliable delivery: implementations such as OpenDDS
                 // gate sample delivery on receiving a confirming HEARTBEAT.
-                // Skip for BEST_EFFORT proxies: they never send AckNack.
-                // Callers that flush a whole coherent set at once pass false here and
+                // Skip for BEST_EFFORT proxies: they never send AckNack, and for
+                // a loss-reporting reader sent the SN after its last
+                // (trailingHeartbeatLocked). Callers that flush a whole coherent set at once pass false here and
                 // send ONE heartbeat after all samples instead; this prevents the
                 // per-DATA heartbeat from triggering a premature coherent WIP flush
                 // on the subscriber side before all set samples have arrived.
-                if (rp.reliable and send_trailing_hb) {
+                if (trailingHeartbeatLocked(rp, ch.sequence_number) and rp.reliable and send_trailing_hb) {
                     self.hb_count += 1;
                     s.hb = .{ .last_sn = cache_last, .cache_first = cache_first, .count = self.hb_count };
                 }
@@ -3782,12 +3910,21 @@ const Capture = struct {
     fn send(ctx: *anyopaque, loc: *const Locator, data: []const u8) anyerror!void {
         _ = try sendGather(ctx, loc, &.{.{ .base = data.ptr, .len = data.len }});
     }
+    /// As the real transports answer: shared memory and TCP report their
+    /// losses, UDP doesn't.
+    fn reportsLoss(_: *anyopaque, loc: *const Locator) bool {
+        return switch (loc.*) {
+            .shmem, .tcp_v4, .tcp_v6 => true,
+            else => false,
+        };
+    }
 
     const vtable = Transport.Vtable{
         .capabilities = .{},
         .can_reach = canReach,
         .send = send,
         .send_gather = sendGather,
+        .reports_loss = reportsLoss,
         .listen = NullCtx.listen,
         .join_multicast = NullCtx.joinMulticast,
         .leave_multicast = NullCtx.leaveMulticast,
@@ -3801,9 +3938,9 @@ const Capture = struct {
         return .{ .ctx = self, .vtable = &vtable };
     }
 
-    /// The DATA and DATA_FRAG submessages sent to `loc`, and the DATAs
-    /// among them that carried a reference.
-    fn countTo(self: *const Capture, loc: Locator) struct { data: usize = 0, frags: usize = 0, refs: usize = 0 } {
+    /// The DATA, DATA_FRAG and HEARTBEAT submessages sent to `loc`, and the
+    /// DATAs among them that carried a reference.
+    fn countTo(self: *const Capture, loc: Locator) struct { data: usize = 0, frags: usize = 0, refs: usize = 0, heartbeats: usize = 0 } {
         var out: @TypeOf(self.countTo(loc)) = .{};
         for (self.sends.items) |s| {
             if (!s.loc.eql(loc)) continue;
@@ -3815,12 +3952,148 @@ const Capture = struct {
                     if (d.payloadRef() != null) out.refs += 1;
                 },
                 .data_frag => out.frags += 1,
+                .heartbeat => out.heartbeats += 1,
                 else => {},
             };
         }
         return out;
     }
 };
+
+/// An ACKNACK from `reader` acknowledging everything through `sn`.
+fn ackThrough(w: *StatefulWriter, reader: Guid, sn: SequenceNumber, count: i32) void {
+    w.handleAckNack(reader, sn, .{ .base = sn + 1, .num_bits = 0, .bitmap = std.mem.zeroes([8]u32) }, count, false);
+}
+
+test "StatefulWriter: an empty writer heartbeats a loss-reporting reader until its ACKNACK, which it answers with one" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0x02), cap.transport(), .keep_last, 16, guid_mod.EntityIds.unknown, 1024, false);
+    defer w.deinit();
+    const tcp: Locator = .{ .tcp_v4 = .{ .addr = .{ 10, 0, 0, 2 }, .port = 7410 } };
+    const reader = makeGuid(2, 0x07);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, reader, &.{tcp}, &.{}, false, true));
+    const hb0 = cap.countTo(tcp).heartbeats;
+
+    // The HEARTBEAT at the match may have come before the reader matched
+    // this writer, and been ignored: the periodic one repeats it.
+    w.sendHeartbeat(false, false);
+    w.sendHeartbeat(false, false);
+    try testing.expectEqual(hb0 + 2, cap.countTo(tcp).heartbeats);
+    // The reader's ACKNACK at its match: answered, though there is nothing
+    // to announce, and with that the periodic one stops.
+    ackThrough(w, reader, 0, 1);
+    try testing.expectEqual(hb0 + 3, cap.countTo(tcp).heartbeats);
+    w.sendHeartbeat(false, false);
+    try testing.expectEqual(hb0 + 3, cap.countTo(tcp).heartbeats);
+    // Later ACKNACKs with nothing to announce draw none.
+    ackThrough(w, reader, 0, 2);
+    try testing.expectEqual(hb0 + 3, cap.countTo(tcp).heartbeats);
+}
+
+test "StatefulWriter: a loss-reporting reader gets no HEARTBEAT after each sample, and the periodic one only while it owes an acknowledgment" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0x02), cap.transport(), .keep_last, 16, guid_mod.EntityIds.unknown, 1024, false);
+    defer w.deinit();
+    const tcp: Locator = .{ .tcp_v4 = .{ .addr = .{ 10, 0, 0, 2 }, .port = 7410 } };
+    const udp = Locator.udp4(.{ 10, 0, 0, 3 }, 7411);
+    const tcp_reader = makeGuid(2, 0x07);
+    const udp_reader = makeGuid(3, 0x07);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, tcp_reader, &.{tcp}, &.{}, false, true));
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, udp_reader, &.{udp}, &.{}, false, true));
+    // Its ACKNACK at the match.
+    ackThrough(w, tcp_reader, 0, 0);
+    try testing.expect(w.reader_proxies.items[0].reports_loss);
+    try testing.expect(!w.reader_proxies.items[1].reports_loss);
+    // Each got the HEARTBEAT that opens the match.
+    const tcp0 = cap.countTo(tcp).heartbeats;
+    const udp0 = cap.countTo(udp).heartbeats;
+
+    for (0..3) |_| _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "sample");
+    try testing.expectEqual(@as(usize, 3), cap.countTo(tcp).data);
+    try testing.expectEqual(tcp0, cap.countTo(tcp).heartbeats);
+    try testing.expectEqual(udp0 + 3, cap.countTo(udp).heartbeats);
+
+    // Owing all three, it gets the periodic one.
+    w.sendHeartbeat(false, false);
+    try testing.expectEqual(tcp0 + 1, cap.countTo(tcp).heartbeats);
+    try testing.expectEqual(udp0 + 4, cap.countTo(udp).heartbeats);
+    // Caught up, it gets none.
+    ackThrough(w, tcp_reader, 3, 1);
+    ackThrough(w, udp_reader, 3, 1);
+    w.sendHeartbeat(false, false);
+    try testing.expectEqual(tcp0 + 1, cap.countTo(tcp).heartbeats);
+    try testing.expectEqual(udp0 + 5, cap.countTo(udp).heartbeats);
+
+    // A sample after a gap in what it was sent gets one, so it learns of the gap.
+    w.reader_proxies.items[0].last_live_sn = 2;
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "after a gap");
+    try testing.expectEqual(tcp0 + 2, cap.countTo(tcp).heartbeats);
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "in order");
+    try testing.expectEqual(tcp0 + 2, cap.countTo(tcp).heartbeats);
+}
+
+test "StatefulWriter: a sample dropped on a loss-reporting path is repaired at the next periodic HEARTBEAT" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0x02), cap.transport(), .keep_last, 16, guid_mod.EntityIds.unknown, 1024, false);
+    defer w.deinit();
+    const tcp: Locator = .{ .tcp_v4 = .{ .addr = .{ 10, 0, 0, 2 }, .port = 7410 } };
+    const reader = makeGuid(2, 0x07);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, reader, &.{tcp}, &.{}, false, true));
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "one");
+    ackThrough(w, reader, 1, 1);
+    const hb0 = cap.countTo(tcp).heartbeats;
+    // Lost at the reader: nothing follows it at once.
+    cap.outcome = .dropped;
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "two");
+    cap.outcome = .completed;
+    try testing.expectEqual(hb0, cap.countTo(tcp).heartbeats);
+    const data0 = cap.countTo(tcp).data;
+    // The tick asks; the reader NACKs SN 2; the writer resends it.
+    w.sendHeartbeat(false, false);
+    try testing.expectEqual(hb0 + 1, cap.countTo(tcp).heartbeats);
+    w.handleAckNack(reader, 1, .{ .base = 2, .num_bits = 1, .bitmap = .{ 0x8000_0000, 0, 0, 0, 0, 0, 0, 0 } }, 2, false);
+    try testing.expectEqual(data0 + 1, cap.countTo(tcp).data);
+}
+
+test "StatefulWriter: a writer that needs acknowledgments asks a loss-reporting reader once, until it answers" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0x02), cap.transport(), .keep_all, 0, guid_mod.EntityIds.unknown, 1024, false);
+    defer w.deinit();
+    w.setWriteLimits(.{ .max_samples = 4 });
+    const shm: Locator = .{ .shmem = .{ .host = 7, .key = 9, .version = 2 } };
+    const reader = makeGuid(2, 0x07);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, reader, &.{shm}, &.{}, false, true));
+    // Its ACKNACK at the match.
+    ackThrough(w, reader, 0, 0);
+    const hb0 = cap.countTo(shm).heartbeats;
+
+    // Half of four unacknowledged asks.
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "1");
+    try testing.expectEqual(hb0, cap.countTo(shm).heartbeats);
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "2");
+    try testing.expectEqual(hb0 + 1, cap.countTo(shm).heartbeats);
+    // Once, until answered.
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "3");
+    try testing.expectEqual(hb0 + 1, cap.countTo(shm).heartbeats);
+    ackThrough(w, reader, 3, 1);
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "4");
+    try testing.expectEqual(hb0 + 1, cap.countTo(shm).heartbeats);
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "5");
+    try testing.expectEqual(hb0 + 2, cap.countTo(shm).heartbeats);
+    // The periodic one asks too, and stands for the next.
+    w.sendHeartbeat(false, false);
+    try testing.expectEqual(hb0 + 3, cap.countTo(shm).heartbeats);
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "6");
+    try testing.expectEqual(hb0 + 3, cap.countTo(shm).heartbeats);
+    ackThrough(w, reader, 6, 2);
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "7");
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "8");
+    try testing.expectEqual(hb0 + 4, cap.countTo(shm).heartbeats);
+}
 
 /// Lends any payload to a shared-memory locator, and counts what it lends
 /// and takes back; loans stay on the heap.

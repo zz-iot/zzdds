@@ -226,6 +226,13 @@ pub const LossyTransport = struct {
         const self: *LossyTransport = @ptrCast(@alignCast(ctx));
         self.inner.vtable.close(self.inner.ctx);
     }
+
+    /// As its inner transport says, though this one drops silently: a test of
+    /// what a reliable writer does about a loss it isn't told of.
+    fn vtReportsLoss(ctx: *anyopaque, loc: *const Locator) bool {
+        const self: *LossyTransport = @ptrCast(@alignCast(ctx));
+        return self.inner.reportsLoss(loc);
+    }
 };
 
 const lossy_vtable = Transport.Vtable{
@@ -243,6 +250,7 @@ const lossy_vtable = Transport.Vtable{
     .set_locator_change_handler = LossyTransport.vtSetLocatorChangeHandler,
     .attach_backend = LossyTransport.vtAttachBackend,
     .attach_runtime = LossyTransport.vtAttachRuntime,
+    .reports_loss = LossyTransport.vtReportsLoss,
     .close = LossyTransport.vtClose,
 };
 

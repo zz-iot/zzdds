@@ -22,6 +22,17 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-06
 
+- Reliability over shared memory and TCP
+  (`docs/design/reliability-over-reliable-transports.md`): a transport says whether it
+  reports its losses to a locator (`Transport.reportsLoss`: shared memory and TCP do,
+  UDP doesn't). A reliable writer sends a reader reached only through such transports
+  no HEARTBEAT after each sample, unless the sample doesn't follow the last one that
+  reader was sent, and the periodic HEARTBEAT only while the reader owes an
+  acknowledgment, which also repairs any loss on that path within one period. It asks
+  such a reader for an acknowledgment at once when `wait_for_acknowledgments` begins, a
+  write blocks on RESOURCE_LIMITS, a shared-memory loan fails for want of space, or the
+  reader's unacknowledged changes reach half of RESOURCE_LIMITS, at most once until the
+  reader answers. Readers are unchanged.
 - Perf: `perf/transport-bench` measures latency, throughput and messages per sample of
   one reliable writer and reader in two processes, over UDP, TCP or shared memory, and
   `perf/run_transport_bench.py` tabulates them across sample sizes (`perf/README.md`).

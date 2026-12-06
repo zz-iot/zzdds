@@ -117,6 +117,15 @@ Under steady streaming the reader always owes something: it gets 5
 HEARTBEATs a second and answers 5 ACKNACKs, where today it gets one of each
 per sample. Idle, it gets none.
 
+Idle means once the writer has answered one of the reader's ACKNACKs with a
+HEARTBEAT naming it, though, which it does for the first even with nothing to
+announce. A reader becomes ready (`on_reliable_writer_ready`) on such a
+HEARTBEAT, and the one sent at the match may come before the reader has
+matched the writer, and be ignored. Any ACKNACK shows the reader has matched,
+so the HEARTBEAT that answers it is not. Until then the periodic HEARTBEAT
+keeps going, as it did for every reader before, in case that ACKNACK was
+lost.
+
 The timer keeps running while any reliable reader is matched, sending or not.
 It also checks TCP connection generations and probe deadlines.
 
@@ -127,15 +136,18 @@ for them. It sends a HEARTBEAT at once to every loss-reporting reader that
 owes one when:
 
 - `wait_for_acknowledgments` begins (`beginAckWait`) and readers owe it;
-- a write blocks on RESOURCE_LIMITS (KEEP_ALL);
+- a write blocks on RESOURCE_LIMITS;
 - a write loan fails for want of shared-memory segment space. With
   `drop_acked`, an acknowledgment lets the history free its chunks;
-- its unacknowledged changes reach half of what its history may hold (KEEP_LAST
-  depth, or RESOURCE_LIMITS' `max_samples` for KEEP_ALL), so a streaming
-  writer is acknowledged before its history fills.
+- its unacknowledged changes reach half of what RESOURCE_LIMITS let it hold
+  (`max_samples`, or `max_samples_per_instance` if smaller), so a streaming
+  writer is acknowledged before a write has to wait. A writer without limits
+  never waits on acknowledgments, nor does KEEP_LAST's depth make one wait:
+  asking at half the depth would ask after every sample at the default
+  depth of 1.
 
 A reader gets at most one such HEARTBEAT until it answers or the next tick
-comes.
+comes. The periodic HEARTBEAT asks too, and counts as that one.
 
 ### Fragments
 

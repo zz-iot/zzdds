@@ -676,6 +676,14 @@ pub const Transport = struct {
         /// constant, so RTPS code can check for a change unconditionally
         /// without needing to know which transport kind it's talking to.
         connection_generation: ?*const fn (ctx: *anyopaque, locator: *const Locator) u32 = null,
+
+        /// Whether this transport reports its losses to `locator`: a message
+        /// it accepts arrives, in order, unless a send says otherwise
+        /// (`dropped`, an error, a new connection generation). A reliable
+        /// writer then elides most HEARTBEATs to a reader reached only so
+        /// (docs/design/reliability-over-reliable-transports.md). Null (the
+        /// default) means no: a datagram transport, which loses silently.
+        reports_loss: ?*const fn (ctx: *anyopaque, locator: *const Locator) bool = null,
     };
 
     // ── Forwarding helpers ────────────────────────────────────────────────────
@@ -768,5 +776,10 @@ pub const Transport = struct {
     pub fn connectionGeneration(self: Transport, locator: *const Locator) u32 {
         if (self.vtable.connection_generation) |f| return f(self.ctx, locator);
         return 0;
+    }
+
+    pub fn reportsLoss(self: Transport, locator: *const Locator) bool {
+        if (self.vtable.reports_loss) |f| return f(self.ctx, locator);
+        return false;
     }
 };

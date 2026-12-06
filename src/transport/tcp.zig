@@ -1510,6 +1510,12 @@ pub const TcpTransport = struct {
         defer self.conn_mu.unlock();
         return self.connection_generations.get(key) orelse 0;
     }
+
+    /// A connection delivers in order what it accepts; a send that fails
+    /// says so, and one broken connection gives way to the next generation.
+    fn vtReportsLoss(_: *anyopaque, loc: *const Locator) bool {
+        return locatorToRemoteKey(loc) != null;
+    }
 };
 
 // ── Vtable singleton ──────────────────────────────────────────────────────────
@@ -1533,6 +1539,7 @@ const tcp_vtable = Transport.Vtable{
     .set_locator_change_handler = TcpTransport.vtSetLocatorChangeHandler,
     .close = TcpTransport.vtClose,
     .connection_generation = TcpTransport.vtConnectionGeneration,
+    .reports_loss = TcpTransport.vtReportsLoss,
 };
 
 // ── On a backend ──────────────────────────────────────────────────────────────

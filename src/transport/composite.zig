@@ -55,6 +55,7 @@ pub const Composite = struct {
                 .set_locator_change_handler = vtSetLocatorChangeHandler,
                 .close = vtClose,
                 .connection_generation = vtConnectionGeneration,
+                .reports_loss = vtReportsLoss,
             },
         };
     }
@@ -142,6 +143,10 @@ pub const Composite = struct {
 
     fn vtConnectionGeneration(ctx: *anyopaque, loc: *const Locator) u32 {
         return of(ctx).side(loc).connectionGeneration(loc);
+    }
+
+    fn vtReportsLoss(ctx: *anyopaque, loc: *const Locator) bool {
+        return of(ctx).side(loc).reportsLoss(loc);
     }
 };
 
