@@ -428,6 +428,37 @@ test "a broker the participant cannot use fails its readiness wait, and its stat
     try testing.expectEqual(DDS.RETCODE_ERROR, fx.p.waitDiscoveryReady(zero_wait));
 }
 
+const FailureSeen = struct {
+    p: *DomainParticipantImpl,
+    fn done(self: @This()) bool {
+        return self.p.discoveryStatus().failure == .local_resource_failure;
+    }
+};
+
+test "local changes lost before the client takes them are reported until a fresh inventory commits" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init(.{});
+    _ = try fx.admit(16);
+    defer fx.deinit();
+    try testing.expectEqual(DDS.RETCODE_OK, fx.p.waitDiscoveryReady(ten_seconds));
+    // Each a new participant sample, more than the client holds before its
+    // context takes them.
+    for (0..broker.participant_client.max_held_changes + 1) |i| {
+        var user_data = [_]u8{ @truncate(i), @truncate(i >> 8) };
+        var qos: DDS.DomainParticipantQos = .{};
+        qos.user_data.value = .{ ._buffer = &user_data, ._length = 2, ._maximum = 2, ._release = false };
+        try testing.expectEqual(DDS.RETCODE_OK, fx.dp.vtable.set_qos(fx.dp.ptr, &qos));
+    }
+    try driveUntil(&fx.mp, FailureSeen{ .p = fx.p }, FailureSeen.done);
+    const lost = fx.p.discoveryStatus();
+    try testing.expect(!lost.ready and lost.retry_pending);
+    try testing.expectEqual(zzdds.broker.discovery_status.Phase.synchronizing, lost.phase);
+    // The fresh inventory covers them, and clears the failure.
+    try testing.expectEqual(DDS.RETCODE_OK, fx.p.waitDiscoveryReady(ten_seconds));
+    try testing.expectEqual(zzdds.broker.discovery_status.Failure.no_failure, fx.p.discoveryStatus().failure);
+}
+
 const DeletedWait = struct {
     p: *DomainParticipantImpl,
     rc: DDS.ReturnCode_t = DDS.RETCODE_OK,

@@ -388,7 +388,7 @@ pub const Client = struct {
             break;
         };
         self.send(frames.items);
-        if (overflowed) self.upload.fail();
+        if (overflowed) self.failUpload(.local_resource_failure);
     }
 
     /// A failed upload with no result awaited is retried after a delay
@@ -426,8 +426,18 @@ pub const Client = struct {
     /// Logged once in a row of failures.
     fn failCut(self: *Client, failure: discovery_status.Failure, comptime fmt: []const u8, args: anytype) void {
         if (self.retry_delay_ns == 0) log_mod.dcps.warn(fmt, args);
+        self.failUpload(failure);
+    }
+
+    /// The upload failed for `failure`, reported until an inventory
+    /// commits; a fresh cut follows.
+    fn failUpload(self: *Client, failure: discovery_status.Failure) void {
         self.upload_failure = failure;
         self.upload.fail();
+    }
+
+    fn failureOfError(err: anyerror) discovery_status.Failure {
+        return if (err == error.FrameTooLarge) .message_too_large else .local_resource_failure;
     }
 
     fn fits(cut: *const inventory.Cut, limits: schema.ReceiveLimits) bool {
@@ -444,6 +454,7 @@ pub const Client = struct {
         for (frames) |f| streams.send(.state, f) catch |err| {
             if (self.retry_delay_ns == 0) log_mod.dcps.warn("participant: cannot send to the broker ({s})", .{@errorName(err)});
             self.upload.abandon();
+            self.upload_failure = failureOfError(err);
             return;
         };
     }
@@ -576,7 +587,7 @@ pub const Client = struct {
                     .store_cut = v.store_cut,
                     .inventory_generation = v.inventory_generation,
                     .origin_revision = v.origin_revision,
-                }, &frames) catch self.upload.fail();
+                }, &frames) catch |err| self.failUpload(failureOfError(err));
                 if (v.commit_kind == schema.COMMIT_INVENTORY and self.upload.state == .committed) {
                     self.retry_delay_ns = 0;
                     self.upload_failure = .no_failure;
@@ -587,7 +598,6 @@ pub const Client = struct {
                 env.decodeBody(schema.RejectReply, &v, std.mem.Allocator.failing) catch return;
                 const was_failed = self.upload.state == .failed;
                 self.upload.onReject(v.failure.related_request, v.inventory_generation);
-                if (self.upload.state == .failed and !was_failed) self.upload_failure = .registration_rejected;
                 if (self.upload.state == .failed and !was_failed and self.retry_delay_ns == 0)
                     log_mod.dcps.warn("participant: the broker refused its origin state (error {d}); retrying with a fresh inventory", .{v.failure.error_code});
             },
@@ -618,7 +628,7 @@ pub const Client = struct {
             .view = self.view_policy,
             .failure = failureOf(admission.failure),
             .pending_local_records = self.upload.pendingRecords(),
-            .rejected_local_records = self.upload.rejected,
+            .rejected_local_records = self.upload.rejectedRecords(),
         };
         switch (admission.phase) {
             .idle => s.phase = .connecting,
@@ -641,10 +651,13 @@ pub const Client = struct {
                 s.owner_generation = session.owner_generation;
                 s.view_complete = self.view.live;
                 s.view_generation = if (self.view.live) self.view.generation else 0;
-                s.failure = self.upload_failure;
+                // A refusal first, while refused records remain.
+                s.failure = if (self.upload.rejectedRecords() != 0) .registration_rejected else self.upload_failure;
                 s.ready = s.view_complete and self.upload.state == .committed;
                 s.phase = if (s.ready) .ready else .synchronizing;
-                s.retry_pending = self.retry_at != null or self.view_retry_at != null;
+                // A failed upload always starts over, once the results it
+                // awaits are in.
+                s.retry_pending = self.upload.state == .failed or self.retry_at != null or self.view_retry_at != null;
             },
         }
         return s;
