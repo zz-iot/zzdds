@@ -28,6 +28,7 @@ const log_mod = @import("../log.zig");
 const listener_box_mod = @import("../util/listener_box.zig");
 const DomainParticipantFactoryImpl = @import("../dcps/factory.zig").DomainParticipantFactoryImpl;
 const participant_mod = @import("../dcps/participant.zig");
+const discovery_status = @import("../broker/discovery_status.zig");
 const DomainParticipantImpl = participant_mod.DomainParticipantImpl;
 const PublisherImpl = @import("../dcps/publisher.zig").PublisherImpl;
 const SubscriberImpl = @import("../dcps/subscriber.zig").SubscriberImpl;
@@ -484,6 +485,8 @@ pub const participant_vtable = ZZDDS.DomainParticipant.Vtable{
     .get_rtps_guid = participantGetRtpsGuid,
     .wait_discovery_ready = participantWaitDiscoveryReady,
     .get_discovery_status = participantGetDiscoveryStatus,
+    .set_discovery_listener = participantSetDiscoveryListener,
+    .get_discovery_listener = participantGetDiscoveryListener,
     .deinit = borrowedDeinit,
     .get_c_abi_handle = participantGetCAbiHandleZzdds,
     .get_allocator = participantGetAllocator,
@@ -516,42 +519,20 @@ fn participantWaitDiscoveryReady(ctx: *anyopaque, max_wait: *const DDS.Duration_
 fn participantGetDiscoveryStatus(ctx: *anyopaque, out: *ZZDDS.DiscoveryStatus) DDS.ReturnCode_t {
     if (ctx == nil.NIL_PTR) return DDS.RETCODE_BAD_PARAMETER;
     const impl: *DomainParticipantImpl = @ptrCast(@alignCast(ctx));
-    const s = impl.discoveryStatus();
-    out.* = .{
-        .revision = s.revision,
-        .phase = mirrorEnum(ZZDDS.DiscoveryPhase, "DISCOVERY_", s.phase),
-        .ready = s.ready,
-        .view = mirrorEnum(ZZDDS.BrokerViewPolicy, "BROKER_VIEW_", s.view),
-        .view_complete = s.view_complete,
-        .retry_pending = s.retry_pending,
-        .current_failure = mirrorEnum(ZZDDS.DiscoveryFailure, "DISCOVERY_", s.failure),
-        .has_session = s.has_session,
-        .broker_epoch = s.broker_epoch,
-        .session_id = s.session_id,
-        .owner_generation = s.owner_generation,
-        .view_generation = s.view_generation,
-        .pending_local_records = s.pending_local_records,
-        .rejected_local_records = s.rejected_local_records,
-    };
+    out.* = discovery_status.toIdl(impl.discoveryStatus());
     return DDS.RETCODE_OK;
 }
 
-/// `value` as the IDL enum `To` that mirrors its type: the same members in
-/// the same order, each named `prefix` and its name in upper case, which
-/// is checked at compile time.
-fn mirrorEnum(comptime To: type, comptime prefix: []const u8, value: anytype) To {
-    comptime {
-        const from = @typeInfo(@TypeOf(value)).@"enum";
-        const to = @typeInfo(To).@"enum";
-        if (from.field_names.len != to.field_names.len) @compileError("enum " ++ @typeName(To) ++ " does not mirror " ++ @typeName(@TypeOf(value)));
-        for (from.field_names, from.field_values, to.field_names, to.field_values) |f_name, f_value, t_name, t_value| {
-            var upper: [f_name.len]u8 = undefined;
-            _ = std.ascii.upperString(&upper, f_name);
-            if (f_value != t_value or !std.mem.eql(u8, t_name, prefix ++ upper))
-                @compileError(t_name ++ " does not mirror " ++ f_name);
-        }
-    }
-    return @fromBackingInt(@intCast(@backingInt(value)));
+fn participantSetDiscoveryListener(ctx: *anyopaque, a_listener: ?*const ZZDDS.DiscoveryStatusListener) DDS.ReturnCode_t {
+    if (ctx == nil.NIL_PTR) return DDS.RETCODE_BAD_PARAMETER;
+    const impl: *DomainParticipantImpl = @ptrCast(@alignCast(ctx));
+    return impl.setDiscoveryListener(if (a_listener) |l| l.* else ZZDDS.noop_DiscoveryStatusListener);
+}
+
+fn participantGetDiscoveryListener(ctx: *anyopaque) ZZDDS.DiscoveryStatusListener {
+    if (ctx == nil.NIL_PTR) return ZZDDS.noop_DiscoveryStatusListener;
+    const impl: *DomainParticipantImpl = @ptrCast(@alignCast(ctx));
+    return impl.discoveryListener();
 }
 
 fn participantAsDds(ctx: *anyopaque) DDS.DomainParticipant {

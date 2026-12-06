@@ -11,6 +11,7 @@ const Condvar = @import("../util/condvar.zig").Condvar;
 const waiter_mod = @import("../protocol/waiter.zig");
 const runtime_mod = @import("../runtime/core.zig");
 const config_mod = @import("../config/schema.zig");
+const ZZDDS = @import("zzdds_ext_generated").zzdds;
 
 pub const Phase = enum {
     disabled,
@@ -81,6 +82,13 @@ pub const Cell = struct {
     /// Waits begun and not yet returned.
     active: usize = 0,
     closed: bool = false,
+    /// Told of each change, on the publisher's stack with no lock held.
+    on_change: ?Hook = null,
+
+    pub const Hook = struct {
+        ctx: *anyopaque,
+        run: *const fn (ctx: *anyopaque) void,
+    };
 
     const Wait = struct {
         node: std.DoublyLinkedList.Node = .{},
@@ -106,24 +114,31 @@ pub const Cell = struct {
     }
 
     /// Makes `next` current, its revision aside: if it differs, the
-    /// revision advances, and the waits it decides are settled. Nothing
-    /// once closed.
+    /// revision advances, the waits it decides are settled, and
+    /// `on_change` is told. Nothing once closed.
     pub fn publish(self: *Cell, next: Status) void {
+        if (self.publishLocked(next)) {
+            if (self.on_change) |h| h.run(h.ctx);
+        }
+    }
+
+    fn publishLocked(self: *Cell, next: Status) bool {
         self.mu.lock();
         defer self.mu.unlock();
-        if (self.closed) return;
+        if (self.closed) return false;
         var s = next;
         s.revision = self.status.revision;
-        if (std.meta.eql(s, self.status)) return;
+        if (std.meta.eql(s, self.status)) return false;
         s.revision +%= 1;
         self.status = s;
-        const outcome: waiter_mod.Outcome = if (s.ready) .satisfied else if (s.phase == .failed) .part_failed else return;
+        const outcome: waiter_mod.Outcome = if (s.ready) .satisfied else if (s.phase == .failed) .part_failed else return true;
         var it = self.waits.first;
         while (it) |n| : (it = n.next) {
             const w: *Wait = @fieldParentPtr("node", n);
             if (outcome == .part_failed and w.failure == .no_failure) w.failure = s.failure;
             w.waiter.settleFailure(outcome);
         }
+        return true;
     }
 
     /// Waits until the status is READY, `timeout_ns` (null: indefinitely),
@@ -174,6 +189,44 @@ pub const Cell = struct {
         while (self.active != 0) self.left.wait(&self.mu);
     }
 };
+
+/// `s` as the IDL `zzdds::DiscoveryStatus`.
+pub fn toIdl(s: Status) ZZDDS.DiscoveryStatus {
+    return .{
+        .revision = s.revision,
+        .phase = mirrorEnum(ZZDDS.DiscoveryPhase, "DISCOVERY_", s.phase),
+        .ready = s.ready,
+        .view = mirrorEnum(ZZDDS.BrokerViewPolicy, "BROKER_VIEW_", s.view),
+        .view_complete = s.view_complete,
+        .retry_pending = s.retry_pending,
+        .current_failure = mirrorEnum(ZZDDS.DiscoveryFailure, "DISCOVERY_", s.failure),
+        .has_session = s.has_session,
+        .broker_epoch = s.broker_epoch,
+        .session_id = s.session_id,
+        .owner_generation = s.owner_generation,
+        .view_generation = s.view_generation,
+        .pending_local_records = s.pending_local_records,
+        .rejected_local_records = s.rejected_local_records,
+    };
+}
+
+/// `value` as the IDL enum `To` that mirrors its type: the same members in
+/// the same order, each named `prefix` and its name in upper case, which
+/// is checked at compile time.
+fn mirrorEnum(comptime To: type, comptime prefix: []const u8, value: anytype) To {
+    comptime {
+        const from = @typeInfo(@TypeOf(value)).@"enum";
+        const to = @typeInfo(To).@"enum";
+        if (from.field_names.len != to.field_names.len) @compileError("enum " ++ @typeName(To) ++ " does not mirror " ++ @typeName(@TypeOf(value)));
+        for (from.field_names, from.field_values, to.field_names, to.field_values) |f_name, f_value, t_name, t_value| {
+            var upper: [f_name.len]u8 = undefined;
+            _ = std.ascii.upperString(&upper, f_name);
+            if (f_value != t_value or !std.mem.eql(u8, t_name, prefix ++ upper))
+                @compileError(t_name ++ " does not mirror " ++ f_name);
+        }
+    }
+    return @fromBackingInt(@intCast(@backingInt(value)));
+}
 
 // ── Tests ────────────────────────────────────────────────────────────────
 

@@ -421,6 +421,17 @@ module zzdds {
         unsigned long long rejected_local_records;
     };
 
+    // A participant's discovery status changes (set_discovery_listener).
+    // Called from the participant's listener context, never on the stack
+    // that changed the status: once when installed, with the status then,
+    // and after each change, with the status at the call. Changes in
+    // between may coalesce into one call; `status` is valid for the call.
+    @callback interface DiscoveryStatusListener {
+        void on_discovery_status(
+            in DDS::DomainParticipant participant,
+            in DiscoveryStatus        status);
+    };
+
     @shared_c_abi_box interface DomainParticipant : DDS::DomainParticipant {
         DDS::ReturnCode_t register_type_support(
             in string type_name);
@@ -435,6 +446,14 @@ module zzdds {
         // Copies the current status; reading it consumes nothing. OK with
         // the broker disabled too, reporting DISCOVERY_DISABLED.
         DDS::ReturnCode_t get_discovery_status(inout DiscoveryStatus result);
+        // Installs the discovery status listener, replacing any; nil
+        // removes it. OK with the broker disabled or before enable too. From
+        // application code, returns once no call of the listener it
+        // replaced is running.
+        DDS::ReturnCode_t set_discovery_listener(
+            in DiscoveryStatusListener a_listener);
+        // The installed listener, or nil.
+        DiscoveryStatusListener get_discovery_listener();
     };
 
     @shared_c_abi_box interface Topic : DDS::Topic {

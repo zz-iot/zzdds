@@ -53,6 +53,30 @@ def main() -> int:
     check(dp_w is not None and dp_r is not None, "created writer and reader participants")
     assert dp_w is not None and dp_r is not None
 
+    # ── 0. Discovery status listener: told DISABLED without the broker ────────
+    zdp = runtime.as_zzdds_participant(dp_w)
+    check(zdp is not None, "as_zzdds_participant returned extension view")
+    assert zdp is not None
+    status_ev = threading.Event()
+    seen_status: list[tuple[object, int, int]] = []
+
+    class DiscoveryListener(ext.DiscoveryStatusListener):
+        def on_discovery_status(self, participant: DDS.DomainParticipant, status: ext.DiscoveryStatus) -> None:
+            seen_status.append((participant, status.phase, status.revision))
+            status_ev.set()
+
+    discovery_listener = DiscoveryListener()
+    check(zdp.set_discovery_listener(discovery_listener) == DDS.RETCODE_OK, "set_discovery_listener OK")
+    check(status_ev.wait(timeout=10.0), "discovery status listener called within 10s")
+    check(seen_status[0][0] is not None and seen_status[0][0].get_domain_id() == domain_id,
+          "discovery status listener got its participant")
+    check(seen_status[0][1] == ext.DiscoveryPhase.DISCOVERY_DISABLED and seen_status[0][2] == 0,
+          f"discovery status listener told DISABLED: {seen_status[0]!r}")
+    check(zdp.get_discovery_listener() is discovery_listener, "get_discovery_listener returns the listener")
+    check(zdp.set_discovery_listener(None) == DDS.RETCODE_OK, "set_discovery_listener(None) OK")
+    check(zdp.get_discovery_listener() is None, "get_discovery_listener after removal is None")
+    print("  DomainParticipant.set_discovery_listener: OK")
+
     for dp in (dp_w, dp_r):
         check(BindingSmokeStatusTypeSupport.register(dp) == DDS.RETCODE_OK, "register BindingSmokeStatus")
         check(BindingSmokeBlobTypeSupport.register(dp) == DDS.RETCODE_OK, "register BindingSmokeBlob")

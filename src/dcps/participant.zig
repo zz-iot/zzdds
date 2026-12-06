@@ -1094,6 +1094,19 @@ pub const DomainParticipantImpl = struct {
     /// wait_discovery_ready waits on; closed first when the participant
     /// is deleted.
     discovery_status: discovery_status.Cell = .init(.{}),
+    /// The discovery status listener (`set_discovery_listener`), a noop one
+    /// when none is installed. Swapped and acquired under `listener_mu`,
+    /// like `listener_box`; set by `init`.
+    discovery_listener_box: *ListenerBox(ZZDDS.DiscoveryStatusListener) = undefined,
+    /// Replaced discovery listeners whose calls may still be running. Its
+    /// `seq` counts installs: a status delivered to one listener is
+    /// delivered again to the next.
+    retired_discovery_listeners: listener_box_mod.Retired(ZZDDS.DiscoveryStatusListener) = .{},
+    /// Runs the discovery status listener, as a member of `listener_group`.
+    discovery_listeners: listener_lane.PendingListeners = .{},
+    /// The install and status revision last delivered. Only its turns,
+    /// which run one at a time, touch it.
+    discovery_delivered: ?struct { install: u64, revision: u64 } = null,
     /// Routes `shmem` locators to `owned_shmem_transport`, the others to the
     /// network transport. Set only with it.
     composite: Composite = undefined,
@@ -1420,6 +1433,16 @@ pub const DomainParticipantImpl = struct {
         self.tracer = tracers.user;
         self.discovery_tracer = tracers.discovery;
         self.listener_box = listener_box;
+        self.discovery_listener_box = try ListenerBox(ZZDDS.DiscoveryStatusListener).adopt(alloc, ZZDDS.noop_DiscoveryStatusListener);
+        errdefer self.discovery_listener_box.releaseHold(alloc);
+        self.discovery_listeners = .init(alloc, .{
+            .ctx = self,
+            .acquire = discoveryLaneAcquire,
+            .release = discoveryLaneRelease,
+            .status = dispatchDiscoveryFn,
+            .ready = dispatchDiscoveryReadyFn,
+        });
+        self.discovery_status.on_change = .{ .ctx = self, .run = onDiscoveryChange };
         self.qos = try qos.clone(alloc);
         errdefer self.qos.deinit(alloc);
         const sc = try waitset.StatusConditionImpl.init(alloc, self.toEntity(), getStatusFn);
@@ -1481,6 +1504,7 @@ pub const DomainParticipantImpl = struct {
         self.check_timer = runtime_mod.Timer.init(&self.timers, onCheckTimer);
         self.locators_timer = runtime_mod.Timer.init(&self.timers, onLocatorsTimer);
         self.listener_group = listener_lane.Group.init(rt);
+        self.discovery_listeners.attach(&self.listener_group);
         // The builtin readers were made before the runtime was known.
         if (self.builtin_sub) |bs| bs.attachGroup(&self.listener_group);
     }
@@ -1613,6 +1637,7 @@ pub const DomainParticipantImpl = struct {
         self.timers.deinit();
         // After ingress: a message queued there may still give back references.
         if (self.shmem_payloads) |p| p.release();
+        self.discovery_listeners.deinit();
         self.listener_group.deinit();
         self.discovery_status.deinit();
         const rt = self.runtime.?;
@@ -1975,6 +2000,80 @@ pub const DomainParticipantImpl = struct {
         return self.discovery_status.get();
     }
 
+    /// Backs `zzdds::DomainParticipant::set_discovery_listener` (see
+    /// src/c_abi/extensions.zig), whatever the participant's enablement or
+    /// broker. Installs `listener`, whose next call delivers the status
+    /// then, and retires the one it replaces: from application code this
+    /// returns once no call of that one runs; from a callback chain it does
+    /// not wait. Once the participant is being deleted, the registration
+    /// stays the caller's.
+    pub fn setDiscoveryListener(self: *Self, listener: ZZDDS.DiscoveryStatusListener) DDS.ReturnCode_t {
+        // As in `vtSetListener`: the deletion's teardown follows the setter.
+        var traversal: listener_lane.Traversal = .{};
+        traversal.begin(&self.listener_group);
+        defer traversal.end();
+        if (!traversal.counted) return DDS.RETCODE_ALREADY_DELETED;
+        // Owns the registration from here: on failure the old one stays
+        // installed and this one is released.
+        const new_box = ListenerBox(ZZDDS.DiscoveryStatusListener).adopt(self.alloc, listener) catch return DDS.RETCODE_OUT_OF_RESOURCES;
+        const upto = self.retired_discovery_listeners.install(&self.listener_mu, &self.discovery_listener_box, new_box);
+        _ = self.discovery_listeners.post(listener_lane.DISCOVERY_STATUS);
+        self.retired_discovery_listeners.drain(self.alloc, &self.listener_mu, upto, !listener_lane.inCallbackChain());
+        return DDS.RETCODE_OK;
+    }
+
+    /// The installed discovery status listener, retained for the caller.
+    pub fn discoveryListener(self: *Self) ZZDDS.DiscoveryStatusListener {
+        self.listener_mu.lock();
+        defer self.listener_mu.unlock();
+        return listener_box_mod.handOut(self.discovery_listener_box.listener);
+    }
+
+    /// On the stack that changed the status: the listener runs as a turn
+    /// of its own context instead.
+    fn onDiscoveryChange(ctx: *anyopaque) void {
+        _ = cast(ctx).discovery_listeners.post(listener_lane.DISCOVERY_STATUS);
+    }
+
+    /// The listener group keeps the participant until its turns end.
+    fn discoveryLaneAcquire(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn discoveryLaneRelease(_: *anyopaque) void {}
+
+    /// Delivers the current status to the installed listener, unless it
+    /// has it: changes since the turn was queued coalesce into one call.
+    fn dispatchDiscoveryFn(ctx: *anyopaque, kind: DDS.StatusMask) void {
+        std.debug.assert(kind == listener_lane.DISCOVERY_STATUS);
+        const self = cast(ctx);
+        self.listener_mu.lock();
+        const box = self.discovery_listener_box.acquireLocked();
+        const install = self.retired_discovery_listeners.seq;
+        self.listener_mu.unlock();
+        defer box.releaseRef(self.alloc);
+        const cb = box.listener.on_discovery_status orelse return;
+        const status = self.discovery_status.get();
+        if (self.discovery_delivered) |d| {
+            if (d.install == install and d.revision == status.revision) return;
+        }
+        // Its identity running elsewhere parks this turn, to run again.
+        if (!listener_lane.admit(box)) return;
+        self.discovery_delivered = .{ .install = install, .revision = status.revision };
+        const idl = discovery_status.toIdl(status);
+        var arg: ZZDDS.DiscoveryStatusCAbi = .{};
+        ZZDDS.DiscoveryStatusToCAbi(&idl, &arg);
+        defer ZZDDS.DiscoveryStatusCAbiFree(&arg);
+        listener_box_mod.enterCall();
+        defer listener_box_mod.leaveCall();
+        cb(vtGetCAbiHandle(self), &arg, box.listener.listener_data);
+    }
+
+    /// The discovery listener has no reliable-ready events.
+    fn dispatchDiscoveryReadyFn(_: *anyopaque, _: listener_lane.ReadyEvent) void {
+        unreachable;
+    }
+
     /// The broker inventory cut: this participant's SPDP sample and its
     /// endpoints' committed announcements. In the broker client's context.
     fn takeBrokerCut(ctx: *anyopaque, alloc: std.mem.Allocator) anyerror!broker_inventory.Cut {
@@ -2129,8 +2228,10 @@ pub const DomainParticipantImpl = struct {
 
     pub fn deinit(self: *Self) void {
         // Readiness waits end ALREADY_DELETED, before anything they could
-        // be helping stops.
+        // be helping stops. Nothing changes the status after, and the
+        // discovery listener does not start again.
         self.discovery_status.close();
+        self.discovery_listeners.close();
         // From inside a check, the participant is freed once that turn ends
         // instead.
         const timers_deferred = !self.stopCheckTimer();
@@ -2217,6 +2318,8 @@ pub const DomainParticipantImpl = struct {
         // double-free/use-after-free with no lock to serialize the two.
         self.retired_listeners.deinit(self.alloc);
         self.listener_box.releaseHold(self.alloc);
+        self.retired_discovery_listeners.deinit(self.alloc);
+        self.discovery_listener_box.releaseHold(self.alloc);
 
         self.type_info_registry.deinit(self.alloc);
 

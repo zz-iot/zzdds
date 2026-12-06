@@ -8,6 +8,18 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-07
+
+- Broker discovery status listener: `zzdds::DomainParticipant` gains
+  `set_discovery_listener` and `get_discovery_listener`, and the `@callback` interface
+  `DiscoveryStatusListener` with `on_discovery_status(participant, status)`, in every
+  binding. Once installed, whatever the participant's enablement or broker, it is told
+  the current status, then each change, as a turn of the participant's runtime, never
+  on the stack that changed it; changes made before its turn runs coalesce into one
+  call. Replacing or removing it from application code returns once no call of the old
+  one runs; from a callback it does not wait. Needs zidl v0.5.2, whose Zig callbacks
+  take mirrored struct params without `--zig-generate-c-api`.
+
 ## 2026-12-06
 
 - Broker readiness: `zzdds::DomainParticipant` gains `wait_discovery_ready(max_wait)`

@@ -58,6 +58,10 @@ pub const READY: DDS.StatusMask = 1 << 31;
 /// on_data_available, never on_data_on_readers. Not a DDS status bit.
 pub const NOTIFY_DATA_AVAILABLE: DDS.StatusMask = 1 << 30;
 
+/// The pending kind for a participant's discovery status change
+/// (`set_discovery_listener`); not a DDS status bit.
+pub const DISCOVERY_STATUS: DDS.StatusMask = 1 << 29;
+
 pub const ReadyEvent = struct { guid: Guid, ready: bool };
 
 /// Listener invocations tracked here on this thread's stack.
