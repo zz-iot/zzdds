@@ -488,6 +488,110 @@ fn main() {
     assert_eq!(decoded_loan, Some(rl_sample));
     assert_eq!(pub_.delete_datawriter(&rl_w_raw), DDS::RETCODE_OK);
     assert_eq!(sub.delete_datareader(&rl_r_raw), DDS::RETCODE_OK);
+
+    // Batch partial decode failure must preserve valid samples AND expose decode errors.
+    {
+        let dp_w_ext = runtime::as_zzdds_participant(&dp_w).expect("dp_w ext");
+        let dp_r_ext = runtime::as_zzdds_participant(&dp_r).expect("dp_r ext");
+        assert_eq!(dp_w_ext.register_type_support("UncheckedBatchStatus"), DDS::RETCODE_OK);
+        assert_eq!(dp_r_ext.register_type_support("UncheckedBatchStatus"), DDS::RETCODE_OK);
+
+        let b_topic_w = dp_w
+            .create_topic("RsSmokePartialBatch", "UncheckedBatchStatus", &topic_qos, None, 0)
+            .expect("b_topic_w");
+        let b_topic_r = dp_r
+            .create_topic("RsSmokePartialBatch", "UncheckedBatchStatus", &topic_qos, None, 0)
+            .expect("b_topic_r");
+        let mut b_wq = wq.clone();
+        b_wq.history.kind = DDS::HistoryQosPolicyKind::KEEP_ALL_HISTORY_QOS;
+        let mut b_rq = rq.clone();
+        b_rq.history.kind = DDS::HistoryQosPolicyKind::KEEP_ALL_HISTORY_QOS;
+        let b_w_raw = pub_.create_datawriter(&b_topic_w, &b_wq, None, 0).expect("b_w_raw");
+        let b_r_raw = sub.create_datareader(&b_topic_r, &b_rq, None, 0).expect("b_r_raw");
+
+        for _ in 0..100 {
+            let mut st = DDS::PublicationMatchedStatus::default();
+            if b_w_raw.get_publication_matched_status(&mut st) == DDS::RETCODE_OK && st.current_count >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let good = BindingSmokeStatus {
+            id: 501,
+            count: 9,
+            label: "valid-in-batch".into(),
+        };
+        let good_cdr = {
+            let mut cw = CdrWriter::new(XcdrVersion::Xcdr1, ByteOrder::Little);
+            cw.write_encap(BindingSmokeStatus::EXTENSIBILITY).unwrap();
+            good.serialize(&mut cw).unwrap();
+            cw.into_bytes()
+        };
+        let good_kh = good.compute_key_hash().unwrap();
+        let bad_kh = [0xEEu8; 16];
+        // Valid encapsulation header followed by a truncated payload (impossible to decode).
+        let bad_cdr = [0x00u8, 0x01, 0x00, 0x00, 0x7F];
+        assert_eq!(
+            runtime::write_raw(
+                &b_w_raw,
+                Some(good_kh),
+                DDS::HANDLE_NIL,
+                &good_cdr,
+                DDS::WriteKind::ALIVE_WRITE_KIND,
+                runtime::TIME_INVALID,
+            ),
+            DDS::RETCODE_OK
+        );
+        assert_eq!(
+            runtime::write_raw(
+                &b_w_raw,
+                Some(bad_kh),
+                DDS::HANDLE_NIL,
+                &bad_cdr,
+                DDS::WriteKind::ALIVE_WRITE_KIND,
+                runtime::TIME_INVALID,
+            ),
+            DDS::RETCODE_OK
+        );
+
+        let mut queued = 0usize;
+        for _ in 0..100 {
+            if let Ok(peek) = runtime::take_raw_loan(
+                &b_r_raw,
+                DDS::HANDLE_NIL,
+                None::<&DDS::ReadCondition>,
+                DDS::ANY_SAMPLE_STATE,
+                DDS::ANY_VIEW_STATE,
+                DDS::ANY_INSTANCE_STATE,
+                10,
+                false,
+                true,
+            ) {
+                queued = peek.len();
+                let _ = peek.return_loan();
+                if queued >= 2 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(queued, 2, "expected both valid and malformed raw samples to arrive");
+
+        let b_reader = BindingSmokeStatusDataReader::new(b_r_raw.clone());
+        match b_reader.take_n(10, DDS::ANY_SAMPLE_STATE, DDS::ANY_VIEW_STATE, DDS::ANY_INSTANCE_STATE) {
+            Err(runtime::BatchReadError::PartialDecode { samples, failures }) => {
+                assert_eq!(samples.len(), 1);
+                assert_eq!(samples[0].data, good);
+                assert_eq!(failures.len(), 1);
+                assert_eq!(failures[0].index, 1);
+            }
+            other => panic!("expected PartialDecode with 1 valid sample and 1 failure, got {:?}", other),
+        }
+
+        assert_eq!(pub_.delete_datawriter(&b_w_raw), DDS::RETCODE_OK);
+        assert_eq!(sub.delete_datareader(&b_r_raw), DDS::RETCODE_OK);
+    }
     println!("  [3] Zero-copy WriterLoanGuard & RawLoanGuard OK");
 
     // Checked TypeSupport conflict rejection

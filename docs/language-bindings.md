@@ -198,8 +198,9 @@ zig build -Djava-binding=true   # Java sources + dcps_jni.c → zig-out/java/
                                 # libzzdds_jni.so           → zig-out/lib/
 zig build -Dpython-binding=true # Python package + _zzdds_py abi3 ext → zig-out/python/
                                 # py.typed + _zzdds_py.pyi + zidl_cdr → zig-out/python/
-zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true
-                                # compile/run Zig, C, C++, Java, and Python generated wrapper smoke tests
+zig build -Drust-binding=true   # zzdds + zidl-cdr Rust crates        → zig-out/rust/
+zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Drust-binding=true
+                                # compile/run Zig, C, C++, Java, Python, and Rust generated wrapper smoke tests
 ```
 
 `-Djava-binding=true` implies the C-ABI prerequisite (needed for the JNI
@@ -220,10 +221,17 @@ under `zig-out/python/`. Self-contained `cp311-abi3` wheels (bundling `zzdds`,
 `scripts/build_python_wheel.py` and attached to GitHub releases alongside the
 per-platform bundles and `zzdds-<version>.jar`.
 
-Zig is always built (it is the runtime, not a binding). The `.NET` and Rust flags
-are not yet implemented; both will set the C-ABI prerequisite when they arrive.
-Rust follows the pure-Rust `zidl-cdr` + C-ABI `libzzdds` split described in
-[`design/rust-bindings-plan.md`](design/rust-bindings-plan.md).
+`-Drust-binding=true` also implies the C-ABI prerequisite. It requires a Rust
+toolchain (`rustc`, plus `cargo` for Cargo path consumers) and installs the
+relocatable `zzdds` (`Cargo.toml`, `build.rs`, `src/{lib,runtime,dcps,ext_gen}.rs`)
+and `zidl-cdr` crates under `zig-out/rust/` following the pure-Rust `zidl-cdr` +
+C-ABI `libzzdds` split described in
+[`design/rust-bindings-plan.md`](design/rust-bindings-plan.md). On Windows MSVC,
+link Rust binaries with `-C link-arg=/STACK:8388608` (matching C/C++ `/STACK:8388608`
+and Java `-Xss8m`) so native config parsing has an 8 MiB main-thread stack.
+
+Zig is always built (it is the runtime, not a binding). The `.NET` flag is not
+yet implemented; it will also set the C-ABI prerequisite when it arrives.
 
 ---
 

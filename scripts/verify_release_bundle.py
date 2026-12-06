@@ -733,7 +733,10 @@ def check_rust(prefix: Path, examples: Path, work: Path, skip_run: bool, domain:
             f"--extern=zzdds={zzdds_rlib}",
             "-L", f"native={lib_dir}", "-l", "zzdds",
         ]
-        if sys.platform != "win32":
+        if sys.platform == "win32":
+            # Native config parsing inside libzzdds needs more than MSVC's default 1 MiB stack.
+            cmd.extend(["-C", "link-arg=/STACK:8388608"])
+        else:
             cmd.extend(["-C", f"link-arg=-Wl,-rpath,{lib_dir}"])
         cmd.extend(["-o", str(out_bin)])
         pb = run(cmd, capture=True, timeout=120)
@@ -745,6 +748,72 @@ def check_rust(prefix: Path, examples: Path, work: Path, skip_run: bool, domain:
         log(f"Rust SDK: relocated hello_world pair (domain {domain}) exchanged 10 samples and exited cleanly")
     else:
         log("Rust SDK: --skip-example-run set; structure, crate compile, codegen, and hello_world link checked")
+
+    # Build and run a minimal Cargo path-dependency consumer to exercise the
+    # shipped rust/zzdds/Cargo.toml, rust/zzdds/build.rs, and rust/zidl-cdr/Cargo.toml.
+    cargo = shutil.which("cargo")
+    if not cargo:
+        fail("cargo not found in PATH — cannot verify shipped Rust Cargo.toml/build.rs")
+    cargo_dir = work / "rust_cargo_consumer"
+    (cargo_dir / "src").mkdir(parents=True, exist_ok=True)
+    zzdds_crate_path = (rs_root / "zzdds").resolve().as_posix()
+    zidl_cdr_crate_path = (rs_root / "zidl-cdr").resolve().as_posix()
+    (cargo_dir / "Cargo.toml").write_text(
+        '[package]\n'
+        'name = "zzdds-bundle-cargo-smoke"\n'
+        'version = "0.1.0"\n'
+        'edition = "2021"\n'
+        '\n'
+        '[dependencies]\n'
+        f'zidl-cdr = {{ path = "{zidl_cdr_crate_path}" }}\n'
+        f'zzdds = {{ path = "{zzdds_crate_path}" }}\n',
+        encoding="utf-8",
+    )
+    (cargo_dir / "src" / "main.rs").write_text(
+        'use zidl_cdr::{ByteOrder, CdrWriter, Extensibility, XcdrVersion};\n'
+        'use zzdds::{ext, DDS};\n'
+        '\n'
+        'fn main() {\n'
+        '    let mut w = CdrWriter::new(XcdrVersion::Xcdr1, ByteOrder::Little);\n'
+        '    w.write_encap(Extensibility::Final).unwrap();\n'
+        '    w.write_i32(42).unwrap();\n'
+        '    assert_eq!(w.into_bytes().len(), 8);\n'
+        '    let factory = ext::DomainParticipantFactory::create().expect("factory");\n'
+        '    assert_eq!(factory.destroy(), DDS::RETCODE_OK);\n'
+        '    println!("ok: cargo consumer linked against relocated zzdds crate");\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    cargo_target = work / "rust_cargo_target"
+    cargo_env = runtime_env(prefix)
+    cargo_env["CARGO_TARGET_DIR"] = str(cargo_target)
+    if sys.platform == "win32":
+        prev = cargo_env.get("RUSTFLAGS", "").strip()
+        cargo_env["RUSTFLAGS"] = f"{prev} -C link-arg=/STACK:8388608".strip()
+    pc = subprocess.run(
+        [cargo, "build", "--offline", "--manifest-path", str(cargo_dir / "Cargo.toml")],
+        env=cargo_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=180,
+    )
+    if pc.returncode != 0:
+        fail(f"relocated Cargo consumer build failed:\n{pc.stdout}")
+    cargo_bin = cargo_target / "debug" / ("zzdds-bundle-cargo-smoke.exe" if sys.platform == "win32" else "zzdds-bundle-cargo-smoke")
+    if not cargo_bin.is_file():
+        fail(f"relocated Cargo consumer binary not found at {cargo_bin}")
+    pr = subprocess.run(
+        [str(cargo_bin)],
+        env=cargo_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60,
+    )
+    if pr.returncode != 0:
+        fail(f"relocated Cargo consumer binary exited {pr.returncode}:\n{pr.stdout}")
+    log(f"Rust SDK (Cargo): {pr.stdout.strip()}")
 
 
 # ── driver ─────────────────────────────────────────────────────────────────

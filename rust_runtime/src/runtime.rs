@@ -266,6 +266,55 @@ impl From<CdrError> for ReadError {
     }
 }
 
+/// A per-sample CDR decode failure recorded while decoding a batch loan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleDecodeFailure {
+    /// Zero-based index of the sample inside the returned batch loan.
+    pub index: usize,
+    /// `SampleInfo` metadata for the failed sample.
+    pub info: DDS::SampleInfo,
+    /// CDR deserialization error encountered for this sample.
+    pub error: CdrError,
+}
+
+/// Error returned by batch `TypedDataReader` read/take operations.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BatchReadError<T> {
+    /// Native DDS return code (e.g. `RETCODE_ALREADY_DELETED`, `RETCODE_NOT_ENABLED`, `RETCODE_ERROR`).
+    Dds(DDS::ReturnCode_t),
+    /// One or more samples in the batch failed CDR deserialization. Any samples
+    /// that decoded cleanly are preserved in `samples` alongside `failures` so
+    /// callers never lose already-consumed valid samples or miss decode errors.
+    PartialDecode {
+        samples: Vec<Sample<T>>,
+        failures: Vec<SampleDecodeFailure>,
+    },
+}
+
+impl<T> fmt::Display for BatchReadError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BatchReadError::Dds(rc) => write!(f, "DDS error (ReturnCode_t = {})", rc),
+            BatchReadError::PartialDecode { samples, failures } => {
+                if let Some(first) = failures.first() {
+                    write!(
+                        f,
+                        "CDR batch decode failed for {} sample(s) ({} decoded); first error at index {}: {}",
+                        failures.len(),
+                        samples.len(),
+                        first.index,
+                        first.error,
+                    )
+                } else {
+                    write!(f, "CDR batch decode failed ({} decoded)", samples.len())
+                }
+            }
+        }
+    }
+}
+
+impl<T: fmt::Debug> std::error::Error for BatchReadError<T> {}
+
 /// A decoded typed sample paired with its `DDS::SampleInfo` metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample<T> {
@@ -1418,7 +1467,7 @@ impl<T: TopicType> TypedDataReader<T> {
         }
     }
 
-    fn decode_batch(loan: RawLoanGuard<'_>) -> Result<Vec<Sample<T>>, ReadError> {
+    fn decode_batch(loan: RawLoanGuard<'_>) -> Result<Vec<Sample<T>>, BatchReadError<T>> {
         let n = loan.len();
         if n == 0 {
             let _ = loan.return_loan();
@@ -1426,19 +1475,21 @@ impl<T: TopicType> TypedDataReader<T> {
         }
         let mut out = Vec::with_capacity(n);
         let mut failed: Option<Vec<u8>> = None;
-        let mut first_err: Option<CdrError> = None;
+        let mut failures: Vec<SampleDecodeFailure> = Vec::new();
 
         for i in 0..n {
             let payload = loan.payload(i).unwrap_or(&[]);
             let info = loan.info(i).unwrap_or_default();
-            match Self::decode_sample(payload, info) {
+            match Self::decode_sample(payload, info.clone()) {
                 Ok(sample) => out.push(sample),
                 Err(err) => {
                     let mask = failed.get_or_insert_with(|| vec![0u8; n]);
                     mask[i] = 1;
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
+                    failures.push(SampleDecodeFailure {
+                        index: i,
+                        info,
+                        error: err,
+                    });
                 }
             }
         }
@@ -1447,10 +1498,11 @@ impl<T: TopicType> TypedDataReader<T> {
         } else {
             let _ = loan.return_loan();
         }
-        if out.is_empty() {
-            if let Some(err) = first_err {
-                return Err(ReadError::Cdr(err));
-            }
+        if !failures.is_empty() {
+            return Err(BatchReadError::PartialDecode {
+                samples: out,
+                failures,
+            });
         }
         Ok(out)
     }
@@ -1539,7 +1591,7 @@ impl<T: TopicType> TypedDataReader<T> {
         sample_states: DDS::SampleStateMask,
         view_states: DDS::ViewStateMask,
         instance_states: DDS::InstanceStateMask,
-    ) -> Result<Vec<Sample<T>>, ReadError> {
+    ) -> Result<Vec<Sample<T>>, BatchReadError<T>> {
         match take_raw_loan(
             &self.reader,
             DDS::HANDLE_NIL,
@@ -1553,7 +1605,7 @@ impl<T: TopicType> TypedDataReader<T> {
         ) {
             Ok(loan) => Self::decode_batch(loan),
             Err(rc) if rc == DDS::RETCODE_NO_DATA => Ok(Vec::new()),
-            Err(rc) => Err(ReadError::Dds(rc)),
+            Err(rc) => Err(BatchReadError::Dds(rc)),
         }
     }
 
@@ -1563,7 +1615,7 @@ impl<T: TopicType> TypedDataReader<T> {
         sample_states: DDS::SampleStateMask,
         view_states: DDS::ViewStateMask,
         instance_states: DDS::InstanceStateMask,
-    ) -> Result<Vec<Sample<T>>, ReadError> {
+    ) -> Result<Vec<Sample<T>>, BatchReadError<T>> {
         match take_raw_loan(
             &self.reader,
             DDS::HANDLE_NIL,
@@ -1577,7 +1629,7 @@ impl<T: TopicType> TypedDataReader<T> {
         ) {
             Ok(loan) => Self::decode_batch(loan),
             Err(rc) if rc == DDS::RETCODE_NO_DATA => Ok(Vec::new()),
-            Err(rc) => Err(ReadError::Dds(rc)),
+            Err(rc) => Err(BatchReadError::Dds(rc)),
         }
     }
 
@@ -1588,7 +1640,7 @@ impl<T: TopicType> TypedDataReader<T> {
         sample_states: DDS::SampleStateMask,
         view_states: DDS::ViewStateMask,
         instance_states: DDS::InstanceStateMask,
-    ) -> Result<Vec<Sample<T>>, ReadError> {
+    ) -> Result<Vec<Sample<T>>, BatchReadError<T>> {
         match take_raw_loan(
             &self.reader,
             instance_handle,
@@ -1602,7 +1654,7 @@ impl<T: TopicType> TypedDataReader<T> {
         ) {
             Ok(loan) => Self::decode_batch(loan),
             Err(rc) if rc == DDS::RETCODE_NO_DATA => Ok(Vec::new()),
-            Err(rc) => Err(ReadError::Dds(rc)),
+            Err(rc) => Err(BatchReadError::Dds(rc)),
         }
     }
 
@@ -1613,7 +1665,7 @@ impl<T: TopicType> TypedDataReader<T> {
         sample_states: DDS::SampleStateMask,
         view_states: DDS::ViewStateMask,
         instance_states: DDS::InstanceStateMask,
-    ) -> Result<Vec<Sample<T>>, ReadError> {
+    ) -> Result<Vec<Sample<T>>, BatchReadError<T>> {
         match take_raw_loan(
             &self.reader,
             instance_handle,
@@ -1627,7 +1679,7 @@ impl<T: TopicType> TypedDataReader<T> {
         ) {
             Ok(loan) => Self::decode_batch(loan),
             Err(rc) if rc == DDS::RETCODE_NO_DATA => Ok(Vec::new()),
-            Err(rc) => Err(ReadError::Dds(rc)),
+            Err(rc) => Err(BatchReadError::Dds(rc)),
         }
     }
 
@@ -1635,7 +1687,7 @@ impl<T: TopicType> TypedDataReader<T> {
         &self,
         condition: &impl DDS::ReadConditionHandle,
         max_samples: i32,
-    ) -> Result<Vec<Sample<T>>, ReadError> {
+    ) -> Result<Vec<Sample<T>>, BatchReadError<T>> {
         match take_raw_loan(
             &self.reader,
             DDS::HANDLE_NIL,
@@ -1649,7 +1701,7 @@ impl<T: TopicType> TypedDataReader<T> {
         ) {
             Ok(loan) => Self::decode_batch(loan),
             Err(rc) if rc == DDS::RETCODE_NO_DATA => Ok(Vec::new()),
-            Err(rc) => Err(ReadError::Dds(rc)),
+            Err(rc) => Err(BatchReadError::Dds(rc)),
         }
     }
 
@@ -1657,7 +1709,7 @@ impl<T: TopicType> TypedDataReader<T> {
         &self,
         condition: &impl DDS::ReadConditionHandle,
         max_samples: i32,
-    ) -> Result<Vec<Sample<T>>, ReadError> {
+    ) -> Result<Vec<Sample<T>>, BatchReadError<T>> {
         match take_raw_loan(
             &self.reader,
             DDS::HANDLE_NIL,
@@ -1671,7 +1723,7 @@ impl<T: TopicType> TypedDataReader<T> {
         ) {
             Ok(loan) => Self::decode_batch(loan),
             Err(rc) if rc == DDS::RETCODE_NO_DATA => Ok(Vec::new()),
-            Err(rc) => Err(ReadError::Dds(rc)),
+            Err(rc) => Err(BatchReadError::Dds(rc)),
         }
     }
 
@@ -1680,7 +1732,7 @@ impl<T: TopicType> TypedDataReader<T> {
         condition: &impl DDS::ReadConditionHandle,
         prev_handle: DDS::InstanceHandle_t,
         max_samples: i32,
-    ) -> Result<Vec<Sample<T>>, ReadError> {
+    ) -> Result<Vec<Sample<T>>, BatchReadError<T>> {
         match take_raw_loan(
             &self.reader,
             prev_handle,
@@ -1694,7 +1746,7 @@ impl<T: TopicType> TypedDataReader<T> {
         ) {
             Ok(loan) => Self::decode_batch(loan),
             Err(rc) if rc == DDS::RETCODE_NO_DATA => Ok(Vec::new()),
-            Err(rc) => Err(ReadError::Dds(rc)),
+            Err(rc) => Err(BatchReadError::Dds(rc)),
         }
     }
 
@@ -1703,7 +1755,7 @@ impl<T: TopicType> TypedDataReader<T> {
         condition: &impl DDS::ReadConditionHandle,
         prev_handle: DDS::InstanceHandle_t,
         max_samples: i32,
-    ) -> Result<Vec<Sample<T>>, ReadError> {
+    ) -> Result<Vec<Sample<T>>, BatchReadError<T>> {
         match take_raw_loan(
             &self.reader,
             prev_handle,
@@ -1717,7 +1769,7 @@ impl<T: TopicType> TypedDataReader<T> {
         ) {
             Ok(loan) => Self::decode_batch(loan),
             Err(rc) if rc == DDS::RETCODE_NO_DATA => Ok(Vec::new()),
-            Err(rc) => Err(ReadError::Dds(rc)),
+            Err(rc) => Err(BatchReadError::Dds(rc)),
         }
     }
 

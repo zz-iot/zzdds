@@ -242,7 +242,10 @@ def rust_build_example(
             "-l",
             "zzdds",
         ]
-        if sys.platform != "win32":
+        if sys.platform == "win32":
+            # Native config parsing inside libzzdds needs more than MSVC's default 1 MiB stack.
+            cmd.extend(["-C", "link-arg=/STACK:8388608"])
+        else:
             cmd.extend(["-C", f"link-arg=-Wl,-rpath,{lib_dir}"])
         cmd.extend(["-o", str(out_bin)])
         rc = subprocess.run(cmd).returncode

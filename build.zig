@@ -2141,7 +2141,10 @@ pub fn build(b: *std.Build) void {
             build_rust_smoke.addArg("-L");
             build_rust_smoke.addPrefixedDirectoryArg("native=", rs_link_dir);
             build_rust_smoke.addArgs(&.{ "-l", "zzdds" });
-            if (target.result.os.tag != .windows) {
+            if (target.result.os.tag == .windows) {
+                // Native config parsing inside libzzdds needs more than MSVC's default 1 MiB stack.
+                build_rust_smoke.addArgs(&.{ "-C", "link-arg=/STACK:8388608" });
+            } else {
                 build_rust_smoke.addArg("-C");
                 build_rust_smoke.addPrefixedDirectoryArg("link-arg=-Wl,-rpath,", rs_lib_dir);
             }
