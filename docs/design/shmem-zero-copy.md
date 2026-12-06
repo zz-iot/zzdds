@@ -329,7 +329,8 @@ if (SensorFrameDataReader_take_view(&reader, &view, &info, &loan) == DDS_RETCODE
    reader only affects itself.
 3. **Reliability:** today's RTPS behaviour, unchanged, in the first version.
    Eliding redundant HEARTBEAT and ACKNACK traffic over shared memory and TCP is
-   a roadmap item. It must stay robust to deliberate drops (decision 4).
+   designed in `reliability-over-reliable-transports.md`. It must stay robust to
+   deliberate drops (decision 4).
 4. **A full inbox drops the message,** and RELIABLE repairs it through RTPS.
    Writers never block on an inbox.
 5. **Cleanup:** owners reclaim inside their own structures. Process-held file
