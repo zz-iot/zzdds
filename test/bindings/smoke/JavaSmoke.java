@@ -454,6 +454,24 @@ public class JavaSmoke {
         check(loaned.return_loan_raw(loan) == Dcps.DDS.RETCODE_OK.value, "return_loan_raw() after the cascade");
     }
 
+    // zzdds::DomainParticipant's discovery status: without the broker,
+    // DISABLED, and the readiness wait UNSUPPORTED.
+    static void checkDiscoveryStatus(Dcps.DDS.DomainParticipant participant) {
+        Zzdds.zzdds.DomainParticipant zdp =
+            (Zzdds.zzdds.DomainParticipant) io.zzdds.runtime.ZzddsRuntime.asZzddsParticipant(participant);
+        check(zdp != null, "asZzddsParticipant() returned non-null");
+        Zzdds.zzdds.DiscoveryStatus status = new Zzdds.zzdds.DiscoveryStatus();
+        status.set_revision(99);
+        check(zdp.get_discovery_status(status) == Dcps.DDS.RETCODE_OK.value, "get_discovery_status()");
+        check(status.get_phase() == Zzdds.zzdds.DiscoveryPhase.DISCOVERY_DISABLED, "status phase DISABLED");
+        check(status.get_current_failure() == Zzdds.zzdds.DiscoveryFailure.DISCOVERY_NO_FAILURE, "status failure NO_FAILURE");
+        check(status.get_view() == Zzdds.zzdds.BrokerViewPolicy.BROKER_VIEW_ALL, "status view ALL");
+        check(status.get_revision() == 0 && !status.get_ready() && !status.get_has_session(), "status revision 0, not ready, no session");
+        check(zdp.wait_discovery_ready(new Dcps.DDS.Duration_t(0, 0)) == Dcps.DDS.RETCODE_UNSUPPORTED.value,
+              "wait_discovery_ready() without the broker is UNSUPPORTED");
+        System.out.println("  DomainParticipant.get_discovery_status / wait_discovery_ready: OK");
+    }
+
     public static void main(String[] args) throws Exception {
         System.out.println("Java binding smoke test:");
         checkGeneratedConstruction();
@@ -469,6 +487,7 @@ public class JavaSmoke {
         Dcps.DDS.DomainParticipant dpWriter = factory.create_participant(0, null, null, 0);
         Dcps.DDS.DomainParticipant dpReader = factory.create_participant(0, null, null, 0);
         check(dpWriter != null && dpReader != null, "create_participant() returned non-null");
+        checkDiscoveryStatus(dpWriter);
 
         check(BindingSmokeStatusTypeSupport.register(dpWriter, null) == 0, "TypeSupport.register (writer side)");
         check(BindingSmokeStatusTypeSupport.register(dpReader, null) == 0, "TypeSupport.register (reader side)");
