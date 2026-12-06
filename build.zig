@@ -2102,7 +2102,15 @@ pub fn build(b: *std.Build) void {
             });
             probe_mod.addCSourceFile(.{
                 .file = b.path("test/bindings/smoke/rust_layout_probe.c"),
-                .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-fno-sanitize=undefined", "-fno-stack-protector" },
+                .flags = &.{
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wno-unused-command-line-argument",
+                    "-fno-sanitize=undefined",
+                    "-fno-stack-protector",
+                },
             });
             probe_mod.addIncludePath(gen_c_dir_for_reuse.?);
             probe_mod.addIncludePath(gen_zzdds_c_dir_for_reuse.?);

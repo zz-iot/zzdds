@@ -360,19 +360,19 @@ jobs:
           - name: Linux x86_64
             os: ubuntu-latest
             install_opencv: true
-            timeout: 60
+            timeout: 75
             # Below `timeout` with room for setup/OpenCV/build before it and the
-            # diagnostics upload after it. Runs all 5 bindings plus OpenCV
-            # (~30-35 min run + up to ~12 min apt/build on cache miss).
-            test_timeout: 48
+            # diagnostics upload after it. Runs all 6 bindings plus OpenCV
+            # (~40-45 min run + up to ~12 min apt/build on cache miss).
+            test_timeout: 60
           # All bindings and mesh scenarios run on Windows. Only OpenCV is
           # excluded, since its Windows toolchain is not installed here.
           - name: Windows x86_64
             os: windows-latest
             install_opencv: false
-            timeout: 60
-            # A typical run takes ~22 min.
-            test_timeout: 50
+            timeout: 75
+            # Runs all 6 bindings + full cross-binding mesh (~50-55 min total).
+            test_timeout: 65
     runs-on: ${{ matrix.os }}
     # Windows now also builds nine native Zig examples and runs the full mesh.
     timeout-minutes: ${{ matrix.timeout }}
