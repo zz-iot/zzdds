@@ -49,6 +49,10 @@ pub const Decision = enum {
     none,
     /// Install, or replace with, the record just put.
     install,
+    /// Deliver the installed record again: its source re-announced it at
+    /// the same version, as SEDP does when its participant's locators
+    /// change, for the participant to refresh what follows from them.
+    refresh,
     /// Uninstall the entity: no admitted source holds what was installed.
     uninstall,
     /// Evidence disagrees with what is installed at the same revision, or
@@ -63,16 +67,30 @@ const Entry = struct {
     authorized: [2]bool = .{ false, false },
     /// What the participant installed, or null.
     installed: ?Held = null,
+    /// The source whose record was installed, or that sustains it now.
+    from: Source = .direct,
     /// The highest version ever installed: evidence older than it does not
     /// install again once the entity is uninstalled.
     high: ?Held = null,
     /// The origin's highest removal, which lower revisions cannot pass.
     removed: ?Version = null,
+    /// When its guard was set, among the table's guards.
+    guard_seq: u64 = 0,
 };
+
+/// How many removal guards a table keeps by default.
+pub const default_max_guards = 4096;
 
 pub const Table = struct {
     alloc: std.mem.Allocator,
     entries: std.AutoHashMapUnmanaged([16]u8, Entry) = .empty,
+    /// Past this many removal guards, the oldest guarding nothing else
+    /// goes: a peer creating and deleting endpoints does not grow the
+    /// table without bound. A record older than an evicted guard could
+    /// then install again, until its source's own removal comes.
+    max_guards: usize = default_max_guards,
+    guards: usize = 0,
+    next_guard: u64 = 0,
 
     pub fn init(alloc: std.mem.Allocator) Table {
         return .{ .alloc = alloc };
@@ -86,6 +104,12 @@ pub const Table = struct {
     pub fn isInstalled(self: *const Table, guid: [16]u8) bool {
         const e = self.entries.getPtr(guid) orelse return false;
         return e.installed != null;
+    }
+
+    /// The source `guid`'s installed record came from, or null.
+    pub fn installedFrom(self: *const Table, guid: [16]u8) ?Source {
+        const e = self.entries.getPtr(guid) orelse return null;
+        return if (e.installed != null) e.from else null;
     }
 
     /// A source's evidence of `guid`, admitted or not: its record, if this
@@ -103,10 +127,10 @@ pub const Table = struct {
         }
         e.held[s] = held;
         e.authorized[s] = authorized;
-        return decide(e, held, authorized);
+        return decide(e, held, authorized, source);
     }
 
-    fn decide(e: *Entry, put_held: Held, put_authorized: bool) Decision {
+    fn decide(e: *Entry, put_held: Held, put_authorized: bool, put_source: Source) Decision {
         const installed = e.installed orelse {
             if (!put_authorized) return .none;
             // Versioned and unversioned evidence for one entity: neither is
@@ -118,35 +142,38 @@ pub const Table = struct {
                 if (v.revision < hv.revision) return .none;
                 if (v.revision == hv.revision and !sameContent(put_held, h)) return .conflict;
             };
-            install(e, put_held);
+            install(e, put_held, put_source);
             return .install;
         };
         if (!put_authorized) {
             // What it held no longer counts: as a withdrawal.
-            return if (sustained(e, installed)) .none else blk: {
+            return if (sustain(e, installed)) .none else blk: {
                 e.installed = null;
                 break :blk .uninstall;
             };
         }
         const iv = installed.version orelse {
             if (put_held.version != null) return .conflict;
-            install(e, put_held);
+            install(e, put_held, put_source);
             return .install;
         };
         const v = put_held.version orelse return .conflict;
         if (!comparable(v, iv)) return .conflict;
         if (v.revision > iv.revision) {
-            install(e, put_held);
+            install(e, put_held, put_source);
             return .install;
         }
         if (v.revision < iv.revision) return .none;
         // The same revision: the same content, or a conflict.
         if (!sameContent(put_held, installed)) return .conflict;
-        return .none;
+        // Repeated by the source it came from: a refresh. Another source's
+        // copy changes nothing.
+        return if (e.from == put_source) .refresh else .none;
     }
 
-    fn install(e: *Entry, held: Held) void {
+    fn install(e: *Entry, held: Held, source: Source) void {
         e.installed = held;
+        e.from = source;
         if (raises(held, e.high)) e.high = held;
     }
 
@@ -169,7 +196,7 @@ pub const Table = struct {
             self.forgetIfIdle(guid, e);
             return .none;
         };
-        if (sustained(e, installed)) return .none;
+        if (sustain(e, installed)) return .none;
         e.installed = null;
         self.forgetIfIdle(guid, e);
         return .uninstall;
@@ -182,6 +209,11 @@ pub const Table = struct {
         if (!gop.found_existing) gop.value_ptr.* = .{ .kind = kind };
         const e = gop.value_ptr;
         if (e.removed) |r| if (comparable(removal, r) and removal.revision <= r.revision) return .none;
+        if (e.removed == null) {
+            self.guards += 1;
+            e.guard_seq = self.next_guard;
+            self.next_guard += 1;
+        }
         e.removed = removal;
         for (&e.held, &e.authorized) |*h, *a| if (h.*) |held| if (held.version) |v| {
             if (comparable(v, removal) and v.revision < removal.revision) {
@@ -189,10 +221,36 @@ pub const Table = struct {
                 a.* = false;
             }
         };
-        const installed = e.installed orelse return .none;
-        if (sustained(e, installed)) return .none;
-        e.installed = null;
-        return .uninstall;
+        const d: Decision = blk: {
+            const installed = e.installed orelse break :blk .none;
+            if (sustain(e, installed)) break :blk .none;
+            e.installed = null;
+            break :blk .uninstall;
+        };
+        if (self.guards > self.max_guards) self.evictGuard();
+        return d;
+    }
+
+    /// Forgets the oldest guard that guards nothing held or installed.
+    fn evictGuard(self: *Table) void {
+        var oldest: ?*[16]u8 = null;
+        var seq: u64 = std.math.maxInt(u64);
+        var it = self.entries.iterator();
+        while (it.next()) |kv| {
+            const e = kv.value_ptr;
+            if (e.removed == null or e.installed != null or e.held[0] != null or e.held[1] != null) continue;
+            if (e.guard_seq < seq) {
+                seq = e.guard_seq;
+                oldest = kv.key_ptr;
+            }
+        }
+        if (oldest) |k| self.forget(k);
+    }
+
+    /// Forgets an entry, its guard with it.
+    fn forget(self: *Table, key: *[16]u8) void {
+        if (self.entries.getPtr(key.*).?.removed != null) self.guards -= 1;
+        self.entries.removeByPtr(key);
     }
 
     /// The participant uninstalled `prefix`'s participant, and with it its
@@ -204,7 +262,7 @@ pub const Table = struct {
             if (!std.mem.eql(u8, kv.key_ptr[0..12], &prefix)) continue;
             kv.value_ptr.installed = null;
             // Removal leaves a tombstone in the slot: iteration goes on.
-            if (kv.value_ptr.held[0] == null and kv.value_ptr.held[1] == null) self.entries.removeByPtr(kv.key_ptr);
+            if (kv.value_ptr.held[0] == null and kv.value_ptr.held[1] == null) self.forget(kv.key_ptr);
         }
     }
 
@@ -227,16 +285,24 @@ pub const Table = struct {
     }
 };
 
-/// Whether an admitted source still holds what is installed.
-fn sustained(e: *const Entry, installed: Held) bool {
-    for (e.held, e.authorized) |h, a| {
-        const held = h orelse continue;
-        if (!a) continue;
-        if (installed.version) |iv| {
-            const v = held.version orelse continue;
+/// Whether an admitted source still holds what is installed: if so, it is
+/// the one the record is from now.
+fn sustain(e: *Entry, installed: Held) bool {
+    // The source it came from first.
+    const order = [2]Source{ e.from, if (e.from == .direct) .broker else .direct };
+    for (order) |source| {
+        const s = @backingInt(source);
+        const held = e.held[s] orelse continue;
+        if (!e.authorized[s]) continue;
+        const same = if (installed.version) |iv| blk: {
+            const v = held.version orelse break :blk false;
             // The same version, with the same content.
-            if (comparable(v, iv) and v.revision == iv.revision and sameContent(held, installed)) return true;
-        } else if (held.version == null) return true;
+            break :blk comparable(v, iv) and v.revision == iv.revision and sameContent(held, installed);
+        } else held.version == null;
+        if (same) {
+            e.from = source;
+            return true;
+        }
     }
     return false;
 }
@@ -406,4 +472,37 @@ test "evidence of the same version with other content does not keep the installe
     try testing.expectEqual(Decision.install, try t.put(writer_guid, .writer, .direct, at(8, 0xa), true));
     try testing.expectEqual(Decision.conflict, try t.put(writer_guid, .writer, .broker, at(8, 0xb), true));
     try testing.expectEqual(Decision.uninstall, t.withdraw(writer_guid, .direct));
+}
+
+test "the source a record came from repeating it is a refresh; another source's copy is not" {
+    var t = Table.init(testing.allocator);
+    defer t.deinit();
+    try testing.expectEqual(Decision.install, try t.put(writer_guid, .writer, .direct, at(8, 0xa), true));
+    try testing.expectEqual(Decision.none, try t.put(writer_guid, .writer, .broker, at(8, 0xa), true));
+    try testing.expectEqual(Decision.refresh, try t.put(writer_guid, .writer, .direct, at(8, 0xa), true));
+    // The broker's copy sustains it once direct evidence goes: its own.
+    try testing.expectEqual(Decision.none, t.withdraw(writer_guid, .direct));
+    try testing.expectEqual(@as(?Source, .broker), t.installedFrom(writer_guid));
+    try testing.expectEqual(Decision.refresh, try t.put(writer_guid, .writer, .broker, at(8, 0xa), true));
+    try testing.expectEqual(Decision.none, try t.put(writer_guid, .writer, .direct, at(8, 0xa), true));
+}
+
+test "past its bound, the oldest removal guard guarding nothing else goes" {
+    var t = Table.init(testing.allocator);
+    defer t.deinit();
+    t.max_guards = 2;
+    var guids: [3][16]u8 = undefined;
+    for (&guids, 0..) |*g, i| {
+        g.* = writer_guid;
+        g[12] = @intCast(i + 1);
+        _ = try t.remove(g.*, .writer, (at(5, 0)).version.?);
+    }
+    try testing.expectEqual(@as(usize, 2), t.guards);
+    // The first guard went: an older record installs again. The others hold.
+    try testing.expectEqual(Decision.install, try t.put(guids[0], .writer, .broker, at(4, 0x4), true));
+    try testing.expectEqual(Decision.none, try t.put(guids[1], .writer, .broker, at(4, 0x4), true));
+    try testing.expectEqual(Decision.none, try t.put(guids[2], .writer, .broker, at(4, 0x4), true));
+    // A participant's uninstall forgets its guards.
+    t.uninstallParticipant(writer_guid[0..12].*);
+    try testing.expectEqual(@as(usize, 0), t.guards);
 }

@@ -163,7 +163,9 @@ pub const Gate = struct {
         const guid = bytesOf(data.guid);
         const d = self.table.put(guid, .writer, .direct, heldOf(data.origin, data.raw_parameter_list), self.admitted(.direct, .writer, guid)) catch return;
         told(d, .writer, guid);
-        if (d == .install) down.on_writer_discovered(down.ctx, data);
+        // A refresh too: SEDP repeats it when its participant's locators
+        // change, for its matches to move to them.
+        if (d == .install or d == .refresh) down.on_writer_discovered(down.ctx, data);
         if (d == .uninstall) down.on_writer_lost(down.ctx, data.guid);
     }
 
@@ -175,7 +177,7 @@ pub const Gate = struct {
         const guid = bytesOf(data.guid);
         const d = self.table.put(guid, .reader, .direct, heldOf(data.origin, data.raw_parameter_list), self.admitted(.direct, .reader, guid)) catch return;
         told(d, .reader, guid);
-        if (d == .install) down.on_reader_discovered(down.ctx, data);
+        if (d == .install or d == .refresh) down.on_reader_discovered(down.ctx, data);
         if (d == .uninstall) down.on_reader_lost(down.ctx, data.guid);
     }
 
@@ -279,7 +281,7 @@ pub const Gate = struct {
         switch (d) {
             // Delivered as it was checked: under the same lock, with the
             // same locators.
-            .install => _ = self.deliver(down, k, locs.?),
+            .install, .refresh => _ = self.deliver(down, k, locs.?),
             .uninstall => if (k.is_writer) down.on_writer_lost(down.ctx, guidOf(guid)) else down.on_reader_lost(down.ctx, guidOf(guid)),
             .none, .conflict => {},
         }
@@ -307,36 +309,56 @@ pub const Gate = struct {
     fn participantDecided(self: *Gate, down: Callbacks, d: evidence.Decision, data: *const iface.ParticipantData) void {
         told(d, .participant, bytesOf(data.guid));
         switch (d) {
-            .install => {
-                self.setLocators(data);
+            .install, .refresh => {
+                const moved = self.setLocators(data);
                 down.on_participant_discovered(down.ctx, data);
                 // The broker's endpoints of it, which its view does not
                 // repeat.
-                self.replay(down, data.guid.prefix.bytes);
+                self.replay(down, data.guid.prefix.bytes, moved);
             },
             .uninstall => self.participantGone(down, data.guid),
             .none, .conflict => {},
         }
     }
 
-    fn setLocators(self: *Gate, data: *const iface.ParticipantData) void {
-        const uc = self.alloc.dupe(Locator, data.default_unicast_locators_for_data) catch return;
-        const mc = self.alloc.dupe(Locator, data.default_multicast_locators_for_data) catch return self.alloc.free(uc);
+    /// Whether they changed.
+    fn setLocators(self: *Gate, data: *const iface.ParticipantData) bool {
+        const new_uc = data.default_unicast_locators_for_data;
+        const new_mc = data.default_multicast_locators_for_data;
+        if (self.locators.get(data.guid.prefix.bytes)) |old| {
+            if (sameLocators(old.unicast, new_uc) and sameLocators(old.multicast, new_mc)) return false;
+        }
+        const uc = self.alloc.dupe(Locator, new_uc) catch return false;
+        const mc = self.alloc.dupe(Locator, new_mc) catch {
+            self.alloc.free(uc);
+            return false;
+        };
         const gop = self.locators.getOrPut(self.alloc, data.guid.prefix.bytes) catch {
             self.alloc.free(uc);
             self.alloc.free(mc);
-            return;
+            return false;
         };
         if (gop.found_existing) gop.value_ptr.deinit(self.alloc);
         gop.value_ptr.* = .{ .unicast = uc, .multicast = mc };
+        return true;
     }
 
-    /// Installs the kept broker endpoints of `prefix` not installed.
-    fn replay(self: *Gate, down: Callbacks, prefix: [12]u8) void {
+    /// Installs the kept broker endpoints of `prefix` not installed and,
+    /// if its locators `moved`, delivers again those installed from the
+    /// broker, as SEDP does its own: their matches move to the new
+    /// locators.
+    fn replay(self: *Gate, down: Callbacks, prefix: [12]u8, moved: bool) void {
+        const locs = self.locators.get(prefix);
         var it = self.kept.iterator();
         while (it.next()) |kv| {
-            if (!std.mem.eql(u8, kv.key_ptr[0..12], &prefix) or self.table.isInstalled(kv.key_ptr.*)) continue;
-            self.putKept(down, kv.key_ptr.*, kv.value_ptr.*);
+            if (!std.mem.eql(u8, kv.key_ptr[0..12], &prefix)) continue;
+            const from = self.table.installedFrom(kv.key_ptr.*) orelse {
+                self.putKept(down, kv.key_ptr.*, kv.value_ptr.*);
+                continue;
+            };
+            if (moved and from == .broker) if (locs) |l| {
+                _ = self.deliver(down, kv.value_ptr.*, l);
+            };
         }
     }
 
@@ -408,6 +430,12 @@ pub const Gate = struct {
 
 fn told(d: evidence.Decision, kind: evidence.Kind, guid: [16]u8) void {
     if (d == .conflict) log.spdp.warn("discovery: conflicting evidence of {s} {x}: keeping what is installed", .{ @tagName(kind), guid });
+}
+
+fn sameLocators(a: []const Locator, b: []const Locator) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!x.eql(y)) return false;
+    return true;
 }
 
 fn heldOf(version: ?origin.Version, raw: []const u8) evidence.Held {
@@ -633,15 +661,17 @@ test "a participant installed again brings back the broker's endpoints of it" {
     try testing.expectEqual(@as(u32, 1), h.heard.writers);
     // Direct discovery brings revision 10, then its lease ends: the broker
     // holds only 7, and the participant goes, its writer with it (the
-    // participant's loss is its endpoints').
+    // participant's loss is its endpoints'). Its new locators moved the
+    // writer first.
     h.directParticipant(10, p10, 7410);
+    try testing.expectEqual(@as(u32, 2), h.heard.writers);
     h.up.on_participant_lost(h.up.ctx, Harness.participant);
     try testing.expectEqual(@as(u32, 1), h.heard.participants_lost);
     try testing.expect(!h.gate.table.isInstalled(bytesOf(Harness.writer)));
     // The broker catches up. Its view does not repeat the unchanged writer.
     h.brokerParticipant(10, p10);
     try testing.expectEqual(@as(u32, 3), h.heard.participants);
-    try testing.expectEqual(@as(u32, 2), h.heard.writers);
+    try testing.expectEqual(@as(u32, 3), h.heard.writers);
 }
 
 test "a broker participant record not installed does not give its endpoints its locators" {
@@ -705,9 +735,10 @@ test "a broker endpoint record its origin removed is not replayed when its parti
     h.up.on_endpoint_removed.?(h.up.ctx, Harness.writer, true, Harness.version(11));
     try testing.expectEqual(@as(u32, 1), h.heard.writers_lost);
     // Its lease ends, and the broker catches up to the participant's 10.
+    try testing.expectEqual(@as(u32, 2), h.heard.writers);
     h.up.on_participant_lost(h.up.ctx, Harness.participant);
     h.brokerParticipant(10, p10);
-    try testing.expectEqual(@as(u32, 1), h.heard.writers);
+    try testing.expectEqual(@as(u32, 2), h.heard.writers);
 }
 
 test "the broker's readers, withdrawals and removals, and direct liveliness, as the participant hears them" {
@@ -807,4 +838,34 @@ test "evidence not admitted uninstalls what it held; records SPDP drops are no e
     defer testing.allocator.free(elsewhere);
     h.brokerParticipant(9, elsewhere);
     try testing.expectEqual(@as(u32, 1), h.heard.participants);
+}
+
+test "a participant's new locators reach its endpoints' matches, from either source" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const p7 = try Harness.participantRecord(7400);
+    defer testing.allocator.free(p7);
+    const p8 = try Harness.participantRecord(7408);
+    defer testing.allocator.free(p8);
+    const w = try Harness.writerRecord("T");
+    defer testing.allocator.free(w);
+
+    // The broker's: a new participant record moves them.
+    h.brokerParticipant(7, p7);
+    h.brokerWriter(8, w);
+    try testing.expectEqual(@as(u32, 7400), h.heard.writer_port);
+    h.brokerParticipant(8, p8);
+    try testing.expectEqual(@as(u32, 2), h.heard.writers);
+    try testing.expectEqual(@as(u32, 7408), h.heard.writer_port);
+    // A record with the same locators does not.
+    h.brokerParticipant(9, p8);
+    try testing.expectEqual(@as(u32, 2), h.heard.writers);
+
+    // Direct discovery's: SEDP repeats the writer, at its revision.
+    h.directParticipant(10, p8, 7408);
+    h.directWriter(11, w);
+    try testing.expectEqual(@as(u32, 3), h.heard.writers);
+    h.directWriter(11, w);
+    try testing.expectEqual(@as(u32, 4), h.heard.writers);
 }
