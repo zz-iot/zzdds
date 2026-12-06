@@ -1,0 +1,17 @@
+.{
+    .name = .zzdds_perf_transport_bench,
+    .version = "0.0.0",
+    .fingerprint = 0x9e840020ecfcf956,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zzdds = .{
+            .path = "../../..",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "bench.zig",
+        "idl",
+    },
+}

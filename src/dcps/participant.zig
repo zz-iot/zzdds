@@ -1278,6 +1278,9 @@ pub const DomainParticipantImpl = struct {
     ingress_budget: IngressBudget = IngressBudget.init(ingress_record_limit, ingress_byte_limit),
     /// Datagrams dropped at ingress: a bound reached, or no memory.
     ingress_drops: std.atomic.Value(u64) = .init(0),
+    /// User-data messages received, whatever became of them: for measuring
+    /// how many messages a sample costs (perf/transport-bench).
+    ingress_messages: std.atomic.Value(u64) = .init(0),
     /// `checkTimers` runs as one timer in this context, armed for the
     /// earliest time anything is due rather than polled.
     timers: runtime_mod.Context = undefined,
@@ -1568,6 +1571,7 @@ pub const DomainParticipantImpl = struct {
     /// the sender's stack: an in-process sender may hold its writer's lock.
     fn ingressOnReceive(ctx: *anyopaque, raw: []const u8, src: Locator, _: transport_if.Channel) void {
         const self = cast(ctx);
+        _ = self.ingress_messages.fetchAdd(1, .monotonic);
         const adm = self.ingress_budget.admit(IngressBudget.peerKey(raw, src), raw.len) orelse {
             self.giveBackRefs(raw, &src);
             _ = self.ingress_drops.fetchAdd(1, .monotonic);
@@ -1588,6 +1592,7 @@ pub const DomainParticipantImpl = struct {
             return true;
         }
         const adm = self.ingress_budget.admit(IngressBudget.peerKey(raw, src), raw.len) orelse return false;
+        _ = self.ingress_messages.fetchAdd(1, .monotonic);
         self.queueIngress(raw, src, adm);
         return true;
     }

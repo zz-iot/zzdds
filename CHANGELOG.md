@@ -22,6 +22,11 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-06
 
+- Perf: `perf/transport-bench` measures latency, throughput and messages per sample of
+  one reliable writer and reader in two processes, over UDP, TCP or shared memory, and
+  `perf/run_transport_bench.py` tabulates them across sample sizes (`perf/README.md`).
+  A participant counts the user-data messages it receives
+  (`DomainParticipantImpl.ingress_messages`), for messages per sample.
 - Broker readiness: `zzdds::DomainParticipant` gains `wait_discovery_ready(max_wait)`
   and `get_discovery_status(status)` (`docs/design/broker/api.md`), in every binding.
   The status is one snapshot: phase (DISABLED, WAITING_FOR_ENABLE, CONNECTING,

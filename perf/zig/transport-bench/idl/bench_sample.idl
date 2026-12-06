@@ -1,0 +1,7 @@
+// perf/transport-bench -- the benchmark's one type: a sequence number and a
+// payload of the size under test.
+@final
+struct BenchSample {
+    int32 seq;
+    sequence<octet> data;
+};
