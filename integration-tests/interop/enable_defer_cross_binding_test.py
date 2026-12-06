@@ -56,8 +56,9 @@ CPP_DIR = SUITE_ROOT / "cpp" / "enable-defer"
 JAVA_DIR = SUITE_ROOT / "java" / "enable-defer"
 JAVA_CP = JAVA_DIR / "build" / "classes"
 PYTHON_DIR = SUITE_ROOT / "python" / "enable-defer"
+RUST_DIR = SUITE_ROOT / "rust" / "enable-defer"
 
-LANGS = ("zig", "c", "cpp", "java", "python")
+LANGS = ("zig", "c", "cpp", "java", "python", "rust")
 
 # Self-test per language, plus a representative cross-binding cycle covering
 # every language as both configurer and peer at least once -- mirrors
@@ -68,9 +69,11 @@ PAIRS = [
     ("cpp", "cpp"),
     ("java", "java"),
     ("python", "python"),
+    ("rust", "rust"),
     ("zig", "java"),
     ("java", "python"),
-    ("python", "cpp"),
+    ("python", "rust"),
+    ("rust", "cpp"),
     ("cpp", "c"),
     ("c", "zig"),
 ]
@@ -114,6 +117,13 @@ def build_all(zig_out: Path) -> bool:
         print(f"FAIL: python/enable-defer build -- see {py_log_dir}/build.log", file=sys.stderr)
         return False
 
+    print("== Building rust/enable-defer ==")
+    rs_log_dir = RUST_DIR / "build"
+    rs_log_dir.mkdir(parents=True, exist_ok=True)
+    if not run_build([sys.executable, str(RUST_DIR / "build.py")], cwd=RUST_DIR, log_path=rs_log_dir / "build.log", env=env):
+        print(f"FAIL: rust/enable-defer build -- see {rs_log_dir}/build.log", file=sys.stderr)
+        return False
+
     for bin_ in (
         executable_path(ZIG_DIR / "zig-out" / "bin" / "enable_defer_configurer"),
         executable_path(ZIG_DIR / "zig-out" / "bin" / "enable_defer_peer"),
@@ -121,6 +131,8 @@ def build_all(zig_out: Path) -> bool:
         executable_path(C_DIR / "build" / "enable_defer_peer"),
         executable_path(CPP_DIR / "build" / "enable_defer_configurer"),
         executable_path(CPP_DIR / "build" / "enable_defer_peer"),
+        executable_path(RUST_DIR / "build" / "enable_defer_configurer"),
+        executable_path(RUST_DIR / "build" / "enable_defer_peer"),
     ):
         if not bin_.is_file():
             print(f"FAIL: expected binary not found: {bin_}", file=sys.stderr)
@@ -138,6 +150,7 @@ def configurer_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "enable_defer_configurer"))],
         "java": java_cmd(zig_out, JAVA_CP, "Configurer"),
         "python": python_cmd(PYTHON_DIR / "configurer.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "enable_defer_configurer"))],
     }[lang]
 
 
@@ -148,6 +161,7 @@ def peer_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "enable_defer_peer"))],
         "java": java_cmd(zig_out, JAVA_CP, "Peer"),
         "python": python_cmd(PYTHON_DIR / "peer.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "enable_defer_peer"))],
     }[lang]
 
 

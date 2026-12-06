@@ -61,8 +61,9 @@ CPP_DIR = REPO_ROOT / "cpp" / "waitset"
 JAVA_DIR = REPO_ROOT / "java" / "waitset"
 JAVA_CP = JAVA_DIR / "build" / "classes"
 PYTHON_DIR = REPO_ROOT / "python" / "waitset"
+RUST_DIR = REPO_ROOT / "rust" / "waitset"
 
-LANGS = ("zig", "c", "cpp", "java", "python")
+LANGS = ("zig", "c", "cpp", "java", "python", "rust")
 
 # Self-test per language, plus a representative cross-binding cycle covering
 # every language as both publisher and subscriber at least once -- see the
@@ -74,9 +75,11 @@ PAIRS = [
     ("cpp", "cpp"),
     ("java", "java"),
     ("python", "python"),
+    ("rust", "rust"),
     ("zig", "java"),
     ("java", "python"),
-    ("python", "cpp"),
+    ("python", "rust"),
+    ("rust", "cpp"),
     ("cpp", "c"),
     ("c", "zig"),
 ]
@@ -120,6 +123,13 @@ def build_all(zig_out: Path) -> bool:
         print(f"FAIL: python/waitset build -- see {py_log_dir}/build.log", file=sys.stderr)
         return False
 
+    print("== Building rust/waitset ==")
+    rs_log_dir = RUST_DIR / "build"
+    rs_log_dir.mkdir(parents=True, exist_ok=True)
+    if not run_build([sys.executable, str(RUST_DIR / "build.py")], cwd=RUST_DIR, log_path=rs_log_dir / "build.log", env=env):
+        print(f"FAIL: rust/waitset build -- see {rs_log_dir}/build.log", file=sys.stderr)
+        return False
+
     for bin_ in (
         executable_path(ZIG_DIR / "zig-out" / "bin" / "waitset_pub"),
         executable_path(ZIG_DIR / "zig-out" / "bin" / "waitset_sub"),
@@ -127,6 +137,8 @@ def build_all(zig_out: Path) -> bool:
         executable_path(C_DIR / "build" / "waitset_sub"),
         executable_path(CPP_DIR / "build" / "waitset_pub"),
         executable_path(CPP_DIR / "build" / "waitset_sub"),
+        executable_path(RUST_DIR / "build" / "waitset_pub"),
+        executable_path(RUST_DIR / "build" / "waitset_sub"),
     ):
         if not bin_.is_file():
             print(f"FAIL: expected binary not found: {bin_}", file=sys.stderr)
@@ -144,6 +156,7 @@ def pub_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "waitset_pub"))],
         "java": java_cmd(zig_out, JAVA_CP, "Publisher"),
         "python": python_cmd(PYTHON_DIR / "publisher.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "waitset_pub"))],
     }[lang]
 
 
@@ -154,6 +167,7 @@ def sub_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "waitset_sub"))],
         "java": java_cmd(zig_out, JAVA_CP, "Subscriber"),
         "python": python_cmd(PYTHON_DIR / "subscriber.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "waitset_sub"))],
     }[lang]
 
 

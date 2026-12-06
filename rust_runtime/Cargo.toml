@@ -1,0 +1,8 @@
+[package]
+name = "zzdds"
+version = "0.3.15"
+edition = "2021"
+description = "Rust language binding for Zenzen DDS (zzdds)"
+
+[dependencies]
+zidl-cdr = { path = "../zidl-cdr" }

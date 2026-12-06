@@ -1,99 +1,186 @@
-# Rust bindings after CDR consolidation
+# Rust Bindings Design Plan
 
-Date: 2026-11-12. Status: design proposal; implementation is not started.
+Date: 2026-12-03. Status: implemented and verified (C-vs-Rust layout probe, `test-bindings`, all 10 multi-binding examples, and all 9 cross-binding integration scenarios passing `run_all.py --strict` across Rust↔Zig/C/C++/Java/Python).
+This supersedes the 2026-11-12 `libzidl_cdr` FFI-wrapper proposal after the
+[Python bindings](python-bindings-plan.md) proved out the clean separation
+between a pure-language CDR runtime and a C-ABI middleware binding.
 
-## Starting point
+Coordinated codegen/CDR plan: `zidl/docs/design/rust-cdr-plan.md`.
 
-Native CDR consolidation, `zidl-rt` retirement and shared Java runtime delivery
-are complete. [PR #150](https://github.com/zz-iot/zzdds/pull/150) pins zidl
-0.3.30 and delivers its Java JAR. The
-[Release dry run](https://github.com/zz-iot/zzdds/actions/runs/43303145293)
-passed all platform tests, self-interop and relocated bundle checks.
+---
 
-The earlier Rust pure/zig-ffi proposal is superseded. Recommend one first codec
-path: generated owned Rust values with traversal over the shared `zidl-cdr`
-C ABI. Keep the standalone codec independent of DDS. A separate pure Rust codec
-needs an identified deployment requirement or measured benefit; it is not an
-initial default. Crate names and supported Rust/toolchain versions are open.
+## Architectural Decision: Pure-Rust `zidl-cdr` + C-ABI `zzdds`
 
-## Evidence and its limits
+Adopt the same two-layer split that `zzdds`'s Java and Python bindings use:
+
+- **Topic types & CDR (`zidl -b rust` + `zidl-cdr`):** Pure-Rust, zero-dependency,
+  `#![forbid(unsafe_code)]` crate (`zidl/packages/zidl-cdr-rust/`). Users run
+  `zidl -b rust my_topic.idl` and compile with Cargo alone — no C/Zig compiler,
+  no prebuilt `libzidl_cdr.a`, full compiler inlining into generated codecs,
+  zero symbol collisions with `libzzdds`, and direct zero-copy `CdrReader<'a>` /
+  `FixedOutput<'a>` over DDS raw loan slices.
+- **DDS & `zzdds` C-ABI binding (`-Drust-binding=true`):** Generated Rust
+  `extern "C"` FFI + safe wrappers (`zzdds::dcps`, `zzdds::ext`, plus
+  hand-written `rust_runtime/` bridge) linked against `libzzdds`, verified
+  against compiled C ABI layout probes in CI.
+
+## Evidence from `examples/spikes/rust/` and Its Limits
 
 The [existing spike](../../examples/spikes/rust/README.md) records a real raw
 loan exchange, a compiler rejection when a borrowed payload escapes its guard,
-and allocator injection through the C ABI. These are historical experimental
-results, not a supported Rust binding or current-main validation. The spike's
-hand-declared ABI and allocator/destruction behavior need fresh review. In
-particular, its separate key-hash free is obsolete: the current reader API
-returns all three sequences through `return_loan_raw`.
+and allocator injection through `ZidlAllocator` on stable Rust. These are
+historical experimental results, not a supported Rust binding or current-main
+validation. In particular:
 
-In particular, a borrow tied to a loan guard proves only one lifetime relation.
-It does not prove that another handle cannot delete the reader/participant,
-that a callback cannot race deletion, or that thread access is safe. The spike
-also folds native errors into `Option`; a supported API must preserve error
-codes separately from an empty read.
+- Its separate key-hash free is obsolete: the current reader API returns
+  `cdr_payloads`, `key_hashes`, and `sample_infos` together through
+  `return_loan_raw`.
+- A borrow tied to a loan guard proves only one lifetime relation; it does not
+  prove that another handle cannot delete the reader/participant, that a
+  callback cannot race deletion, or that thread access is safe.
+- The spike folded native errors into `Option`; the supported API must preserve
+  DDS `ReturnCode_t` distinctly from `NO_DATA` and `ALREADY_DELETED`.
 
-## Proposed ownership boundary
+---
 
-Owned generated samples use ordinary Rust collections. Encoding borrows them;
-owned decoding allocates Rust values after validating native lengths and status.
-No ordinary application value must be `repr(C)` just to use the codec. The native
-archive is an implementation dependency, not an object representation policy.
+## Artifacts and Build Integration
 
-DDS raw loans expose serialized byte slices and sample metadata through a guard.
-The guard holds the resources needed to keep its native reader and participant
-alive. Views borrow `&self` on the guard, not just the reader lifetime. Returning
-or dropping the guard invalidates its views. Construct Rust slices only after
-checking pointer, length and null/empty cases; never cast CDR bytes directly to
-arbitrary generated Rust values.
+Updating the three-artifact model in [`../language-bindings.md`](../language-bindings.md):
 
-Native deletion through aliases, parent `delete_contained_entities`, callback
-teardown and shutdown must be blocked or deferred while loans are outstanding.
-A forgotten guard may leak/pin resources but must not allow use-after-free;
-safety cannot depend on Drop always running. Release `cdr_payloads`, `key_hashes`
-and `sample_infos` together through `return_loan_raw`, which retains the reader
-allocator context; do not free key hashes through a generic sequence-free call.
-Offer an explicit
-return operation that can report errors; Drop remains a non-panicking fallback
-with a defined failure policy. Do not describe raw loan access as an end-to-end
-zero-copy guarantee or a typed borrowed deserializer.
+1. **`zidl-cdr` crate (`zidl/packages/zidl-cdr-rust/`):** Pure-Rust CDR runtime,
+   usable standalone via Cargo without `zzdds`.
+2. **`zzdds` Rust crate (`rust_runtime/` + generated `dcps`/`ext` modules):**
+   Generated from `idl/dcps.idl` and `idl/zzdds.idl` via
+   `zidl -b rust --generate-interfaces`, paired with the hand-written runtime
+   bridge for TypeSupport registration, instance/CFT helpers, WaitSet leased
+   attachments, raw-loan guards, and `ZidlAllocator` injection.
+   - Built in `zzdds/build.zig` via `-Drust-binding=true` (implies
+     `need_c_abi = true`), installing the Rust crate sources/artifacts alongside
+     `libzzdds`.
+   - Uses `--handle-retire-hook zzdds_handle_retire`,
+     `--handle-retire-query zzdds_handle_retire_is_retired`, and
+     `--listener-failure-report zzdds_listener_invocation_failed`.
+3. **User TypeSupport:** Pure safe `.rs` generated by
+   `zidl -b rust --generate-zzdds-wrappers my_topic.idl`, depending only on
+   `zidl_cdr` and `zzdds`.
 
-Keep reader/loan handles non-Send and non-Sync initially. Add thread traits only
-after documenting native synchronization, deletion and callback invariants.
-Listeners need a separate design for callback retention, replacement and panic
-containment; Rust panics must not unwind across the C callback boundary. See
-Rust's [FFI guidance](https://doc.rust-lang.org/nomicon/ffi.html) and
-[Send/Sync guidance](https://doc.rust-lang.org/nomicon/send-and-sync.html).
+No crates.io package is published yet; `zzdds` and `zidl-cdr` remain intended
+distribution targets until release packaging is verified on all supported
+platforms.
 
-The native codec allocator is process-wide. Do not expose an unrestricted safe
-setter or assume Rust collections use it. Prefer fixed/counting output and
-Rust-owned allocations in the first codec wrapper. If native-owned output is
-added, pair its allocation/deallocation on the native side and preserve allocator
-lifetimes. DDS allocator injection remains a separate resource-lifetime issue.
+---
 
-## Proposed PR sequence
+## Ownership, Borrowing, Threading, and Lifecycle Contracts
 
-1. **Standalone codec/ABI experiment in zidl.** Wrap a small CDR subset; check C
-   layouts and link requirements, fixed/counting writers, both byte orders,
-   malformed inputs and compile-fail buffer lifetimes. Prove consumption with a
-   prebuilt archive and no Zig/C compiler in the application build.
-2. **Minimal generated Rust codecs in zidl.** Final fixed-shape declarations and
-   traversal first, then an explicit feature matrix for owned strings/sequences,
-   unknown enum values, keys, optionals and extensibility. Check independent
-   wire vectors before treating adapter roundtrips as conformance evidence.
-3. **Minimal owned DDS client in zzdds.** Generate the required DDS API subset,
-   implement resource ownership and error mapping, register a type and exchange
-   owned samples through real UDP discovery. Include deletion and failed-create
-   cleanup tests. Do not imply TypeObject support from successful serialization.
-4. **Safe raw loan API.** Revalidate the old spike against current headers; test
-   escape/double-return rejection, parent deletion, early-return/unwind cleanup,
-   forgotten guards and joint payload/hash/info cleanup with a custom allocator.
-   Integrate listener and
-   thread access only after their contracts are explicit.
-5. **Distribution and broader coverage.** Relocated Rust consumer checks for
-   Linux/macOS/Windows, shared allocator/symbol ownership with the DDS library,
-   version coupling, examples and a documented supported API/encoding table.
+### Explicit-only entity lifetime + handle retirement
 
-The next concrete task is step 1, not the whole backend. Review and measure that
-experiment before committing to a public crate API. `no_std`, custom collection
-allocators, typed zero-copy views, a pure Rust codec and a broad DDS surface are
-separate later decisions.
+- **No implicit `delete_*` from `Drop` for DDS entities** (`DomainParticipant`,
+  `Publisher`, `Subscriber`, `Topic`, `DataWriter`, `DataReader`, etc.): native
+  entity lifetime follows the explicit parent-deletes-children contract across
+  all bindings ([`generated-class-lifecycle-design.md`](generated-class-lifecycle-design.md)).
+- **`@standalone` owners (`WaitSet`, `GuardCondition`, `ExecutionRuntime`,
+  `zzdds::DomainParticipantFactory`):** Expose explicit `destroy()` / `release()`
+  and optional RAII guards where appropriate; support `ZidlAllocator` injection
+  via `create_with_allocator` on stable Rust (without nightly `allocator_api`).
+- **Handle retirement:** Subscribe to `zzdds_handle_retire_observe` /
+  `zzdds_handle_retire_is_retired` so deleted handles are marked retired in a
+  mutex-guarded registry and retired wrappers cleanly return
+  `ALREADY_DELETED` / pass `NULL` rather than risking use-after-free.
+
+### Raw loans and write loans
+
+- **Read loans (`take_raw_loan` / `read_raw_loan`):** Expose loaned CDR payloads
+  (`&[u8]`), key hashes, and `SampleInfo` through a `RawLoanGuard`. Views borrow
+  `&self` on the guard so Rust's borrow checker statically prevents any slice
+  from escaping the guard's lifetime.
+  - Because `zidl_cdr::CdrReader<'a>` borrows `&'a [u8]` directly, callers can
+    deserialize or inspect fields straight out of the loaned slice with zero
+    copy and zero `unsafe`.
+  - Release `cdr_payloads`, `key_hashes`, and `sample_infos` together through
+    `return_loan_raw`, retaining the reader allocator context. Offer an explicit
+    `return_loan(self) -> Result<(), DdsError>` alongside a non-panicking `Drop`
+    fallback.
+  - Guard against native reader/participant deletion while loans are
+    outstanding (pinning / tracking active loans so even a `mem::forget`-ed
+    guard leaks rather than causing use-after-free).
+- **Write loans (`loan_raw` / `publish_loan_raw`):** Typed `write()` can use
+  `zidl_cdr::CdrWriter<CountingOutput>` to compute the exact CDR byte length,
+  request an exact-sized `loan_raw` buffer (`&mut [u8]`), serialize directly
+  into it via `zidl_cdr::CdrWriter<FixedOutput<'_>>`, and publish — zero
+  intermediate `Vec<u8>` allocation and zero copy.
+
+### Threading, `Send`/`Sync`, and listener safety
+
+- Keep entity/loan handles conservatively `!Send` / `!Sync` initially until
+  native synchronization, deletion, and callback invariants are explicitly
+  documented and tested for each handle family.
+- **Listener callbacks:** Every `extern "C"` trampoline wraps the Rust trait
+  callback in `std::panic::catch_unwind`, reports panics through
+  `zzdds_listener_invocation_failed`, and never unwinds across C FFI.
+- Keep per-registration `listener_data` keep-alive (freed by
+  `release_listener_data`) separate from stable `listener_identity` (for
+  `zzdds`'s single-call listener exclusion).
+- **WaitSet leased attachments:** Use
+  `zzdds_waitset_attach_condition_with_release`, `zzdds_waitset_wait_leased`,
+  and `zzdds_waitset_get_conditions_leased` so attached condition handles stay
+  valid across `wait()` / `get_conditions()`.
+
+### Read/take failure contract
+
+Follow [`concurrency/operations.md#binding-visible-prepared-access-failures`](concurrency/operations.md#binding-visible-prepared-access-failures):
+preserve `CdrError` / `DdsError` distinctly from `NO_DATA` and
+`ALREADY_DELETED`, and document the `READ`/`NOT_NEW` state transition if
+deserialization fails after sample selection.
+
+---
+
+## Definition of Done: Multi-Binding Example and Integration-Test Parity
+
+True "done" for the `zzdds` Rust binding mirrors Python's bar:
+
+- **All 10 multi-binding examples (`examples/rust/`):**
+  `hello_world`, `listener-pubsub`, `waitset`, `shape`, `catchup`, `discovery`,
+  `participant-config`, `presence`, `raw-loan`, and `registry` (plus an optional
+  `custom-allocator` port exercising `ZidlAllocator` if desired), wired into
+  `examples/interop/` and passing `examples/run_all.py --strict` across
+  Rust↔Zig/C/C++/Java/Python pairs.
+- **All 9 cross-binding integration-test scenarios (`integration-tests/rust/`):**
+  `coherent-sets`, `delete-contained-entities`, `sample-rejected-lost`,
+  `enable-defer`, `wait-for-historical-data`, `ignore-entities`,
+  `cft-reconfigure`, `source-timestamp`, and `liveliness-lost`, passing
+  `integration-tests/run_all.py --strict`.
+- **Binding smoke suite:** `zig build test-bindings -Drust-binding=true`
+  passing alongside C, C++, Java, and Python.
+
+---
+
+## Proposed PR Sequence and Acceptance
+
+1. **Standalone `zidl-cdr-rust` and `zidl -b rust` CDR backend (in `zidl`).**
+   Steps 1–4 of `zidl/docs/design/rust-cdr-plan.md`: pure-Rust `zidl-cdr` crate,
+   generated Rust types/codecs, independent wire vectors, negative-input tests,
+   and cross-backend byte-for-byte wire agreement with `zidl-cdr` (Zig/C),
+   `zidl-cdr-java`, and `zidl-cdr-python`.
+2. **`zidl -b rust --generate-interfaces` (in `zidl`).**
+   Step 5 of `zidl/docs/design/rust-cdr-plan.md`: C-ABI FFI + safe wrappers,
+   `@shared_c_abi_box`, `@standalone`, `@static`, panic-safe `@callback`
+   trampolines, handle retirement, and compiled integration + C layout-probe
+   tests.
+3. **Minimal `zzdds -Drust-binding=true` + pub/sub smoke test (in `zzdds`).**
+   Wire `build.zig`, `rust_runtime/`, generated `zzdds::dcps` / `zzdds::ext`,
+   and `--generate-zzdds-wrappers` into `zig build test-bindings -Drust-binding=true`.
+   Exchange keyed and keyless samples across two Rust processes over real UDP
+   discovery (and against Zig/C/C++/Java/Python peers), including deletion and
+   failed-create cleanup tests.
+4. **Safe raw loan API, full DCPS/extension parity, and cross-binding suites (in `zzdds`).**
+   Implement and test `RawLoanGuard` (escape/double-return compile-fail and
+   runtime checks, parent deletion pinning, forgotten-guard safety, joint
+   `return_loan_raw`), write loans via `FixedOutput`, listeners, WaitSet leased
+   waits, CFT `get_field_from_cdr`, checked sample admission, and handle
+   retirement. Port all 10 examples (`examples/rust/`) and all 9 integration
+   scenarios (`integration-tests/rust/`), passing both `run_all.py --strict`
+   suites.
+5. **Distribution and release verification (in `zzdds`).**
+   Relocated Rust consumer checks in `scripts/verify_release_bundle.py` across
+   Linux/macOS/Windows, CI/release workflow integration, and documented
+   supported API/encoding matrix.

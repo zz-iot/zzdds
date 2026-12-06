@@ -1,0 +1,5 @@
+@appendable
+struct HelloWorld {
+    int32 count;
+    string<256> message;
+};

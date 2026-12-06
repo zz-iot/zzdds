@@ -79,15 +79,15 @@ jobs:
       - name: Run deterministic matrix (format, sleeps, debug)
         run: python3 scripts/run_deterministic_matrix.py --only format --only sleeps --only debug
 
-      - name: C/C++/Python binding smoke tests
+      - name: C/C++/Python/Rust binding smoke tests
         shell: bash
-        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Dpython-binding=true 2>&1 | tee "$RUNNER_TEMP/binding-smoke.log"
+        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Dpython-binding=true -Drust-binding=true 2>&1 | tee "$RUNNER_TEMP/binding-smoke.log"
 
-      - name: Verify Python binding was not silently skipped
+      - name: Verify Python/Rust bindings were not silently skipped
         shell: bash
         run: |
-          if grep -qE "Python\.h not found|python3\.lib not found" "$RUNNER_TEMP/binding-smoke.log"; then
-            echo "::error::Python binding was silently skipped instead of tested"
+          if grep -qE "Python\.h not found|python3\.lib not found|rustc not found" "$RUNNER_TEMP/binding-smoke.log"; then
+            echo "::error::A binding was silently skipped instead of tested"
             exit 1
           fi
 
@@ -115,10 +115,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      # The C ABI is not in `zig build test`: what C, C++, and Python callers free goes
+      # The C ABI is not in `zig build test`: what C, C++, Python, and Rust callers free goes
       # through the DebugAllocator only here.
-      - name: C/C++/Python binding smoke tests (DebugAllocator)
-        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Dpython-binding=true -Ddebug-allocator=true
+      - name: C/C++/Python/Rust binding smoke tests (DebugAllocator)
+        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Dpython-binding=true -Drust-binding=true -Ddebug-allocator=true
 
   # ── Unit tests: remaining platforms (independent of interop) ──────────────
   test-other:
@@ -190,19 +190,19 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: C/C++/Java/Python binding smoke tests
+      - name: C/C++/Java/Python/Rust binding smoke tests
         shell: bash
-        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true 2>&1 | tee "$RUNNER_TEMP/binding-smoke.log"
+        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Drust-binding=true 2>&1 | tee "$RUNNER_TEMP/binding-smoke.log"
 
-      # build.zig downgrades a missing JDK/JNI headers, javac, or Python.h to a
+      # build.zig downgrades a missing JDK/JNI headers, javac, Python.h, or rustc to a
       # std.log.warn + skip, not a build failure (see build.zig's
       # "not found ... skipping" warnings) -- without this check, a broken
-      # setup-java/setup-python wiring on a given runner would silently pass
+      # toolchain wiring on a given runner would silently pass
       # instead of actually testing the binding.
       - name: Verify no binding was silently skipped
         shell: bash
         run: |
-          if grep -qE "jni\.h not found|javac not found|Python\.h not found|python3\.lib not found" "$RUNNER_TEMP/binding-smoke.log"; then
+          if grep -qE "jni\.h not found|javac not found|Python\.h not found|python3\.lib not found|rustc not found" "$RUNNER_TEMP/binding-smoke.log"; then
             echo "::error::A binding was silently skipped instead of tested — see build.zig's std.log.warn fallbacks"
             exit 1
           fi
@@ -411,7 +411,7 @@ jobs:
         run: python -m unittest discover -s examples -p test_common.py
 
       - name: Build zzdds
-        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true install
+        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Drust-binding=true install
 
       - name: Prepare failure diagnostics (Linux)
         if: runner.os == 'Linux'
@@ -554,7 +554,7 @@ jobs:
         run: python -m unittest discover -s scripts -p "test_build_python_wheel.py"
 
       - name: Build install tree (as package-libs)
-        run: zig build ${{ matrix.zig_target }} -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Doptimize=ReleaseSafe install
+        run: zig build ${{ matrix.zig_target }} -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Drust-binding=true -Doptimize=ReleaseSafe install
 
       - name: Package
         run: |
@@ -577,7 +577,7 @@ jobs:
             esac
           fi
           python scripts/verify_release_bundle.py --bundle "zzdds-ci-${{ matrix.name }}.tar.gz" \
-            --with-java --with-python --wheel "${wheels[0]}" --require-pkg-config $args
+            --with-java --with-python --with-rust --wheel "${wheels[0]}" --require-pkg-config $args
 
   # ── integration tests ────────────────────────────────────────────────────
   #
@@ -661,7 +661,7 @@ jobs:
           python-version: "3.12"
 
       - name: Build zzdds (all bindings)
-        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true install
+        run: zig build -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Drust-binding=true install
 
       - name: Prepare failure diagnostics (Linux)
         if: runner.os == 'Linux'

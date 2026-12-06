@@ -66,8 +66,9 @@ CPP_DIR = SUITE_ROOT / "cpp" / "liveliness-lost"
 JAVA_DIR = SUITE_ROOT / "java" / "liveliness-lost"
 JAVA_CP = JAVA_DIR / "build" / "classes"
 PYTHON_DIR = SUITE_ROOT / "python" / "liveliness-lost"
+RUST_DIR = SUITE_ROOT / "rust" / "liveliness-lost"
 
-LANGS = ("zig", "c", "cpp", "java", "python")
+LANGS = ("zig", "c", "cpp", "java", "python", "rust")
 
 # Self-test per language, plus a representative cross-binding cycle covering
 # every language as both subscriber and publisher at least once -- mirrors
@@ -78,9 +79,11 @@ PAIRS = [
     ("cpp", "cpp"),
     ("java", "java"),
     ("python", "python"),
+    ("rust", "rust"),
     ("zig", "java"),
     ("java", "python"),
-    ("python", "cpp"),
+    ("python", "rust"),
+    ("rust", "cpp"),
     ("cpp", "c"),
     ("c", "zig"),
 ]
@@ -124,6 +127,13 @@ def build_all(zig_out: Path) -> bool:
         print(f"FAIL: python/liveliness-lost build -- see {py_log_dir}/build.log", file=sys.stderr)
         return False
 
+    print("== Building rust/liveliness-lost ==")
+    rs_log_dir = RUST_DIR / "build"
+    rs_log_dir.mkdir(parents=True, exist_ok=True)
+    if not run_build([sys.executable, str(RUST_DIR / "build.py")], cwd=RUST_DIR, log_path=rs_log_dir / "build.log", env=env):
+        print(f"FAIL: rust/liveliness-lost build -- see {rs_log_dir}/build.log", file=sys.stderr)
+        return False
+
     for bin_ in (
         executable_path(ZIG_DIR / "zig-out" / "bin" / "liveliness_lost_publisher"),
         executable_path(ZIG_DIR / "zig-out" / "bin" / "liveliness_lost_subscriber"),
@@ -131,6 +141,8 @@ def build_all(zig_out: Path) -> bool:
         executable_path(C_DIR / "build" / "liveliness_lost_subscriber"),
         executable_path(CPP_DIR / "build" / "liveliness_lost_publisher"),
         executable_path(CPP_DIR / "build" / "liveliness_lost_subscriber"),
+        executable_path(RUST_DIR / "build" / "liveliness_lost_publisher"),
+        executable_path(RUST_DIR / "build" / "liveliness_lost_subscriber"),
     ):
         if not bin_.is_file():
             print(f"FAIL: expected binary not found: {bin_}", file=sys.stderr)
@@ -148,6 +160,7 @@ def publisher_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "liveliness_lost_publisher"))],
         "java": java_cmd(zig_out, JAVA_CP, "Publisher"),
         "python": python_cmd(PYTHON_DIR / "publisher.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "liveliness_lost_publisher"))],
     }[lang]
 
 
@@ -158,6 +171,7 @@ def subscriber_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "liveliness_lost_subscriber"))],
         "java": java_cmd(zig_out, JAVA_CP, "Subscriber"),
         "python": python_cmd(PYTHON_DIR / "subscriber.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "liveliness_lost_subscriber"))],
     }[lang]
 
 
