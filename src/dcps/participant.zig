@@ -48,6 +48,7 @@ const broker_client = @import("../broker/participant_client.zig");
 const broker_inventory = @import("../broker/inventory.zig");
 const broker_record = @import("../broker/origin_record.zig");
 const broker_view = @import("../broker/view_stage.zig");
+const discovery_status = @import("../broker/discovery_status.zig");
 const guid_gen = @import("../util/guid_gen.zig");
 const ShmemTransport = shmem_transport.ShmemTransport;
 const Composite = @import("../transport/composite.zig").Composite;
@@ -1089,6 +1090,10 @@ pub const DomainParticipantImpl = struct {
     /// changes forwarded to it hold.
     broker_client: ?*broker_client.Client = null,
     broker_mu: Mutex = .{},
+    /// The discovery status the broker client publishes, and what
+    /// wait_discovery_ready waits on; closed first when the participant
+    /// is deleted.
+    discovery_status: discovery_status.Cell = .init(.{}),
     /// Routes `shmem` locators to `owned_shmem_transport`, the others to the
     /// network transport. Set only with it.
     composite: Composite = undefined,
@@ -1400,6 +1405,7 @@ pub const DomainParticipantImpl = struct {
             .mu = .{},
         };
         errdefer alloc.destroy(self);
+        self.discovery_status = .init(idleDiscoveryStatus(&self.config));
         errdefer if (self.shmem_payloads) |p| p.release();
         if (owned_shmem) |s| {
             self.composite = Composite.init(s.transport(), data_transport);
@@ -1608,6 +1614,7 @@ pub const DomainParticipantImpl = struct {
         // After ingress: a message queued there may still give back references.
         if (self.shmem_payloads) |p| p.release();
         self.listener_group.deinit();
+        self.discovery_status.deinit();
         const rt = self.runtime.?;
         const hook = self.on_destroy;
         self.ingress_budget.deinit();
@@ -1863,6 +1870,7 @@ pub const DomainParticipantImpl = struct {
             .tcp = self.config.transport.tcp,
             .lease_duration_ms = self.config.participant.lease_duration_ms,
             .source = .{ .ctx = self, .cut = takeBrokerCut },
+            .status = &self.discovery_status,
         }) catch |err| {
             const limits = broker.bootstrap.resolve() catch unreachable;
             switch (err) {
@@ -1932,6 +1940,39 @@ pub const DomainParticipantImpl = struct {
         };
         client.stop();
         client.destroy();
+        // Not started after all: enable can try again. Nothing is published
+        // once deletion has closed the status.
+        self.discovery_status.publish(idleDiscoveryStatus(&self.config));
+    }
+
+    /// The discovery status of a participant whose broker client is not
+    /// running: DISABLED without the broker, WAITING_FOR_ENABLE with it.
+    fn idleDiscoveryStatus(config: *const config_mod.Config) discovery_status.Status {
+        const broker = (config.resolveDiscovery() catch return .{}).broker;
+        return if (broker) .{ .phase = .waiting_for_enable, .view = config.discovery.broker.view } else .{};
+    }
+
+    /// Waits for the broker client to be READY (api.md "Readiness wait"):
+    /// UNSUPPORTED without the broker, NOT_ENABLED before enable, ERROR or
+    /// OUT_OF_RESOURCES once it FAILED, ALREADY_DELETED if the participant
+    /// is deleted first.
+    pub fn waitDiscoveryReady(self: *Self, max_wait: DDS.Duration_t) DDS.ReturnCode_t {
+        const timeout_ns = writer_mod.waitTimeoutNs(max_wait) catch return DDS.RETCODE_BAD_PARAMETER;
+        const broker = (self.config.resolveDiscovery() catch return DDS.RETCODE_UNSUPPORTED).broker;
+        if (!broker) return DDS.RETCODE_UNSUPPORTED;
+        if (!self.enabled.load(.acquire)) return DDS.RETCODE_NOT_ENABLED;
+        return switch (self.discovery_status.wait(self.runtime, timeout_ns)) {
+            .ready => DDS.RETCODE_OK,
+            .timed_out => DDS.RETCODE_TIMEOUT,
+            .failed => DDS.RETCODE_ERROR,
+            .out_of_resources => DDS.RETCODE_OUT_OF_RESOURCES,
+            .closed => DDS.RETCODE_ALREADY_DELETED,
+        };
+    }
+
+    /// A copy of the participant's discovery status; it is not consumed.
+    pub fn discoveryStatus(self: *Self) discovery_status.Status {
+        return self.discovery_status.get();
     }
 
     /// The broker inventory cut: this participant's SPDP sample and its
@@ -2087,6 +2128,9 @@ pub const DomainParticipantImpl = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        // Readiness waits end ALREADY_DELETED, before anything they could
+        // be helping stops.
+        self.discovery_status.close();
         // From inside a check, the participant is freed once that turn ends
         // instead.
         const timers_deferred = !self.stopCheckTimer();

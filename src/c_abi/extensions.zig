@@ -482,6 +482,8 @@ fn factoryGetCAbiHandleDds(ctx: *anyopaque) *anyopaque {
 pub const participant_vtable = ZZDDS.DomainParticipant.Vtable{
     .register_type_support = participantRegisterTypeSupport,
     .get_rtps_guid = participantGetRtpsGuid,
+    .wait_discovery_ready = participantWaitDiscoveryReady,
+    .get_discovery_status = participantGetDiscoveryStatus,
     .deinit = borrowedDeinit,
     .get_c_abi_handle = participantGetCAbiHandleZzdds,
     .get_allocator = participantGetAllocator,
@@ -503,6 +505,53 @@ fn participantGetRtpsGuid(ctx: *anyopaque, out: *ZZDDS.RtpsGuid) DDS.ReturnCode_
     const impl: *DomainParticipantImpl = @ptrCast(@alignCast(ctx));
     writeGuid(out, impl.guid);
     return DDS.RETCODE_OK;
+}
+
+fn participantWaitDiscoveryReady(ctx: *anyopaque, max_wait: *const DDS.Duration_t) DDS.ReturnCode_t {
+    if (ctx == nil.NIL_PTR) return DDS.RETCODE_BAD_PARAMETER;
+    const impl: *DomainParticipantImpl = @ptrCast(@alignCast(ctx));
+    return impl.waitDiscoveryReady(max_wait.*);
+}
+
+fn participantGetDiscoveryStatus(ctx: *anyopaque, out: *ZZDDS.DiscoveryStatus) DDS.ReturnCode_t {
+    if (ctx == nil.NIL_PTR) return DDS.RETCODE_BAD_PARAMETER;
+    const impl: *DomainParticipantImpl = @ptrCast(@alignCast(ctx));
+    const s = impl.discoveryStatus();
+    out.* = .{
+        .revision = s.revision,
+        .phase = mirrorEnum(ZZDDS.DiscoveryPhase, "DISCOVERY_", s.phase),
+        .ready = s.ready,
+        .view = mirrorEnum(ZZDDS.BrokerViewPolicy, "BROKER_VIEW_", s.view),
+        .view_complete = s.view_complete,
+        .retry_pending = s.retry_pending,
+        .current_failure = mirrorEnum(ZZDDS.DiscoveryFailure, "DISCOVERY_", s.failure),
+        .has_session = s.has_session,
+        .broker_epoch = s.broker_epoch,
+        .session_id = s.session_id,
+        .owner_generation = s.owner_generation,
+        .view_generation = s.view_generation,
+        .pending_local_records = s.pending_local_records,
+        .rejected_local_records = s.rejected_local_records,
+    };
+    return DDS.RETCODE_OK;
+}
+
+/// `value` as the IDL enum `To` that mirrors its type: the same members in
+/// the same order, each named `prefix` and its name in upper case, which
+/// is checked at compile time.
+fn mirrorEnum(comptime To: type, comptime prefix: []const u8, value: anytype) To {
+    comptime {
+        const from = @typeInfo(@TypeOf(value)).@"enum";
+        const to = @typeInfo(To).@"enum";
+        if (from.field_names.len != to.field_names.len) @compileError("enum " ++ @typeName(To) ++ " does not mirror " ++ @typeName(@TypeOf(value)));
+        for (from.field_names, from.field_values, to.field_names, to.field_values) |f_name, f_value, t_name, t_value| {
+            var upper: [f_name.len]u8 = undefined;
+            _ = std.ascii.upperString(&upper, f_name);
+            if (f_value != t_value or !std.mem.eql(u8, t_name, prefix ++ upper))
+                @compileError(t_name ++ " does not mirror " ++ f_name);
+        }
+    }
+    return @fromBackingInt(@intCast(@backingInt(value)));
 }
 
 fn participantAsDds(ctx: *anyopaque) DDS.DomainParticipant {

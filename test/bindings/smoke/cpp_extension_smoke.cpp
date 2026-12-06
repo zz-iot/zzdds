@@ -98,6 +98,19 @@ int main() {
     auto dp_r = factory->create_participant(domain, ::DDS::DomainParticipantQos::default_value(), nullptr, 0);
     CHECK(dp_w && dp_r);
 
+    // zzdds::DomainParticipant's discovery status: without the broker,
+    // DISABLED, and the readiness wait UNSUPPORTED.
+    auto zdp = as_zzdds<::zzdds::DomainParticipantImpl>(dp_w);
+    CHECK(zdp);
+    ::zzdds::DiscoveryStatus status{};
+    status.revision = 99;
+    CHECK(zdp->get_discovery_status(status) == ::DDS::RETCODE_OK);
+    CHECK(status.phase == ::zzdds::DiscoveryPhase::DISCOVERY_DISABLED);
+    CHECK(status.current_failure == ::zzdds::DiscoveryFailure::DISCOVERY_NO_FAILURE);
+    CHECK(status.view == ::zzdds::BrokerViewPolicy::BROKER_VIEW_ALL);
+    CHECK(status.revision == 0 && !status.ready && !status.has_session);
+    CHECK(zdp->wait_discovery_ready(::DDS::Duration_t{0, 0}) == ::DDS::RETCODE_UNSUPPORTED);
+
     auto topic_w = dp_w->create_topic("CppExtensionSmoke", "CppExtensionSmokeType",
                                       ::DDS::TopicQos::default_value(), nullptr, 0);
     auto topic_r = dp_r->create_topic("CppExtensionSmoke", "CppExtensionSmokeType",

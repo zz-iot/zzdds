@@ -26,6 +26,7 @@ const inventory = @import("inventory.zig");
 const origin_upload = @import("origin_upload.zig");
 const origin = @import("../discovery/origin.zig");
 const view_stage = @import("view_stage.zig");
+const discovery_status = @import("discovery_status.zig");
 
 const schema = wire.schema;
 const Locator = tr.Locator;
@@ -101,6 +102,13 @@ pub const Client = struct {
     /// When an abandoned view is next requested, and the delay after that.
     view_retry_at: ?u64 = null,
     view_delay_ns: u64 = 0,
+    /// Where the client publishes the participant's discovery status, if
+    /// anywhere; in the driver's context once started.
+    status: ?*discovery_status.Cell,
+    view_policy: config_mod.BrokerViewPolicy,
+    /// In the driver's context: why the upload last failed, until an
+    /// inventory commits.
+    upload_failure: discovery_status.Failure = .no_failure,
 
     /// Where the client takes its inventory cuts from: the participant's
     /// committed state.
@@ -129,6 +137,7 @@ pub const Client = struct {
         lease_duration_ms: u32,
         seed: ?driver_mod.Seed = null,
         source: Source,
+        status: ?*discovery_status.Cell = null,
     };
 
     /// Fails for a broker configuration `unsupported` refuses, or one whose
@@ -175,6 +184,8 @@ pub const Client = struct {
             .incarnation = params.incarnation,
             .upload = .init(alloc, request_prefix, max_held_changes, max_outstanding_mutations),
             .view = .init(alloc, .{ .max_records = max_view_records, .max_view_bytes = max_view_bytes, .max_record_bytes = max_frame }),
+            .status = params.status,
+            .view_policy = broker.view,
         };
         errdefer self.upload.deinit();
         const transport: tr.Transport = switch (address.transport) {
@@ -232,6 +243,7 @@ pub const Client = struct {
             .on_established = .{ .ctx = self, .run = onEstablished },
             .on_frame = .{ .ctx = self, .run = onFrame },
             .on_turn = .{ .ctx = self, .run = onTurn },
+            .on_settled = .{ .ctx = self, .run = onSettled },
             .extra_queued = max_outstanding_mutations,
             .seed = params.seed,
         });
@@ -241,6 +253,8 @@ pub const Client = struct {
     /// Starts the first attempt. For a UDP broker, discovery must already
     /// listen on the metatraffic port.
     pub fn start(self: *Client) !void {
+        // Before the driver's context can publish.
+        self.publishStatus();
         try self.driver.start();
     }
 
@@ -374,7 +388,7 @@ pub const Client = struct {
             break;
         };
         self.send(frames.items);
-        if (overflowed) self.upload.fail();
+        if (overflowed) self.failUpload(.local_resource_failure);
     }
 
     /// A failed upload with no result awaited is retried after a delay
@@ -389,27 +403,41 @@ pub const Client = struct {
     fn uploadCut(self: *Client) void {
         const limits = self.broker_limits orelse return;
         const cut = self.source.cut(self.source.ctx, self.alloc) catch |err| {
-            self.failCut("participant: cannot take its broker inventory ({s})", .{@errorName(err)});
+            self.failCut(.local_resource_failure, "participant: cannot take its broker inventory ({s})", .{@errorName(err)});
             return;
         };
         defer cut.deinit(self.alloc);
         if (!fits(&cut, limits)) {
-            self.failCut("participant: its broker inventory of {d} records ({d} bytes) exceeds the broker's limits", .{ cut.items.len, cut.total_bytes });
+            self.failCut(.limit, "participant: its broker inventory of {d} records ({d} bytes) exceeds the broker's limits", .{ cut.items.len, cut.total_bytes });
             return;
         }
         var frames: origin_upload.Frames = .empty;
         defer origin_upload.freeFrames(self.alloc, &frames);
         self.upload.begin(&cut, &frames) catch |err| {
-            self.failCut("participant: cannot send its broker inventory ({s})", .{@errorName(err)});
+            self.failCut(switch (err) {
+                error.FrameTooLarge => .message_too_large,
+                else => .local_resource_failure,
+            }, "participant: cannot send its broker inventory ({s})", .{@errorName(err)});
             return;
         };
         self.send(frames.items);
     }
 
     /// Logged once in a row of failures.
-    fn failCut(self: *Client, comptime fmt: []const u8, args: anytype) void {
+    fn failCut(self: *Client, failure: discovery_status.Failure, comptime fmt: []const u8, args: anytype) void {
         if (self.retry_delay_ns == 0) log_mod.dcps.warn(fmt, args);
+        self.failUpload(failure);
+    }
+
+    /// The upload failed for `failure`, reported until an inventory
+    /// commits; a fresh cut follows.
+    fn failUpload(self: *Client, failure: discovery_status.Failure) void {
+        self.upload_failure = failure;
         self.upload.fail();
+    }
+
+    fn failureOfError(err: anyerror) discovery_status.Failure {
+        return if (err == error.FrameTooLarge) .message_too_large else .local_resource_failure;
     }
 
     fn fits(cut: *const inventory.Cut, limits: schema.ReceiveLimits) bool {
@@ -426,6 +454,7 @@ pub const Client = struct {
         for (frames) |f| streams.send(.state, f) catch |err| {
             if (self.retry_delay_ns == 0) log_mod.dcps.warn("participant: cannot send to the broker ({s})", .{@errorName(err)});
             self.upload.abandon();
+            self.upload_failure = failureOfError(err);
             return;
         };
     }
@@ -558,8 +587,11 @@ pub const Client = struct {
                     .store_cut = v.store_cut,
                     .inventory_generation = v.inventory_generation,
                     .origin_revision = v.origin_revision,
-                }, &frames) catch self.upload.fail();
-                if (v.commit_kind == schema.COMMIT_INVENTORY and self.upload.state == .committed) self.retry_delay_ns = 0;
+                }, &frames) catch |err| self.failUpload(failureOfError(err));
+                if (v.commit_kind == schema.COMMIT_INVENTORY and self.upload.state == .committed) {
+                    self.retry_delay_ns = 0;
+                    self.upload_failure = .no_failure;
+                }
             },
             .reject => {
                 var v: schema.RejectReply.View = .{};
@@ -575,6 +607,70 @@ pub const Client = struct {
         // Not in a turn: one runs the retry when due.
         self.settle();
         if (self.retry_at != null) self.driver.wake();
+    }
+
+    fn onSettled(ctx: *anyopaque) void {
+        const self: *Client = @ptrCast(@alignCast(ctx));
+        self.publishStatus();
+    }
+
+    fn publishStatus(self: *Client) void {
+        const cell = self.status orelse return;
+        cell.publish(self.currentStatus());
+    }
+
+    /// The participant's discovery status as the client has it (api.md
+    /// "What ready means"): READY once admitted, with the inventory
+    /// committed and the view installed whole and followed.
+    pub fn currentStatus(self: *const Client) discovery_status.Status {
+        const admission = &self.driver.client;
+        var s: discovery_status.Status = .{
+            .view = self.view_policy,
+            .failure = failureOf(admission.failure),
+            .pending_local_records = self.upload.pendingRecords(),
+            .rejected_local_records = self.upload.rejectedRecords(),
+        };
+        switch (admission.phase) {
+            .idle => s.phase = .connecting,
+            .introducing => s.phase = .introducing,
+            .registering => s.phase = .registering,
+            .backoff => {
+                s.phase = .backoff;
+                s.retry_pending = true;
+            },
+            .failed => s.phase = .failed,
+            // Nothing reconnects a session whose path closed yet.
+            .established => if (self.driver.streams == null) {
+                s.phase = .failed;
+                s.failure = .transport_failure;
+            } else {
+                const session = admission.session();
+                s.has_session = true;
+                s.broker_epoch = session.broker_epoch;
+                s.session_id = session.session_id;
+                s.owner_generation = session.owner_generation;
+                s.view_complete = self.view.live;
+                s.view_generation = if (self.view.live) self.view.generation else 0;
+                // A refusal first, while refused records remain.
+                s.failure = if (self.upload.rejectedRecords() != 0) .registration_rejected else self.upload_failure;
+                s.ready = s.view_complete and self.upload.state == .committed;
+                s.phase = if (s.ready) .ready else .synchronizing;
+                // A failed upload always starts over, once the results it
+                // awaits are in.
+                s.retry_pending = self.upload.state == .failed or self.retry_at != null or self.view_retry_at != null;
+            },
+        }
+        return s;
+    }
+
+    fn failureOf(f: client_admission.Failure) discovery_status.Failure {
+        return switch (f) {
+            .none => .no_failure,
+            .transaction_expired => .timeout,
+            .path_closed => .transport_failure,
+            // The rest by name.
+            inline else => |tag| @field(discovery_status.Failure, @tagName(tag)),
+        };
     }
 };
 

@@ -70,6 +70,12 @@ pub const Upload = struct {
     held: std.AutoArrayHashMapUnmanaged(Key, Held) = .empty,
     /// MUTATEs sent whose result is awaited.
     outstanding: std.AutoHashMapUnmanaged(schema.Id128, Sent) = .empty,
+    /// The records the broker refused, until an inventory commits: the
+    /// whole inventory's, or a MUTATE's.
+    rejected: std.AutoHashMapUnmanaged(Key, void) = .empty,
+    /// Refused records `rejected` had no room for: counted apart, perhaps
+    /// a record twice, rather than not at all.
+    rejected_unrecorded: u64 = 0,
 
     const Held = struct { revision: u64, change: record.ChangeKind, bytes: []u8 };
     const Sent = struct { key: Key, revision: u64 };
@@ -84,6 +90,7 @@ pub const Upload = struct {
         self.held.deinit(self.alloc);
         self.in_cut.deinit(self.alloc);
         self.outstanding.deinit(self.alloc);
+        self.rejected.deinit(self.alloc);
     }
 
     fn dropHeld(self: *Upload) void {
@@ -229,6 +236,8 @@ pub const Upload = struct {
                 if (self.state != .uploading or reply.inventory_generation != self.generation or
                     !std.mem.eql(u8, &reply.related_request, &self.end_request)) return;
                 self.state = .committed;
+                self.rejected.clearRetainingCapacity();
+                self.rejected_unrecorded = 0;
                 try self.release(out);
             },
             schema.COMMIT_MUTATION => {
@@ -244,8 +253,60 @@ pub const Upload = struct {
     /// A REJECT of the current inventory or an outstanding MUTATE fails the
     /// upload. Another is stale, and ignored.
     pub fn onReject(self: *Upload, related_request: schema.Id128, inventory_generation: u64) void {
-        if (self.outstanding.remove(related_request)) return self.fail();
-        if (self.state == .uploading and inventory_generation == self.generation) self.fail();
+        if (self.outstanding.fetchRemove(related_request)) |kv| {
+            self.reject(kv.value.key);
+            return self.fail();
+        }
+        if (self.state == .uploading and inventory_generation == self.generation) {
+            var keys = self.in_cut.keyIterator();
+            while (keys.next()) |k| self.reject(k.*);
+            self.fail();
+        }
+    }
+
+    fn reject(self: *Upload, key: Key) void {
+        self.rejected.put(self.alloc, key, {}) catch {
+            self.rejected_unrecorded +|= 1;
+        };
+    }
+
+    /// The distinct records the broker refused, until an inventory commits.
+    pub fn rejectedRecords(self: *const Upload) u64 {
+        return self.rejected.count() +| self.rejected_unrecorded;
+    }
+
+    /// The distinct records with broker work outstanding: the inventory
+    /// awaiting its COMMIT, MUTATEs awaiting theirs, changes held, and what
+    /// the broker refused, each record counted once.
+    pub fn pendingRecords(self: *const Upload) u64 {
+        var n: u64 = self.rejectedRecords();
+        if (self.state == .uploading) {
+            var keys = self.in_cut.keyIterator();
+            while (keys.next()) |k| {
+                if (!self.rejected.contains(k.*)) n += 1;
+            }
+        }
+        for (self.held.keys()) |k| {
+            if (!self.counted(k)) n += 1;
+        }
+        var sent = self.outstanding.valueIterator();
+        while (sent.next()) |s| {
+            // Once for each entity, however many MUTATEs it has.
+            var first = true;
+            var others = self.outstanding.valueIterator();
+            while (others.next()) |o| {
+                if (o == s) break;
+                if (std.meta.eql(o.key, s.key)) first = false;
+            }
+            if (first and !self.held.contains(s.key) and !self.counted(s.key)) n += 1;
+        }
+        return n;
+    }
+
+    /// Whether `key` is counted already as refused or in the inventory
+    /// awaiting its COMMIT.
+    fn counted(self: *const Upload, key: Key) bool {
+        return self.rejected.contains(key) or (self.state == .uploading and self.in_cut.contains(key));
     }
 
     /// Whether no MUTATE awaits its result, and the gate is open.
@@ -633,4 +694,90 @@ test "frames carry the generated layouts; an allocation failure sends nothing" {
             try u.begin(c, &fs);
         }
     }.run, .{&cut});
+}
+
+test "pending records count each entity once, and refused ones stay until an inventory commits" {
+    var made: Made = .{};
+    defer made.deinit();
+    var up = Upload.init(testing.allocator, @splat(0xab), 8, 4);
+    defer up.deinit();
+    var frames: Frames = .empty;
+    defer freeFrames(testing.allocator, &frames);
+
+    const p = try made.change(.participant, participant_guid, 1, .upsert);
+    const w2 = try made.change(.writer, endpointGuid(1, 2), 2, .upsert);
+    try up.change(try made.change(.reader, endpointGuid(3, 7), 1, .upsert), &frames);
+    // Before any inventory: what is held.
+    try testing.expectEqual(@as(u64, 1), up.pendingRecords());
+    const cut = try made.cut(&.{ p, w2 });
+    defer cut.deinit(testing.allocator);
+    try up.begin(&cut, &frames);
+    try testing.expectEqual(@as(u64, 2), up.pendingRecords());
+    // Held while uploading: a change of a record in the inventory is not
+    // another record.
+    try up.change(try made.change(.writer, endpointGuid(1, 2), 5, .upsert), &frames);
+    try up.change(try made.change(.reader, endpointGuid(2, 7), 6, .upsert), &frames);
+    try testing.expectEqual(@as(u64, 3), up.pendingRecords());
+
+    try up.onCommit(.{ .related_request = up.end_request, .commit_kind = schema.COMMIT_INVENTORY, .store_cut = 1, .inventory_generation = up.generation, .entity = .{}, .origin_revision = 0 }, &frames);
+    try testing.expectEqual(State.committed, up.state);
+    try testing.expectEqual(@as(usize, 2), up.outstanding.count());
+    try testing.expectEqual(@as(u64, 2), up.pendingRecords());
+    // A second MUTATE of the same writer is not another record.
+    try up.change(try made.change(.writer, endpointGuid(1, 2), 7, .upsert), &frames);
+    try testing.expectEqual(@as(usize, 3), up.outstanding.count());
+    try testing.expectEqual(@as(u64, 2), up.pendingRecords());
+
+    // Refused: the writer's MUTATEs, both of them, are one record; the
+    // reader's, still awaited, is another.
+    const writer_key = (try made.change(.writer, endpointGuid(1, 2), 8, .upsert)).key;
+    var it = up.outstanding.iterator();
+    var writer_requests: [2]schema.Id128 = undefined;
+    var n: usize = 0;
+    while (it.next()) |e| if (std.meta.eql(e.value_ptr.key, writer_key)) {
+        writer_requests[n] = e.key_ptr.*;
+        n += 1;
+    };
+    try testing.expectEqual(@as(usize, 2), n);
+    up.onReject(writer_requests[0], up.generation);
+    up.onReject(writer_requests[1], up.generation);
+    try testing.expectEqual(State.failed, up.state);
+    try testing.expectEqual(@as(u64, 1), up.rejectedRecords());
+    try testing.expectEqual(@as(u64, 2), up.pendingRecords());
+    up.abandon();
+    try testing.expectEqual(@as(u64, 1), up.pendingRecords());
+
+    // The next inventory refused whole: each of its records, the writer
+    // among them once.
+    try up.begin(&cut, &frames);
+    up.onReject(@splat(0), up.generation);
+    try testing.expectEqual(@as(u64, 2), up.rejectedRecords());
+    try testing.expectEqual(@as(u64, 2), up.pendingRecords());
+    // Until one commits.
+    try up.begin(&cut, &frames);
+    try testing.expectEqual(@as(u64, 2), up.pendingRecords());
+    try up.onCommit(.{ .related_request = up.end_request, .commit_kind = schema.COMMIT_INVENTORY, .store_cut = 2, .inventory_generation = up.generation, .entity = .{}, .origin_revision = 0 }, &frames);
+    try testing.expectEqual(@as(u64, 0), up.rejectedRecords());
+    try testing.expectEqual(@as(u64, 0), up.pendingRecords());
+}
+
+test "a refused record there is no room to remember is still counted" {
+    var made: Made = .{};
+    defer made.deinit();
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var up = Upload.init(failing.allocator(), @splat(0xab), 8, 4);
+    defer up.deinit();
+    const p = try made.change(.participant, participant_guid, 1, .upsert);
+    const cut = try made.cut(&.{p});
+    defer cut.deinit(testing.allocator);
+    // The refusal is the first allocation to fail.
+    var begin_frames: Frames = .empty;
+    defer freeFrames(failing.allocator(), &begin_frames);
+    try up.begin(&cut, &begin_frames);
+    failing.fail_index = failing.alloc_index;
+    up.onReject(@splat(0), up.generation);
+    try testing.expectEqual(State.failed, up.state);
+    try testing.expectEqual(@as(usize, 0), up.rejected.count());
+    try testing.expectEqual(@as(u64, 1), up.rejectedRecords());
+    try testing.expectEqual(@as(u64, 1), up.pendingRecords());
 }
