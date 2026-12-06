@@ -364,10 +364,77 @@ module zzdds {
         ExecutionRuntime get_default_runtime();
     };
 
+    // A participant's broker discovery status (get_discovery_status).
+    // DISABLED without the broker; WAITING_FOR_ENABLE until the
+    // participant is enabled; BACKOFF while a retry is scheduled; FAILED
+    // when progress needs external correction.
+    enum DiscoveryPhase {
+        DISCOVERY_DISABLED,
+        DISCOVERY_WAITING_FOR_ENABLE,
+        DISCOVERY_CONNECTING,
+        DISCOVERY_INTRODUCING,
+        DISCOVERY_REGISTERING,
+        DISCOVERY_SYNCHRONIZING,
+        DISCOVERY_READY,
+        DISCOVERY_BACKOFF,
+        DISCOVERY_FAILED
+    };
+
+    // The current failure, not the last one: a service-wide one first,
+    // else a registration rejection while rejected work remains.
+    enum DiscoveryFailure {
+        DISCOVERY_NO_FAILURE,
+        DISCOVERY_TRANSPORT_FAILURE,
+        DISCOVERY_TIMEOUT,
+        DISCOVERY_INCOMPATIBLE,
+        DISCOVERY_UNAUTHORIZED,
+        DISCOVERY_OWNER_CONFLICT,
+        DISCOVERY_LIMIT,
+        DISCOVERY_MESSAGE_TOO_LARGE,
+        DISCOVERY_LOCAL_RESOURCE_FAILURE,
+        DISCOVERY_PROTOCOL_FAILURE,
+        DISCOVERY_BACKEND_FAILURE,
+        DISCOVERY_REGISTRATION_REJECTED
+    };
+
+    // One coherent snapshot. `revision` advances with each change over the
+    // participant's lifetime. `ready` is phase == DISCOVERY_READY: admitted
+    // by the broker, the participant's inventory committed there, and the
+    // broker's view installed whole and followed (`view_complete`). Without
+    // a session (`has_session` false) the session fields are zero. The
+    // counts are distinct local records with broker work outstanding, and
+    // those of them the broker refused.
+    struct DiscoveryStatus {
+        unsigned long long revision;
+        DiscoveryPhase     phase;
+        boolean            ready;
+        BrokerViewPolicy   view;
+        boolean            view_complete;
+        boolean            retry_pending;
+        DiscoveryFailure   current_failure;
+        boolean            has_session;
+        octet              broker_epoch[16];
+        octet              session_id[16];
+        unsigned long long owner_generation;
+        unsigned long long view_generation;
+        unsigned long long pending_local_records;
+        unsigned long long rejected_local_records;
+    };
+
     @shared_c_abi_box interface DomainParticipant : DDS::DomainParticipant {
         DDS::ReturnCode_t register_type_support(
             in string type_name);
         DDS::ReturnCode_t get_rtps_guid(inout RtpsGuid result);
+        // Waits for the broker client to be ready: OK once it is, TIMEOUT
+        // at max_wait (zero only checks), ERROR once it has failed with no
+        // automatic recovery (OUT_OF_RESOURCES for a local capacity
+        // failure), ALREADY_DELETED if the participant is deleted first.
+        // UNSUPPORTED without the broker; NOT_ENABLED before enable.
+        // Transient failures and retries do not end the wait.
+        DDS::ReturnCode_t wait_discovery_ready(in DDS::Duration_t max_wait);
+        // Copies the current status; reading it consumes nothing. OK with
+        // the broker disabled too, reporting DISCOVERY_DISABLED.
+        DDS::ReturnCode_t get_discovery_status(inout DiscoveryStatus result);
     };
 
     @shared_c_abi_box interface Topic : DDS::Topic {
