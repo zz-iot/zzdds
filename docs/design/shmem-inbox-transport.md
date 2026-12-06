@@ -1,6 +1,6 @@
 # Shared-memory inbox transport
 
-Status: proposed. Phase 4 of `shmem-zero-copy.md` (part A): RTPS over
+Status: built. Phase 4 of `shmem-zero-copy.md` (part A): RTPS over
 shared-memory inboxes, with payloads still inline. Phase 5 adds payload
 segments and references on top of it.
 
@@ -562,8 +562,8 @@ other DDS implementations.
 - **Other implementations.** Their shared-memory transports are their own
   (see Non-goals). On one host, zzdds and another vendor talk UDP as now.
   zzdds never takes another vendor's locator for its own, since the host
-  token wouldn't match. The other vendor has to ignore zzdds's `shmem`
-  locator: see Open questions.
+  token wouldn't match. Its `shmem` locator's kind is zzdds's
+  own, which another vendor reads as one it doesn't know (see Locator).
 - **Security.** The per-user directory is the trust boundary. Other users
   can't open an inbox, connect to a doorbell or touch the lock files. The same
   user's processes are trusted, as they are with the rest of the user's

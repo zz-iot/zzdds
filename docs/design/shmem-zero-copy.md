@@ -1,7 +1,6 @@
 # RTPS over shared memory, with payloads by reference, and loaned view types
 
-Status: accepted design; phases 1 to 3 are built (see Phasing), part A is
-not. Builds on the raw-loan API
+Status: accepted design; built (see Phasing). Builds on the raw-loan API
 (`raw-loan-api.md`) and zidl's zero-copy bulk CDR views and reservations
 (zidl `docs/design/bulk-cdr-zero-copy.md`, zidl #98 and #99).
 
@@ -315,10 +314,11 @@ if (SensorFrameDataReader_take_view(&reader, &view, &info, &loan) == DDS_RETCODE
 4. **The shared-memory inbox transport, with payloads inline.** RTPS over
    shared memory first, proving the inboxes, wake-ups, drops and repair,
    liveness locks and sweeps, with no shared payloads yet. This already
-   removes the kernel copies. Designed in `shmem-inbox-transport.md`.
+   removes the kernel copies. Designed in `shmem-inbox-transport.md`. Built.
 5. **Payload segments and references:** chunks, generations, the reader
    table and per-reader counts, the retired list, sender-side byte quotas with
-   inline fallback, the inline threshold, and growth with a cap.
+   inline fallback, the inline threshold, and growth with a cap. Designed in
+   `shmem-payload-segments.md`. Built.
 
 ## Decisions
 
