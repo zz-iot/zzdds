@@ -44,6 +44,11 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   end of its message. A send reported dropped (a full lane) stops that sample's
   fragments and brings a HEARTBEAT with the next sample, for a prompt NACK. A reader drops
   a fragment laid out otherwise than its sample's first.
+- A reliable writer also asks a shared-memory or TCP reader for an acknowledgment once it
+  has sent it 512 KiB of payload since the last acknowledgment or request, whatever its
+  RESOURCE_LIMITS, so that a writer without limits doesn't hold every sample until the
+  periodic HEARTBEAT. When the answer leaves `wait_for_acknowledgments` short, it asks
+  again at once rather than at the next tick.
 - Perf: `perf/transport-bench` measures latency, throughput and messages per sample of
   one reliable writer and reader in two processes, over UDP, TCP or shared memory, and
   `perf/run_transport_bench.py` tabulates them across sample sizes (`perf/README.md`).

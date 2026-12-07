@@ -81,6 +81,11 @@ fn inlineKeyHash(keyed: bool, kh: [16]u8) ?[16]u8 {
 /// (StatefulWriter.setPathLocked).
 pub const MAX_SEND_BYTES: usize = Transport.max_flattened_send;
 
+/// Payload bytes a writer sends a loss-reporting reader before it asks for
+/// an acknowledgment, whatever its RESOURCE_LIMITS
+/// (StatefulWriter.solicitIfHalfFullLocked).
+pub const ACK_SOLICIT_BYTES: usize = 512 * 1024;
+
 /// What a caller installs with a match of a remote endpoint, in the same
 /// critical section as its proxy, so the two are one update (see
 /// docs/design/concurrency/architecture.md#remote-endpoint-match-and-loss).
@@ -527,6 +532,9 @@ pub const ReaderProxy = struct {
     /// loss-reporting path, the reader is ready (on_reliable_writer_ready)
     /// once it arrives, and until then the periodic HEARTBEAT keeps going.
     heard: bool = false,
+    /// Payload bytes sent it live since it last acknowledged or was asked
+    /// to: past ACK_SOLICIT_BYTES the writer asks (solicitIfHalfFullLocked).
+    unasked_bytes: usize = 0,
     /// The largest payload sent it as one DATA, and the fragment size of a
     /// larger one, for its path (StatefulWriter.setPathLocked); null: the
     /// writer's `frag_size` for both, as over UDP.
@@ -1717,13 +1725,15 @@ pub const StatefulWriter = struct {
         return rp.frag_size orelse self.frag_size;
     }
 
-    /// Records a live send of `sn` to `rp`, and says whether a HEARTBEAT
-    /// follows it: always, except to a loss-reporting reader when `sn`
+    /// Records a live send of `ch` to `rp`, and says whether a HEARTBEAT
+    /// follows it: always, except to a loss-reporting reader when it
     /// follows the last SN it was sent. Caller holds `mu`.
     /// A send its transport reported lost at the reader wasn't sent: the
     /// next sample doesn't follow it (ReaderProxy.live_lost), so the reader
     /// NACKs what it lost at once rather than at the next tick.
-    fn trailingHeartbeatLocked(rp: *ReaderProxy, sn: SequenceNumber) bool {
+    fn trailingHeartbeatLocked(rp: *ReaderProxy, ch: *const CacheChange) bool {
+        const sn = ch.sequence_number;
+        rp.unasked_bytes +|= ch.data.len;
         const follows = sn == rp.last_live_sn + 1 and !rp.live_lost;
         rp.last_live_sn = @max(rp.last_live_sn, sn);
         rp.live_lost = false;
@@ -1745,6 +1755,7 @@ pub const StatefulWriter = struct {
         if (!rp.reliable or !rp.reports_loss or rp.solicited) return;
         if (rp.suppress_live_data or self.unackedLocked(rp) == 0) return;
         rp.solicited = true;
+        rp.unasked_bytes = 0;
         self.sendHeartbeatToProxyLocked(rp, false);
     }
 
@@ -1757,8 +1768,12 @@ pub const StatefulWriter = struct {
     /// Asks a loss-reporting reader for its acknowledgment once its
     /// unacknowledged changes reach half of what RESOURCE_LIMITS let the
     /// history hold, so a streaming writer is acknowledged before a write has
-    /// to wait. A writer without limits never waits on acknowledgments.
-    /// Caller holds `mu`.
+    /// to wait. A writer without limits never waits on acknowledgments, but
+    /// holds what isn't acknowledged: it asks too once a reader has been sent
+    /// ACK_SOLICIT_BYTES since it last acknowledged or was asked, so that
+    /// what it holds stays small. Without that, a writer by reference holds
+    /// a fresh segment chunk for every sample between ticks, and each write
+    /// meets cold memory. Caller holds `mu`.
     fn solicitIfHalfFullLocked(self: *Self) void {
         const lim = self.write_limits;
         const limit: u32 = if (lim.max_samples == 0)
@@ -1767,10 +1782,9 @@ pub const StatefulWriter = struct {
             lim.max_samples
         else
             @min(lim.max_samples, lim.max_samples_per_instance);
-        if (limit == 0) return;
-        const half: SequenceNumber = @max(1, limit / 2);
+        const half: SequenceNumber = if (limit == 0) std.math.maxInt(SequenceNumber) else @max(1, limit / 2);
         for (self.reader_proxies.items) |*rp| {
-            if (self.unackedLocked(rp) >= half) self.solicitAckLocked(rp);
+            if (rp.unasked_bytes >= ACK_SOLICIT_BYTES or self.unackedLocked(rp) >= half) self.solicitAckLocked(rp);
         }
     }
 
@@ -2711,7 +2725,10 @@ pub const StatefulWriter = struct {
                 };
             }
             // It asks for the acknowledgment, as solicitAckLocked would.
-            if (!liveliness) rp.solicited = true;
+            if (!liveliness) {
+                rp.solicited = true;
+                rp.unasked_bytes = 0;
+            }
         }
     }
 
@@ -2780,6 +2797,7 @@ pub const StatefulWriter = struct {
             if (highest_sn > rp.highest_acked_sn) rp.last_repair = null;
             rp.highest_acked_sn = @max(rp.highest_acked_sn, highest_sn);
             rp.solicited = false;
+            rp.unasked_bytes = 0;
             self.ack_cond.broadcast();
             self.settleAckWaitsLocked();
             self.trimAckedLocked();
@@ -3031,6 +3049,15 @@ pub const StatefulWriter = struct {
                 self.sendHeartbeatToProxyLocked(rp, false);
                 rp.heard = true;
             }
+            // A final answer that didn't cover what an acknowledgment wait
+            // needs is followed by another request at once, not at the next
+            // tick. Not after a repair, which was just followed by a
+            // HEARTBEAT, nor while what was NACKed is held back as repaired
+            // too recently: each request would draw the same NACK at once.
+            // (A write blocked on RESOURCE_LIMITS asks again itself when the
+            // answer wakes it: see admitWrite.)
+            if (is_final and retransmit_count == 0 and suppressed_count == 0 and self.ack_waits.items.len > 0)
+                self.solicitAckLocked(rp);
             break; // GUIDs are unique; no need to scan further
         }
 
@@ -3091,12 +3118,12 @@ pub const StatefulWriter = struct {
                 // A same-host reader lent the payload gets one DATA, however
                 // large the sample.
                 if (self.lendLocked(rp, ch)) |ref| {
-                    const trailing_hb = trailingHeartbeatLocked(rp, ch.sequence_number);
+                    const trailing_hb = trailingHeartbeatLocked(rp, ch);
                     if (!self.sendRefToProxyLocked(rp, ch, ref, &scratch)) rp.live_lost = true;
                     if (trailing_hb and rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
                     continue;
                 }
-                const trailing_hb = trailingHeartbeatLocked(rp, ch.sequence_number);
+                const trailing_hb = trailingHeartbeatLocked(rp, ch);
                 // Reliable readers: send only frag 1 + HEARTBEAT_FRAG.  The reader
                 // NACK_FRAGs the remaining fragments on demand.  Sending all N frags
                 // in the live path would saturate the reader's UDP recv buffer when
@@ -3188,7 +3215,7 @@ pub const StatefulWriter = struct {
                 // re-enters a reader.
                 if (self.lendLocked(rp, ch)) |ref| {
                     var scratch: [SCRATCH_SIZE]u8 = undefined;
-                    const trailing_hb = trailingHeartbeatLocked(rp, ch.sequence_number);
+                    const trailing_hb = trailingHeartbeatLocked(rp, ch);
                     if (!self.sendRefToProxyLocked(rp, ch, ref, &scratch)) rp.live_lost = true;
                     if (trailing_hb and rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
                     continue;
@@ -3207,7 +3234,7 @@ pub const StatefulWriter = struct {
                 // send ONE heartbeat after all samples instead; this prevents the
                 // per-DATA heartbeat from triggering a premature coherent WIP flush
                 // on the subscriber side before all set samples have arrived.
-                if (trailingHeartbeatLocked(rp, ch.sequence_number) and rp.reliable and send_trailing_hb) {
+                if (trailingHeartbeatLocked(rp, ch) and rp.reliable and send_trailing_hb) {
                     self.hb_count += 1;
                     s.hb = .{ .last_sn = cache_last, .cache_first = cache_first, .count = self.hb_count };
                 }
@@ -4137,6 +4164,11 @@ fn ackThrough(w: *StatefulWriter, reader: Guid, sn: SequenceNumber, count: i32) 
     w.handleAckNack(reader, sn, .{ .base = sn + 1, .num_bits = 0, .bitmap = std.mem.zeroes([8]u32) }, count, false);
 }
 
+/// As ackThrough, final: the reader lacks nothing, and asks for no HEARTBEAT.
+fn finalAckThrough(w: *StatefulWriter, reader: Guid, sn: SequenceNumber, count: i32) void {
+    w.handleAckNack(reader, sn, .{ .base = sn + 1, .num_bits = 0, .bitmap = std.mem.zeroes([8]u32) }, count, true);
+}
+
 test "StatefulWriter: an empty writer heartbeats a loss-reporting reader until its ACKNACK, which it answers with one" {
     var cap: Capture = .{ .alloc = testing.allocator };
     defer cap.deinit();
@@ -4286,6 +4318,101 @@ test "StatefulWriter: each reader's path sets whether a sample goes whole or in 
     _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "after");
     try testing.expectEqual(before.heartbeats + 1, cap.countTo(tcp).heartbeats);
     _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "and after");
+    try testing.expectEqual(before.heartbeats + 1, cap.countTo(tcp).heartbeats);
+}
+
+test "StatefulWriter: a writer without resource limits asks a loss-reporting reader once it has been sent ACK_SOLICIT_BYTES unasked" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0x02), cap.transport(), .keep_all, 0, guid_mod.EntityIds.unknown, 16384, false);
+    defer w.deinit();
+    const tcp: Locator = .{ .tcp_v4 = .{ .addr = .{ 10, 0, 0, 2 }, .port = 7410 } };
+    const reader = makeGuid(2, 0x07);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, reader, &.{tcp}, &.{}, false, true));
+    // Its ACKNACK at the match.
+    ackThrough(w, reader, 0, 0);
+    const hb0 = cap.countTo(tcp).heartbeats;
+    const sample = try testing.allocator.alloc(u8, ACK_SOLICIT_BYTES / 4);
+    defer testing.allocator.free(sample);
+    @memset(sample, 0x33);
+
+    for (0..3) |_| _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, sample);
+    try testing.expectEqual(hb0, cap.countTo(tcp).heartbeats);
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, sample);
+    try testing.expectEqual(hb0 + 1, cap.countTo(tcp).heartbeats);
+    // Once, until answered.
+    for (0..4) |_| _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, sample);
+    try testing.expectEqual(hb0 + 1, cap.countTo(tcp).heartbeats);
+    // Counted afresh from the answer.
+    ackThrough(w, reader, 8, 1);
+    for (0..3) |_| _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, sample);
+    try testing.expectEqual(hb0 + 1, cap.countTo(tcp).heartbeats);
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, sample);
+    try testing.expectEqual(hb0 + 2, cap.countTo(tcp).heartbeats);
+}
+
+test "StatefulWriter: an answer that leaves an acknowledgment wait short is followed by another request at once" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0x02), cap.transport(), .keep_all, 0, guid_mod.EntityIds.unknown, 1024, false);
+    defer w.deinit();
+    const tcp: Locator = .{ .tcp_v4 = .{ .addr = .{ 10, 0, 0, 2 }, .port = 7410 } };
+    const reader = makeGuid(2, 0x07);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, reader, &.{tcp}, &.{}, false, true));
+    // Its ACKNACK at the match.
+    ackThrough(w, reader, 0, 0);
+    for (0..3) |_| _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "x");
+    const hb0 = cap.countTo(tcp).heartbeats;
+
+    // Final ACKNACKs, as a reader that lacks nothing answers. With nothing
+    // waiting, a partial answer asks nothing more.
+    finalAckThrough(w, reader, 1, 1);
+    try testing.expectEqual(hb0, cap.countTo(tcp).heartbeats);
+
+    var waiter = ack_wait.Waiter.init(null, null);
+    defer waiter.deinit();
+    var wait: ack_wait.Capture = .{ .waiter = &waiter };
+    waiter.expect();
+    try w.beginAckWait(&wait);
+    defer w.endAckWait(&wait);
+    try testing.expectEqual(hb0 + 1, cap.countTo(tcp).heartbeats);
+    // Short of 3: asked again.
+    finalAckThrough(w, reader, 2, 2);
+    try testing.expectEqual(hb0 + 2, cap.countTo(tcp).heartbeats);
+    // Through 3: the wait is satisfied, and nothing more is asked.
+    finalAckThrough(w, reader, 3, 3);
+    try testing.expectEqual(ack_wait.Outcome.satisfied, waiter.wait());
+    try testing.expectEqual(hb0 + 2, cap.countTo(tcp).heartbeats);
+}
+
+test "StatefulWriter: while an acknowledgment wait is short, a NACK whose repair is held back draws no request" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0x02), cap.transport(), .keep_all, 0, guid_mod.EntityIds.unknown, 1024, false);
+    defer w.deinit();
+    const tcp: Locator = .{ .tcp_v4 = .{ .addr = .{ 10, 0, 0, 2 }, .port = 7410 } };
+    const reader = makeGuid(2, 0x07);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, reader, &.{tcp}, &.{}, false, true));
+    for (0..3) |_| _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "x");
+
+    var waiter = ack_wait.Waiter.init(null, null);
+    defer waiter.deinit();
+    var wait: ack_wait.Capture = .{ .waiter = &waiter };
+    waiter.expect();
+    try w.beginAckWait(&wait);
+    defer w.endAckWait(&wait);
+
+    // Final NACKs of SN 2, as a reader whose copy was lost answers.
+    var missing = msg.submessage.SequenceNumberSet{ .base = 2, .num_bits = 1, .bitmap = std.mem.zeroes([8]u32) };
+    missing.set(2);
+    // The first is repaired, and the repair followed by one HEARTBEAT.
+    const before = cap.countTo(tcp);
+    w.handleAckNack(reader, 1, missing, 1, true);
+    try testing.expectEqual(before.data + 1, cap.countTo(tcp).data);
+    try testing.expectEqual(before.heartbeats + 1, cap.countTo(tcp).heartbeats);
+    // The next, too soon after, is held back, and asks nothing.
+    w.handleAckNack(reader, 1, missing, 2, true);
+    try testing.expectEqual(before.data + 1, cap.countTo(tcp).data);
     try testing.expectEqual(before.heartbeats + 1, cap.countTo(tcp).heartbeats);
 }
 

@@ -144,10 +144,29 @@ owes one when:
   writer is acknowledged before a write has to wait. A writer without limits
   never waits on acknowledgments, nor does KEEP_LAST's depth make one wait:
   asking at half the depth would ask after every sample at the default
-  depth of 1.
+  depth of 1;
+- a reader has been sent 512 KiB of payload (`ACK_SOLICIT_BYTES`) since it
+  last acknowledged or was asked, whatever the limits. Added once measured:
+  a KEEP_ALL writer without limits otherwise held every sample until the
+  tick, 200 ms of them. Sent by reference, each sample then took a fresh,
+  cold segment chunk, and round trips at 64 KiB over shared memory took a
+  third longer (370 µs, against 277 µs before this change). Asking every
+  512 KiB brought them to about 310 µs at 1.26 messages a sample; asking
+  every 128 KiB gained nothing more, at 2 messages a sample.
 
 A reader gets at most one such HEARTBEAT until it answers or the next tick
-comes. The periodic HEARTBEAT asks too, and counts as that one.
+comes. The periodic HEARTBEAT asks too, and counts as that one. An answer that
+leaves an acknowledgment wait short (the reader still owing) is followed by
+another request at once. Measuring found the gap: a reader that lacks
+nothing answers with a final ACKNACK, which asks for nothing, so a
+`wait_for_acknowledgments` whose request was answered short sat until the
+tick. A quarter of the 64 KiB shared-memory floods lost 200 ms to it. Only
+an acknowledgment wait asks again so: a write blocked on RESOURCE_LIMITS
+already asks each time an answer wakes it, and asking on its behalf on every
+answer too set off a HEARTBEAT and ACKNACK per sample in a flood. Nor does
+an answer that NACKs: a repair is followed by its own HEARTBEAT, and a NACK
+of what was repaired too recently to repair again draws none, which a request
+would undo.
 
 ### Fragments
 
@@ -205,6 +224,63 @@ A reader reassembles each sample at the fragment size its first fragment
 came at. The implementation checks that a fragment of another size is
 dropped, not placed, in case a path changes mid-sample.
 
+## Measured
+
+On one Windows 11 host over loopback, with `perf/run_transport_bench.py`
+(median of three runs each), before these changes and after them:
+
+| Transport | Size | p50 us | p99 us | MiB/s | msgs/sample (latency) | msgs/sample (throughput) |
+|---|---|---|---|---|---|---|
+| udp | 64 B | 197 -> 193 | 343 -> 350 | 0.5 -> 0.6 | 3.01 -> 3.01 | 3.01 -> 3.01 |
+| udp | 1 KiB | 217 -> 217 | 386 -> 355 | 8.6 -> 8.6 | 3.01 -> 3.01 | 3.01 -> 3.01 |
+| udp | 16 KiB | 480 -> 477 | 683 -> 683 | 4.9 -> 7.3 | 5.02 -> 5.03 | 5.24 -> 7.61 |
+| udp | 64 KiB | 649 -> 642 | 1011 -> 935 | 83.5 -> 36.9 | 8.03 -> 8.03 | 18.07 -> 12.46 |
+| udp | 256 KiB | 5448 -> 3980 | 389028 -> 338782 | 79.5 -> 85.6 | 24.24 -> 22.78 | 30.93 -> 36.86 |
+| udp | 1 MiB | 13643 -> 13754 | 384000 -> 397354 | 375.0 -> 391.1 | 75.15 -> 75.76 | 195.05 -> 152.55 |
+| tcp | 64 B | 231 -> 204 | 385 -> 452 | 0.6 -> 4.0 | 3.00 -> 1.00 | 3.00 -> 1.06 |
+| tcp | 1 KiB | 242 -> 232 | 376 -> 399 | 8.6 -> 62.6 | 3.00 -> 1.00 | 3.00 -> 1.06 |
+| tcp | 16 KiB | 566 -> 342 | 774 -> 559 | 4.9 -> 450.3 | 5.01 -> 1.06 | 5.04 -> 1.06 |
+| tcp | 64 KiB | 778 -> 661 | 1063 -> 1377 | 19.0 -> 22.4 | 8.01 -> 1.25 | 8.02 -> 1.05 |
+| tcp | 256 KiB | 1158 -> 837 | 1723 -> 1272 | 77.8 -> 89.2 | 20.03 -> 2.00 | 54.11 -> 1.11 |
+| tcp | 1 MiB | 3933 -> 4436 | 15881 -> 30456 | 263.0 -> 289.8 | 68.58 -> 17.21 | 92.24 -> 17.27 |
+| shmem | 64 B | 244 -> 230 | 351 -> 424 | 0.5 -> 5.2 | 3.01 -> 1.01 | 3.01 -> 1.07 |
+| shmem | 1 KiB | 249 -> 239 | 523 -> 549 | 8.6 -> 90.8 | 3.01 -> 1.01 | 3.01 -> 1.06 |
+| shmem | 16 KiB | 255 -> 317 | 442 -> 436 | 191.1 -> 614.8 | 3.01 -> 1.07 | 2.99 -> 1.41 |
+| shmem | 64 KiB | 282 -> 304 | 580 -> 549 | 832.7 -> 962.9 | 3.02 -> 1.26 | 2.80 -> 1.07 |
+| shmem | 256 KiB | 472 -> 458 | 826 -> 855 | 202.4 -> 1295.8 | 3.03 -> 2.02 | 10.02 -> 31.09 |
+| shmem | 1 MiB | 1046 -> 1240 | 1820 -> 1940 | 383.8 -> 818.0 | 3.06 -> 3.06 | 39.14 -> 115.00 |
+
+- **Messages per sample** fall from 3 to 1 for small samples over TCP and
+  shared memory. Over TCP a 1 MiB sample costs 17 messages, not 68, and
+  in a flood 17 rather than 92.
+- **Throughput** of small samples rises seven to ten times on both. TCP at
+  16 KiB goes from 4.9 to 450 MiB/s. Shared memory rises at every size,
+  from about 1.2 times at 64 KiB to 6 times at 256 KiB.
+- **Latency** over TCP improves from 16 to 256 KiB. Over shared memory,
+  samples of 16 and 64 KiB, sent by reference, take 20 to 60 µs longer: the
+  writer is acknowledged every 512 KiB rather than every sample, so it
+  writes into colder segment chunks. A 1 MiB round trip is about 13 to 19%
+  slower on both, and TCP's 99th percentile there doubles.
+- **UDP** is unchanged. Its throughput from 64 KiB up varies by up to
+  twice between runs, as do the 99th percentiles at 1 MiB everywhere.
+- **TCP's ceiling, not fixed here.** In a flood, TCP manages 300 to 400
+  samples a second from about 24 KiB up, before and after; below that, no
+  send blocks, and 16 KiB samples reach 440 MiB/s. From there, sends block
+  (`would_block`), and each block costs 8 to 16 ms before the writer sends
+  again. At 32 KiB, 101 blocked sends account for the whole 1.6 s run. So
+  samples a second, not bytes, are what's capped, and MiB/s grows with
+  sample size, unevenly, as the blocks fall. Disabling Nagle's algorithm
+  changed nothing. The wake is event-driven throughout (output readiness,
+  the connection's waiters, the writer's resume timer, a backend wake), so
+  where the time goes is the follow-up's to find. 15.6 ms is Windows' default
+  timer tick. A round trip doesn't fill the socket, which is why a 64 KiB one
+  takes 661 µs while the flood manages a sample every 3 ms.
+- **Shared memory at 1 MiB** is slower than at 256 KiB because the flood's
+  64-sample history of 1 MiB samples fills the 64 MiB a reader may borrow
+  (`reader_quota_bytes`). In one run, 82 of 520 samples went inline instead
+  of by reference, as 16 KiB fragments with repairs: 36,000 messages. This
+  predates these changes.
+
 ## Testing
 
 - **Writer unit tests,** over a mock transport that reports loss:
@@ -230,9 +306,14 @@ dropped, not placed, in case a path changes mid-sample.
 
 One PR, one commit per concern:
 
-1. `Transport.reportsLoss`, the proxy's path, and the HEARTBEAT changes: none
+1. The transport benchmark, and a count of the messages a participant
+   receives, for the measurements.
+2. `Transport.reportsLoss`, the proxy's path, and the HEARTBEAT changes: none
    after each sample, the periodic one only while owed, and one on demand.
-2. Fragment sizes per path, every fragment live, and submessages over 64 KiB.
+3. Fragment sizes per path, every fragment live over TCP, and submessages
+   over 64 KiB.
+4. Found by measuring: asking for an acknowledgment every 512 KiB, and again
+   when an answer leaves `wait_for_acknowledgments` short.
 
 ## Decisions
 
