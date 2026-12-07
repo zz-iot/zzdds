@@ -125,9 +125,11 @@ pub const ReassemblyEntry = struct {
                 @as(usize, self.fragment_size),
                 @as(usize, self.data_size) - data_offset,
             );
-            if (src_offset + frag_len <= payload.len) {
-                @memcpy(self.data[data_offset..][0..frag_len], payload[src_offset..][0..frag_len]);
-            }
+            // A submessage shorter than the fragments it claims carries
+            // neither this one nor any after it: marked received, the
+            // buffer's uninitialized bytes would be delivered in its place.
+            if (src_offset + frag_len > payload.len) break;
+            @memcpy(self.data[data_offset..][0..frag_len], payload[src_offset..][0..frag_len]);
             self.received.set(frag_idx);
         }
     }

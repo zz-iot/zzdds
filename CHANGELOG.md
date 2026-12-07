@@ -53,6 +53,9 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   rest of the message: RTPS 2.5 §9.4.5.1.3 excepts these two from length 0's "extends to
   the end of the message". A peer's INFO_TS invalidating the timestamp no longer swallows
   the DATA after it.
+- A DATA_FRAG shorter than the fragments it claims no longer marks the missing ones
+  received: the reader could otherwise deliver a sample with uninitialized bytes in their
+  place.
 - Perf: `perf/transport-bench` measures latency, throughput and messages per sample of
   one reliable writer and reader in two processes, over UDP, TCP or shared memory, and
   `perf/run_transport_bench.py` tabulates them across sample sizes (`perf/README.md`).

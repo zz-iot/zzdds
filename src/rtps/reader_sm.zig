@@ -2245,6 +2245,52 @@ test "StatefulReader DATA_FRAG: a fragment laid out otherwise than the sample's 
     try testing.expectEqualSlices(u8, &.{ 0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44 }, &ctx.bytes);
 }
 
+test "StatefulReader DATA_FRAG: a fragment its submessage is too short to carry is not received" {
+    var null_ctx: TestNullCtx = .{};
+    const null_transport = Transport{ .ctx = &null_ctx, .vtable = &test_null_vtable };
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(32, 0xC7), null_transport, false);
+    defer reader.deinit();
+
+    const Ctx = struct {
+        n: usize = 0,
+        bytes: [12]u8 = @splat(0),
+        fn onData(ctx: *anyopaque, change: *const CacheChange) history_mod.Delivery {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.n += 1;
+            if (change.data.len == self.bytes.len) @memcpy(&self.bytes, change.data);
+            return .kept;
+        }
+    };
+    var ctx = Ctx{};
+    reader.setCallback(.{ .ctx = &ctx, .on_data = Ctx.onData });
+    const wguid = makeGuid(32, 0xC2);
+    try reader.addMatchedWriter(try WriterProxy.init(testing.allocator, wguid, &.{}, &.{}, false));
+
+    const Frag = struct {
+        fn of(num: u32, count: u16, bytes: []const u8) msg.submessage.DataFragSubmessage {
+            return .{
+                .flags = 0,
+                .reader_entity_id = std.mem.zeroes(EntityId),
+                .writer_entity_id = std.mem.zeroes(EntityId),
+                .writer_sn = 1,
+                .fragment_starting_num = num,
+                .fragments_in_submessage = count,
+                .fragment_size = 4,
+                .data_size = 12,
+                .inline_qos = null,
+                .serialized_payload = bytes,
+            };
+        }
+    };
+    // Fragments 1 to 3 claimed, 6 bytes carried: only fragment 1 is.
+    try reader.handleDataFrag(wguid, ZERO_TS, Frag.of(1, 3, &.{ 0xA1, 0xA2, 0xA3, 0xA4, 0xB1, 0xB2 }));
+    try reader.handleDataFrag(wguid, ZERO_TS, Frag.of(3, 1, &.{ 0xC1, 0xC2, 0xC3, 0xC4 }));
+    try testing.expectEqual(@as(usize, 0), ctx.n);
+    try reader.handleDataFrag(wguid, ZERO_TS, Frag.of(2, 1, &.{ 0xB1, 0xB2, 0xB3, 0xB4 }));
+    try testing.expectEqual(@as(usize, 1), ctx.n);
+    try testing.expectEqualSlices(u8, &.{ 0xA1, 0xA2, 0xA3, 0xA4, 0xB1, 0xB2, 0xB3, 0xB4, 0xC1, 0xC2, 0xC3, 0xC4 }, &ctx.bytes);
+}
+
 test "StatefulReader DATA_FRAG: source_timestamp and key_hash preserved through reassembly held from before the match" {
     // Same as above but the writer is not yet matched when fragments arrive:
     // reassembled in the cache, then taken on the match.  The assembled
