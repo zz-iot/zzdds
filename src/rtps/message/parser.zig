@@ -401,9 +401,11 @@ pub const MessageIterator = struct {
         const id = smh.id();
         var clen = @as(usize, smh.contentLen());
 
-        // octetsToNextHeader == 0 means "extends to end of RTPS message"
-        // but only for the last submessage (§9.4.2).
-        if (clen == 0) clen = self.buf.len - self.pos;
+        // octetsToNextHeader == 0: the submessage extends to the end of the
+        // message, and is its last; except a PAD or INFO_TS, which may be
+        // empty (an INFO_TS invalidating the timestamp), and is then just
+        // that (RTPS 2.5 §9.4.5.1.3).
+        if (clen == 0 and id != .pad and id != .info_ts) clen = self.buf.len - self.pos;
 
         if (self.pos + clen > self.buf.len) return error.BadSubmessageLength;
 

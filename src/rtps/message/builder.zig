@@ -888,6 +888,43 @@ test "builder/parser round-trip: a DATA past 64 KiB has length 0 and ends the me
     try std.testing.expect((try it.next(&params)) == null);
 }
 
+test "builder/parser round-trip: an empty INFO_TS or PAD is just that, not the rest of the message" {
+    const eid = @import("../guid.zig").EntityIds;
+    var scratch: [SCRATCH_SIZE]u8 = undefined;
+    var b = MessageBuilder.init(&scratch, GuidPrefix{ .bytes = @splat(0) });
+    b.addInfoTsInvalidate();
+    const payload = [_]u8{ 0x00, 0x01, 0x00, 0x00, 0xCA, 0xFE };
+    b.addData(.{
+        .reader_entity_id = eid.unknown,
+        .writer_entity_id = EntityId{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 3 },
+        .writer_sn = 5,
+    }, &payload);
+    var flat: [256]u8 = undefined;
+    const built = flatten(b.iovecs(), &flat);
+    // The same, with an empty PAD after the header.
+    var padded: [256 + 4]u8 = undefined;
+    @memcpy(padded[0..20], built[0..20]);
+    padded[20..24].* = .{ @backingInt(sub.SubMessageId.pad), sub.FLAG_ENDIANNESS, 0, 0 };
+    @memcpy(padded[24..][0 .. built.len - 20], built[20..]);
+
+    var params: [32]sub.InlineQosParam = undefined;
+    for ([_][]const u8{ built, padded[0 .. built.len + 4] }) |msg| {
+        var it = try parser.MessageIterator.init(msg);
+        switch ((try it.next(&params)) orelse return error.MissingSubmessage) {
+            .info_ts => |ts| try std.testing.expectEqual(@as(?RtpsTimestamp, null), ts.timestamp),
+            else => return error.WrongSubmessageType,
+        }
+        switch ((try it.next(&params)) orelse return error.MissingSubmessage) {
+            .data => |d| {
+                try std.testing.expectEqual(@as(SequenceNumber, 5), d.writer_sn);
+                try std.testing.expectEqualSlices(u8, &payload, d.serialized_payload);
+            },
+            else => return error.WrongSubmessageType,
+        }
+        try std.testing.expect((try it.next(&params)) == null);
+    }
+}
+
 test "builder/parser round-trip: INFO_DST" {
     var scratch: [SCRATCH_SIZE]u8 = undefined;
     var b = MessageBuilder.init(&scratch, GuidPrefix{ .bytes = @splat(0) });

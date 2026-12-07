@@ -49,6 +49,10 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   RESOURCE_LIMITS, so that a writer without limits doesn't hold every sample until the
   periodic HEARTBEAT. When the answer leaves `wait_for_acknowledgments` short, it asks
   again at once rather than at the next tick.
+- The parser reads an empty PAD or INFO_TS (submessage length 0) as empty, not as the
+  rest of the message: RTPS 2.5 §9.4.5.1.3 excepts these two from length 0's "extends to
+  the end of the message". A peer's INFO_TS invalidating the timestamp no longer swallows
+  the DATA after it.
 - Perf: `perf/transport-bench` measures latency, throughput and messages per sample of
   one reliable writer and reader in two processes, over UDP, TCP or shared memory, and
   `perf/run_transport_bench.py` tabulates them across sample sizes (`perf/README.md`).
