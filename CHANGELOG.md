@@ -22,6 +22,51 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-06
 
+- Reliability over shared memory and TCP
+  (`docs/design/reliability-over-reliable-transports.md`): a transport says whether it
+  reports its losses to a locator (`Transport.reportsLoss`: shared memory and TCP do,
+  UDP doesn't). A reliable writer sends a reader reached only through such transports
+  no HEARTBEAT after each sample, unless the sample doesn't follow the last one that
+  reader was sent, and the periodic HEARTBEAT only while the reader owes an
+  acknowledgment, which also repairs any loss on that path within one period. It asks
+  such a reader for an acknowledgment at once when `wait_for_acknowledgments` begins, a
+  write blocks on RESOURCE_LIMITS, a shared-memory loan fails for want of space, or the
+  reader's unacknowledged changes reach half of RESOURCE_LIMITS, at most once until the
+  reader answers. Readers are unchanged.
+- Fragments per path: a transport gives the largest message it takes to a locator
+  (`Transport.maxMessage`: 1 MiB over TCP, 64 KiB over shared memory, none of its own
+  over UDP), and a reliable writer sizes each reader's samples by its path. A sample of
+  up to that limit less 1 KiB goes as one DATA. Over TCP, whose full connection blocks a
+  send rather than drop it (`Transport.blocksWhenFull`), a larger one goes as
+  DATA_FRAGs of 64,512 bytes, every one sent at once, with no HEARTBEAT_FRAG. Over shared
+  memory and UDP, a larger one goes as before: fragment 1 and a HEARTBEAT_FRAG, then
+  NACK_FRAG, at `rtps.fragment_size`. A DATA over 64 KiB has length 0, extending to the
+  end of its message. A send reported dropped (a full lane) stops that sample's
+  fragments and brings a HEARTBEAT with the next sample, for a prompt NACK. A reader drops
+  a fragment laid out otherwise than its sample's first.
+- A reliable writer also asks a shared-memory or TCP reader for an acknowledgment once it
+  has sent it 512 KiB of payload since the last acknowledgment or request, whatever its
+  RESOURCE_LIMITS, so that a writer without limits doesn't hold every sample until the
+  periodic HEARTBEAT. When the answer leaves `wait_for_acknowledgments` short, it asks
+  again at once rather than at the next tick.
+- The parser reads an empty PAD or INFO_TS (submessage length 0) as empty, not as the
+  rest of the message: RTPS 2.5 §9.4.5.1.3 excepts these two from length 0's "extends to
+  the end of the message". A peer's INFO_TS invalidating the timestamp no longer swallows
+  the DATA after it.
+- A DATA_FRAG shorter than the fragments it claims no longer marks the missing ones
+  received: the reader could otherwise deliver a sample with uninitialized bytes in their
+  place.
+- `transport.tcp.no_delay`, on by default, sets TCP_NODELAY on every connection: each
+  RTPS message is whole when sent, so Nagle's algorithm could only delay it.
+- A HEARTBEAT to a reader whose sends are held, waiting for its connection to drain,
+  announces only what it was sent, and a NACK of the rest is left to the resume. A
+  HEARTBEAT that overtook the held data drew a NACK of it, and over TCP the writer then
+  sent a sample's fragments twice.
+- Perf: `perf/transport-bench` measures latency, throughput and messages per sample of
+  one reliable writer and reader in two processes, over UDP, TCP or shared memory, and
+  `perf/run_transport_bench.py` tabulates them across sample sizes (`perf/README.md`).
+  A participant counts the user-data messages it receives
+  (`DomainParticipantImpl.ingress_messages`), for messages per sample.
 - Broker readiness: `zzdds::DomainParticipant` gains `wait_discovery_ready(max_wait)`
   and `get_discovery_status(status)` (`docs/design/broker/api.md`), in every binding.
   The status is one snapshot: phase (DISABLED, WAITING_FOR_ENABLE, CONNECTING,

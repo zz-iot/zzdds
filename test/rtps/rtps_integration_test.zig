@@ -1652,3 +1652,85 @@ test "loss_persistent: a sample lost on every send is repaired about once per he
     while (runtime.getState() != .backend_stopped) _ = runtime.drive(64, 0) catch break;
     runtime.deinit();
 }
+
+test "loss_reporting_path: no HEARTBEAT per sample to a loss-reporting reader, and losses it isn't told of are still repaired" {
+    const alloc = testing.allocator;
+    var sb = zzdds.runtime.ScriptedBackend.init(0);
+    var runtime = zzdds.runtime.Runtime.init(sb.clock(), sb.backend(), .{ .mode = .manual });
+
+    const net = try MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt_r = try MockTransport.init(alloc, net, &.{R1_LOC});
+    defer mt_r.deinit();
+    const mt_w = try MockTransport.init(alloc, net, &.{W1_LOC});
+    defer mt_w.deinit();
+    // The writer's path reports its losses, as shared memory and TCP do; the
+    // wrapper below still loses the first send of every fifth sample, without
+    // saying so.
+    mt_w.reports_loss = true;
+
+    const Watch = struct {
+        heartbeats: usize = 0,
+        lost: [64]bool = @splat(false),
+        fn drop(ctx: *anyopaque, _: *const Locator, data: []const u8, _: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var params: [32]InlineQosParam = undefined;
+            var it = MessageIterator.init(data) catch return false;
+            var lose = false;
+            while (it.next(&params) catch null) |sub| switch (sub) {
+                .data => |d| {
+                    const sn: usize = @intCast(d.writer_sn);
+                    if (sn % 5 == 0 and sn < self.lost.len and !self.lost[sn]) {
+                        self.lost[sn] = true;
+                        lose = true;
+                    }
+                },
+                .heartbeat => self.heartbeats += 1,
+                else => {},
+            };
+            return lose;
+        }
+    };
+    var watch: Watch = .{};
+    const lossy_w = try LossyTransport.init(alloc, mt_w.transport(), .{ .ctx = &watch, .should_drop = Watch.drop });
+    defer lossy_w.deinit(alloc);
+
+    const writer = try StatefulWriter.init(alloc, W1_GUID, lossy_w.transport(), .keep_all, 0, EntityIds.unknown, rtps.writer_sm.DEFAULT_FRAG_SIZE, true);
+    writer.attachRuntime(&runtime);
+    const reader = try StatefulReader.init(alloc, R1_GUID, mt_r.transport(), true);
+    defer reader.deinit();
+    var col = Collector.init(alloc);
+    defer col.deinit();
+    reader.setCallback(col.callback());
+
+    var wd = WriterDispatch{ .writer = writer };
+    var rd = ReaderDispatch{ .reader = reader };
+    try mt_w.transport().listen(&W1_LOC, wd.makeHandler());
+    try mt_r.transport().listen(&R1_LOC, rd.makeHandler());
+
+    try writer.addMatchedReader(try ReaderProxy.init(alloc, R1_GUID, &.{R1_LOC}, &.{}, false, true));
+    try reader.addMatchedWriter(try WriterProxy.init(alloc, W1_GUID, &.{W1_LOC}, &.{}, true));
+    const n = 40;
+    var buf: [16]u8 = undefined;
+    for (1..n + 1) |i| try write(writer, try std.fmt.bufPrint(&buf, "s{d}", .{i}));
+
+    const step = 50 * std.time.ns_per_ms;
+    var t: i64 = 0;
+    while (t < 4 * rtps.writer_sm.StatefulWriter.HB_INTERVAL_NS and col.samples.items.len < n) : (t += step) {
+        net.deliverAll();
+        net.deliverAll();
+        _ = try runtime.drive(64, step);
+    }
+    net.deliverAll();
+    net.deliverAll();
+    try testing.expectEqual(@as(usize, n), col.samples.items.len);
+    for (col.samples.items, 1..) |s, i| try testing.expectEqualSlices(u8, try std.fmt.bufPrint(&buf, "s{d}", .{i}), s);
+    try testing.expectEqual(@as(u64, 8), lossy_w.dropped.load(.monotonic));
+    // The match's, and a periodic one or two to bring the NACK: not forty.
+    try testing.expect(watch.heartbeats <= 4);
+
+    writer.deinit();
+    runtime.releaseOwner();
+    while (runtime.getState() != .backend_stopped) _ = runtime.drive(64, 0) catch break;
+    runtime.deinit();
+}

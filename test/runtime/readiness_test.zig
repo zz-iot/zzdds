@@ -1529,6 +1529,58 @@ test "reliable user data over TCP that fills the connection waits for it to drai
     while (runtime.getState() != .backend_stopped) _ = try runtime.drive(64, 0);
 }
 
+test "reliable samples over TCP arrive whole up to its message limit and in 63 KiB fragments past it" {
+    if (!rt.poll_backend.supported) return error.SkipZigTest;
+    var b: Backend = undefined;
+    try b.init();
+    defer b.deinit();
+    var runtime = rt.Runtime.init(b.pb.clock(), b.backend(), .{ .mode = .manual });
+    defer runtime.deinit();
+
+    var pair: NetPair = undefined;
+    try pair.initWith(&runtime, 58, .{ .tcp = true });
+    defer pair.deinit();
+
+    // One DATA of more than 64 KiB, its length 0; just past the limit, 17
+    // DATA_FRAGs; 3.5 MiB, 57 of them, all sent at once.
+    const sizes = [_]usize{ 100 * 1024, TcpTransport.max_message - 2048, TcpTransport.max_message, 7 * 512 * 1024 };
+    const dp_r: *zzdds.dcps.DomainParticipantImpl = @ptrCast(@alignCast(pair.dp[1].ptr));
+    // Discovery first, so the samples go to a matched reader live.
+    const match_deadline = b.now() + 10 * SEC;
+    while (pair.dw.matchedReaderCount() == 0 and b.now() < match_deadline) _ = try runtime.drive(64, 10 * std.time.ns_per_ms);
+    const received0 = dp_r.ingress_messages.load(.monotonic);
+    const t0 = b.now();
+    for (sizes, 0..) |len, i| try pair.writeSized(i, len);
+
+    var n: usize = 0;
+    const deadline = b.now() + 20 * SEC;
+    while (n < sizes.len and b.now() < deadline) {
+        _ = try runtime.drive(64, 100 * std.time.ns_per_ms);
+        while (pair.dr.takeRaw()) |sample| {
+            defer alloc.free(sample.data);
+            if (!sample.info.valid_data) continue;
+            try testing.expectEqual(sizes[n], sample.data.len);
+            try testing.expectEqual(@as(u8, @truncate(n)), sample.data[4]);
+            for (sample.data[5..]) |byte| try testing.expectEqual(@as(u8, @truncate(n)), byte);
+            n += 1;
+        }
+    }
+    try testing.expectEqual(sizes.len, n);
+    // The samples' 1 + 1 + 17 + 57 messages, and what reliability adds: not
+    // one per 16 KiB of each (359), as over UDP. What reliability adds
+    // includes a periodic HEARTBEAT every 200 ms while the reader owes an
+    // acknowledgment, so a slow run (under Valgrind, say) has more.
+    const ticks: u64 = @intCast(@divTrunc(b.now() - t0, 200 * std.time.ns_per_ms));
+    const received = dp_r.ingress_messages.load(.monotonic) - received0;
+    if (received >= 76 + 20 + ticks) {
+        std.debug.print("received {d} messages in {d} heartbeat periods\n", .{ received, ticks });
+        return error.TestUnexpectedResult;
+    }
+
+    try pair.deleteParticipants();
+    while (runtime.getState() != .backend_stopped) _ = try runtime.drive(64, 0);
+}
+
 test "best-effort user data over TCP past the reader's ingress bounds waits for room, arrives in order, and none is dropped" {
     if (!rt.poll_backend.supported) return error.SkipZigTest;
     var b: Backend = undefined;

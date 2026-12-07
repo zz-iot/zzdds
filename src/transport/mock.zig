@@ -142,6 +142,11 @@ pub const MockTransport = struct {
     /// The IP addresses in these locators are used for address-based routing.
     unicast_locs: std.ArrayListUnmanaged(Locator),
     locator_change_handler: ?LocatorChangeHandler,
+    /// What `Transport.reportsLoss` answers for every locator: a test of a
+    /// loss-reporting path (shared memory, TCP) over the mock.
+    reports_loss: bool = false,
+    /// What `Transport.maxMessage` answers; 0: no limit of its own.
+    max_message: usize = 0,
 
     const Packet = struct {
         dest_port: u32,
@@ -351,6 +356,16 @@ pub const MockTransport = struct {
 
     /// The mock transport's lifetime is managed by the test via deinit().
     /// vtClose is a no-op so the DCPS layer cannot destroy the transport from under the test.
+    fn vtReportsLoss(ctx: *anyopaque, _: *const Locator) bool {
+        const self: *MockTransport = @ptrCast(@alignCast(ctx));
+        return self.reports_loss;
+    }
+
+    fn vtMaxMessage(ctx: *anyopaque, _: *const Locator) usize {
+        const self: *MockTransport = @ptrCast(@alignCast(ctx));
+        return self.max_message;
+    }
+
     fn vtClose(_: *anyopaque) void {}
 };
 
@@ -364,6 +379,8 @@ const mock_vtable = Transport.Vtable{
     .unlisten = MockTransport.vtUnlisten,
     .unicast_locators = MockTransport.vtUnicastLocators,
     .set_locator_change_handler = MockTransport.vtSetLocatorChangeHandler,
+    .reports_loss = MockTransport.vtReportsLoss,
+    .max_message = MockTransport.vtMaxMessage,
     .close = MockTransport.vtClose,
 };
 

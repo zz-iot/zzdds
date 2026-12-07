@@ -211,7 +211,7 @@ pub const UnmatchedCache = struct {
     fn receiveFragLocked(self: *Self, writer: Guid, w: *Writer, idx: usize, df: msg.submessage.DataFragSubmessage) void {
         const p = &w.partials.items[idx];
         p.entry.captureInlineQos(df);
-        p.entry.receiveFrag(df.fragment_starting_num, df.fragments_in_submessage, df.serialized_payload);
+        p.entry.receiveFrag(df);
         if (!p.entry.isComplete()) return;
 
         var done = w.partials.orderedRemove(idx);

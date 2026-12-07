@@ -28,6 +28,7 @@ pub fn toRuntimeConfig(allocator: std.mem.Allocator, cfg: *const ext.DomainParti
     runtime.transport.tcp.enabled = cfg.transport.tcp.enabled;
     runtime.transport.tcp.bind_address = try dupeString(allocator, cfg.transport.tcp.bind_address);
     runtime.transport.tcp.reuse_connection_by_host = cfg.transport.tcp.reuse_connection_by_host;
+    runtime.transport.tcp.no_delay = cfg.transport.tcp.no_delay;
     runtime.transport.tcp.recv_buffer_size = cfg.transport.tcp.recv_buffer_size;
     runtime.transport.tcp.send_buffer_size = cfg.transport.tcp.send_buffer_size;
     runtime.transport.shmem.enabled = cfg.transport.shmem.enabled;

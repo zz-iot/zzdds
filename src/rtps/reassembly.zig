@@ -105,12 +105,14 @@ pub const ReassemblyEntry = struct {
 
     /// Copy fragment bytes into the buffer and mark received.
     /// Handles fragments_in_submessage > 1 (multiple fragments per DATA_FRAG).
-    pub fn receiveFrag(
-        self: *ReassemblyEntry,
-        fragment_starting_num: u32,
-        fragments_in_submessage: u16,
-        payload: []const u8,
-    ) void {
+    /// A fragment laid out otherwise than the sample's first is dropped: a
+    /// writer whose path to the reader changed mid-sample resends it at the
+    /// new path's fragment size, and its pieces don't fit this one.
+    pub fn receiveFrag(self: *ReassemblyEntry, df: msg.submessage.DataFragSubmessage) void {
+        if (df.fragment_size != self.fragment_size or df.data_size != self.data_size) return;
+        const fragment_starting_num = df.fragment_starting_num;
+        const fragments_in_submessage = df.fragments_in_submessage;
+        const payload = df.serialized_payload;
         var i: u32 = 0;
         while (i < fragments_in_submessage) : (i += 1) {
             const frag_idx = fragment_starting_num - 1 + i; // 0-based
@@ -123,9 +125,11 @@ pub const ReassemblyEntry = struct {
                 @as(usize, self.fragment_size),
                 @as(usize, self.data_size) - data_offset,
             );
-            if (src_offset + frag_len <= payload.len) {
-                @memcpy(self.data[data_offset..][0..frag_len], payload[src_offset..][0..frag_len]);
-            }
+            // A submessage shorter than the fragments it claims carries
+            // neither this one nor any after it: marked received, the
+            // buffer's uninitialized bytes would be delivered in its place.
+            if (src_offset + frag_len > payload.len) break;
+            @memcpy(self.data[data_offset..][0..frag_len], payload[src_offset..][0..frag_len]);
             self.received.set(frag_idx);
         }
     }

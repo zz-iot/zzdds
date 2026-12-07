@@ -676,6 +676,29 @@ pub const Transport = struct {
         /// constant, so RTPS code can check for a change unconditionally
         /// without needing to know which transport kind it's talking to.
         connection_generation: ?*const fn (ctx: *anyopaque, locator: *const Locator) u32 = null,
+
+        /// Whether this transport reports its losses to `locator`: a message
+        /// it accepts arrives, in order, unless a send says otherwise
+        /// (`dropped`, an error, a new connection generation). A reliable
+        /// writer then elides most HEARTBEATs to a reader reached only so
+        /// (docs/design/reliability-over-reliable-transports.md). Null (the
+        /// default) means no: a datagram transport, which loses silently.
+        reports_loss: ?*const fn (ctx: *anyopaque, locator: *const Locator) bool = null,
+
+        /// The largest message to send `locator` that both this transport and
+        /// its receiver take, for a transport that reports its losses: a
+        /// reliable writer sends a sample whole up to it, and fragments at no
+        /// more than 64 KiB above it. Null (the default) means the writer's
+        /// configured fragment size governs, as for UDP; so does 0, from a
+        /// transport that forwards to one with no limit of its own.
+        max_message: ?*const fn (ctx: *anyopaque, locator: *const Locator) usize = null,
+
+        /// Whether a send to `locator` that the path has no room for yet
+        /// returns `would_block`, rather than dropping it (a connection's
+        /// socket buffer, not a datagram's or a lane's). A reliable writer
+        /// then sends a loss-reporting reader every fragment of a sample at
+        /// once, held back until there is room. Null (the default): no.
+        blocks_when_full: ?*const fn (ctx: *anyopaque, locator: *const Locator) bool = null,
     };
 
     // ── Forwarding helpers ────────────────────────────────────────────────────
@@ -700,12 +723,14 @@ pub const Transport = struct {
     pub const max_flattened_send: usize = 65536;
 
     /// Sends one message given as a gather list. Fails with
-    /// error.MessageTooLarge past `max_flattened_send` bytes either way.
+    /// error.MessageTooLarge past the transport's `maxMessage` for the
+    /// locator, or `max_flattened_send` bytes for one without.
     pub fn sendGather(self: Transport, locator: *const Locator, iovecs: []const IoVec) anyerror!SendOutcome {
         var total: usize = 0;
         for (iovecs) |iov| total += iov.len;
-        if (total > max_flattened_send) return error.MessageTooLarge;
+        if (total > self.maxMessage(locator) orelse max_flattened_send) return error.MessageTooLarge;
         if (self.vtable.send_gather) |f| return f(self.ctx, locator, iovecs);
+        if (total > max_flattened_send) return error.MessageTooLarge;
         var buf: [max_flattened_send]u8 = undefined;
         var pos: usize = 0;
         for (iovecs) |iov| {
@@ -768,5 +793,23 @@ pub const Transport = struct {
     pub fn connectionGeneration(self: Transport, locator: *const Locator) u32 {
         if (self.vtable.connection_generation) |f| return f(self.ctx, locator);
         return 0;
+    }
+
+    pub fn reportsLoss(self: Transport, locator: *const Locator) bool {
+        if (self.vtable.reports_loss) |f| return f(self.ctx, locator);
+        return false;
+    }
+
+    pub fn blocksWhenFull(self: Transport, locator: *const Locator) bool {
+        if (self.vtable.blocks_when_full) |f| return f(self.ctx, locator);
+        return false;
+    }
+
+    pub fn maxMessage(self: Transport, locator: *const Locator) ?usize {
+        if (self.vtable.max_message) |f| {
+            const n = f(self.ctx, locator);
+            return if (n == 0) null else n;
+        }
+        return null;
     }
 };

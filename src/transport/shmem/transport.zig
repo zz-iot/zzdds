@@ -723,6 +723,17 @@ pub const ShmemTransport = struct {
     fn vtClose(ctx: *anyopaque) void {
         of(ctx).deinit();
     }
+
+    /// A message is in the peer's lane, read in order, unless the send
+    /// returned `dropped`.
+    fn vtReportsLoss(_: *anyopaque, loc: *const Locator) bool {
+        return loc.* == .shmem;
+    }
+
+    /// A lane record's limit.
+    fn vtMaxMessage(_: *anyopaque, _: *const Locator) usize {
+        return inbox_mod.max_message;
+    }
 };
 
 const vtable: Transport.Vtable = .{
@@ -739,6 +750,8 @@ const vtable: Transport.Vtable = .{
     .unicast_locators = ShmemTransport.vtUnicastLocators,
     .set_locator_change_handler = ShmemTransport.vtSetLocatorChangeHandler,
     .close = ShmemTransport.vtClose,
+    .reports_loss = ShmemTransport.vtReportsLoss,
+    .max_message = ShmemTransport.vtMaxMessage,
 };
 
 /// A producer's connection to this participant's doorbell.
