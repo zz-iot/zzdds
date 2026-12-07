@@ -13,6 +13,7 @@ const rtps = zzdds.rtps;
 const msg = rtps.message;
 const rt = zzdds.runtime;
 const transport = zzdds.transport;
+const ack_wait = zzdds.protocol.ack_wait;
 
 const StatefulWriter = rtps.StatefulWriter;
 const ReaderProxy = rtps.ReaderProxy;
@@ -65,6 +66,11 @@ const Outbox = struct {
     /// Per send: the port, and the SN of each DATA or DATA_FRAG in it.
     sent: std.ArrayListUnmanaged(Sent) = .empty,
     blocked: usize = 0,
+    /// The last SN the last HEARTBEAT announced, and HEARTBEATs sent.
+    last_hb: ?SequenceNumber = null,
+    heartbeats: usize = 0,
+    /// Reports its losses, as TCP does (Transport.reportsLoss).
+    reports_loss: bool = false,
     waiter: ?*WritableWaiter = null,
     cancels: usize = 0,
     notifies: bool = true,
@@ -131,6 +137,10 @@ const Outbox = struct {
                 datas[n] = .{ .port = port, .sn = df.writer_sn, .frag = df.fragment_starting_num };
                 n += 1;
             },
+            .heartbeat => |hb| {
+                self.last_hb = hb.last_sn;
+                self.heartbeats += 1;
+            },
             else => {},
         };
         if (n > 0) if (self.during_send) |d| {
@@ -182,6 +192,10 @@ const Outbox = struct {
         return of(ctx).generation;
     }
 
+    fn reportsLoss(ctx: *anyopaque, _: *const Locator) bool {
+        return of(ctx).reports_loss;
+    }
+
     fn canReach(_: *anyopaque, _: *const Locator) bool {
         return true;
     }
@@ -210,6 +224,7 @@ const Outbox = struct {
         .set_locator_change_handler = setLocatorChangeHandler,
         .close = close,
         .connection_generation = connectionGeneration,
+        .reports_loss = reportsLoss,
     };
 
     const vtable_no_notify: Transport.Vtable = blk: {
@@ -340,6 +355,70 @@ test "a reader whose DATA would block is held, sent nothing live meanwhile, then
     // No longer held: live data goes out at once again.
     try f.write(1);
     try expectSns(&range(1, 6), &f.outbox, PORT_A);
+}
+
+test "a held reliable reader is announced only what it was sent, and what it NACKs of the rest waits for the resume" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    const a = makeGuid(0xa1);
+    try f.match(a, PORT_A, true);
+    try f.write(2);
+    f.outbox.full_at_sn = 3;
+    try f.write(2);
+    try testing.expectEqual(@as(?SequenceNumber, 3), f.held(a));
+    const blocked = f.outbox.blocked;
+
+    // Announced through 2, not 4: 3 and 4 are on their way.
+    f.outbox.last_hb = null;
+    f.w.sendHeartbeat(false, false);
+    try testing.expectEqual(@as(?SequenceNumber, 2), f.outbox.last_hb);
+    // A NACK of them draws neither a repair, which would send them twice,
+    // nor a HEARTBEAT, which would draw the same NACK.
+    var missing = msg.SequenceNumberSet{ .base = 3, .num_bits = 2, .bitmap = std.mem.zeroes([8]u32) };
+    missing.set(3);
+    missing.set(4);
+    f.outbox.last_hb = null;
+    f.w.handleAckNack(a, 2, missing, 1, false);
+    try testing.expectEqual(blocked, f.outbox.blocked);
+    try testing.expectEqual(@as(?SequenceNumber, null), f.outbox.last_hb);
+    // Once output is ready, the resume sends each once.
+    f.outbox.drain();
+    try f.run();
+    try expectSns(&range(1, 4), &f.outbox, PORT_A);
+}
+
+test "a held loss-reporting reader that acknowledged all it was sent is not asked again until its resume" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    f.outbox.reports_loss = true;
+    const a = makeGuid(0xa1);
+    try f.match(a, PORT_A, true);
+    try f.write(2);
+    f.outbox.full_at_sn = 3;
+    try f.write(2);
+    try testing.expectEqual(@as(?SequenceNumber, 3), f.held(a));
+    const through2 = msg.SequenceNumberSet{ .base = 3, .num_bits = 0, .bitmap = std.mem.zeroes([8]u32) };
+    f.w.handleAckNack(a, 2, through2, 1, true);
+
+    // A wait for 4: asking now could only announce 2, and the final answer
+    // through 2 would draw the same request at once, and so on.
+    var waiter = ack_wait.Waiter.init(null, null);
+    defer waiter.deinit();
+    var cap: ack_wait.Capture = .{ .waiter = &waiter };
+    waiter.expect();
+    try f.w.beginAckWait(&cap);
+    defer f.w.endAckWait(&cap);
+    const hb0 = f.outbox.heartbeats;
+    f.w.handleAckNack(a, 2, through2, 2, true);
+    try testing.expectEqual(hb0, f.outbox.heartbeats);
+    // Once the resume has sent 3 and 4, it is asked for them.
+    f.outbox.drain();
+    try f.run();
+    try expectSns(&range(1, 4), &f.outbox, PORT_A);
+    try testing.expectEqual(hb0 + 1, f.outbox.heartbeats);
+    try testing.expectEqual(@as(?SequenceNumber, 4), f.outbox.last_hb);
 }
 
 test "a held reader does not hold up another reader" {

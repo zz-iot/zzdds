@@ -1010,8 +1010,11 @@ pub const StatefulWriter = struct {
                     return;
                 };
                 const sent = batch orelse {
-                    // Nothing left, and `mu` was not released.
+                    // Nothing left, and `mu` was not released. A wait on
+                    // acknowledgments was not asked of it while it was
+                    // held: asked now.
                     rp.unsent_from_sn = null;
+                    if (self.ack_waits.items.len > 0) self.solicitAckLocked(rp);
                     break;
                 };
                 const p = self.findMatchLocked(m) orelse break;
@@ -1754,6 +1757,10 @@ pub const StatefulWriter = struct {
     fn solicitAckLocked(self: *Self, rp: *ReaderProxy) void {
         if (!rp.reliable or !rp.reports_loss or rp.solicited) return;
         if (rp.suppress_live_data or self.unackedLocked(rp) == 0) return;
+        // Held, and it has acknowledged all it was sent: the HEARTBEAT could
+        // announce nothing more, and its answer would draw another at once.
+        // The resume asks once the rest is sent.
+        if (sentToLocked(rp, self.lastSentSnLocked()) <= rp.highest_acked_sn) return;
         rp.solicited = true;
         rp.unasked_bytes = 0;
         self.sendHeartbeatToProxyLocked(rp, false);
@@ -2354,7 +2361,18 @@ pub const StatefulWriter = struct {
             if (last_sn == 0) @as(SequenceNumber, 1) else @max(if (cache_first == 0) 1 else cache_first, start_sn);
     }
 
-    fn sendHeartbeatToProxyLockedWithLastSnAndFirstSn(self: *Self, rp: *const ReaderProxy, final: bool, last_sn: SequenceNumber, first_sn_override: ?SequenceNumber) void {
+    /// `last_sn`, short of what `rp` is held from or being sent: a
+    /// HEARTBEAT announcing more would overtake it, and draw a NACK of
+    /// what is on its way. Caller holds `mu`.
+    fn sentToLocked(rp: *const ReaderProxy, last_sn: SequenceNumber) SequenceNumber {
+        var last = last_sn;
+        if (rp.unsent_from_sn) |from| last = @min(last, from - 1);
+        if (rp.sending_sn) |sn| last = @min(last, sn - 1);
+        return last;
+    }
+
+    fn sendHeartbeatToProxyLockedWithLastSnAndFirstSn(self: *Self, rp: *const ReaderProxy, final: bool, announced_sn: SequenceNumber, first_sn_override: ?SequenceNumber) void {
+        const last_sn = sentToLocked(rp, announced_sn);
         const locs = rp.effectiveLocators();
         const cache_first = self.firstAvailableSnLocked();
         const hb_first_sn = hbFirstSn(cache_first, last_sn, rp.start_sn, first_sn_override);
@@ -2671,7 +2689,7 @@ pub const StatefulWriter = struct {
             if (rp.reports_loss and !liveliness and rp.heard and rp.highest_acked_sn >= adj_last) continue;
             const locs = rp.effectiveLocators();
             if (locs.len == 0) continue;
-            const last_sn = adj_last;
+            const last_sn = sentToLocked(rp, adj_last);
             // When last_sn=0 (empty or coherent-write-in-progress), force firstSN=1
             // to avoid poisoning Connext's GROUP coherent set floor with rp.start_sn.
             const first_sn = if (last_sn == 0)
@@ -2854,6 +2872,9 @@ pub const StatefulWriter = struct {
             var retransmit_count: usize = 0;
             // NACKed SNs this ACKNACK does not repair, as repaired too soon.
             var suppressed_count: usize = 0;
+            // NACKed SNs it is held from (unsent_from_sn): their resume sends
+            // them, and a repair now would only send them twice.
+            var held_count: usize = 0;
             const now_ns = if (self.runtime) |rt| rt.clock.nowNs() else time_mod.monotonicClock().nowNs();
             // While live data is suppressed, duplicate NACKs are repaired on
             // purpose (see above).
@@ -2954,6 +2975,10 @@ pub const StatefulWriter = struct {
                     if (sn < rp.start_sn) continue;
                     // Don't retransmit changes that are still inside a coherent window.
                     if (self.isCoherentPendingSn(sn)) continue;
+                    if (rp.unsent_from_sn) |from| if (sn >= from) {
+                        held_count += 1;
+                        continue;
+                    };
                     if (recent) |r| if (r.contains(sn)) {
                         suppressed_count += 1;
                         // Still suppressed after this repair, until its own
@@ -2999,9 +3024,9 @@ pub const StatefulWriter = struct {
 
             // A non-final ACKNACK asks for a HEARTBEAT (§8.3.7.1.2 FinalFlag):
             // send one so the reader can NACK what it lacks by SN. Not when
-            // all it NACKed was repaired too recently: that HEARTBEAT would
-            // draw the same NACK at once.
-            if (!is_final and !(suppressed_count > 0 and retransmit_count == 0)) {
+            // all it NACKed was repaired too recently, or is still to be sent it
+            // (held): that HEARTBEAT would draw the same NACK at once.
+            if (!is_final and !(suppressed_count + held_count > 0 and retransmit_count == 0)) {
                 // While suppress_live_data, the HB is capped at
                 // history_floor_sn, and sent only if there is history left at
                 // the base: announcing the live range would prompt the reader
@@ -3056,7 +3081,7 @@ pub const StatefulWriter = struct {
             // too recently: each request would draw the same NACK at once.
             // (A write blocked on RESOURCE_LIMITS asks again itself when the
             // answer wakes it: see admitWrite.)
-            if (is_final and retransmit_count == 0 and suppressed_count == 0 and self.ack_waits.items.len > 0)
+            if (is_final and retransmit_count == 0 and suppressed_count == 0 and held_count == 0 and self.ack_waits.items.len > 0)
                 self.solicitAckLocked(rp);
             break; // GUIDs are unique; no need to scan further
         }

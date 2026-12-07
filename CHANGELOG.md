@@ -58,6 +58,10 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   place.
 - `transport.tcp.no_delay`, on by default, sets TCP_NODELAY on every connection: each
   RTPS message is whole when sent, so Nagle's algorithm could only delay it.
+- A HEARTBEAT to a reader whose sends are held, waiting for its connection to drain,
+  announces only what it was sent, and a NACK of the rest is left to the resume. A
+  HEARTBEAT that overtook the held data drew a NACK of it, and over TCP the writer then
+  sent a sample's fragments twice.
 - Perf: `perf/transport-bench` measures latency, throughput and messages per sample of
   one reliable writer and reader in two processes, over UDP, TCP or shared memory, and
   `perf/run_transport_bench.py` tabulates them across sample sizes (`perf/README.md`).
