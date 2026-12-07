@@ -10,6 +10,11 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-07
 
+- zidl v0.5.3: a generated Zig struct carries `_toml_applied` only when it owns a string,
+  so string-free structs such as `DiscoveryStatus`, `DriveResult`, `RtpsConfig`,
+  `QosDefaults` and `RuntimeConfig` match the C header and cross the C ABI without a
+  converted copy. The discovery status listener and `ExecutionRuntime.service` pass them
+  directly. Structs with an `@optional` member keep their C-ABI mirror.
 - Broker discovery status listener: `zzdds::DomainParticipant` gains
   `set_discovery_listener` and `get_discovery_listener`, and the `@callback` interface
   `DiscoveryStatusListener` with `on_discovery_status(participant, status)`, in every

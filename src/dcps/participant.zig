@@ -2070,10 +2070,7 @@ pub const DomainParticipantImpl = struct {
         // Its identity running elsewhere parks this turn, to run again.
         if (!listener_lane.admit(box)) return;
         self.discovery_delivered = .{ .install = install, .revision = status.revision };
-        const idl = discovery_status.toIdl(status);
-        var arg: ZZDDS.DiscoveryStatusCAbi = .{};
-        ZZDDS.DiscoveryStatusToCAbi(&idl, &arg);
-        defer ZZDDS.DiscoveryStatusCAbiFree(&arg);
+        const arg = discovery_status.toIdl(status);
         listener_box_mod.enterCall();
         defer listener_box_mod.leaveCall();
         cb(vtGetCAbiHandle(self), &arg, box.listener.listener_data);
