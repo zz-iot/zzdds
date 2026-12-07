@@ -144,10 +144,10 @@ ACCEPT on the session's reliable CONTROL stream, uploads the participant's origi
 inventory and its later changes, and installs the broker's view, which discovery
 reconciles with what SPDP and SEDP find
 (`src/broker/participant_client.zig`, `src/broker/established.zig`,
-`src/discovery/source_gate.zig`). `wait_discovery_ready` and `get_discovery_status` are
-implemented as specified below (`src/broker/discovery_status.zig`), except that READY
-does not yet require the aggregate freshness marker, the status listener is not yet
-implemented, and a session whose path closes reports FAILED with TRANSPORT_FAILURE,
+`src/discovery/source_gate.zig`). `wait_discovery_ready`, `get_discovery_status` and the discovery status listener are
+implemented as specified below (`src/broker/discovery_status.zig`,
+`src/dcps/participant.zig`), except that READY does not yet require the aggregate
+freshness marker, and a session whose path closes reports FAILED with TRANSPORT_FAILURE,
 since nothing reconnects it yet. That client needs one address, `udp://` or `tcp://`,
 IPv4 or IPv6, the whole view and ALLOW_DEGRADED. It announces its service capabilities
 in SPDP. Over UDP it sends the directed request from the metatraffic unicast port, on the

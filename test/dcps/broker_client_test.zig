@@ -6,6 +6,8 @@ const std = @import("std");
 const test_domain = @import("test_domain");
 const zzdds = @import("zzdds");
 const DDS = @import("zzdds_generated").DDS;
+const ZZDDS = zzdds.ZZDDS;
+const extensions = zzdds.c_abi.extensions;
 
 const testing = std.testing;
 const UdpTransport = zzdds.udp_transport.UdpTransport;
@@ -217,6 +219,8 @@ const OriginFixture = struct {
         autoenable: bool = true,
         /// The view modes the broker serves; null for its default, all.
         server_view_modes: ?[]const u16 = null,
+        /// Whether the participant uses the broker.
+        broker: bool = true,
     };
 
     /// In place: the runtime must not move. Writers made before `admit` go
@@ -243,7 +247,7 @@ const OriginFixture = struct {
         const address_text = try std.fmt.bufPrint(&self.address_buf, "udp://127.0.0.1:{d}", .{brokerPort()});
         self.addresses = .{try config_mod.BrokerAddress.parse(address_text)};
         var config = config_mod.Config{};
-        config.discovery.broker.enabled = true;
+        config.discovery.broker.enabled = options.broker;
         config.discovery.broker.addresses = &self.addresses;
         config.discovery.broker.bootstrap.attempt_timeout_ms = 1_000;
         config.discovery.broker.bootstrap.retry_min_delay_ms = 50;
@@ -517,6 +521,243 @@ test "without the broker, the status is DISABLED and the readiness wait UNSUPPOR
     const p: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
     try testing.expectEqual(zzdds.broker.discovery_status.Status{}, p.discoveryStatus());
     try testing.expectEqual(DDS.RETCODE_UNSUPPORTED, p.waitDiscoveryReady(zero_wait));
+}
+
+/// What a discovery status listener was told. Its calls run on the thread
+/// driving the manual runtime.
+const StatusSeen = struct {
+    calls: u32 = 0,
+    first: ZZDDS.DiscoveryStatus = .{},
+    last: ZZDDS.DiscoveryStatus = .{},
+    /// Each call's revision was above the one before.
+    ascending: bool = true,
+    /// Each call named the participant.
+    domain: DDS.DomainId_t = 0,
+    released: u32 = 0,
+    /// Installed from the first call, into `zp`.
+    replacement: ?*StatusSeen = null,
+    zp: ZZDDS.DomainParticipant = undefined,
+    replaced_rc: DDS.ReturnCode_t = DDS.RETCODE_OK,
+
+    fn on(self: *StatusSeen, participant: DDS.DomainParticipant, s: ZZDDS.DiscoveryStatus) void {
+        if (self.calls > 0 and s.revision <= self.last.revision) self.ascending = false;
+        self.calls += 1;
+        if (self.calls == 1) self.first = s;
+        self.last = s;
+        self.domain = participant.get_domain_id();
+        if (self.replacement) |next| {
+            self.replacement = null;
+            // From its own callback: installs without waiting for itself.
+            self.replaced_rc = self.zp.set_discovery_listener(next.listener());
+        }
+    }
+
+    fn release(data: ?*anyopaque) callconv(.c) void {
+        const self: *StatusSeen = @ptrCast(@alignCast(data.?));
+        self.released += 1;
+    }
+
+    fn listener(self: *StatusSeen) ZZDDS.DiscoveryStatusListener {
+        var l = ZZDDS.discoveryStatusListener(self, .{ .on_discovery_status = on });
+        l.release_listener_data = release;
+        return l;
+    }
+
+    fn called(self: *const StatusSeen) bool {
+        return self.calls != 0;
+    }
+
+    fn readySeen(self: *const StatusSeen) bool {
+        return self.last.ready;
+    }
+
+    fn enabled(self: *const StatusSeen) bool {
+        return self.calls > 1 and self.last.phase != .DISCOVERY_WAITING_FOR_ENABLE;
+    }
+};
+
+fn zzddsParticipant(dp: DDS.DomainParticipant) ZZDDS.DomainParticipant {
+    return .{ .ptr = dp.ptr, .vtable = &extensions.participant_vtable };
+}
+
+test "a discovery status listener is told the status once installed, then each change, never on the stack that changed it" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init(.{});
+    const zp = zzddsParticipant(fx.dp);
+    var seen: StatusSeen = .{};
+    const installed = fx.p.discoveryStatus().revision;
+    try testing.expect(installed != 0);
+    try testing.expectEqual(DDS.RETCODE_OK, zp.set_discovery_listener(seen.listener()));
+    // A turn of the participant's runtime calls it, not the setter.
+    try testing.expectEqual(@as(u32, 0), seen.calls);
+    const got = zp.get_discovery_listener();
+    try testing.expect(got.listener_data == @as(?*anyopaque, &seen));
+    try driveUntil(&fx.mp, &seen, StatusSeen.called);
+    // The status when its turn ran: no older.
+    const first = seen.first.revision;
+    try testing.expect(first >= installed);
+    try testing.expectEqual(test_domain.get(), @as(u32, @intCast(seen.domain)));
+
+    _ = try fx.admit(16);
+    defer fx.deinit();
+    try driveUntil(&fx.mp, &seen, StatusSeen.readySeen);
+    const now = fx.p.discoveryStatus();
+    try testing.expectEqual(now.revision, seen.last.revision);
+    try testing.expect(seen.last.has_session and seen.last.view_complete);
+    try testing.expectEqual(ZZDDS.DiscoveryPhase.DISCOVERY_READY, seen.last.phase);
+    try testing.expectEqualSlices(u8, &now.session_id, &seen.last.session_id);
+    // Each call newer than the last; changes may coalesce, never repeat.
+    try testing.expect(seen.ascending);
+    try testing.expect(seen.calls <= now.revision - first + 1);
+
+    // Removed: the getter says so, and the registration is released.
+    try testing.expectEqual(DDS.RETCODE_OK, zp.set_discovery_listener(null));
+    try testing.expect(zp.get_discovery_listener().on_discovery_status == null);
+    try testing.expectEqual(@as(u32, 1), seen.released);
+}
+
+test "a discovery status listener is told DISABLED without the broker, and WAITING_FOR_ENABLE before enable" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    {
+        var fx: OriginFixture = undefined;
+        try fx.init(.{ .broker = false });
+        defer fx.deinitUnadmitted(false);
+        var seen: StatusSeen = .{};
+        try testing.expectEqual(DDS.RETCODE_OK, zzddsParticipant(fx.dp).set_discovery_listener(seen.listener()));
+        try driveUntil(&fx.mp, &seen, StatusSeen.called);
+        try testing.expectEqual(ZZDDS.DiscoveryPhase.DISCOVERY_DISABLED, seen.last.phase);
+        try testing.expectEqual(@as(u64, 0), seen.last.revision);
+    }
+    var fx: OriginFixture = undefined;
+    try fx.init(.{ .autoenable = false });
+    defer fx.deinitUnadmitted(false);
+    var seen: StatusSeen = .{};
+    try testing.expectEqual(DDS.RETCODE_OK, zzddsParticipant(fx.dp).set_discovery_listener(seen.listener()));
+    try driveUntil(&fx.mp, &seen, StatusSeen.called);
+    try testing.expectEqual(ZZDDS.DiscoveryPhase.DISCOVERY_WAITING_FOR_ENABLE, seen.last.phase);
+    try testing.expectEqual(DDS.RETCODE_OK, fx.dp.vtable.enable(fx.dp.ptr));
+    try driveUntil(&fx.mp, &seen, StatusSeen.enabled);
+}
+
+test "a discovery status listener replaced from its own callback hands the status to the next, and deletion releases both" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    // Without the broker the status never changes: only the install tells
+    // the next listener.
+    try fx.init(.{ .broker = false });
+    var deleted = false;
+    defer fx.deinitUnadmitted(deleted);
+    var next: StatusSeen = .{};
+    var seen: StatusSeen = .{ .replacement = &next, .zp = zzddsParticipant(fx.dp) };
+    try testing.expectEqual(DDS.RETCODE_OK, seen.zp.set_discovery_listener(seen.listener()));
+    try driveUntil(&fx.mp, &next, StatusSeen.called);
+    try testing.expectEqual(DDS.RETCODE_OK, seen.replaced_rc);
+    try testing.expectEqual(@as(u32, 1), seen.calls);
+    // The next listener is told the same status, which it has not seen.
+    try testing.expectEqual(ZZDDS.DiscoveryPhase.DISCOVERY_DISABLED, next.last.phase);
+    try testing.expectEqual(seen.last.revision, next.last.revision);
+    // Told once: nothing changed after.
+    try fx.mp.drive(50 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(u32, 1), next.calls);
+    try testing.expectEqual(@as(u32, 0), next.released);
+
+    try testing.expectEqual(DDS.RETCODE_OK, fx.dp.vtable.delete_contained_entities(fx.dp.ptr));
+    try testing.expectEqual(DDS.RETCODE_OK, fx.factory.toDDSFactory().delete_participant(fx.dp));
+    deleted = true;
+    try testing.expectEqual(@as(u32, 1), seen.released);
+    try testing.expectEqual(@as(u32, 1), next.released);
+}
+
+/// A one-shot event.
+const Event = struct {
+    mu: zzdds.util.mutex.Mutex = .{},
+    cond: zzdds.util.condvar.Condvar = .{},
+    is_set: bool = false,
+
+    fn set(self: *Event) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.is_set = true;
+        self.cond.broadcast();
+    }
+
+    /// Whether it was set within `timeout_ns`. A wake before the deadline
+    /// with the event unset waits again.
+    fn waitFor(self: *Event, timeout_ns: u64) bool {
+        const deadline = zzdds.util.time.monotonicNs() + @as(i64, @intCast(timeout_ns));
+        self.mu.lock();
+        defer self.mu.unlock();
+        while (!self.is_set) {
+            const left = deadline - zzdds.util.time.monotonicNs();
+            if (left <= 0) break;
+            self.cond.timedWaitNs(&self.mu, @intCast(left)) catch {};
+        }
+        return self.is_set;
+    }
+};
+
+test "a discovery status listener removed from another thread is removed once its running call returns" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init(.{ .broker = false });
+    defer fx.deinitUnadmitted(false);
+    const zp = zzddsParticipant(fx.dp);
+
+    const Blocking = struct {
+        entered: Event = .{},
+        release: Event = .{},
+        finished: std.atomic.Value(bool) = .init(false),
+
+        fn on(self: *@This(), _: DDS.DomainParticipant, _: ZZDDS.DiscoveryStatus) void {
+            self.entered.set();
+            _ = self.release.waitFor(10 * sec);
+            self.finished.store(true, .release);
+        }
+
+        fn done(self: *const @This()) bool {
+            return self.finished.load(.acquire);
+        }
+
+        fn drive(self: *@This(), mp: *ManualPoll) void {
+            driveUntil(mp, self, done) catch {};
+        }
+    };
+    var blocking: Blocking = .{};
+    try testing.expectEqual(DDS.RETCODE_OK, zp.set_discovery_listener(ZZDDS.discoveryStatusListener(&blocking, .{ .on_discovery_status = Blocking.on })));
+    // The runtime's turn calls the listener on its own thread, where it blocks.
+    const driver = try std.Thread.spawn(.{}, Blocking.drive, .{ &blocking, &fx.mp });
+    if (!blocking.entered.waitFor(10 * sec)) {
+        blocking.release.set();
+        driver.join();
+        return error.Timeout;
+    }
+
+    const Remove = struct {
+        done: Event = .{},
+        rc: DDS.ReturnCode_t = DDS.RETCODE_ERROR,
+        finished_first: bool = false,
+        fn run(self: *@This(), participant: ZZDDS.DomainParticipant, b: *Blocking) void {
+            self.rc = participant.set_discovery_listener(null);
+            self.finished_first = b.finished.load(.acquire);
+            self.done.set();
+        }
+    };
+    var remove: Remove = .{};
+    const remover = std.Thread.spawn(.{}, Remove.run, .{ &remove, zp, &blocking }) catch |err| {
+        blocking.release.set();
+        driver.join();
+        return err;
+    };
+    // Without the wait, removal returns while the call is still blocked.
+    const returned_early = remove.done.waitFor(200 * std.time.ns_per_ms);
+    blocking.release.set();
+    remover.join();
+    driver.join();
+    try testing.expect(!returned_early);
+    try testing.expectEqual(DDS.RETCODE_OK, remove.rc);
+    try testing.expect(remove.finished_first);
+    try testing.expect(zp.get_discovery_listener().on_discovery_status == null);
 }
 
 /// Another origin, put in the broker's store directly, in the driver's

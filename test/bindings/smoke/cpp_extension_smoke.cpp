@@ -76,6 +76,21 @@ public:
     std::atomic<bool> ready{false};
 };
 
+class DiscoveryListener : public ::zzdds::DiscoveryStatusListenerBase {
+public:
+    void on_discovery_status(std::shared_ptr<::DDS::DomainParticipant> participant, ::zzdds::DiscoveryStatus status) override {
+        std::lock_guard<std::mutex> lock(mu);
+        if (calls++ == 0) {
+            first = status;
+            first_participant = participant;
+        }
+    }
+    std::mutex mu;
+    unsigned calls = 0;
+    ::zzdds::DiscoveryStatus first{};
+    std::shared_ptr<::DDS::DomainParticipant> first_participant;
+};
+
 template <typename Pred>
 bool wait_until(Pred pred) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
@@ -110,6 +125,24 @@ int main() {
     CHECK(status.view == ::zzdds::BrokerViewPolicy::BROKER_VIEW_ALL);
     CHECK(status.revision == 0 && !status.ready && !status.has_session);
     CHECK(zdp->wait_discovery_ready(::DDS::Duration_t{0, 0}) == ::DDS::RETCODE_UNSUPPORTED);
+    // Its listener is told the status once installed, with the participant
+    // the application holds.
+    auto discovery_listener = std::make_shared<DiscoveryListener>();
+    CHECK(zdp->set_discovery_listener(discovery_listener) == ::DDS::RETCODE_OK);
+    CHECK(wait_until([&] {
+        std::lock_guard<std::mutex> lock(discovery_listener->mu);
+        return discovery_listener->calls > 0;
+    }));
+    {
+        std::lock_guard<std::mutex> lock(discovery_listener->mu);
+        CHECK(discovery_listener->first.phase == ::zzdds::DiscoveryPhase::DISCOVERY_DISABLED);
+        CHECK(discovery_listener->first.revision == 0);
+        CHECK(discovery_listener->first_participant == dp_w);
+        discovery_listener->first_participant.reset();
+    }
+    CHECK(zdp->get_discovery_listener() == discovery_listener);
+    CHECK(zdp->set_discovery_listener(nullptr) == ::DDS::RETCODE_OK);
+    CHECK(zdp->get_discovery_listener() == nullptr);
 
     auto topic_w = dp_w->create_topic("CppExtensionSmoke", "CppExtensionSmokeType",
                                       ::DDS::TopicQos::default_value(), nullptr, 0);

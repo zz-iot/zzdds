@@ -470,6 +470,32 @@ public class JavaSmoke {
         check(zdp.wait_discovery_ready(new Dcps.DDS.Duration_t(0, 0)) == Dcps.DDS.RETCODE_UNSUPPORTED.value,
               "wait_discovery_ready() without the broker is UNSUPPORTED");
         System.out.println("  DomainParticipant.get_discovery_status / wait_discovery_ready: OK");
+
+        // The listener is told the status once installed: DISABLED here.
+        final java.util.concurrent.CountDownLatch told = new java.util.concurrent.CountDownLatch(1);
+        final Zzdds.zzdds.DiscoveryStatus[] seen = new Zzdds.zzdds.DiscoveryStatus[1];
+        final Dcps.DDS.DomainParticipant[] seenParticipant = new Dcps.DDS.DomainParticipant[1];
+        Zzdds.zzdds.DiscoveryStatusListener listener = (p, s) -> {
+            if (seen[0] == null) {
+                seen[0] = s;
+                seenParticipant[0] = p;
+                told.countDown();
+            }
+        };
+        check(zdp.set_discovery_listener(listener) == Dcps.DDS.RETCODE_OK.value, "set_discovery_listener()");
+        try {
+            check(told.await(10, java.util.concurrent.TimeUnit.SECONDS), "discovery status listener called within 10s");
+        } catch (InterruptedException e) {
+            throw new RuntimeException(e);
+        }
+        check(seen[0].get_phase() == Zzdds.zzdds.DiscoveryPhase.DISCOVERY_DISABLED && seen[0].get_revision() == 0,
+              "discovery status listener told DISABLED");
+        check(seenParticipant[0] != null && seenParticipant[0].get_domain_id() == participant.get_domain_id(),
+              "discovery status listener got its participant");
+        check(zdp.get_discovery_listener() == listener, "get_discovery_listener() returns the listener");
+        check(zdp.set_discovery_listener(null) == Dcps.DDS.RETCODE_OK.value, "set_discovery_listener(null)");
+        check(zdp.get_discovery_listener() == null, "get_discovery_listener() after removal is null");
+        System.out.println("  DomainParticipant.set_discovery_listener: OK");
     }
 
     public static void main(String[] args) throws Exception {
