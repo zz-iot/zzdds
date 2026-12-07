@@ -167,6 +167,12 @@ pub const TcpConfig = struct {
     /// when multiple participants share one host, so it is opt-in.
     reuse_connection_by_host: bool = false,
 
+    /// TCP_NODELAY on every connection, so the OS sends each frame at once
+    /// rather than holding a short one back while earlier bytes are
+    /// unacknowledged (Nagle's algorithm). Each RTPS message is whole when
+    /// sent, so holding it back can only delay it.
+    no_delay: bool = true,
+
     /// Socket buffer sizes to request (bytes), for every connection. 0 = OS
     /// default, which most OSes grow with the connection's needs; a set
     /// size turns that off on Linux. macOS still resizes a connected

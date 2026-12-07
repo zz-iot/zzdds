@@ -268,6 +268,7 @@ interface_poll_interval_ms = 5000
 enabled = false               # user data over TCP; discovery stays on UDP
 bind_address = ""             # needs a concrete, reachable address when enabled
 reuse_connection_by_host = false
+no_delay = true               # TCP_NODELAY: send each RTPS message at once, without Nagle
 recv_buffer_size = 0          # bytes, per connection; 0 = OS default, which grows as needed
 send_buffer_size = 0
 

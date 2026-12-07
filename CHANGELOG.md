@@ -56,6 +56,8 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 - A DATA_FRAG shorter than the fragments it claims no longer marks the missing ones
   received: the reader could otherwise deliver a sample with uninitialized bytes in their
   place.
+- `transport.tcp.no_delay`, on by default, sets TCP_NODELAY on every connection: each
+  RTPS message is whole when sent, so Nagle's algorithm could only delay it.
 - Perf: `perf/transport-bench` measures latency, throughput and messages per sample of
   one reliable writer and reader in two processes, over UDP, TCP or shared memory, and
   `perf/run_transport_bench.py` tabulates them across sample sizes (`perf/README.md`).

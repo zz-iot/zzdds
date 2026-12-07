@@ -76,6 +76,9 @@ module zzdds {
         @default(FALSE) boolean enabled;
         @default("")    string  bind_address;
         @default(FALSE) boolean reuse_connection_by_host;
+        // TCP_NODELAY on every connection: each RTPS message is whole when
+        // sent, so Nagle's algorithm could only delay it.
+        @default(TRUE)  boolean no_delay;
         // As for UdpConfig, for every connection. Most OSes grow a TCP
         // buffer left at its default as the connection needs; a set size
         // turns that off on Linux. macOS still resizes a connected

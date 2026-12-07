@@ -116,6 +116,21 @@ fn socketAccept(fd: posix.socket_t, addr: *posix.sockaddr.storage, len: *posix.s
     return sock.handle(conn);
 }
 
+/// IPPROTO_TCP and TCP_NODELAY: the same on Linux, Windows, macOS and the
+/// BSDs.
+const IPPROTO_TCP: i32 = 6;
+const TCP_NODELAY: u32 = 1;
+
+/// Sets TCP_NODELAY on `fd` when `config` asks (TcpConfig.no_delay). Set on
+/// a listener too, though an accepted connection is set itself: not every
+/// OS passes it on.
+fn setNoDelay(fd: posix.socket_t, config: schema.TcpConfig) void {
+    if (!config.no_delay) return;
+    var one: c_int = 1;
+    if (c.setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, @ptrCast(&one), @sizeOf(c_int)) != 0)
+        log.transport.debug("tcp: TCP_NODELAY refused", .{});
+}
+
 /// Set SO_NOSIGPIPE on newly created sockets on macOS/BSD so that writes to a
 /// closed remote connection return EPIPE instead of raising SIGPIPE.
 fn setSockNoSigPipe(fd: posix.socket_t) void {
@@ -940,6 +955,7 @@ pub const TcpTransport = struct {
     /// Takes a connection accepted on a backend.
     fn adoptAccepted(self: *Self, fd: posix.socket_t, addr: *const posix.sockaddr.storage) void {
         setSockNoSigPipe(fd);
+        setNoDelay(fd, self.config);
         const remote = sockaddrToRemoteKey(@ptrCast(addr)) orelse return socketClose(fd);
         setNonblocking(fd) catch return socketClose(fd);
         const conn = self.alloc.create(TcpConnection) catch return socketClose(fd);
@@ -1713,6 +1729,7 @@ fn bindListenTcp(config: schema.TcpConfig, port: u16, family: AddrFamily) !posix
     var opt: i32 = 1;
     _ = std.c.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, &opt, @sizeOf(i32));
     setSockNoSigPipe(fd);
+    setNoDelay(fd, config);
     requestBuffers(fd, config, "listener", port);
 
     switch (family) {
@@ -1758,6 +1775,7 @@ fn dialConnection(alloc: std.mem.Allocator, key: RemoteKey, config: schema.TcpCo
     errdefer socketClose(fd);
 
     setSockNoSigPipe(fd);
+    setNoDelay(fd, config);
     requestBuffers(fd, config, "dial to", key.port);
     try setNonblocking(fd);
 
@@ -1840,6 +1858,40 @@ test "the configured buffer sizes reach the listener, a dialed connection and an
     try expectBufferSize(conn.fd, .send, 24576);
     try expectBufferSize(accepted_fd, .receive, 40960);
     try expectBufferSize(accepted_fd, .send, 24576);
+}
+
+fn noDelayOf(fd: posix.socket_t) !bool {
+    var v: c_int = 0;
+    var len: posix.socklen_t = @sizeOf(c_int);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, @ptrCast(&v), &len));
+    return v != 0;
+}
+
+test "no_delay sets TCP_NODELAY on a dialed connection and an accepted one, by default" {
+    for ([_]bool{ true, false }) |on| {
+        const config: schema.TcpConfig = .{ .no_delay = on };
+        const listener = try bindListenTcp(config, 0, .v4);
+        defer socketClose(listener);
+        var addr: posix.sockaddr.in = undefined;
+        var len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+        try std.testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+        var key: RemoteKey = .{ .addr = std.mem.zeroes([16]u8), .port = std.mem.bigToNative(u16, addr.port), .family = .v4 };
+        key.addr[0..4].* = .{ 127, 0, 0, 1 };
+        const conn = try dialConnection(std.testing.allocator, key, config);
+        defer {
+            socketClose(conn.fd);
+            std.testing.allocator.destroy(conn);
+        }
+        const accepted = c.accept(listener, null, null);
+        try std.testing.expect(accepted >= 0);
+        const accepted_fd = sock.handle(accepted);
+        defer socketClose(accepted_fd);
+        // As adoptAccepted sets it.
+        setNoDelay(accepted_fd, config);
+        try std.testing.expectEqual(on, try noDelayOf(conn.fd));
+        try std.testing.expectEqual(on, try noDelayOf(accepted_fd));
+    }
+    try std.testing.expect((schema.TcpConfig{}).no_delay);
 }
 
 test "locatorToRemoteKey round-trip" {
