@@ -682,11 +682,17 @@ const Event = struct {
         self.cond.broadcast();
     }
 
-    /// Whether it was set within `timeout_ns`.
+    /// Whether it was set within `timeout_ns`. A wake before the deadline
+    /// with the event unset waits again.
     fn waitFor(self: *Event, timeout_ns: u64) bool {
+        const deadline = zzdds.util.time.monotonicNs() + @as(i64, @intCast(timeout_ns));
         self.mu.lock();
         defer self.mu.unlock();
-        if (!self.is_set) self.cond.timedWaitNs(&self.mu, timeout_ns) catch {};
+        while (!self.is_set) {
+            const left = deadline - zzdds.util.time.monotonicNs();
+            if (left <= 0) break;
+            self.cond.timedWaitNs(&self.mu, @intCast(left)) catch {};
+        }
         return self.is_set;
     }
 };
@@ -738,7 +744,11 @@ test "a discovery status listener removed from another thread is removed once it
         }
     };
     var remove: Remove = .{};
-    const remover = try std.Thread.spawn(.{}, Remove.run, .{ &remove, zp, &blocking });
+    const remover = std.Thread.spawn(.{}, Remove.run, .{ &remove, zp, &blocking }) catch |err| {
+        blocking.release.set();
+        driver.join();
+        return err;
+    };
     // Without the wait, removal returns while the call is still blocked.
     const returned_early = remove.done.waitFor(200 * std.time.ns_per_ms);
     blocking.release.set();

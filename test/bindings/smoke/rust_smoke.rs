@@ -172,6 +172,21 @@ impl ext::DataReaderListenerEx for StatusListener {
     }
 }
 
+struct DiscoveryListener {
+    called: Arc<Event>,
+    first: Mutex<Option<(ext::DiscoveryStatus, bool)>>,
+}
+
+impl ext::DiscoveryStatusListener for DiscoveryListener {
+    fn on_discovery_status(&self, participant: Option<DDS::DomainParticipant>, status: ext::DiscoveryStatus) {
+        let mut first = self.first.lock().unwrap();
+        if first.is_none() {
+            *first = Some((status, participant.is_some()));
+        }
+        self.called.set();
+    }
+}
+
 struct CftListener {
     ready: Arc<Event>,
     got: Arc<Event>,
@@ -295,6 +310,34 @@ fn main() {
         assert_eq!(BindingSmokeStatusTypeSupport::register(dp), DDS::RETCODE_OK);
         assert_eq!(BindingSmokeBlobTypeSupport::register(dp), DDS::RETCODE_OK);
         assert_eq!(BindingSmokeBigKeyTypeSupport::register(dp), DDS::RETCODE_OK);
+    }
+
+    // ── Discovery status & DiscoveryStatusListener (no broker) ───────────────
+    {
+        let zdp = runtime::as_zzdds_participant(&dp_w).expect("dp_w ext");
+        let mut status = ext::DiscoveryStatus::default();
+        assert_eq!(zdp.get_discovery_status(&mut status), DDS::RETCODE_OK);
+        assert_eq!(status.phase, ext::DiscoveryPhase::DISCOVERY_DISABLED);
+        let called = Event::new();
+        let listener = Arc::new(DiscoveryListener {
+            called: Arc::clone(&called),
+            first: Mutex::new(None),
+        });
+        assert_eq!(zdp.set_discovery_listener(Some(listener.clone())), DDS::RETCODE_OK);
+        assert!(called.wait_timeout(Duration::from_secs(20)), "discovery listener told the status");
+        {
+            let first = listener.first.lock().unwrap();
+            let (seen, named) = first.as_ref().expect("first status");
+            assert_eq!(seen.phase, ext::DiscoveryPhase::DISCOVERY_DISABLED);
+            assert_eq!(seen.revision, 0);
+            assert!(*named, "discovery listener named the participant");
+        }
+        let got = zdp.get_discovery_listener().expect("get_discovery_listener");
+        assert_eq!(Arc::as_ptr(&got) as *const (), Arc::as_ptr(&listener) as *const ());
+        drop(got);
+        assert_eq!(zdp.set_discovery_listener(None), DDS::RETCODE_OK);
+        assert!(zdp.get_discovery_listener().is_none());
+        println!("  [0b] Discovery status & DiscoveryStatusListener OK");
     }
 
     let pub_qos = DDS::PublisherQos::default();
