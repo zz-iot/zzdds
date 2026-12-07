@@ -1076,12 +1076,12 @@ fn zzdds_ExecutionRuntime_attach_external_loop(runtime: ?*anyopaque, loop: ?*con
     return rt.attachExternalLoop((loop orelse return DDS.RETCODE_BAD_PARAMETER).*);
 }
 
-fn zzdds_ExecutionRuntime_service(runtime: ?*anyopaque, max_turns: u32, result: ?*ZZDDS.DriveResultCAbi) callconv(.c) DDS.ReturnCode_t {
+fn zzdds_ExecutionRuntime_service(runtime: ?*anyopaque, max_turns: u32, result: ?*ZZDDS.DriveResult) callconv(.c) DDS.ReturnCode_t {
     const rt = externalRuntimeOf(runtime) orelse return DDS.RETCODE_BAD_PARAMETER;
     const out = result orelse return DDS.RETCODE_BAD_PARAMETER;
     var r: ZZDDS.DriveResult = .{};
     const rc = rt.service(max_turns, &r);
-    if (rc == DDS.RETCODE_OK) ZZDDS.DriveResultToCAbi(&r, out);
+    if (rc == DDS.RETCODE_OK) out.* = r;
     return rc;
 }
 
