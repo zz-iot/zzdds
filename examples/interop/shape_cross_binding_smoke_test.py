@@ -57,8 +57,9 @@ CPP_DIR = REPO_ROOT / "cpp" / "shape"
 JAVA_DIR = REPO_ROOT / "java" / "shape"
 JAVA_CP = JAVA_DIR / "build" / "classes"
 PYTHON_DIR = REPO_ROOT / "python" / "shape"
+RUST_DIR = REPO_ROOT / "rust" / "shape"
 
-LANGS = ("zig", "c", "cpp", "java", "python")
+LANGS = ("zig", "c", "cpp", "java", "python", "rust")
 
 MATCHED_RE = re.compile(r"^Square\s+[A-Za-z_]+\s+\d{3}\s+\d{3}\s+\[\d+\]", re.MULTILINE)
 
@@ -101,10 +102,18 @@ def build_all(zig_out: Path) -> bool:
         print(f"FAIL: python/shape build -- see {py_log_dir}/build.log", file=sys.stderr)
         return False
 
+    print("== Building rust/shape ==")
+    rs_log_dir = RUST_DIR / "build"
+    rs_log_dir.mkdir(parents=True, exist_ok=True)
+    if not run_build([sys.executable, str(RUST_DIR / "build.py")], cwd=RUST_DIR, log_path=rs_log_dir / "build.log", env=env):
+        print(f"FAIL: rust/shape build -- see {rs_log_dir}/build.log", file=sys.stderr)
+        return False
+
     for bin_ in (
         executable_path(ZIG_DIR / "zig-out" / "bin" / "shape_main"),
         executable_path(C_DIR / "build" / "shape_main"),
         executable_path(CPP_DIR / "build" / "shape_main"),
+        executable_path(RUST_DIR / "build" / "shape_main"),
     ):
         if not bin_.is_file():
             print(f"FAIL: expected binary not found: {bin_}", file=sys.stderr)
@@ -122,6 +131,7 @@ def base_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "shape_main"))],
         "java": java_cmd(zig_out, JAVA_CP, "ShapeMain"),
         "python": python_cmd(PYTHON_DIR / "shape_main.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "shape_main"))],
     }[lang]
 
 

@@ -50,8 +50,9 @@ CPP_DIR = REPO_ROOT / "cpp" / "hello_world"
 JAVA_DIR = REPO_ROOT / "java" / "hello_world"
 JAVA_CP = JAVA_DIR / "build" / "classes"
 PYTHON_DIR = REPO_ROOT / "python" / "hello_world"
+RUST_DIR = REPO_ROOT / "rust" / "hello_world"
 
-LANGS = ("zig", "c", "cpp", "java", "python")
+LANGS = ("zig", "c", "cpp", "java", "python", "rust")
 
 
 def build_all(zig_out: Path) -> bool:
@@ -92,6 +93,13 @@ def build_all(zig_out: Path) -> bool:
         print(f"FAIL: python/hello_world build -- see {py_log_dir}/build.log", file=sys.stderr)
         return False
 
+    print("== Building rust/hello_world ==")
+    rs_log_dir = RUST_DIR / "build"
+    rs_log_dir.mkdir(parents=True, exist_ok=True)
+    if not run_build([sys.executable, str(RUST_DIR / "build.py")], cwd=RUST_DIR, log_path=rs_log_dir / "build.log", env=env):
+        print(f"FAIL: rust/hello_world build -- see {rs_log_dir}/build.log", file=sys.stderr)
+        return False
+
     for bin_ in (
         executable_path(ZIG_DIR / "zig-out" / "bin" / "hello_world_pub"),
         executable_path(ZIG_DIR / "zig-out" / "bin" / "hello_world_sub"),
@@ -99,6 +107,8 @@ def build_all(zig_out: Path) -> bool:
         executable_path(C_DIR / "build" / "hello_world_sub"),
         executable_path(CPP_DIR / "build" / "hello_world_pub"),
         executable_path(CPP_DIR / "build" / "hello_world_sub"),
+        executable_path(RUST_DIR / "build" / "hello_world_pub"),
+        executable_path(RUST_DIR / "build" / "hello_world_sub"),
     ):
         if not bin_.is_file():
             print(f"FAIL: expected binary not found: {bin_}", file=sys.stderr)
@@ -116,6 +126,7 @@ def pub_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "hello_world_pub"))],
         "java": java_cmd(zig_out, JAVA_CP, "Publisher"),
         "python": python_cmd(PYTHON_DIR / "publisher.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "hello_world_pub"))],
     }[lang]
 
 
@@ -126,6 +137,7 @@ def sub_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "hello_world_sub"))],
         "java": java_cmd(zig_out, JAVA_CP, "Subscriber"),
         "python": python_cmd(PYTHON_DIR / "subscriber.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "hello_world_sub"))],
     }[lang]
 
 

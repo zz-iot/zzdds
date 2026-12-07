@@ -303,13 +303,13 @@ pub fn build(b: *std.Build) void {
     const cpp_binding = b.option(bool, "cpp-binding", "Generate C++ language binding (implies -Dc-binding)") orelse false;
     const java_binding = b.option(bool, "java-binding", "Generate Java language binding") orelse false;
     const python_binding = b.option(bool, "python-binding", "Generate Python 3.11+ abi3 language binding") orelse false;
+    const rust_binding = b.option(bool, "rust-binding", "Generate Rust language binding") orelse false;
     const package_version = b.option([]const u8, "release-version", "Override version embedded in built SDK artifacts (defaults to build.zig.zon)") orelse zzdds_version;
     // const dotnet_binding = b.option(bool, "dotnet-binding", ...) orelse false;  // TODO
-    // const rust_binding   = b.option(bool, "rust-binding",   ...) orelse false;  // TODO
 
-    // C ABI layer is a shared prerequisite for C, C++, Java, Python, .NET, Rust zig-ffi
-    // — Java's JNI and Python's abi3 bridges link against libzzdds/dcps.h the same way C/C++ do.
-    const need_c_abi = c_binding or cpp_binding or java_binding or python_binding;
+    // C ABI layer is a shared prerequisite for C, C++, Java, Python, .NET, Rust
+    // — Java's JNI, Python's abi3, and Rust FFI link against libzzdds/dcps.h the same way C/C++ do.
+    const need_c_abi = c_binding or cpp_binding or java_binding or python_binding or rust_binding;
     const cdr_lib = if (need_c_abi) cdrLibrary(b, zidl_dep, runtime.codec, target, optimize, sanitize_thread) else null;
 
     // Hoisted out of the `if (need_c_abi)` block below so the Java binding
@@ -1995,6 +1995,203 @@ pub fn build(b: *std.Build) void {
             }
         } else {
             std.log.warn("Python.h not found — skipping _zzdds_py abi3 C extension", .{});
+        }
+    }
+
+    if (rust_binding) {
+        const gen_dcps_rs = b.addRunArtifact(zidl_exe);
+        gen_dcps_rs.addArgs(&.{
+            "-b",                         "rust",
+            "--no-typesupport",           "--generate-interfaces",
+            "--handle-retire-hook",       "zzdds_handle_retire",
+            "--handle-retire-query",      "zzdds_handle_retire_is_retired",
+            "--listener-failure-report",  "zzdds_listener_invocation_failed",
+            "--rust-c-api-cdr-allocator", "-o",
+        });
+        const gen_rs_dir = gen_dcps_rs.addOutputDirectoryArg("zzdds-rust-binding");
+        if (xtypes) gen_dcps_rs.addArgs(&.{ "-D", "ZZDDS_XTYPES" });
+        gen_dcps_rs.addFileArg(dcps_idl);
+        gen_only_step.dependOn(&gen_dcps_rs.step);
+
+        const gen_zzdds_ext_rs = b.addRunArtifact(zidl_exe);
+        gen_zzdds_ext_rs.addArgs(&.{
+            "-b",                         "rust",
+            "--no-typesupport",           "--generate-interfaces",
+            "--rust-import-module",       "DDS=crate::dcps::DDS",
+            "--handle-retire-hook",       "zzdds_handle_retire",
+            "--handle-retire-query",      "zzdds_handle_retire_is_retired",
+            "--listener-failure-report",  "zzdds_listener_invocation_failed",
+            "--rust-c-api-cdr-allocator", "-I",
+        });
+        gen_zzdds_ext_rs.addDirectoryArg(b.path("idl"));
+        gen_zzdds_ext_rs.addArg("-o");
+        const gen_zzdds_ext_rs_dir = gen_zzdds_ext_rs.addOutputDirectoryArg("zzdds-ext-rust-binding");
+        gen_zzdds_ext_rs.addFileArg(b.path("idl/zzdds.idl"));
+        gen_only_step.dependOn(&gen_zzdds_ext_rs.step);
+
+        // Install Cargo crates → zig-out/rust/zzdds/ and zig-out/rust/zidl-cdr/
+        const install_rs_cargo = b.addInstallFileWithDir(b.path("rust_runtime/Cargo.toml"), .{ .custom = "rust/zzdds" }, "Cargo.toml");
+        const install_rs_build = b.addInstallFileWithDir(b.path("rust_runtime/build.rs"), .{ .custom = "rust/zzdds" }, "build.rs");
+        const install_rs_lib = b.addInstallFileWithDir(b.path("rust_runtime/src/lib.rs"), .{ .custom = "rust/zzdds/src" }, "lib.rs");
+        const install_rs_rt = b.addInstallFileWithDir(b.path("rust_runtime/src/runtime.rs"), .{ .custom = "rust/zzdds/src" }, "runtime.rs");
+        const install_rs_dcps = b.addInstallFileWithDir(gen_rs_dir.path(b, "dcps.rs"), .{ .custom = "rust/zzdds/src" }, "dcps.rs");
+        const install_rs_ext = b.addInstallFileWithDir(gen_zzdds_ext_rs_dir.path(b, "zzdds.rs"), .{ .custom = "rust/zzdds/src" }, "ext_gen.rs");
+        const install_zidl_cdr_rs_toml = b.addInstallFileWithDir(
+            zidl_dep.path("packages/zidl-cdr-rust/Cargo.toml"),
+            .{ .custom = "rust/zidl-cdr" },
+            "Cargo.toml",
+        );
+        const install_zidl_cdr_rs_src = b.addInstallDirectory(.{
+            .source_dir = zidl_dep.path("packages/zidl-cdr-rust/src"),
+            .install_dir = .{ .custom = "rust/zidl-cdr" },
+            .install_subdir = "src",
+        });
+        b.getInstallStep().dependOn(&install_rs_cargo.step);
+        b.getInstallStep().dependOn(&install_rs_build.step);
+        b.getInstallStep().dependOn(&install_rs_lib.step);
+        b.getInstallStep().dependOn(&install_rs_rt.step);
+        b.getInstallStep().dependOn(&install_rs_dcps.step);
+        b.getInstallStep().dependOn(&install_rs_ext.step);
+        b.getInstallStep().dependOn(&install_zidl_cdr_rs_toml.step);
+        b.getInstallStep().dependOn(&install_zidl_cdr_rs_src.step);
+
+        if (b.findProgram(.{ .names = &.{"rustc"} })) |rustc_path| {
+            // Compile zidl_cdr rlib
+            const build_zidl_cdr_rlib = b.addSystemCommand(&.{
+                rustc_path,
+                "--edition",
+                "2021",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "zidl_cdr",
+                "--cfg",
+                "feature=\"std\"",
+            });
+            build_zidl_cdr_rlib.addFileArg(zidl_dep.path("packages/zidl-cdr-rust/src/lib.rs"));
+            build_zidl_cdr_rlib.addArg("-o");
+            const zidl_cdr_rlib = build_zidl_cdr_rlib.addOutputFileArg("libzidl_cdr.rlib");
+
+            // Stage zzdds crate sources into a cache dir and compile libzzdds_rs.rlib
+            const stage_zzdds_rs = b.addWriteFiles();
+            const staged_lib_rs = stage_zzdds_rs.addCopyFile(b.path("rust_runtime/src/lib.rs"), "lib.rs");
+            _ = stage_zzdds_rs.addCopyFile(b.path("rust_runtime/src/runtime.rs"), "runtime.rs");
+            _ = stage_zzdds_rs.addCopyFile(gen_rs_dir.path(b, "dcps.rs"), "dcps.rs");
+            _ = stage_zzdds_rs.addCopyFile(gen_zzdds_ext_rs_dir.path(b, "zzdds.rs"), "ext_gen.rs");
+
+            const build_zzdds_rlib = b.addSystemCommand(&.{
+                rustc_path,
+                "--edition",
+                "2021",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "zzdds",
+            });
+            build_zzdds_rlib.addFileArg(staged_lib_rs);
+            build_zzdds_rlib.addPrefixedFileArg("--extern=zidl_cdr=", zidl_cdr_rlib);
+            build_zzdds_rlib.addArg("-o");
+            const zzdds_rlib = build_zzdds_rlib.addOutputFileArg("libzzdds_rs.rlib");
+
+            // C layout probe static library verifying dcps.h / zzdds.h / zidl_allocator.h ABI
+            const probe_mod = b.createModule(.{
+                .root_source_file = null,
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            });
+            probe_mod.addCSourceFile(.{
+                .file = b.path("test/bindings/smoke/rust_layout_probe.c"),
+                .flags = &.{
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wno-unused-command-line-argument",
+                    "-fno-sanitize=undefined",
+                    "-fno-stack-protector",
+                },
+            });
+            probe_mod.addIncludePath(gen_c_dir_for_reuse.?);
+            probe_mod.addIncludePath(gen_zzdds_c_dir_for_reuse.?);
+            probe_mod.addIncludePath(zidl_dep.path("packages/zidl-cdr/include"));
+            const probe_lib = b.addLibrary(.{
+                .name = "zzdds_rust_layout_probe",
+                .linkage = .static,
+                .root_module = probe_mod,
+            });
+
+            // Generate binding_smoke.rs with --generate-zzdds-wrappers
+            const gen_smoke_rs = b.addRunArtifact(zidl_exe);
+            gen_smoke_rs.addArgs(&.{ "-b", "rust", "--generate-zzdds-wrappers", "-o" });
+            const gen_smoke_rs_dir = gen_smoke_rs.addOutputDirectoryArg("zzdds-rust-binding-smoke");
+            gen_smoke_rs.addFileArg(smoke_idl);
+
+            const stage_smoke_rs = b.addWriteFiles();
+            const staged_smoke_main = stage_smoke_rs.addCopyFile(b.path("test/bindings/smoke/rust_smoke.rs"), "rust_smoke.rs");
+            _ = stage_smoke_rs.addCopyFile(gen_smoke_rs_dir.path(b, "binding_smoke.rs"), "binding_smoke.rs");
+
+            const rs_lib_dir: std.Build.LazyPath = .{ .relative = .{
+                .base = if (target.result.os.tag == .windows) .install_bin else .install_lib,
+            } };
+            const rs_link_dir: std.Build.LazyPath = .{ .relative = .{
+                .base = .install_lib,
+            } };
+
+            const build_rust_smoke = b.addSystemCommand(&.{
+                rustc_path,
+                "--edition",
+                "2021",
+            });
+            build_rust_smoke.addFileArg(staged_smoke_main);
+            build_rust_smoke.addPrefixedFileArg("--extern=zidl_cdr=", zidl_cdr_rlib);
+            build_rust_smoke.addPrefixedFileArg("--extern=zzdds=", zzdds_rlib);
+            build_rust_smoke.addArg("-L");
+            build_rust_smoke.addPrefixedDirectoryArg("native=", rs_link_dir);
+            build_rust_smoke.addArgs(&.{ "-l", "zzdds" });
+            if (target.result.os.tag == .windows) {
+                // Native config parsing inside libzzdds needs more than MSVC's default 1 MiB stack.
+                build_rust_smoke.addArgs(&.{ "-C", "link-arg=/STACK:8388608" });
+            } else {
+                build_rust_smoke.addArg("-C");
+                build_rust_smoke.addPrefixedDirectoryArg("link-arg=-Wl,-rpath,", rs_lib_dir);
+            }
+            build_rust_smoke.addArg("-L");
+            build_rust_smoke.addPrefixedDirectoryArg("native=", probe_lib.getEmittedBinDirectory());
+            build_rust_smoke.addArgs(&.{ "-l", "static=zzdds_rust_layout_probe" });
+            build_rust_smoke.addArg("-o");
+            const rust_smoke_bin = build_rust_smoke.addOutputFileArg(
+                if (target.result.os.tag == .windows) "zzdds-rust-smoke.exe" else "zzdds-rust-smoke",
+            );
+            build_rust_smoke.step.dependOn(&probe_lib.step);
+            build_rust_smoke.step.dependOn(zzdds_lib_install_step.?);
+
+            const rs_launcher = b.addExecutable(.{
+                .name = "run-with-library-path-rs",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("tools/run_with_library_path.zig"),
+                    .target = b.graph.host,
+                    .optimize = .ReleaseSafe,
+                }),
+            });
+            const run_rs_smoke = b.addRunArtifact(rs_launcher);
+            run_rs_smoke.addDirectoryArg2(rs_lib_dir, .{ .make_absolute = true });
+            run_rs_smoke.addFileArg(rust_smoke_bin);
+            run_rs_smoke.step.dependOn(zzdds_lib_install_step.?);
+            run_rs_smoke.step.dependOn(&install_rs_cargo.step);
+            run_rs_smoke.step.dependOn(&install_rs_build.step);
+            run_rs_smoke.step.dependOn(&install_rs_lib.step);
+            run_rs_smoke.step.dependOn(&install_rs_rt.step);
+            run_rs_smoke.step.dependOn(&install_rs_dcps.step);
+            run_rs_smoke.step.dependOn(&install_rs_ext.step);
+            run_rs_smoke.step.dependOn(&install_zidl_cdr_rs_toml.step);
+            run_rs_smoke.step.dependOn(&install_zidl_cdr_rs_src.step);
+            binding_smoke_step.dependOn(&run_rs_smoke.step);
+
+            const rs_smoke_step = b.step("test-rust-smoke", "Run end-to-end Rust binding smoke test");
+            rs_smoke_step.dependOn(&run_rs_smoke.step);
+        } else {
+            std.log.warn("rustc not found — skipping Rust binding smoke test", .{});
         }
     }
 

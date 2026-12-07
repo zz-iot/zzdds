@@ -124,6 +124,136 @@ def python_build_idl(zig_out: Path, idl_path: Path, out_dir: Path, *, wrappers: 
     return proc.returncode
 
 
+def rust_build_rlibs(zig_out: Path, cache_dir: Path) -> tuple[Path, Path] | None:
+    """Compile zidl_cdr and zzdds rlibs once from zig_out/rust into cache_dir."""
+    if not require_tool("rustc"):
+        return None
+    cdr_src = zig_out / "rust" / "zidl-cdr" / "src" / "lib.rs"
+    zzdds_src = zig_out / "rust" / "zzdds" / "src" / "lib.rs"
+    if not require_path(cdr_src, "Build zzdds with -Drust-binding=true first."):
+        return None
+    if not require_path(zzdds_src, "Build zzdds with -Drust-binding=true first."):
+        return None
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cdr_rlib = cache_dir / "libzidl_cdr.rlib"
+    zzdds_rlib = cache_dir / "libzzdds_rs.rlib"
+    stamp_file = cache_dir / "stamp.txt"
+
+    inputs = [
+        *sorted((zig_out / "rust" / "zidl-cdr" / "src").rglob("*.rs")),
+        *sorted((zig_out / "rust" / "zzdds" / "src").rglob("*.rs")),
+    ]
+    newest_mtime = max((p.stat().st_mtime_ns for p in inputs), default=0)
+    stamp = f"{zig_out.resolve()}:{newest_mtime}"
+    if (
+        cdr_rlib.is_file()
+        and zzdds_rlib.is_file()
+        and stamp_file.is_file()
+        and stamp_file.read_text() == stamp
+    ):
+        return cdr_rlib, zzdds_rlib
+
+    rc = subprocess.run(
+        [
+            "rustc",
+            "--edition",
+            "2021",
+            "--crate-type",
+            "rlib",
+            "--crate-name",
+            "zidl_cdr",
+            "--cfg",
+            'feature="std"',
+            str(cdr_src),
+            "-o",
+            str(cdr_rlib),
+        ]
+    ).returncode
+    if rc != 0:
+        return None
+
+    rc = subprocess.run(
+        [
+            "rustc",
+            "--edition",
+            "2021",
+            "--crate-type",
+            "rlib",
+            "--crate-name",
+            "zzdds",
+            str(zzdds_src),
+            f"--extern=zidl_cdr={cdr_rlib}",
+            "-o",
+            str(zzdds_rlib),
+        ]
+    ).returncode
+    if rc != 0:
+        return None
+
+    stamp_file.write_text(stamp)
+    return cdr_rlib, zzdds_rlib
+
+
+def rust_build_example(
+    zig_out: Path,
+    example_dir: Path,
+    idl_paths: list[Path],
+    bins: list[tuple[str, Path]],
+    *,
+    wrappers: bool = True,
+) -> int:
+    """Generate Rust IDL wrappers and compile binaries for a Rust example/test."""
+    zidl = executable_path(zig_out / "bin" / "zidl")
+    if not require_path(zidl, "Build zzdds with -Drust-binding=true first."):
+        return 1
+    rlibs = rust_build_rlibs(zig_out, example_dir.parent / ".rlib-cache")
+    if rlibs is None:
+        return 1
+    cdr_rlib, zzdds_rlib = rlibs
+
+    build_dir = example_dir / "build"
+    gen_dir = build_dir / "gen"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+
+    for idl_path in idl_paths:
+        cmd = [str(zidl), "-b", "rust"]
+        if wrappers:
+            cmd.append("--generate-zzdds-wrappers")
+        cmd.extend(["-o", str(gen_dir), str(idl_path)])
+        rc = subprocess.run(cmd).returncode
+        if rc != 0:
+            return rc
+
+    lib_dir = (zig_out / "lib").resolve()
+    for bin_name, src_path in bins:
+        out_bin = build_dir / (bin_name + (".exe" if sys.platform == "win32" else ""))
+        cmd = [
+            "rustc",
+            "--edition",
+            "2021",
+            str(src_path),
+            "-L",
+            f"dependency={cdr_rlib.parent}",
+            f"--extern=zidl_cdr={cdr_rlib}",
+            f"--extern=zzdds={zzdds_rlib}",
+            "-L",
+            f"native={lib_dir}",
+            "-l",
+            "zzdds",
+        ]
+        if sys.platform == "win32":
+            # Native config parsing inside libzzdds needs more than MSVC's default 1 MiB stack.
+            cmd.extend(["-C", "link-arg=/STACK:8388608"])
+        else:
+            cmd.extend(["-C", f"link-arg=-Wl,-rpath,{lib_dir}"])
+        cmd.extend(["-o", str(out_bin)])
+        rc = subprocess.run(cmd).returncode
+        if rc != 0:
+            return rc
+    return 0
+
+
 def java_classpath(zig_out: Path, *entries: Path) -> str:
     """Add the SDK's codec JAR; old inline-codec SDKs have none."""
     override = os.environ.get("ZIDL_CDR_JAR")

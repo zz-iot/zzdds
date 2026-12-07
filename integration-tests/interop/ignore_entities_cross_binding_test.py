@@ -120,22 +120,25 @@ CPP_DIR = SUITE_ROOT / "cpp" / "ignore-entities"
 JAVA_DIR = SUITE_ROOT / "java" / "ignore-entities"
 JAVA_CP = JAVA_DIR / "build" / "classes"
 PYTHON_DIR = SUITE_ROOT / "python" / "ignore-entities"
+RUST_DIR = SUITE_ROOT / "rust" / "ignore-entities"
 
-LANGS = ("zig", "c", "cpp", "java", "python")
+LANGS = ("zig", "c", "cpp", "java", "python", "rust")
 
 # Self-test per language (ignorer/peer/bystander all the same binding),
 # plus a cross-binding rotation covering every language in every one of the
-# three roles at least once -- 10 triples total, matching every other
-# scenario's 10-pair sizing.
+# three roles at least once -- 12 triples total, matching every other
+# scenario's 12-pair sizing.
 TRIPLES = [
     ("zig", "zig", "zig"),
     ("c", "c", "c"),
     ("cpp", "cpp", "cpp"),
     ("java", "java", "java"),
     ("python", "python", "python"),
+    ("rust", "rust", "rust"),
     ("zig", "java", "python"),
-    ("java", "python", "cpp"),
-    ("python", "cpp", "c"),
+    ("java", "python", "rust"),
+    ("python", "rust", "cpp"),
+    ("rust", "cpp", "c"),
     ("cpp", "c", "zig"),
     ("c", "zig", "java"),
 ]
@@ -179,6 +182,13 @@ def build_all(zig_out: Path) -> bool:
         print(f"FAIL: python/ignore-entities build -- see {py_log_dir}/build.log", file=sys.stderr)
         return False
 
+    print("== Building rust/ignore-entities ==")
+    rs_log_dir = RUST_DIR / "build"
+    rs_log_dir.mkdir(parents=True, exist_ok=True)
+    if not run_build([sys.executable, str(RUST_DIR / "build.py")], cwd=RUST_DIR, log_path=rs_log_dir / "build.log", env=env):
+        print(f"FAIL: rust/ignore-entities build -- see {rs_log_dir}/build.log", file=sys.stderr)
+        return False
+
     for bin_ in (
         executable_path(ZIG_DIR / "zig-out" / "bin" / "ignore_entities_ignorer"),
         executable_path(ZIG_DIR / "zig-out" / "bin" / "ignore_entities_peer"),
@@ -189,6 +199,9 @@ def build_all(zig_out: Path) -> bool:
         executable_path(CPP_DIR / "build" / "ignore_entities_ignorer"),
         executable_path(CPP_DIR / "build" / "ignore_entities_peer"),
         executable_path(CPP_DIR / "build" / "ignore_entities_bystander"),
+        executable_path(RUST_DIR / "build" / "ignore_entities_ignorer"),
+        executable_path(RUST_DIR / "build" / "ignore_entities_peer"),
+        executable_path(RUST_DIR / "build" / "ignore_entities_bystander"),
     ):
         if not bin_.is_file():
             print(f"FAIL: expected binary not found: {bin_}", file=sys.stderr)
@@ -206,6 +219,7 @@ def ignorer_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "ignore_entities_ignorer"))],
         "java": java_cmd(zig_out, JAVA_CP, "Ignorer"),
         "python": python_cmd(PYTHON_DIR / "ignorer.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "ignore_entities_ignorer"))],
     }[lang]
 
 
@@ -216,6 +230,7 @@ def peer_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "ignore_entities_peer"))],
         "java": java_cmd(zig_out, JAVA_CP, "Peer"),
         "python": python_cmd(PYTHON_DIR / "peer.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "ignore_entities_peer"))],
     }[lang]
 
 
@@ -226,6 +241,7 @@ def bystander_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "ignore_entities_bystander"))],
         "java": java_cmd(zig_out, JAVA_CP, "Bystander"),
         "python": python_cmd(PYTHON_DIR / "bystander.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "ignore_entities_bystander"))],
     }[lang]
 
 

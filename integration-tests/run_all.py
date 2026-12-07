@@ -96,9 +96,10 @@ def main() -> int:
     cpp_binding = (zig_out / "src" / "dcps_impl.cpp").is_file()
     java_binding = (zig_out / "java").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
     python_binding = (zig_out / "python" / "zzdds").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
+    rust_binding = (zig_out / "rust" / "zzdds").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
 
     print(f"ZZDDS_ZIG_OUT={zig_out}")
-    print(f"Detected: c-binding={int(c_binding)} cpp-binding={int(cpp_binding)} java-binding={int(java_binding)} python-binding={int(python_binding)}")
+    print(f"Detected: c-binding={int(c_binding)} cpp-binding={int(cpp_binding)} java-binding={int(java_binding)} python-binding={int(python_binding)} rust-binding={int(rust_binding)}")
     if strict:
         print("Mode: --strict (missing prerequisites are failures)")
     print()
@@ -130,8 +131,14 @@ def main() -> int:
     else:
         skip_or_fail("python", "zzdds not built with -Dpython-binding=true (missing python/zzdds/ or bin/zidl)", strict)
 
-    all_bindings = c_binding and cpp_binding and java_binding and python_binding
-    all_bindings_reason = "needs c-binding, cpp-binding, java-binding, and python-binding"
+    # ── Rust ─────────────────────────────────────────────────────────────
+    if rust_binding:
+        run_section("rust", lambda: run_script(SCRIPT_DIR / "rust" / "build_all.py", env=env))
+    else:
+        skip_or_fail("rust", "zzdds not built with -Drust-binding=true (missing rust/zzdds/ or bin/zidl)", strict)
+
+    all_bindings = c_binding and cpp_binding and java_binding and python_binding and rust_binding
+    all_bindings_reason = "needs c-binding, cpp-binding, java-binding, python-binding, and rust-binding"
 
     # ── Coherent-sets cross-binding interop ──────────────────────────────
     if all_bindings:

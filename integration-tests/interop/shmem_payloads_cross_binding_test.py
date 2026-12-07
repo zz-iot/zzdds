@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""shmem-payloads cross-binding integration test: builds all five
-shmem-payloads ports (zig, c, cpp, java, python), then runs them as
+"""shmem-payloads cross-binding integration test: builds all six
+shmem-payloads ports (zig, c, cpp, java, python, rust), then runs them as
 processes on this host with shared memory and payloads by reference enabled
 (docs/design/shmem-payload-segments.md), each run in its own directory whose
 zzdds.toml turns them on, with a short lease so a killed participant's
@@ -66,8 +66,9 @@ CPP_DIR = SUITE_ROOT / "cpp" / "shmem-payloads"
 JAVA_DIR = SUITE_ROOT / "java" / "shmem-payloads"
 JAVA_CP = JAVA_DIR / "build" / "classes"
 PYTHON_DIR = SUITE_ROOT / "python" / "shmem-payloads"
+RUST_DIR = SUITE_ROOT / "rust" / "shmem-payloads"
 
-LANGS = ("zig", "c", "cpp", "java", "python")
+LANGS = ("zig", "c", "cpp", "java", "python", "rust")
 
 # (subscriber, publisher): self-test per language, plus a cross-binding cycle
 # covering every language as both -- raw_loan_cross_binding_smoke_test.py's
@@ -78,9 +79,11 @@ PAIRS = [
     ("cpp", "cpp"),
     ("java", "java"),
     ("python", "python"),
+    ("rust", "rust"),
     ("zig", "java"),
     ("java", "python"),
-    ("python", "cpp"),
+    ("python", "rust"),
+    ("rust", "cpp"),
     ("cpp", "c"),
     ("c", "zig"),
 ]
@@ -91,7 +94,8 @@ BEST_EFFORT_PAIRS = [
     ("c", "cpp"),
     ("cpp", "java"),
     ("java", "python"),
-    ("python", "zig"),
+    ("python", "rust"),
+    ("rust", "zig"),
 ]
 
 # (publisher, killed reader, late reader).
@@ -99,8 +103,9 @@ READER_KILLED = [
     ("zig", "c", "java"),
     ("c", "zig", "python"),
     ("cpp", "java", "zig"),
-    ("java", "python", "cpp"),
-    ("python", "cpp", "c"),
+    ("java", "python", "rust"),
+    ("python", "rust", "cpp"),
+    ("rust", "cpp", "c"),
 ]
 
 # (publisher, killed; reader outliving it).
@@ -109,7 +114,8 @@ WRITER_KILLED = [
     ("c", "zig"),
     ("cpp", "java"),
     ("java", "python"),
-    ("python", "cpp"),
+    ("python", "rust"),
+    ("rust", "cpp"),
 ]
 
 # Shared memory with payloads by reference (the default once enabled), a
@@ -165,6 +171,13 @@ def build_all(zig_out: Path) -> bool:
         print(f"FAIL: python/shmem-payloads build -- see {py_log_dir}/build.log", file=sys.stderr)
         return False
 
+    print("== Building rust/shmem-payloads ==")
+    rs_log_dir = RUST_DIR / "build"
+    rs_log_dir.mkdir(parents=True, exist_ok=True)
+    if not run_build([sys.executable, str(RUST_DIR / "build.py")], cwd=RUST_DIR, log_path=rs_log_dir / "build.log", env=env):
+        print(f"FAIL: rust/shmem-payloads build -- see {rs_log_dir}/build.log", file=sys.stderr)
+        return False
+
     for bin_ in (
         executable_path(ZIG_DIR / "zig-out" / "bin" / "shmem_payloads_publisher"),
         executable_path(ZIG_DIR / "zig-out" / "bin" / "shmem_payloads_subscriber"),
@@ -172,6 +185,8 @@ def build_all(zig_out: Path) -> bool:
         executable_path(C_DIR / "build" / "shmem_payloads_subscriber"),
         executable_path(CPP_DIR / "build" / "shmem_payloads_publisher"),
         executable_path(CPP_DIR / "build" / "shmem_payloads_subscriber"),
+        executable_path(RUST_DIR / "build" / "shmem_payloads_publisher"),
+        executable_path(RUST_DIR / "build" / "shmem_payloads_subscriber"),
     ):
         if not bin_.is_file():
             print(f"FAIL: expected binary not found: {bin_}", file=sys.stderr)
@@ -189,6 +204,7 @@ def publisher_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "shmem_payloads_publisher"))],
         "java": java_cmd(zig_out, JAVA_CP, "Publisher"),
         "python": python_cmd(PYTHON_DIR / "publisher.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "shmem_payloads_publisher"))],
     }[lang]
 
 
@@ -199,6 +215,7 @@ def subscriber_cmd(lang: str, zig_out: Path) -> list[str]:
         "cpp": [str(executable_path(CPP_DIR / "build" / "shmem_payloads_subscriber"))],
         "java": java_cmd(zig_out, JAVA_CP, "Subscriber"),
         "python": python_cmd(PYTHON_DIR / "subscriber.py"),
+        "rust": [str(executable_path(RUST_DIR / "build" / "shmem_payloads_subscriber"))],
     }[lang]
 
 
@@ -318,7 +335,7 @@ def run_writer_killed(publisher_lang: str, subscriber_lang: str, zig_out: Path) 
 
 
 def main() -> int:
-    for tool in ("zig", "cmake", "java"):
+    for tool in ("zig", "cmake", "java", "rustc"):
         if not require_tool(tool):
             return 1
     zig_out = zzdds_zig_out()

@@ -156,17 +156,17 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: C/C++/Java/Python binding smoke tests
+      - name: C/C++/Java/Python/Rust binding smoke tests
         shell: bash
-        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true 2>&1 | tee "$RUNNER_TEMP/binding-smoke.log"
+        run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Drust-binding=true 2>&1 | tee "$RUNNER_TEMP/binding-smoke.log"
 
-      # build.zig downgrades missing JDK/JNI headers, javac, or Python headers/libs
+      # build.zig downgrades missing JDK/JNI headers, javac, Python headers/libs, or rustc
       # to a std.log.warn + skip rather than a build failure -- without this check
       # a broken toolchain wiring would silently pass instead of actually testing.
       - name: Verify no binding was silently skipped
         shell: bash
         run: |
-          if grep -qE "jni\.h not found|javac not found|Python\.h not found|python3\.lib not found" "$RUNNER_TEMP/binding-smoke.log"; then
+          if grep -qE "jni\.h not found|javac not found|Python\.h not found|python3\.lib not found|rustc not found" "$RUNNER_TEMP/binding-smoke.log"; then
             echo "::error::A binding was silently skipped instead of tested — see build.zig's std.log.warn fallbacks"
             exit 1
           fi
@@ -350,9 +350,9 @@ jobs:
       # --summary all leaves a full step tree in the log -- cheap, and it made
       # the "verify" false-negative below (a shell bug, not a build bug)
       # obvious once package-libs finally ran for real.
-      - name: Build install tree (C + C++ + Java + Python bindings)
+      - name: Build install tree (C + C++ + Java + Python + Rust bindings)
         shell: bash
-        run: zig build ${{ matrix.zig_target }} "-Drelease-version=${{ needs.prepare.outputs.full_version }}" -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Doptimize=ReleaseSafe install --summary all
+        run: zig build ${{ matrix.zig_target }} "-Drelease-version=${{ needs.prepare.outputs.full_version }}" -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Drust-binding=true -Doptimize=ReleaseSafe install --summary all
 
       - name: Verify install tree is complete
         shell: bash
@@ -382,7 +382,9 @@ jobs:
                    zig-out/lib/pkgconfig/zzdds.pc zig-out/lib/cmake/ZZDDS/zzdds-config.cmake \
                    zig-out/share/java/zzdds.jar \
                    zig-out/python/zzdds/__init__.py zig-out/python/zzdds/py.typed \
-                   zig-out/python/zzdds/_zzdds_py.pyi zig-out/python/zidl_cdr/__init__.py; do
+                   zig-out/python/zzdds/_zzdds_py.pyi zig-out/python/zidl_cdr/__init__.py \
+                   zig-out/rust/zzdds/Cargo.toml zig-out/rust/zzdds/src/lib.rs \
+                   zig-out/rust/zidl-cdr/Cargo.toml zig-out/rust/zidl-cdr/src/lib.rs; do
             [ -f "$f" ] || { echo "::error::missing $f"; fail=1; }
           done
           # The bundle is renamed and extracted elsewhere, so zzdds.pc must be
@@ -447,7 +449,7 @@ jobs:
           fi
           args=""
           [ "${{ runner.os }}" = "macOS" ] && args="--skip-example-run"
-          python scripts/verify_release_bundle.py --bundle "$bundle" --with-java --with-python --wheel "${wheels[0]}" $args
+          python scripts/verify_release_bundle.py --bundle "$bundle" --with-java --with-python --with-rust --wheel "${wheels[0]}" $args
 
       - name: Upload bundle
         uses: actions/upload-artifact@v4
@@ -582,14 +584,15 @@ jobs:
           zig fetch --save https://github.com/${{ github.repository }}/archive/refs/tags/${TAG}.tar.gz
           \`\`\`
 
-          ## Prebuilt C/C++/Java/Python library bundles
+          ## Prebuilt C/C++/Java/Python/Rust library bundles
           \`zzdds-<version>-<platform>.tar.gz\` (Linux glibc 2.28+, macOS arm64/x86_64)
           and \`zzdds-<version>-<platform>.zip\` (Windows x64/arm64) below each unpack
           to a relocatable install prefix (\`include/\`, \`lib/\` with pkg-config +
-          CMake package files, \`share/java/zzdds.jar\`, \`java/\`, \`python/\`, and
-          \`bin/zidl\`). Point \`CMAKE_PREFIX_PATH\` at the unpacked directory,
-          \`PKG_CONFIG_PATH\` at its \`lib/pkgconfig\` subdirectory, or \`PYTHONPATH\`
-          at its \`python/\` subdirectory.
+          CMake package files, \`share/java/zzdds.jar\`, \`java/\`, \`python/\`,
+          \`rust/\`, and \`bin/zidl\`). Point \`CMAKE_PREFIX_PATH\` at the unpacked
+          directory, \`PKG_CONFIG_PATH\` at its \`lib/pkgconfig\` subdirectory,
+          \`PYTHONPATH\` at its \`python/\` subdirectory, or Cargo path dependencies
+          at \`rust/zzdds\` and \`rust/zidl-cdr\`.
 
           ## Prebuilt Java SDK JAR
           \`zzdds-<version>.jar\` below contains the compiled Java 8+ DCPS/extension

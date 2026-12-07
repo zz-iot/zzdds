@@ -141,10 +141,11 @@ def main() -> int:
     cpp_binding = (zig_out / "src" / "dcps_impl.cpp").is_file()
     java_binding = (zig_out / "java").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
     python_binding = (zig_out / "python" / "zzdds").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
+    rust_binding = (zig_out / "rust" / "zzdds").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
     opencv = has_opencv()
 
     print(f"ZZDDS_ZIG_OUT={zig_out}")
-    print(f"Detected: c-binding={int(c_binding)} cpp-binding={int(cpp_binding)} java-binding={int(java_binding)} python-binding={int(python_binding)} opencv={int(opencv)}")
+    print(f"Detected: c-binding={int(c_binding)} cpp-binding={int(cpp_binding)} java-binding={int(java_binding)} python-binding={int(python_binding)} rust-binding={int(rust_binding)} opencv={int(opencv)}")
     if strict:
         print("Mode: --strict (missing prerequisites are failures)")
     print()
@@ -184,14 +185,24 @@ def main() -> int:
     else:
         skip_or_fail("python", "zzdds not built with -Dpython-binding=true (missing python/zzdds/ or bin/zidl)", strict)
 
+    # ── Rust ─────────────────────────────────────────────────────────────
+    if rust_binding:
+        def run_rust() -> bool:
+            rust_dir = SCRIPT_DIR / "rust"
+            return run_script(rust_dir / "build_all.py", env=env) and run_script(rust_dir / "run_all.py", env=env)
+
+        run_section("rust", run_rust)
+    else:
+        skip_or_fail("rust", "zzdds not built with -Drust-binding=true (missing rust/zzdds/ or bin/zidl)", strict)
+
     # ── Cross-binding interop (needs both c and cpp) ────────────────────
     if c_binding and cpp_binding:
         run_section("interop/cross-binding", lambda: run_script(SCRIPT_DIR / "interop" / "cross_binding_smoke_test.py", env=env))
     else:
         skip_or_fail("interop/cross-binding", "needs both c-binding and cpp-binding", strict)
 
-    all_bindings = c_binding and cpp_binding and java_binding and python_binding
-    all_bindings_reason = "needs c-binding, cpp-binding, java-binding, and python-binding"
+    all_bindings = c_binding and cpp_binding and java_binding and python_binding and rust_binding
+    all_bindings_reason = "needs c-binding, cpp-binding, java-binding, python-binding, and rust-binding"
 
     # ── Shape cross-binding interop ──────────────────────────────────────
     if all_bindings:
