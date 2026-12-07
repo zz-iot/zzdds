@@ -669,6 +669,87 @@ test "a discovery status listener replaced from its own callback hands the statu
     try testing.expectEqual(@as(u32, 1), next.released);
 }
 
+/// A one-shot event.
+const Event = struct {
+    mu: zzdds.util.mutex.Mutex = .{},
+    cond: zzdds.util.condvar.Condvar = .{},
+    is_set: bool = false,
+
+    fn set(self: *Event) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.is_set = true;
+        self.cond.broadcast();
+    }
+
+    /// Whether it was set within `timeout_ns`.
+    fn waitFor(self: *Event, timeout_ns: u64) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (!self.is_set) self.cond.timedWaitNs(&self.mu, timeout_ns) catch {};
+        return self.is_set;
+    }
+};
+
+test "a discovery status listener removed from another thread is removed once its running call returns" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init(.{ .broker = false });
+    defer fx.deinitUnadmitted(false);
+    const zp = zzddsParticipant(fx.dp);
+
+    const Blocking = struct {
+        entered: Event = .{},
+        release: Event = .{},
+        finished: std.atomic.Value(bool) = .init(false),
+
+        fn on(self: *@This(), _: DDS.DomainParticipant, _: ZZDDS.DiscoveryStatus) void {
+            self.entered.set();
+            _ = self.release.waitFor(10 * sec);
+            self.finished.store(true, .release);
+        }
+
+        fn done(self: *const @This()) bool {
+            return self.finished.load(.acquire);
+        }
+
+        fn drive(self: *@This(), mp: *ManualPoll) void {
+            driveUntil(mp, self, done) catch {};
+        }
+    };
+    var blocking: Blocking = .{};
+    try testing.expectEqual(DDS.RETCODE_OK, zp.set_discovery_listener(ZZDDS.discoveryStatusListener(&blocking, .{ .on_discovery_status = Blocking.on })));
+    // The runtime's turn calls the listener on its own thread, where it blocks.
+    const driver = try std.Thread.spawn(.{}, Blocking.drive, .{ &blocking, &fx.mp });
+    if (!blocking.entered.waitFor(10 * sec)) {
+        blocking.release.set();
+        driver.join();
+        return error.Timeout;
+    }
+
+    const Remove = struct {
+        done: Event = .{},
+        rc: DDS.ReturnCode_t = DDS.RETCODE_ERROR,
+        finished_first: bool = false,
+        fn run(self: *@This(), participant: ZZDDS.DomainParticipant, b: *Blocking) void {
+            self.rc = participant.set_discovery_listener(null);
+            self.finished_first = b.finished.load(.acquire);
+            self.done.set();
+        }
+    };
+    var remove: Remove = .{};
+    const remover = try std.Thread.spawn(.{}, Remove.run, .{ &remove, zp, &blocking });
+    // Without the wait, removal returns while the call is still blocked.
+    const returned_early = remove.done.waitFor(200 * std.time.ns_per_ms);
+    blocking.release.set();
+    remover.join();
+    driver.join();
+    try testing.expect(!returned_early);
+    try testing.expectEqual(DDS.RETCODE_OK, remove.rc);
+    try testing.expect(remove.finished_first);
+    try testing.expect(zp.get_discovery_listener().on_discovery_status == null);
+}
+
 /// Another origin, put in the broker's store directly, in the driver's
 /// context as the store's own sessions are.
 const Foreign = struct {
