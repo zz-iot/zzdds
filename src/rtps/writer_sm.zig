@@ -79,7 +79,7 @@ fn inlineKeyHash(keyed: bool, kh: [16]u8) ?[16]u8 {
 /// size, well under it; a message past it fails with error.MessageTooLarge.
 /// Over shared memory and TCP, the transport's `maxMessage` sets the sizes
 /// (StatefulWriter.setPathLocked).
-pub const MAX_SEND_BYTES: usize = Transport.max_flattened_send;
+pub const MAX_SEND_BYTES: usize = Transport.max_send_bytes;
 
 /// Payload bytes a writer sends a loss-reporting reader before it asks for
 /// an acknowledgment, whatever its RESOURCE_LIMITS

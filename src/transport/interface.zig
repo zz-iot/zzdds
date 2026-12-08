@@ -737,7 +737,7 @@ pub const Transport = struct {
     pub fn sendGather(self: Transport, locator: *const Locator, iovecs: []const IoVec) anyerror!SendOutcome {
         var total: usize = 0;
         for (iovecs) |iov| total += iov.len;
-        if (total > self.maxMessage(locator) orelse max_flattened_send) return error.MessageTooLarge;
+        if (total > self.maxMessage(locator) orelse max_send_bytes) return error.MessageTooLarge;
         if (self.vtable.send_gather) |f| return f(self.ctx, locator, iovecs);
         if (iovecs.len == 1) {
             self.vtable.send(self.ctx, locator, iovecs[0].base[0..iovecs[0].len]) catch |err| switch (err) {

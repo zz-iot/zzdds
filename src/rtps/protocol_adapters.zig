@@ -437,17 +437,62 @@ pub const RtpsProtocolWriter = struct {
             if (handled) continue;
             var b = msg_builder.MessageBuilder.init(&scratch, self.writer.guid.prefix);
             b.addInfoDst(entry0.reader_guid.prefix);
-            for (infos_slice) |entry| {
-                if (!entry.locator.eql(entry0.locator)) continue;
-                if (!entry.reader_guid.prefix.eql(entry0.reader_guid.prefix)) continue;
+            var batch_count: usize = 0;
+            var batch_blocked = false;
+            var idx: usize = 0;
+            while (idx < infos_slice.len) {
+                const entry = infos_slice[idx];
+                if (!entry.locator.eql(entry0.locator) or
+                    !entry.reader_guid.prefix.eql(entry0.reader_guid.prefix))
+                {
+                    idx += 1;
+                    continue;
+                }
                 // first_sn/last_sn aren't carried in EOCProxyInfo: these zeros are
                 // placeholders, fine only while dataParams doesn't read them.
                 const marker = writer_sm.EndMarker{ .sn = entry.eoc_sn, .first_sn = 0, .last_sn = 0, .group = entry.group };
-                b.addData(marker.dataParams(entry.reader_guid.entity_id, entry.writer_guid.entity_id, entry.needs_pid_coherent_set_marker), &.{});
+                const params = marker.dataParams(entry.reader_guid.entity_id, entry.writer_guid.entity_id, entry.needs_pid_coherent_set_marker);
+                const saved_pos = b.scratch.pos;
+                const saved_ended = b.scratch.ended;
+                const saved_io_count = b.io_count;
+                const saved_last_len: usize = if (saved_io_count > 0) b.ios[saved_io_count - 1].len else 0;
+                b.addData(params, &.{});
+                if (b.overflowed or b.scratch.overflowed) {
+                    if (batch_count > 0) {
+                        // Roll back the marker that exceeded scratch, flush what fits,
+                        // and start a fresh RTPS message for the remaining markers.
+                        b.scratch.pos = saved_pos;
+                        b.scratch.ended = saved_ended;
+                        b.scratch.overflowed = false;
+                        b.overflowed = false;
+                        b.io_count = saved_io_count;
+                        if (saved_io_count > 0) b.ios[saved_io_count - 1].len = saved_last_len;
+                        if (b.checkedIovecs()) |ios| {
+                            const outcome = self.writer.transport.sendGather(&entry0.locator, ios) catch .completed;
+                            if (outcome == .would_block) batch_blocked = true;
+                        } else |_| {
+                            batch_blocked = true;
+                        }
+                        b = msg_builder.MessageBuilder.init(&scratch, self.writer.guid.prefix);
+                        b.addInfoDst(entry0.reader_guid.prefix);
+                        batch_count = 0;
+                        continue;
+                    }
+                    batch_blocked = true;
+                    break;
+                }
+                batch_count += 1;
+                idx += 1;
             }
-            const ios = b.checkedIovecs() catch continue;
-            const outcome = self.writer.transport.sendGather(&entry0.locator, ios) catch continue;
-            if (outcome == .would_block) for (infos_slice) |*entry| {
+            if (batch_count > 0 and !batch_blocked) {
+                if (b.checkedIovecs()) |ios| {
+                    const outcome = self.writer.transport.sendGather(&entry0.locator, ios) catch .completed;
+                    if (outcome == .would_block) batch_blocked = true;
+                } else |_| {
+                    batch_blocked = true;
+                }
+            }
+            if (batch_blocked) for (infos_slice) |*entry| {
                 if (entry.locator.eql(entry0.locator) and entry.reader_guid.prefix.eql(entry0.reader_guid.prefix))
                     entry.blocked = true;
             };

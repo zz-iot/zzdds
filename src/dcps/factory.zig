@@ -147,7 +147,7 @@ pub const DomainParticipantFactoryImpl = struct {
     /// Takes an owner reference to the selected runtime, or else the default
     /// one, for a new participant, and attaches the transport and discovery
     /// to it; null (with a diagnostic) when creation must fail.
-    fn acquireRuntimeFor(self: *Self) ?*runtime_mod.Runtime {
+    fn acquireRuntimeFor(self: *Self, discovery_ingress_limit: u32) ?*runtime_mod.Runtime {
         if (!self.lifetime.acquire()) return null;
         var transferred = false;
         defer if (!transferred) self.lifetime.release(self, destroy);
@@ -167,7 +167,7 @@ pub const DomainParticipantFactoryImpl = struct {
             return null;
         }
         self.mu.lock();
-        self.attachPlugins(rt) catch {
+        self.attachPlugins(rt, discovery_ingress_limit) catch {
             self.mu.unlock();
             rt.releaseOwner();
             return null;
@@ -180,7 +180,7 @@ pub const DomainParticipantFactoryImpl = struct {
     }
 
     /// Puts the transport and discovery on `rt`. With `mu` held.
-    fn attachPlugins(self: *Self, rt: *runtime_mod.Runtime) !void {
+    fn attachPlugins(self: *Self, rt: *runtime_mod.Runtime, discovery_ingress_limit: u32) !void {
         if (self.attached_users > 0 and self.attached_runtime != rt) {
             log_mod.dcps.warn("create_participant: the factory's participants run on another runtime", .{});
             return error.AttachedElsewhere;
@@ -190,6 +190,7 @@ pub const DomainParticipantFactoryImpl = struct {
             return err;
         };
         self.transport.attachRuntime(rt);
+        self.discovery.setIngressPendingLimit(discovery_ingress_limit);
         self.discovery.attachRuntime(rt) catch |err| {
             log_mod.dcps.warn("create_participant: the discovery plugin cannot run on this runtime ({s})", .{@errorName(err)});
             return err;
@@ -325,7 +326,7 @@ pub const DomainParticipantFactoryImpl = struct {
             .entity_id = participant_mod.EntityIds.participant,
         };
 
-        const rt = self.acquireRuntimeFor() orelse return null;
+        const rt = self.acquireRuntimeFor(config.discovery.ingress_pending_limit) orelse return null;
 
         listener_given = false;
         const p = participant_mod.DomainParticipantImpl.init(

@@ -412,4 +412,277 @@ test "unicast-only SPDP+SEDP (multicast_enabled = false on both peers) with long
     try testing.expectEqual(time_mod.Time.invalid.sec, received.?.info.source_timestamp.sec);
     try testing.expectEqual(time_mod.Time.invalid.nanosec, received.?.info.source_timestamp.nanosec);
     try testing.expectEqual(overflows_before, msg_builder.overflow_count.load(.monotonic));
+    // Verify discovery.ingress_pending_limit was plumbed into SpdpSedpDiscovery.
+    try testing.expectEqual(@as(u32, 32), disc_a.ingress_limit);
+    try testing.expectEqual(@as(u32, 32), disc_b.ingress_limit);
+}
+
+test "max_remote_endpoints rejects over-limit remote endpoints before matching or topic growth" {
+    var mrt: manual_rt.ManualRuntime = undefined;
+    mrt.init();
+    defer mrt.deinit();
+
+    const bus = try zzdds.memory_transport.MemoryBus.init(testing.allocator);
+    defer bus.deinit();
+
+    const mt_a = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 0);
+    defer mt_a.deinit();
+    const mt_b = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 1);
+    defer mt_b.deinit();
+
+    const disc_a = try zzdds.combined_discovery.SpdpSedpDiscovery.init(testing.allocator, mt_a.transport(), 0, 500);
+    defer disc_a.deinit();
+    const disc_b = try zzdds.combined_discovery.SpdpSedpDiscovery.init(testing.allocator, mt_b.transport(), 0, 500);
+    defer disc_b.deinit();
+
+    var locs_b: std.ArrayListUnmanaged(transport_if.Locator) = .empty;
+    defer locs_b.deinit(testing.allocator);
+    try mt_b.transport().unicastLocators(&locs_b, testing.allocator);
+    var peer_b_buf: [32]u8 = undefined;
+    const u_b = locs_b.items[0].udp_v4;
+    const peer_b_str = try std.fmt.bufPrint(&peer_b_buf, "{d}.{d}.{d}.{d}:{d}", .{ u_b.addr[0], u_b.addr[1], u_b.addr[2], u_b.addr[3], u_b.port });
+
+    var cfg_a = config_mod.Config.constrainedDefaults();
+    cfg_a.discovery.multicast_enabled = false;
+    cfg_a.discovery.initial_peers = &.{peer_b_str};
+    var cfg_b = config_mod.Config.constrainedDefaults();
+    cfg_b.discovery.multicast_enabled = false;
+    cfg_b.discovery.max_remote_endpoints = 1;
+
+    const fac_a = try zzdds.dcps.DomainParticipantFactoryImpl.init(
+        testing.allocator,
+        mt_a.transport(),
+        disc_a.toDiscovery(),
+        zzdds.noop_security.noop_security_plugins,
+        .spec_random,
+        cfg_a,
+    );
+    defer fac_a.deinit();
+    const fac_b = try zzdds.dcps.DomainParticipantFactoryImpl.init(
+        testing.allocator,
+        mt_b.transport(),
+        disc_b.toDiscovery(),
+        zzdds.noop_security.noop_security_plugins,
+        .spec_random,
+        cfg_b,
+    );
+    defer fac_b.deinit();
+
+    const dp_a = fac_a.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg_a, null) orelse return error.TestUnexpectedResult;
+    const dp_b = fac_b.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg_b, null) orelse return error.TestUnexpectedResult;
+
+    // B has readers on two topics, but max_remote_endpoints = 1.
+    const t1_a = dp_a.toDDSParticipant().create_topic("CapTopic1", "CapType", .{}, null, 0);
+    const t2_a = dp_a.toDDSParticipant().create_topic("CapTopic2", "CapType", .{}, null, 0);
+    const t1_b = dp_b.toDDSParticipant().create_topic("CapTopic1", "CapType", .{}, null, 0);
+    const t2_b = dp_b.toDDSParticipant().create_topic("CapTopic2", "CapType", .{}, null, 0);
+    const pub_a = dp_a.toDDSParticipant().create_publisher(.{}, null, 0);
+    const sub_b = dp_b.toDDSParticipant().create_subscriber(.{}, null, 0);
+
+    var w_qos = DDS.DataWriterQos{};
+    w_qos.reliability.kind = .RELIABLE_RELIABILITY_QOS;
+    w_qos.history.kind = .KEEP_LAST_HISTORY_QOS;
+    w_qos.history.depth = 1;
+    var r_qos = DDS.DataReaderQos{};
+    r_qos.reliability.kind = .RELIABLE_RELIABILITY_QOS;
+    r_qos.history.kind = .KEEP_LAST_HISTORY_QOS;
+    r_qos.history.depth = 1;
+
+    const r1_b = sub_b.create_datareader(@as(*zzdds.dcps.TopicImpl, @ptrCast(@alignCast(t1_b.ptr))).toTopicDescription(), r_qos, null, 0);
+    const r2_b = sub_b.create_datareader(@as(*zzdds.dcps.TopicImpl, @ptrCast(@alignCast(t2_b.ptr))).toTopicDescription(), r_qos, null, 0);
+    _ = pub_a.create_datawriter(t1_a, w_qos, null, 0);
+    _ = pub_a.create_datawriter(t2_a, w_qos, null, 0);
+
+    var step: usize = 0;
+    while (step < 40) : (step += 1) {
+        mrt.advance(100 * std.time.ns_per_ms);
+        if (dp_b.discovery_endpoint_drops.load(.monotonic) >= 1) break;
+    }
+    mrt.settle();
+
+    try testing.expect(dp_b.discovery_endpoint_drops.load(.monotonic) >= 1);
+    var s1: DDS.SubscriptionMatchedStatus = .{};
+    var s2: DDS.SubscriptionMatchedStatus = .{};
+    _ = r1_b.get_subscription_matched_status(&s1);
+    _ = r2_b.get_subscription_matched_status(&s2);
+    // Exactly 1 of B's readers can match (the dropped second remote writer must NOT match).
+    try testing.expectEqual(@as(i32, 1), s1.current_count + s2.current_count);
+    // Only 1 remote writer was admitted to discovered_writers.
+    try testing.expectEqual(@as(usize, 1), dp_b.discovered_writers.count());
+}
+
+test "No-RTC invalid source_timestamp falls back to receive time for TIME_BASED_FILTER and LIFESPAN" {
+    var mrt: manual_rt.ManualRuntime = undefined;
+    mrt.init();
+    defer mrt.deinit();
+
+    const bus = try zzdds.memory_transport.MemoryBus.init(testing.allocator);
+    defer bus.deinit();
+
+    const mt_a = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 0);
+    defer mt_a.deinit();
+    const mt_b = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 1);
+    defer mt_b.deinit();
+
+    const disc_a = try zzdds.combined_discovery.SpdpSedpDiscovery.init(testing.allocator, mt_a.transport(), 0, 500);
+    defer disc_a.deinit();
+    const disc_b = try zzdds.combined_discovery.SpdpSedpDiscovery.init(testing.allocator, mt_b.transport(), 0, 500);
+    defer disc_b.deinit();
+
+    var locs_b: std.ArrayListUnmanaged(transport_if.Locator) = .empty;
+    defer locs_b.deinit(testing.allocator);
+    try mt_b.transport().unicastLocators(&locs_b, testing.allocator);
+    var peer_b_buf: [32]u8 = undefined;
+    const u_b = locs_b.items[0].udp_v4;
+    const peer_b_str = try std.fmt.bufPrint(&peer_b_buf, "{d}.{d}.{d}.{d}:{d}", .{ u_b.addr[0], u_b.addr[1], u_b.addr[2], u_b.addr[3], u_b.port });
+
+    var cfg_a = config_mod.Config.constrainedDefaults();
+    cfg_a.discovery.multicast_enabled = false;
+    cfg_a.discovery.initial_peers = &.{peer_b_str};
+    var cfg_b = config_mod.Config.constrainedDefaults();
+    cfg_b.discovery.multicast_enabled = false;
+
+    const fac_a = try zzdds.dcps.DomainParticipantFactoryImpl.init(
+        testing.allocator,
+        mt_a.transport(),
+        disc_a.toDiscovery(),
+        zzdds.noop_security.noop_security_plugins,
+        .spec_random,
+        cfg_a,
+    );
+    defer fac_a.deinit();
+    const fac_b = try zzdds.dcps.DomainParticipantFactoryImpl.init(
+        testing.allocator,
+        mt_b.transport(),
+        disc_b.toDiscovery(),
+        zzdds.noop_security.noop_security_plugins,
+        .spec_random,
+        cfg_b,
+    );
+    defer fac_b.deinit();
+
+    const dp_a = fac_a.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg_a, null) orelse return error.TestUnexpectedResult;
+    const dp_b = fac_b.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg_b, null) orelse return error.TestUnexpectedResult;
+
+    const topic_a = dp_a.toDDSParticipant().create_topic("NoRtcQosTopic", "NoRtcType", .{}, null, 0);
+    const topic_b = dp_b.toDDSParticipant().create_topic("NoRtcQosTopic", "NoRtcType", .{}, null, 0);
+    const pub_a = dp_a.toDDSParticipant().create_publisher(.{}, null, 0);
+    const sub_b = dp_b.toDDSParticipant().create_subscriber(.{}, null, 0);
+
+    var w_qos = DDS.DataWriterQos{};
+    w_qos.lifespan.duration = .{ .sec = 60, .nanosec = 0 };
+    var r_qos = DDS.DataReaderQos{};
+    r_qos.history.kind = .KEEP_LAST_HISTORY_QOS;
+    r_qos.history.depth = 4;
+    r_qos.time_based_filter.minimum_separation = .{ .sec = 0, .nanosec = 100 * std.time.ns_per_ms };
+
+    const writer_h = pub_a.create_datawriter(topic_a, w_qos, null, 0);
+    const reader_h = sub_b.create_datareader(@as(*zzdds.dcps.TopicImpl, @ptrCast(@alignCast(topic_b.ptr))).toTopicDescription(), r_qos, null, 0);
+
+    var step: usize = 0;
+    while (step < 40) : (step += 1) {
+        mrt.advance(100 * std.time.ns_per_ms);
+        var st: DDS.PublicationMatchedStatus = .{};
+        _ = writer_h.get_publication_matched_status(&st);
+        if (st.current_count == 1) break;
+    }
+
+    const inv_ts = DDS.Time_t{ .sec = time_mod.Time.invalid.sec, .nanosec = time_mod.Time.invalid.nanosec };
+    try zzdds.writeRawWithTimestamp(writer_h, .alive, @splat(0), "sample1", inv_ts);
+    mrt.settle();
+    // 50 ms later (< 100 ms TBF minimum_separation): must be filtered out.
+    mrt.advance(50 * std.time.ns_per_ms);
+    try zzdds.writeRawWithTimestamp(writer_h, .alive, @splat(0), "filtered", inv_ts);
+    mrt.settle();
+    // 150 ms later (200 ms after sample1 >= 100 ms TBF): must be accepted.
+    mrt.advance(150 * std.time.ns_per_ms);
+    try zzdds.writeRawWithTimestamp(writer_h, .alive, @splat(0), "sample2", inv_ts);
+    mrt.settle();
+
+    const s1 = zzdds.takeRaw(reader_h) orelse return error.TestUnexpectedResult;
+    defer s1.deinit();
+    const s2 = zzdds.takeRaw(reader_h) orelse return error.TestUnexpectedResult;
+    defer s2.deinit();
+    try testing.expectEqualSlices(u8, "sample1", s1.data);
+    try testing.expectEqualSlices(u8, "sample2", s2.data);
+    try testing.expectEqual(time_mod.Time.invalid.sec, s1.info.source_timestamp.sec);
+    try testing.expectEqual(time_mod.Time.invalid.sec, s2.info.source_timestamp.sec);
+}
+
+test "WriterProtocolAdapter splits large combined GROUP EOC marker batches across RTPS messages" {
+    const net = try zzdds.mock_transport.MockNetwork.init(testing.allocator);
+    defer net.deinit();
+    const w_mock = try zzdds.mock_transport.MockTransport.init(
+        testing.allocator,
+        net,
+        &.{transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7421)},
+    );
+    defer w_mock.deinit();
+    const r_mock = try zzdds.mock_transport.MockTransport.init(
+        testing.allocator,
+        net,
+        &.{transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7422)},
+    );
+    defer r_mock.deinit();
+
+    const w_guid = guid_mod.Guid{
+        .prefix = .{ .bytes = @splat(0x71) },
+        .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 },
+    };
+    const r_prefix = guid_mod.GuidPrefix{ .bytes = @splat(0x72) };
+    const r_loc = transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7422);
+
+    const adapter = try zzdds.rtps.protocol_adapters.RtpsProtocolWriter.init(
+        testing.allocator,
+        w_guid,
+        w_mock.transport(),
+        .keep_last,
+        1,
+        guid_mod.EntityIds.unknown,
+        1280,
+        false,
+    );
+    defer adapter.deinit();
+
+    // 110 markers (~6,600 B total) exceeds both constrained (1,536 B) and hosted (6,144 B) scratch.
+    var infos: [110]zzdds.protocol.EOCProxyInfo = undefined;
+    for (&infos, 0..) |*info, idx| {
+        info.* = .{
+            .writer_guid = w_guid,
+            .reader_guid = .{
+                .prefix = r_prefix,
+                .entity_id = .{ .entity_key = .{ 0, 0, @intCast(idx + 1) }, .entity_kind = 0x07 },
+            },
+            .reader_match_id = idx + 1,
+            .locator = r_loc,
+            .eoc_sn = @intCast(idx + 1),
+            .group = .{ .first_gsn = 1, .end_gsn = 111, .writer_group_info = .{ 1, 2, 3, 4 } },
+            .needs_pid_coherent_set_marker = true,
+        };
+    }
+
+    const CaptureState = struct {
+        messages: usize = 0,
+        markers: usize = 0,
+        fn onReceive(ctx: *anyopaque, data: []const u8, _: transport_if.Locator, _: transport_if.Channel) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.messages += 1;
+            var it = msg_parser.MessageIterator.init(data) catch return;
+            var param_buf: [16]submsg.InlineQosParam = undefined;
+            while (it.next(&param_buf) catch null) |sm| {
+                if (sm == .data) st.markers += 1;
+            }
+        }
+    };
+    var cap: CaptureState = .{};
+    try r_mock.transport().listen(&r_loc, .{ .ctx = &cap, .on_receive = CaptureState.onReceive });
+
+    const pw = adapter.toProtocolWriter();
+    pw.sendCombinedEOCData(&infos);
+    r_mock.deliver();
+
+    // None should be marked blocked, and multiple valid RTPS messages should carry all 110 DATA markers.
+    for (infos) |info| try testing.expect(!info.blocked);
+    try testing.expect(cap.messages >= 2);
+    try testing.expectEqual(@as(usize, 110), cap.markers);
 }

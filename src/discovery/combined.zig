@@ -94,6 +94,7 @@ pub const SpdpSedpDiscovery = struct {
     /// participants are created and deleted on different threads.
     mu: Mutex = .{},
     test_hooks: if (builtin.is_test) TestHooks else void = if (builtin.is_test) .{} else {},
+    ingress_limit: u32 = ingress_pending_limit,
 
     /// Seams for deterministic tests of races; absent outside test builds.
     pub const TestHooks = struct {
@@ -253,10 +254,17 @@ pub const SpdpSedpDiscovery = struct {
         }
     }
 
+    /// Configure the discovery ingress receive queue limit before `attachRuntime`.
+    pub fn setIngressPendingLimit(self: *Self, limit: u32) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.ingress_limit = @max(1, limit);
+    }
+
     /// Puts the parts' work on `rt`, in new contexts.
     fn attachParts(self: *Self, rt: *runtime_mod.Runtime) void {
         self.runtime = rt;
-        self.ingress = runtime_mod.Context.init(rt, ingress_pending_limit);
+        self.ingress = runtime_mod.Context.init(rt, @max(1, self.ingress_limit));
         self.ingress.on_closed = self.ingress_latch.hook();
         // Only timer fires run here, with internal credit.
         self.timers = runtime_mod.Context.init(rt, 0);
@@ -304,6 +312,7 @@ pub const SpdpSedpDiscovery = struct {
         .committed_endpoints = vtCommittedEndpoints,
         .set_endpoint_observer = vtSetEndpointObserver,
         .broker_evidence = vtBrokerEvidence,
+        .set_ingress_pending_limit = vtSetIngressPendingLimit,
     };
 
     /// Only while discovery runs: the participant stops what feeds this
@@ -361,6 +370,11 @@ pub const SpdpSedpDiscovery = struct {
     fn vtAttachRuntime(ctx: *anyopaque, rt: *runtime_mod.Runtime) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         return self.attachRuntime(rt);
+    }
+
+    fn vtSetIngressPendingLimit(ctx: *anyopaque, limit: u32) void {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        self.setIngressPendingLimit(limit);
     }
 
     fn vtWlpTick(ctx: *anyopaque, now_ns: i64, info: iface.WlpTickInfo) void {

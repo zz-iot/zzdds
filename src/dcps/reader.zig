@@ -1517,7 +1517,13 @@ pub const DataReaderImpl = struct {
         // rejected by CFT, resource-limits, or OOM does not advance it.
         const sep_ns = self.tbf_ns.load(.monotonic);
         const tbf_active = change.kind == .alive and sep_ns != 0;
-        const tbf_src_ns: i64 = if (tbf_active) change.source_timestamp.toTime().toNs() else 0;
+        const tbf_src_ns: i64 = if (tbf_active)
+            if (!change.source_timestamp.isInvalid())
+                change.source_timestamp.toTime().toNs()
+            else
+                self.timer_clock.nowNs()
+        else
+            0;
         if (tbf_active) {
             if (entry.tbf_last_ns) |last| {
                 if (tbf_src_ns - last < sep_ns) return self.dropSampleUnlock(copy, coherent_queued, .filtered);
@@ -1552,7 +1558,7 @@ pub const DataReaderImpl = struct {
                 // immediately and reflects the writer's QoS at the time this sample
                 // was written, which may differ from what discovery last announced.
                 if (change.inline_lifespan_ns orelse self.writer_lifespans.get(change.writer_guid)) |ls_ns|
-                    src_time.toNs() + ls_ns
+                    (if (!change.source_timestamp.isInvalid()) src_time.toNs() else time_mod.nanoTimestamp()) + ls_ns
                 else
                     null
             else
@@ -1659,7 +1665,7 @@ pub const DataReaderImpl = struct {
             // See the coherent-set branch above: inline PID_LIFESPAN takes
             // precedence over the SEDP-discovered default when present.
             if (change.inline_lifespan_ns orelse self.writer_lifespans.get(change.writer_guid)) |ls_ns|
-                src_time.toNs() + ls_ns
+                (if (!change.source_timestamp.isInvalid()) src_time.toNs() else time_mod.nanoTimestamp()) + ls_ns
             else
                 null
         else

@@ -594,6 +594,8 @@ pub const Discovery = struct {
         /// hears of it. Not under a lock the plugin's callbacks take. Null
         /// for a plugin that takes none.
         broker_evidence: ?*const fn (ctx: *anyopaque, evidence: *const BrokerEvidence) void = null,
+        /// Optional: configure the pending receive queue depth before `attach_runtime`.
+        set_ingress_pending_limit: ?*const fn (ctx: *anyopaque, limit: u32) void = null,
     };
 
     // Forwarding helpers
@@ -690,6 +692,10 @@ pub const Discovery = struct {
 
     pub fn brokerEvidence(self: Discovery, evidence: *const BrokerEvidence) void {
         if (self.vtable.broker_evidence) |f| f(self.ctx, evidence);
+    }
+
+    pub fn setIngressPendingLimit(self: Discovery, limit: u32) void {
+        if (self.vtable.set_ingress_pending_limit) |f| f(self.ctx, limit);
     }
 };
 

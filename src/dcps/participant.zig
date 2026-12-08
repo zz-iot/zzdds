@@ -1517,7 +1517,9 @@ pub const DomainParticipantImpl = struct {
     comptime {
         // A reliable writer sends a sample of up to TCP's max_message whole:
         // ingress drops a message larger than one peer's share, on every retry.
-        std.debug.assert(TcpTransport.max_message <= IngressBudget.peerShare(ingress_byte_limit));
+        if (hosted_transports) {
+            std.debug.assert(TcpTransport.max_message <= IngressBudget.peerShare(ingress_byte_limit));
+        }
     }
     /// One under the context's limit: the context still counts the datagram
     /// its turn is processing once the budget has released it.
@@ -4206,6 +4208,12 @@ pub const DomainParticipantImpl = struct {
                 return;
             }
         }
+        if (self.isRemoteEndpointCapReachedLocked(data.guid)) {
+            _ = self.discovery_endpoint_drops.fetchAdd(1, .monotonic);
+            self.settleWriterLocked(data.guid, null);
+            self.mu.unlock();
+            return;
+        }
         const pub_handle = self.guidHandleLocked(data.guid);
         // Each match below is installed only while this is the writer's
         // current generation. Unless settled already, data from the writer
@@ -4524,6 +4532,11 @@ pub const DomainParticipantImpl = struct {
                 return;
             }
         }
+        if (self.isRemoteEndpointCapReachedLocked(data.guid)) {
+            _ = self.discovery_endpoint_drops.fetchAdd(1, .monotonic);
+            self.mu.unlock();
+            return;
+        }
         const sub_handle = self.guidHandleLocked(data.guid);
         // As in onWriterDiscovered.
         const gen = self.newDiscoveryGenLocked(data.guid);
@@ -4774,18 +4787,30 @@ pub const DomainParticipantImpl = struct {
         return &dr.qos;
     }
 
+    /// Returns true if admitting a newly discovered remote endpoint `guid` would
+    /// exceed `config.discovery.max_remote_endpoints`. Local endpoints of this
+    /// participant and refreshes of already-known endpoints are always permitted.
+    /// Must be called with `self.mu` held.
+    fn isRemoteEndpointCapReachedLocked(self: *const Self, guid: Guid) bool {
+        const cap = self.config.discovery.max_remote_endpoints;
+        if (cap == 0) return false;
+        if (guid.prefix.eql(self.guid.prefix)) return false;
+        if (self.discovered_writers.contains(guid) or self.discovered_readers.contains(guid)) return false;
+        var remote_count: usize = 0;
+        for (self.discovered_writers.keys()) |g| {
+            if (!g.prefix.eql(self.guid.prefix)) remote_count += 1;
+        }
+        for (self.discovered_readers.keys()) |g| {
+            if (!g.prefix.eql(self.guid.prefix)) remote_count += 1;
+        }
+        return remote_count >= cap;
+    }
+
     /// Insert or refresh the persistent record for a discovered remote writer.
     /// Called unconditionally from onWriterDiscovered, regardless of whether any
     /// currently-active local reader matched — a future DataReader created for
     /// this topic still needs to find it.  Must be called with self.mu held.
     fn upsertDiscoveredWriter(self: *Self, data: *const disc.WriterData) void {
-        const cap = self.config.discovery.max_remote_endpoints;
-        if (cap != 0 and !self.discovered_writers.contains(data.guid) and
-            self.discovered_writers.count() + self.discovered_readers.count() >= cap)
-        {
-            _ = self.discovery_endpoint_drops.fetchAdd(1, .monotonic);
-            return;
-        }
         // Out of memory, a known writer keeps its record.
         var fresh = makeDiscoveredWriter(self.alloc, data) orelse return;
         const r = self.discovered_writers.getOrPut(self.alloc, data.guid) catch return fresh.deinit(self.alloc);
@@ -4794,13 +4819,6 @@ pub const DomainParticipantImpl = struct {
     }
 
     fn upsertDiscoveredReader(self: *Self, data: *const disc.ReaderData) void {
-        const cap = self.config.discovery.max_remote_endpoints;
-        if (cap != 0 and !self.discovered_readers.contains(data.guid) and
-            self.discovered_writers.count() + self.discovered_readers.count() >= cap)
-        {
-            _ = self.discovery_endpoint_drops.fetchAdd(1, .monotonic);
-            return;
-        }
         var fresh = makeDiscoveredReader(self.alloc, data) orelse return;
         const r = self.discovered_readers.getOrPut(self.alloc, data.guid) catch return fresh.deinit(self.alloc);
         if (r.found_existing) r.value_ptr.deinit(self.alloc);
