@@ -18,7 +18,7 @@ fn equalValue(comptime T: type, a: T, b: T) !void {
                 }
             } else {
                 inline for (@typeInfo(T).@"struct".field_names) |name| {
-                    if (comptime !std.mem.eql(u8, name, "_toml_applied")) try equalValue(@FieldType(T, name), @field(a, name), @field(b, name));
+                    try equalValue(@FieldType(T, name), @field(a, name), @field(b, name));
                 }
             }
         },
