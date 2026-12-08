@@ -66,7 +66,8 @@ const Outbox = struct {
     /// Per send: the port, and the SN of each DATA or DATA_FRAG in it.
     sent: std.ArrayListUnmanaged(Sent) = .empty,
     blocked: usize = 0,
-    /// The last SN the last HEARTBEAT announced, and HEARTBEATs sent.
+    /// The last SN the last HEARTBEAT sent announced, and HEARTBEATs sent:
+    /// one whose send would block isn't.
     last_hb: ?SequenceNumber = null,
     heartbeats: usize = 0,
     /// Reports its losses, as TCP does (Transport.reportsLoss).
@@ -126,6 +127,7 @@ const Outbox = struct {
         }
         var datas: [8]Sent = undefined;
         var n: usize = 0;
+        var hb: ?SequenceNumber = null;
         var it = try MessageIterator.init(buf[0..len]);
         var params: [32]InlineQosParam = undefined;
         while (try it.next(&params)) |sm| switch (sm) {
@@ -137,10 +139,7 @@ const Outbox = struct {
                 datas[n] = .{ .port = port, .sn = df.writer_sn, .frag = df.fragment_starting_num };
                 n += 1;
             },
-            .heartbeat => |hb| {
-                self.last_hb = hb.last_sn;
-                self.heartbeats += 1;
-            },
+            .heartbeat => |h| hb = h.last_sn,
             else => {},
         };
         if (n > 0) if (self.during_send) |d| {
@@ -168,6 +167,10 @@ const Outbox = struct {
             left.* -= 1;
         };
         try self.sent.appendSlice(alloc, datas[0..n]);
+        if (hb) |last| {
+            self.last_hb = last;
+            self.heartbeats += 1;
+        }
         return .completed;
     }
 
@@ -419,6 +422,70 @@ test "a held loss-reporting reader that acknowledged all it was sent is not aske
     try expectSns(&range(1, 4), &f.outbox, PORT_A);
     try testing.expectEqual(hb0 + 1, f.outbox.heartbeats);
     try testing.expectEqual(@as(?SequenceNumber, 4), f.outbox.last_hb);
+}
+
+test "a loss-reporting reader that the history half full asks while it is held is asked once its resume has sent the rest" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    f.outbox.reports_loss = true;
+    f.w.setWriteLimits(.{ .max_samples = 4 });
+    const a = makeGuid(0xa1);
+    try f.match(a, PORT_A, true);
+    try f.write(1);
+    const hb0 = f.outbox.heartbeats;
+
+    // 2 would block, and leaves the history half full: the request for
+    // its acknowledgment, sent now, would be lost behind it.
+    f.outbox.full = true;
+    try f.write(1);
+    try testing.expectEqual(@as(?SequenceNumber, 2), f.held(a));
+    try testing.expectEqual(hb0, f.outbox.heartbeats);
+    f.outbox.drain();
+    try f.run();
+    try expectSns(&range(1, 2), &f.outbox, PORT_A);
+    try testing.expectEqual(hb0 + 1, f.outbox.heartbeats);
+    try testing.expectEqual(@as(?SequenceNumber, 2), f.outbox.last_hb);
+}
+
+test "a request for acknowledgment that would block is sent once output is ready, though its reader isn't held" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    f.outbox.reports_loss = true;
+    const a = makeGuid(0xa1);
+    try f.match(a, PORT_A, true);
+    try f.write(2);
+    const hb0 = f.outbox.heartbeats;
+
+    f.outbox.full = true;
+    f.w.sendHeartbeat(false, false);
+    try testing.expectEqual(hb0, f.outbox.heartbeats);
+    try testing.expectEqual(@as(?SequenceNumber, null), f.held(a));
+    try testing.expect(f.outbox.waiter != null);
+    f.outbox.drain();
+    try f.run();
+    try testing.expectEqual(hb0 + 1, f.outbox.heartbeats);
+    try testing.expectEqual(@as(?SequenceNumber, 2), f.outbox.last_hb);
+}
+
+test "an ACKNACK whose answering HEARTBEAT would block leaves its reader to the periodic HEARTBEAT" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    f.outbox.reports_loss = true;
+    const a = makeGuid(0xa1);
+    try f.match(a, PORT_A, true);
+
+    // An empty writer answers a loss-reporting reader's first ACKNACK with
+    // a HEARTBEAT naming it, which makes it ready. Not sent, it's owed.
+    const none = msg.SequenceNumberSet{ .base = 1, .num_bits = 0, .bitmap = std.mem.zeroes([8]u32) };
+    f.outbox.full = true;
+    f.w.handleAckNack(a, 0, none, 1, false);
+    f.outbox.drain();
+    const hb0 = f.outbox.heartbeats;
+    f.w.sendHeartbeat(false, false);
+    try testing.expectEqual(hb0 + 1, f.outbox.heartbeats);
 }
 
 test "a held reader does not hold up another reader" {
