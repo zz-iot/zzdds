@@ -8,6 +8,16 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-08
+
+- TCP throughput from 24 KiB samples up: a writer's request for acknowledgment (a
+  HEARTBEAT) to a reader whose socket was full was lost, and the writer took the reader
+  as asked until the next 200 ms tick, so a flood's writes waited on a full history.
+  A request to a reader that is held, or whose send would block, now waits for output
+  and is sent once the reader has the rest; a HEARTBEAT answering a first ACKNACK counts
+  only once sent. A flood of 64 KiB samples goes from 22 to 278 MiB/s, and of 256 KiB
+  from 90 to 347 MiB/s.
+
 ## 2026-12-07
 
 - zidl v0.5.3: a generated Zig struct carries `_toml_applied` only when it owns a string,

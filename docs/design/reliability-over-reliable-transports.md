@@ -168,6 +168,17 @@ an answer that NACKs: a repair is followed by its own HEARTBEAT, and a NACK
 of what was repaired too recently to repair again draws none, which a request
 would undo.
 
+A request has to reach the reader to count as that one. Over TCP, a send that
+would block isn't sent, and a HEARTBEAT the writer took as sent left the
+reader asked, with nothing to answer, until the tick. A flood met this on
+every full socket: the live send blocked, the history reached half full, and
+the request went to the same full socket. So a request owed a reader that is
+held, or whose send would block, waits for output instead (`ask_owed`). The
+resume sends it once the held reader has been sent the rest, or at once for
+a reader that isn't held. A HEARTBEAT answering a first ACKNACK, which makes
+a loss-reporting reader ready, counts only once sent; until then the periodic
+HEARTBEAT keeps going to that reader.
+
 ### Fragments
 
 The fragment size becomes the proxy's, set with its locators:
@@ -263,18 +274,25 @@ On one Windows 11 host over loopback, with `perf/run_transport_bench.py`
   slower on both, and TCP's 99th percentile there doubles.
 - **UDP** is unchanged. Its throughput from 64 KiB up varies by up to
   twice between runs, as do the 99th percentiles at 1 MiB everywhere.
-- **TCP's ceiling, not fixed here.** In a flood, TCP manages 300 to 400
-  samples a second from about 24 KiB up, before and after; below that, no
-  send blocks, and 16 KiB samples reach 440 MiB/s. From there, sends block
-  (`would_block`), and each block costs 8 to 16 ms before the writer sends
-  again. At 32 KiB, 101 blocked sends account for the whole 1.6 s run. So
-  samples a second, not bytes, are what's capped, and MiB/s grows with
-  sample size, unevenly, as the blocks fall. Disabling Nagle's algorithm
-  changed nothing. The wake is event-driven throughout (output readiness,
-  the connection's waiters, the writer's resume timer, a backend wake), so
-  where the time goes is the follow-up's to find. 15.6 ms is Windows' default
-  timer tick. A round trip doesn't fill the socket, which is why a 64 KiB one
-  takes 661 µs while the flood manages a sample every 3 ms.
+- **TCP's ceiling, fixed in a follow-up.** In a flood, TCP managed 300 to
+  400 samples a second from about 24 KiB up; below that, no send blocks, and
+  16 KiB samples reach 440 MiB/s. Timing each step from a blocked send to
+  the next send showed the wake to be prompt, under 2 ms. The time went to
+  `write`, waiting on a full history for up to 200 ms: the request for
+  acknowledgment went to a full socket and was lost, and the reader stayed
+  asked until the tick (see A HEARTBEAT when the writer needs an
+  acknowledgment). With such requests waiting for output, the same
+  benchmark, median of three:
+
+  | Size | p50 us | p99 us | MiB/s |
+  |---|---|---|---|
+  | 16 KiB | 308 -> 304 | 626 -> 803 | 445.6 -> 428.4 |
+  | 64 KiB | 1149 -> 877 | 1702 -> 1650 | 22.5 -> 277.6 |
+  | 256 KiB | 1174 -> 1188 | 2542 -> 4458 | 89.9 -> 347.3 |
+  | 1 MiB | 7160 -> 6475 | 36045 -> 41159 | 314.1 -> 365.9 |
+
+  Messages per sample are unchanged. The 99th percentiles at 256 KiB and
+  1 MiB vary as much between runs.
 - **Shared memory at 1 MiB** is slower than at 256 KiB because the flood's
   64-sample history of 1 MiB samples fills the 64 MiB a reader may borrow
   (`reader_quota_bytes`). In one run, 82 of 520 samples went inline instead
@@ -314,6 +332,9 @@ One PR, one commit per concern:
    over 64 KiB.
 4. Found by measuring: asking for an acknowledgment every 512 KiB, and again
    when an answer leaves `wait_for_acknowledgments` short.
+
+A follow-up PR found TCP's ceiling: requests for acknowledgment lost to a
+full socket (see A HEARTBEAT when the writer needs an acknowledgment).
 
 ## Decisions
 

@@ -171,6 +171,25 @@ fn sendData(transport: Transport, locs: []const Locator, iovecs: []const IoVec, 
     return if (dropped) .dropped else .sent;
 }
 
+/// Sends a HEARTBEAT message to each of a reader's locators. False when
+/// every send would have blocked, so that the reader did not get it; any
+/// other outcome counts as sent, as for sendDataIovecs.
+fn sendHeartbeatIovecs(transport: Transport, locs: []const Locator, iovecs: []const IoVec) bool {
+    var took = false;
+    var blocked = false;
+    for (locs) |*loc| {
+        const outcome = transport.sendGather(loc, iovecs) catch |err| {
+            switch (err) {
+                error.UnsupportedLocatorKind => {},
+                else => log.rtps.warn("StatefulWriter: HEARTBEAT send error: {}", .{err}),
+            }
+            continue;
+        };
+        if (outcome == .would_block) blocked = true else took = true;
+    }
+    return took or !blocked;
+}
+
 // ── StatelessWriter ───────────────────────────────────────────────────────────
 
 /// Sends a DATA carrying `ref` to `loc`, and takes the reference back
@@ -526,7 +545,13 @@ pub const ReaderProxy = struct {
     /// (solicitAckLocked) or periodic, and no ACKNACK has answered it: an
     /// on-demand one waits for the answer or the next tick.
     solicited: bool = false,
-    /// An ACKNACK from it has been answered with a HEARTBEAT naming it.
+    /// It is to be asked for its acknowledgment once output is ready: it
+    /// was held when asked, or the HEARTBEAT asking would have blocked
+    /// (StatefulWriter.oweAskLocked). Lost to a full socket, that HEARTBEAT
+    /// would leave it `solicited` with nothing to answer until the tick.
+    ask_owed: bool = false,
+    /// An ACKNACK from it has been answered with a HEARTBEAT naming it,
+    /// sent: one whose send would have blocked doesn't count.
     /// Its ACKNACK shows it has matched this writer, so that HEARTBEAT
     /// isn't ignored, as the one sent at the match may have been: on a
     /// loss-reporting path, the reader is ready (on_reliable_writer_ready)
@@ -990,7 +1015,15 @@ pub const StatefulWriter = struct {
             while (true) {
                 // Re-found each batch: the send releases `mu`.
                 const rp = self.findMatchLocked(m) orelse break;
-                const from = rp.unsent_from_sn orelse break;
+                const from = rp.unsent_from_sn orelse {
+                    // Not held, but asking it for its acknowledgment would
+                    // have blocked: asked now.
+                    if (rp.ask_owed) {
+                        rp.ask_owed = false;
+                        self.solicitAckLocked(rp);
+                    }
+                    break;
+                };
                 // A live send to it is under way: its end resumes it.
                 if (rp.sending_sn != null) break;
                 if (budget == 0) {
@@ -1010,11 +1043,14 @@ pub const StatefulWriter = struct {
                     return;
                 };
                 const sent = batch orelse {
-                    // Nothing left, and `mu` was not released. A wait on
-                    // acknowledgments was not asked of it while it was
-                    // held: asked now.
+                    // Nothing left, and `mu` was not released. What would
+                    // have asked it for its acknowledgment while it was
+                    // held asks now.
                     rp.unsent_from_sn = null;
-                    if (self.ack_waits.items.len > 0) self.solicitAckLocked(rp);
+                    if (rp.ask_owed) {
+                        rp.ask_owed = false;
+                        self.solicitAckLocked(rp);
+                    }
                     break;
                 };
                 const p = self.findMatchLocked(m) orelse break;
@@ -1757,13 +1793,22 @@ pub const StatefulWriter = struct {
     fn solicitAckLocked(self: *Self, rp: *ReaderProxy) void {
         if (!rp.reliable or !rp.reports_loss or rp.solicited) return;
         if (rp.suppress_live_data or self.unackedLocked(rp) == 0) return;
-        // Held, and it has acknowledged all it was sent: the HEARTBEAT could
-        // announce nothing more, and its answer would draw another at once.
-        // The resume asks once the rest is sent.
-        if (sentToLocked(rp, self.lastSentSnLocked()) <= rp.highest_acked_sn) return;
-        rp.solicited = true;
+        // Held: its socket was full a moment ago, and if it has acknowledged
+        // all it was sent, the HEARTBEAT could announce nothing more and its
+        // answer would draw another at once. The resume asks once the rest
+        // is sent.
+        if (rp.unsent_from_sn != null) return self.oweAskLocked(rp);
         rp.unasked_bytes = 0;
-        self.sendHeartbeatToProxyLocked(rp, false);
+        if (!self.sendHeartbeatToProxyLocked(rp, false)) return self.oweAskLocked(rp);
+        rp.solicited = true;
+    }
+
+    /// `rp` is asked for its acknowledgment once output is ready
+    /// (ReaderProxy.ask_owed): by the resume, which runs then. Caller
+    /// holds `mu`.
+    fn oweAskLocked(self: *Self, rp: *ReaderProxy) void {
+        rp.ask_owed = true;
+        if (self.resume_held and rp.unsent_from_sn == null) self.waitWritableLocked();
     }
 
     /// solicitAckLocked for every reader: a write is waiting on
@@ -1893,7 +1938,7 @@ pub const StatefulWriter = struct {
         // without knowing that earlier samples (e.g. SN=1) are expected.
         // BEST_EFFORT readers never AckNack; skip to avoid synchronous re-entry
         // deadlock when using in-process (MemoryTransport) delivery.
-        if (rp.reliable) self.sendHeartbeatToProxyLocked(rp, false);
+        if (rp.reliable) _ = self.sendHeartbeatToProxyLocked(rp, false);
         // Reliable readers use NACK-driven history delivery: the HB above
         // announces the range; the reader's NACK drives actual DATA sends.
         // Exception: for fragmented history, prime the reader with fragment 1
@@ -2009,7 +2054,7 @@ pub const StatefulWriter = struct {
         if (locs.len == 0) return;
 
         if (rp.reliable) {
-            self.sendHeartbeatToProxyLockedWithLastSn(rp, false, self.lastSentSnLocked());
+            _ = self.sendHeartbeatToProxyLockedWithLastSn(rp, false, self.lastSentSnLocked());
             var scratch: [SCRATCH_SIZE]u8 = undefined;
             for (self.cache.changes.items) |*ch| {
                 // A bursting path is repaired with every fragment.
@@ -2329,23 +2374,25 @@ pub const StatefulWriter = struct {
     /// the correct range and do not NACK data written before they matched.
     /// `final=true` tells the reader it need not reply (used to signal
     /// history-delivery completion before live data begins flowing).
-    /// Announces only what readers have been sent (lastSentSnLocked).
-    fn sendHeartbeatToProxyLocked(self: *Self, rp: *const ReaderProxy, final: bool) void {
+    /// Announces only what readers have been sent (lastSentSnLocked). False
+    /// when it was not sent (sendHeartbeatIovecs), as for the variants
+    /// below.
+    fn sendHeartbeatToProxyLocked(self: *Self, rp: *const ReaderProxy, final: bool) bool {
         const cache_last = self.lastSentSnLocked();
-        self.sendHeartbeatToProxyLockedWithLastSn(rp, final, cache_last);
+        return self.sendHeartbeatToProxyLockedWithLastSn(rp, final, cache_last);
     }
 
     /// Like sendHeartbeatToProxyLocked but caps last_sn at `last_sn_cap`.
     /// Used while suppress_live_data to avoid revealing live SNs to a reader
     /// whose DataReader has not yet flushed the history replay.
-    fn sendHeartbeatToProxyLockedCapped(self: *Self, rp: *const ReaderProxy, final: bool, last_sn_cap: SequenceNumber) void {
+    fn sendHeartbeatToProxyLockedCapped(self: *Self, rp: *const ReaderProxy, final: bool, last_sn_cap: SequenceNumber) bool {
         const cache_last = self.lastSentSnLocked();
         const capped = if (cache_last > 0) @min(cache_last, last_sn_cap) else cache_last;
-        self.sendHeartbeatToProxyLockedWithLastSn(rp, final, capped);
+        return self.sendHeartbeatToProxyLockedWithLastSn(rp, final, capped);
     }
 
-    fn sendHeartbeatToProxyLockedWithLastSn(self: *Self, rp: *const ReaderProxy, final: bool, last_sn: SequenceNumber) void {
-        self.sendHeartbeatToProxyLockedWithLastSnAndFirstSn(rp, final, last_sn, null);
+    fn sendHeartbeatToProxyLockedWithLastSn(self: *Self, rp: *const ReaderProxy, final: bool, last_sn: SequenceNumber) bool {
+        return self.sendHeartbeatToProxyLockedWithLastSnAndFirstSn(rp, final, last_sn, null);
     }
 
     /// firstSN a Heartbeat to `rp` would carry, given the writer's current
@@ -2371,12 +2418,12 @@ pub const StatefulWriter = struct {
         return last;
     }
 
-    fn sendHeartbeatToProxyLockedWithLastSnAndFirstSn(self: *Self, rp: *const ReaderProxy, final: bool, announced_sn: SequenceNumber, first_sn_override: ?SequenceNumber) void {
+    fn sendHeartbeatToProxyLockedWithLastSnAndFirstSn(self: *Self, rp: *const ReaderProxy, final: bool, announced_sn: SequenceNumber, first_sn_override: ?SequenceNumber) bool {
         const last_sn = sentToLocked(rp, announced_sn);
         const locs = rp.effectiveLocators();
         const cache_first = self.firstAvailableSnLocked();
         const hb_first_sn = hbFirstSn(cache_first, last_sn, rp.start_sn, first_sn_override);
-        if (locs.len == 0) return;
+        if (locs.len == 0) return true;
         self.hb_count += 1;
         const first_sn = hb_first_sn;
         // Guard: RTPS requires first_sn <= last_sn + 1 (§8.3.7.5.3; matches
@@ -2390,7 +2437,7 @@ pub const StatefulWriter = struct {
         // matched non-replaying reader proxy whose start_sn sat exactly at
         // the cache's current frontier -- see
         // docs/design/discovery-association-race-testing.md.
-        if (last_sn > 0 and first_sn > last_sn + 1) return;
+        if (last_sn > 0 and first_sn > last_sn + 1) return true;
         var scratch: [SCRATCH_SIZE]u8 = undefined;
         var b = MessageBuilder.init(&scratch, self.guid.prefix);
         b.addInfoDst(rp.guid.prefix);
@@ -2428,12 +2475,7 @@ pub const StatefulWriter = struct {
             final,
             false,
         );
-        for (locs) |loc| {
-            sendIovecs(self.transport, &loc, b.iovecs()) catch |err| switch (err) {
-                error.UnsupportedLocatorKind => {},
-                else => log.rtps.warn("StatefulWriter.addMatchedReader: heartbeat error: {}", .{err}),
-            };
-        }
+        return sendHeartbeatIovecs(self.transport, locs, b.iovecs());
     }
 
     /// A pending on_reliable_reader_ready(false) transition, returned instead
@@ -2736,16 +2778,11 @@ pub const StatefulWriter = struct {
                 .count = self.hb_count,
                 .flags = if (final) 2 else 0,
             } });
-            for (locs) |loc| {
-                sendIovecs(self.transport, &loc, b.iovecs()) catch |err| switch (err) {
-                    error.UnsupportedLocatorKind => {},
-                    else => log.rtps.warn("StatefulWriter.sendHeartbeat: {}", .{err}),
-                };
-            }
+            const sent = sendHeartbeatIovecs(self.transport, locs, b.iovecs());
             // It asks for the acknowledgment, as solicitAckLocked would.
             if (!liveliness) {
-                rp.solicited = true;
                 rp.unasked_bytes = 0;
+                if (sent) rp.solicited = true else if (rp.reports_loss) self.oweAskLocked(rp);
             }
         }
     }
@@ -3039,12 +3076,10 @@ pub const StatefulWriter = struct {
                 const announce_to = @min(self.cache.maxSn(), self.lastSentSnLocked());
                 if (rp.reliable and !rp.suppress_live_data) {
                     if (announce_to >= effective_base) {
-                        self.sendHeartbeatToProxyLocked(rp, false);
-                        rp.heard = true;
+                        if (self.sendHeartbeatToProxyLocked(rp, false)) rp.heard = true;
                     }
                 } else if (rp.reliable and @min(announce_to, rp.history_floor_sn) >= effective_base) {
-                    self.sendHeartbeatToProxyLockedCapped(rp, false, rp.history_floor_sn);
-                    rp.heard = true;
+                    if (self.sendHeartbeatToProxyLockedCapped(rp, false, rp.history_floor_sn)) rp.heard = true;
                 }
             }
             // When data was retransmitted, follow with a Heartbeat so the reader
@@ -3058,22 +3093,19 @@ pub const StatefulWriter = struct {
             // live SNs before the DataReader has flushed history.
             if (retransmit_count > 0) rp.last_ack_nack_count = count;
             if (retransmit_count > 0 and rp.reliable) {
-                if (rp.suppress_live_data) {
-                    self.sendHeartbeatToProxyLockedCapped(rp, false, rp.history_floor_sn);
-                } else {
+                const sent = if (rp.suppress_live_data)
+                    self.sendHeartbeatToProxyLockedCapped(rp, false, rp.history_floor_sn)
+                else
                     self.sendHeartbeatToProxyLocked(rp, false);
-                }
-                rp.heard = true;
+                if (sent) rp.heard = true;
             }
             // A loss-reporting reader's first ACKNACK that drew no HEARTBEAT
             // above (an empty writer's, say) draws one now, so that it is
             // ready, the one sent at the match having perhaps come before it
             // had matched this writer. Its later ones need none: the reader
             // has had one it couldn't ignore.
-            if (!rp.heard and rp.reports_loss and rp.reliable and !rp.suppress_live_data) {
-                self.sendHeartbeatToProxyLocked(rp, false);
-                rp.heard = true;
-            }
+            if (!rp.heard and rp.reports_loss and rp.reliable and !rp.suppress_live_data)
+                rp.heard = self.sendHeartbeatToProxyLocked(rp, false);
             // A final answer that didn't cover what an acknowledgment wait
             // needs is followed by another request at once, not at the next
             // tick. Not after a repair, which was just followed by a
@@ -3145,7 +3177,7 @@ pub const StatefulWriter = struct {
                 if (self.lendLocked(rp, ch)) |ref| {
                     const trailing_hb = trailingHeartbeatLocked(rp, ch);
                     if (!self.sendRefToProxyLocked(rp, ch, ref, &scratch)) rp.live_lost = true;
-                    if (trailing_hb and rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
+                    if (trailing_hb and rp.reliable and send_trailing_hb) _ = self.sendHeartbeatToProxyLocked(rp, false);
                     continue;
                 }
                 const trailing_hb = trailingHeartbeatLocked(rp, ch);
@@ -3164,7 +3196,7 @@ pub const StatefulWriter = struct {
                     rp.unsent_frag = frag;
                 } else if (rp.bursts and trailing_hb and rp.reliable and send_trailing_hb) {
                     // Not the SN after its last: as for a sample sent whole.
-                    self.sendHeartbeatToProxyLocked(rp, false);
+                    _ = self.sendHeartbeatToProxyLocked(rp, false);
                 }
             }
             // self.mu is held throughout this branch (no unlock above), so
@@ -3242,7 +3274,7 @@ pub const StatefulWriter = struct {
                     var scratch: [SCRATCH_SIZE]u8 = undefined;
                     const trailing_hb = trailingHeartbeatLocked(rp, ch);
                     if (!self.sendRefToProxyLocked(rp, ch, ref, &scratch)) rp.live_lost = true;
-                    if (trailing_hb and rp.reliable and send_trailing_hb) self.sendHeartbeatToProxyLocked(rp, false);
+                    if (trailing_hb and rp.reliable and send_trailing_hb) _ = self.sendHeartbeatToProxyLocked(rp, false);
                     continue;
                 }
                 var s = &snaps[n_snaps];
@@ -3868,7 +3900,7 @@ pub const StatefulWriter = struct {
             const cache_last = self.lastAvailableSnLocked();
             for (self.reader_proxies.items) |*rp| {
                 if (!rp.reliable) continue;
-                self.sendHeartbeatToProxyLockedWithLastSn(rp, false, cache_last);
+                _ = self.sendHeartbeatToProxyLockedWithLastSn(rp, false, cache_last);
             }
             return;
         }
@@ -3907,7 +3939,7 @@ pub const StatefulWriter = struct {
         // reliable reader that missed any of it NACKs.
         for (self.reader_proxies.items) |*rp| {
             if (!rp.reliable) continue;
-            self.sendHeartbeatToProxyLockedWithLastSn(rp, false, self.lastAvailableSnLocked());
+            _ = self.sendHeartbeatToProxyLockedWithLastSn(rp, false, self.lastAvailableSnLocked());
         }
     }
 
@@ -3944,7 +3976,7 @@ pub const StatefulWriter = struct {
             // draws is non-final, so it clears the suppression once the reader
             // holds its history and repairs the set now, not at the next
             // periodic HEARTBEAT.
-            self.sendHeartbeatToProxyLockedWithLastSnAndFirstSn(rp, false, last_sn, first_sn_override);
+            _ = self.sendHeartbeatToProxyLockedWithLastSnAndFirstSn(rp, false, last_sn, first_sn_override);
         }
     }
 
