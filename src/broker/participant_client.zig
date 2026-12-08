@@ -7,6 +7,8 @@
 //! No view or readiness runs yet.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const hosted_tcp = builtin.os.tag != .freestanding;
 const wire = @import("wire.zig");
 const intro = @import("introduction.zig");
 const bootstrap = @import("bootstrap_rtps.zig");
@@ -18,7 +20,7 @@ const config_mod = @import("../config/schema.zig");
 const tr = @import("../transport/interface.zig");
 const runtime_mod = @import("../runtime/core.zig");
 const log_mod = @import("../log.zig");
-const TcpTransport = @import("../transport/tcp.zig").TcpTransport;
+const TcpTransport = if (hosted_tcp) @import("../transport/tcp.zig").TcpTransport else void;
 const Mutex = @import("../util/mutex.zig").Mutex;
 const guid_gen = @import("../util/guid_gen.zig");
 const record = @import("origin_record.zig");
@@ -191,6 +193,7 @@ pub const Client = struct {
         const transport: tr.Transport = switch (address.transport) {
             .udp => params.udp,
             .tcp => blk: {
+                if (comptime !hosted_tcp) return error.UnsupportedTransport;
                 var tcp_config = params.tcp;
                 tcp_config.bind_address = if (address.ip == .ip4) "127.0.0.1" else "::1";
                 // A broker connection is its own session: never reused by
@@ -203,7 +206,7 @@ pub const Client = struct {
                 break :blk tcp.transport();
             },
         };
-        errdefer if (self.tcp) |t| t.deinit();
+        errdefer if (comptime hosted_tcp) if (self.tcp) |t| t.deinit();
         self.driver = try ClientDriver.create(alloc, transport, rt, .{
             .admission = .{
                 .transport = switch (address.transport) {
@@ -262,7 +265,7 @@ pub const Client = struct {
     /// here too, so that nothing it receives reaches the driver after.
     pub fn stop(self: *Client) void {
         self.driver.stop();
-        if (self.tcp) |t| t.deinit();
+        if (comptime hosted_tcp) if (self.tcp) |t| t.deinit();
         self.tcp = null;
     }
 

@@ -665,6 +665,8 @@ pub const PendingListeners = struct {
             // waits on. The drop may free the context: not before then.
             if (!d.closed) {
                 _ = self.claim_waits.fetchAdd(1, .seq_cst);
+                if (comptime builtin.os.tag == .freestanding)
+                    @panic("another worker claimed a cooperative listener context");
                 while (self.ctx.getLifecycle() != .closed) std.Thread.yield() catch {};
             }
             return true;

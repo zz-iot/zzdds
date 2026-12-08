@@ -32,7 +32,7 @@ pub const version: u32 = 2;
 const magic: u32 = 0x6269_7a7a;
 
 /// The largest message a record holds.
-pub const max_message = iface.Transport.max_flattened_send;
+pub const max_message = iface.Transport.max_send_bytes;
 
 /// Fields that different parties write sit on separate lines of this size:
 /// 128 bytes, the larger of the common cache line sizes, so the layout is

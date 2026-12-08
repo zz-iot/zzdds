@@ -1,0 +1,10 @@
+module zzdds_freestanding_smoke {
+    const unsigned long MAX_PAYLOAD = 2048;
+
+    @final
+    struct SmokeSample {
+        @key unsigned long id;
+        unsigned long seq;
+        sequence<octet, MAX_PAYLOAD> payload;
+    };
+};

@@ -5,8 +5,16 @@
 //! waiting means a futex: a backend with sockets waits on them too.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Clock = @import("../util/time.zig").Clock;
 const ManualClock = @import("../util/time.zig").ManualClock;
+
+/// Portable handle type for readiness I/O sources
+/// (docs/design/platform-abstraction.md#posix-free-core-types).
+pub const SourceHandle = switch (builtin.os.tag) {
+    .wasi, .freestanding => usize,
+    else => std.posix.socket_t,
+};
 
 pub const ServiceResult = struct {
     /// I/O events and completions turned into runtime work.
@@ -23,7 +31,7 @@ pub const service_scratch_len: usize = 64 * 1024;
 /// (docs/design/concurrency/transport-adapters.md#socket-setup-and-data-path).
 pub const Source = struct {
     /// The OS handle to wait on.
-    handle: std.posix.socket_t,
+    handle: SourceHandle,
     ctx: *anyopaque,
     /// Nonblocking: handles at most `budget` inputs that are ready now and
     /// returns how many it handled, 0 once none is ready. `scratch` is lent

@@ -28,7 +28,7 @@ pub fn isNil(entity: anytype) bool {
 // Nil entities are process-lifetime singletons (never individually freed), so
 // each get_c_abi_handle below caches its one box with std.heap.c_allocator —
 // there is no natural per-instance allocator to draw from, unlike real impls.
-const nil_alloc = std.heap.c_allocator;
+const nil_alloc = if (@import("builtin").os.tag == .freestanding) std.mem.Allocator.failing else std.heap.c_allocator;
 
 // Every nil vtable's `get_allocator` slot returns this same fixed constant —
 // matching `allocator-strategy.md`'s established, deliberate stance that nil

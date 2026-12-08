@@ -324,6 +324,8 @@ pub const StatefulReader = struct {
     claims: ?ClaimHooks = null,
     /// Per matched writer (see setReassemblyLimits).
     reassembly_limits: ReassemblyLimits = .{},
+    /// Optional cap on matched remote writers (0 = unlimited).
+    max_matched_writers: u32 = 0,
     /// Per matched writer (see setPendingLimits).
     pending_limits: PendingLimits = .{},
     mu: mutex_mod.Mutex,
@@ -547,6 +549,11 @@ pub const StatefulReader = struct {
                 self.mu.unlock();
                 return .refreshed;
             }
+        }
+        if (self.max_matched_writers != 0 and self.writer_proxies.items.len >= self.max_matched_writers) {
+            log.rtps.warn("StatefulReader: matched writer cap ({d}) reached; ignoring new match", .{self.max_matched_writers});
+            self.mu.unlock();
+            return error.OutOfMemory;
         }
         self.writer_proxies.append(self.alloc, proxy) catch |err| {
             self.mu.unlock();
@@ -857,6 +864,7 @@ pub const StatefulReader = struct {
         last_frag_num: msg.submessage.FragmentNumber,
         count: i32,
     ) void {
+        if (!self.reliable) return;
         self.mu.lock();
         defer self.mu.unlock();
 
@@ -997,7 +1005,8 @@ pub const StatefulReader = struct {
         var b = MessageBuilder.init(&scratch, self.guid.prefix);
         b.addInfoDst(wp.guid.prefix);
         b.addNackFrag(self.guid.entity_id, wp.guid.entity_id, writer_sn, frag_set, self.ack_count);
-        for (locs) |loc| writer_sm.sendIovecs(self.transport, &loc, b.iovecs()) catch {};
+        const ios = b.checkedIovecs() catch return;
+        for (locs) |loc| writer_sm.sendIovecs(self.transport, &loc, ios) catch {};
     }
 
     /// Deliver a complete change (DATA or fully-assembled DATA_FRAG) to the
@@ -1516,8 +1525,9 @@ pub const StatefulReader = struct {
             self.ack_count,
             final,
         );
+        const ios = b.checkedIovecs() catch return;
         for (locs) |loc| {
-            writer_sm.sendIovecs(self.transport, &loc, b.iovecs()) catch |err| switch (err) {
+            writer_sm.sendIovecs(self.transport, &loc, ios) catch |err| switch (err) {
                 error.UnsupportedLocatorKind => {},
                 else => log.rtps.warn("StatefulReader.sendAckNack: {}", .{err}),
             };
@@ -1572,8 +1582,9 @@ pub const StatefulReader = struct {
         var b = MessageBuilder.init(&scratch, self_guid.prefix);
         b.addInfoDst(wp_guid.prefix);
         b.addAckNack(self_guid.entity_id, wp_guid.entity_id, sns, count, final);
+        const ios = b.checkedIovecs() catch return;
         for (locs_buf[0..n_locs]) |loc| {
-            writer_sm.sendIovecs(transport, &loc, b.iovecs()) catch |err| switch (err) {
+            writer_sm.sendIovecs(transport, &loc, ios) catch |err| switch (err) {
                 error.UnsupportedLocatorKind => {},
                 else => log.rtps.warn("StatefulReader.sendAckNack: {}", .{err}),
             };

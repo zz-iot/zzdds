@@ -23,6 +23,7 @@
 //! service that finds it closed (TcpTransport.closeOnBackend).
 
 const std = @import("std");
+const WideValue = @import("../util/wide_value.zig").WideValue;
 const builtin = @import("builtin");
 const posix = std.posix;
 const c = std.c;
@@ -601,7 +602,7 @@ pub const TcpTransport = struct {
     /// Times a blocked connection drained or closed.
     drains: u64 = 0,
     /// Sends that returned `would_block`, for diagnostics and tests.
-    sends_would_block: std.atomic.Value(u64) = .init(0),
+    sends_would_block: WideValue(u64) = .init(0),
 
     const Self = @This();
 

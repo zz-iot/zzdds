@@ -38,6 +38,7 @@
 //!   A helping runtime's gate is a leaf, taken by wakeups after cv_mu.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const DDS = @import("zzdds_generated").DDS;
 const nil = @import("nil.zig");
 const filter_mod = @import("filter.zig");
@@ -581,6 +582,15 @@ pub const WaitSetImpl = struct {
                 continue;
             }
 
+            if (comptime builtin.os.tag == .freestanding) {
+                // Tier 2 single-driver freestanding has no second thread to
+                // signal a guard-only WaitSet. Zero timeout polls once; any
+                // positive timeout returns UNSUPPORTED rather than spinning or
+                // hitting CooperativeCondvar's blocking-wait panic.
+                if (timeout.sec == 0 and timeout.nanosec == 0) return DDS.RETCODE_TIMEOUT;
+                return DDS.RETCODE_UNSUPPORTED;
+            }
+
             // Block until notification or deadline.
             self.cv_mu.lock();
             // Consume a pending notification instead of waiting.
@@ -933,6 +943,7 @@ pub const WaitSetImpl = struct {
     /// The default runtime when a wait may help it, listed for `wakeNotify`
     /// until `endDefaultWait`.
     fn beginDefaultWait(self: *Self, w: *DefaultWait) ?*Runtime {
+        if (comptime builtin.os.tag == .freestanding) return null;
         const r = default_registry.global.helping() orelse return null;
         self.cv_mu.lock();
         w.* = .{ .runtime = r, .next = self.default_waits };

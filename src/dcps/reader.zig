@@ -13,6 +13,8 @@
 //!   zidl wrapper → takeRaw() → dequeue from pending
 
 const std = @import("std");
+const builtin = @import("builtin");
+const WideValue = @import("../util/wide_value.zig").WideValue;
 const DDS = @import("zzdds_generated").DDS;
 const incompat_policies = @import("incompat_policies.zig");
 const ZZDDS = @import("zzdds_ext_generated").zzdds;
@@ -566,17 +568,17 @@ pub const DataReaderImpl = struct {
     /// What is read of `qos`'s changeable policies without `qos_mu`, by the
     /// timer checks and the receive path: `set_qos` swaps those policies in
     /// under it (`cacheChangeable`). The DEADLINE period in ns, 0 for none.
-    deadline_ns: std.atomic.Value(i64) = .init(0),
+    deadline_ns: WideValue(i64) = .init(0),
     /// TIME_BASED_FILTER's minimum separation in ns, 0 for none.
-    tbf_ns: std.atomic.Value(i64) = .init(0),
+    tbf_ns: WideValue(i64) = .init(0),
     /// READER_DATA_LIFECYCLE's autopurge delays in ns, 0 for never: zero, as
     /// the policy is zero-initialized, means never, like DURATION_INFINITE.
-    autopurge_nowriter_ns: std.atomic.Value(i64) = .init(0),
-    autopurge_disposed_ns: std.atomic.Value(i64) = .init(0),
+    autopurge_nowriter_ns: WideValue(i64) = .init(0),
+    autopurge_disposed_ns: WideValue(i64) = .init(0),
 
     /// Monotonic timestamp of the last sample received; used by DEADLINE checks.
     /// Initialized to creation time so the first deadline window starts at entity creation.
-    last_received_ns: std.atomic.Value(i64),
+    last_received_ns: WideValue(i64),
 
     /// WaitSet notification callbacks registered by attached ReadConditions.
     /// Guarded by `mu`.
@@ -4483,6 +4485,7 @@ pub const DataReaderImpl = struct {
             return DDS.RETCODE_BAD_PARAMETER;
         for (guids.items) |guid| {
             if (self.publicationHandle(guid) == handle) {
+                if (comptime builtin.os.tag == .freestanding) return DDS.RETCODE_UNSUPPORTED;
                 // topic_name/type_name must be duped into fresh, caller-owned
                 // storage here, not aliased to topic_desc's own strings directly
                 // -- see DomainParticipantImpl.vtGetDiscoveredTopicData's matching

@@ -7,6 +7,7 @@
 //! See CLAUDE.md for architecture overview and implementation status.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Override logFn so tests can suppress expected warnings via std.testing.log_level.
 /// std.log.logEnabled is comptime; only a runtime logFn gate can suppress output
@@ -87,13 +88,15 @@ pub const c_abi = @import("c_abi/root.zig");
 // emits code for an imported file if it is reachable from a comptime block
 // or a runtime code path.
 comptime {
-    _ = c_abi.typesupport;
-    _ = c_abi.bootstrap;
-    _ = c_abi.extensions;
-    _ = c_abi.allocator_adapter;
-    // A ThreadSanitizer libzzdds compiles the codec's C ABI in itself rather
-    // than linking the separately built archive (see build.zig).
-    if (@import("build_options").cdr_exports_in_library) _ = @import("zidl_cdr_exports");
+    if (builtin.os.tag != .freestanding) {
+        _ = c_abi.typesupport;
+        _ = c_abi.bootstrap;
+        _ = c_abi.extensions;
+        _ = c_abi.allocator_adapter;
+        // A ThreadSanitizer libzzdds compiles the codec's C ABI in itself rather
+        // than linking the separately built archive (see build.zig).
+        if (@import("build_options").cdr_exports_in_library) _ = @import("zidl_cdr_exports");
+    }
 }
 /// What zidl's generated code needs from zzdds: the C exports get it from
 /// `exportCAbi`, and the generated Zig statics and constructors
@@ -167,6 +170,7 @@ pub const util = struct {
     pub const condvar = @import("util/condvar.zig");
     pub const listener_box = @import("util/listener_box.zig");
     pub const listener_identity = @import("util/listener_identity.zig");
+    pub const wide_value = @import("util/wide_value.zig");
 };
 
 test {

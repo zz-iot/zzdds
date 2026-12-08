@@ -20,6 +20,7 @@
 //!   factory.setTraceSink(asink.sink());
 
 const std = @import("std");
+const WideValue = @import("util/wide_value.zig").WideValue;
 const build_opts = @import("build_options");
 const schema = @import("config/schema.zig");
 const log = @import("log.zig");
@@ -514,7 +515,7 @@ pub const AsyncRingSink = struct {
     head: usize,
     /// Number of items currently in the ring.
     count: usize,
-    dropped: std.atomic.Value(u64),
+    dropped: WideValue(u64),
     writer: *std.Io.Writer,
     format: Format,
     /// Serializes drains, so that `flush` and a drain on the runtime never
@@ -555,7 +556,7 @@ pub const AsyncRingSink = struct {
             .slots = slots,
             .head = 0,
             .count = 0,
-            .dropped = std.atomic.Value(u64).init(0),
+            .dropped = WideValue(u64).init(0),
             .writer = writer,
             .format = format,
         };

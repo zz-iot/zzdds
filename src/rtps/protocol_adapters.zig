@@ -445,7 +445,8 @@ pub const RtpsProtocolWriter = struct {
                 const marker = writer_sm.EndMarker{ .sn = entry.eoc_sn, .first_sn = 0, .last_sn = 0, .group = entry.group };
                 b.addData(marker.dataParams(entry.reader_guid.entity_id, entry.writer_guid.entity_id, entry.needs_pid_coherent_set_marker), &.{});
             }
-            const outcome = self.writer.transport.sendGather(&entry0.locator, b.iovecs()) catch continue;
+            const ios = b.checkedIovecs() catch continue;
+            const outcome = self.writer.transport.sendGather(&entry0.locator, ios) catch continue;
             if (outcome == .would_block) for (infos_slice) |*entry| {
                 if (entry.locator.eql(entry0.locator) and entry.reader_guid.prefix.eql(entry0.reader_guid.prefix))
                     entry.blocked = true;

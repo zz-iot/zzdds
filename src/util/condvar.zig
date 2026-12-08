@@ -9,7 +9,32 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Mutex = @import("mutex.zig").Mutex;
 
-pub const Condvar = if (builtin.os.tag == .windows) WindowsCondvar else PosixCondvar;
+pub const Condvar = switch (builtin.os.tag) {
+    .freestanding => blk: {
+        if (!builtin.single_threaded) {
+            @compileError("multi-threaded freestanding Condvar requires a Tier 3 RTOS implementation");
+        }
+        break :blk CooperativeCondvar;
+    },
+    .windows => WindowsCondvar,
+    else => PosixCondvar,
+};
+
+/// Single-driver cooperative condition variable for Tier 2 freestanding builds.
+/// A sole driver cannot block waiting for another DDS thread; manual paths must
+/// help the runtime or return an unsupported status.
+const CooperativeCondvar = struct {
+    pub fn wait(_: *@This(), _: *Mutex) void {
+        @panic("blocking condition wait on the cooperative DDS driver");
+    }
+
+    pub fn timedWaitNs(_: *@This(), _: *Mutex, _: u64) error{Timeout}!void {
+        @panic("blocking condition wait on the cooperative DDS driver");
+    }
+
+    pub fn signal(_: *@This()) void {}
+    pub fn broadcast(_: *@This()) void {}
+};
 
 // ── POSIX ─────────────────────────────────────────────────────────────────────
 

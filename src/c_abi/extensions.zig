@@ -1,6 +1,8 @@
 //! C ABI exports for generated zzdds extension interfaces.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const nil_allocator = if (builtin.os.tag == .freestanding) std.mem.Allocator.failing else std.heap.c_allocator;
 const build_options = @import("build_options");
 
 const DDS = @import("zzdds_generated").DDS;
@@ -21,7 +23,43 @@ const config_mod = @import("../config/schema.zig");
 // retaining the box until native references drain. Bindings retire wrappers
 // before delete returns, including cascading deletes (util/c_abi_handle.zig).
 comptime {
-    zidl_bindings.exportHandleRetireHook("zzdds_handle_retire");
+    if (builtin.os.tag != .freestanding) {
+        zidl_bindings.exportHandleRetireHook("zzdds_handle_retire");
+        for (.{
+            "zzdds_waitset_attach_condition_with_release",
+            "zzdds_listener_invocation_failed",
+            "zzdds_waitset_wait_leased",
+            "zzdds_waitset_get_conditions_leased",
+            "zzdds_waitset_result_length",
+            "zzdds_waitset_result_release_ctx",
+            "zzdds_waitset_result_condition",
+            "zzdds_waitset_result_free",
+            "zzdds_process_configure",
+            "zzdds_process_configure_from_file",
+            "DDS_DomainParticipantFactory_as_zzdds_DomainParticipantFactory",
+            "DDS_DomainParticipant_as_zzdds_DomainParticipant",
+            "DDS_Topic_as_zzdds_Topic",
+            "DDS_ContentFilteredTopic_as_zzdds_ContentFilteredTopic",
+            "DDS_DataWriter_as_zzdds_DataWriter",
+            "DDS_DataReader_as_zzdds_DataReader",
+            "DDS_Publisher_as_zzdds_Publisher",
+            "DDS_Subscriber_as_zzdds_Subscriber",
+            "DDS_Condition_as_DDS_GuardCondition",
+            "DDS_Condition_as_DDS_StatusCondition",
+            "DDS_Condition_as_DDS_ReadCondition",
+            "DDS_ReadCondition_as_DDS_QueryCondition",
+            "DDS_Entity_as_DDS_DomainParticipant",
+            "DDS_Entity_as_DDS_Topic",
+            "DDS_Entity_as_DDS_Publisher",
+            "DDS_Entity_as_DDS_Subscriber",
+            "DDS_Entity_as_DDS_DataWriter",
+            "DDS_Entity_as_DDS_DataReader",
+            "DDS_TopicDescription_as_DDS_Topic",
+            "DDS_TopicDescription_as_DDS_ContentFilteredTopic",
+            "DDS_TopicDescription_as_DDS_MultiTopic",
+            "zzdds_cft_match_sample",
+        }) |name| @export(&@field(@This(), name), .{ .name = name });
+    }
 }
 const process_config = @import("../config/process.zig");
 const log_mod = @import("../log.zig");
@@ -427,7 +465,7 @@ fn factoryGetDefaultRuntime(ctx: *anyopaque) ZZDDS.ExecutionRuntime {
 }
 
 fn factoryGetAllocator(ctx: *anyopaque) std.mem.Allocator {
-    if (ctx == nil.NIL_PTR) return std.heap.c_allocator;
+    if (ctx == nil.NIL_PTR) return nil_allocator;
     const owner: *FactoryOwner = @ptrCast(@alignCast(ctx));
     return owner.alloc;
 }
@@ -452,7 +490,7 @@ pub const factory_views = ZZDDS.DomainParticipantFactory.CAbiViews{
 var nil_zzdds_fac_c_abi: c_abi_handle.CachedCAbiHandle = .{};
 
 fn factoryGetCAbiHandleZzdds(ctx: *anyopaque) *anyopaque {
-    if (ctx == nil.NIL_PTR) return nil_zzdds_fac_c_abi.get(std.heap.c_allocator, ctx, &factory_vtable);
+    if (ctx == nil.NIL_PTR) return nil_zzdds_fac_c_abi.get(nil_allocator, ctx, &factory_vtable);
     const owner: *FactoryOwner = @ptrCast(@alignCast(ctx));
     return owner.fac_c_abi.get(owner.alloc, ctx, &factory_views);
 }
@@ -475,7 +513,7 @@ const dds_factory_vtable = DDS.DomainParticipantFactory.Vtable{
 var nil_dds_fac_c_abi: c_abi_handle.CachedCAbiHandle = .{};
 
 fn factoryGetCAbiHandleDds(ctx: *anyopaque) *anyopaque {
-    if (ctx == nil.NIL_PTR) return nil_dds_fac_c_abi.get(std.heap.c_allocator, ctx, &dds_factory_vtable);
+    if (ctx == nil.NIL_PTR) return nil_dds_fac_c_abi.get(nil_allocator, ctx, &dds_factory_vtable);
     const owner: *FactoryOwner = @ptrCast(@alignCast(ctx));
     return owner.fac_c_abi.get(owner.alloc, ctx, &factory_views);
 }
@@ -494,7 +532,7 @@ pub const participant_vtable = ZZDDS.DomainParticipant.Vtable{
 };
 
 fn participantGetAllocator(ctx: *anyopaque) std.mem.Allocator {
-    if (ctx == nil.NIL_PTR) return std.heap.c_allocator;
+    if (ctx == nil.NIL_PTR) return nil_allocator;
     const impl: *DomainParticipantImpl = @ptrCast(@alignCast(ctx));
     return impl.alloc;
 }
@@ -551,7 +589,7 @@ const nil_zzdds_participant_views = ZZDDS.DomainParticipant.CAbiViews{
 };
 
 fn participantGetCAbiHandleZzdds(ctx: *anyopaque) *anyopaque {
-    if (ctx == nil.NIL_PTR) return nil_zzdds_participant_c_abi.get(std.heap.c_allocator, ctx, &nil_zzdds_participant_views);
+    if (ctx == nil.NIL_PTR) return nil_zzdds_participant_c_abi.get(nil_allocator, ctx, &nil_zzdds_participant_views);
     const impl: *DomainParticipantImpl = @ptrCast(@alignCast(ctx));
     return impl.c_abi.get(impl.alloc, ctx, &DomainParticipantImpl.views);
 }
@@ -565,7 +603,7 @@ pub const topic_vtable = ZZDDS.Topic.Vtable{
 };
 
 fn topicGetAllocator(ctx: *anyopaque) std.mem.Allocator {
-    if (ctx == nil.NIL_PTR) return std.heap.c_allocator;
+    if (ctx == nil.NIL_PTR) return nil_allocator;
     const impl: *TopicImpl = @ptrCast(@alignCast(ctx));
     return impl.alloc;
 }
@@ -586,7 +624,7 @@ const nil_zzdds_topic_views = ZZDDS.Topic.CAbiViews{
 };
 
 fn topicGetCAbiHandleZzdds(ctx: *anyopaque) *anyopaque {
-    if (ctx == nil.NIL_PTR) return nil_zzdds_topic_c_abi.get(std.heap.c_allocator, ctx, &nil_zzdds_topic_views);
+    if (ctx == nil.NIL_PTR) return nil_zzdds_topic_c_abi.get(nil_allocator, ctx, &nil_zzdds_topic_views);
     const impl: *TopicImpl = @ptrCast(@alignCast(ctx));
     return impl.c_abi.get(impl.alloc, ctx, &TopicImpl.views);
 }
@@ -602,7 +640,7 @@ pub const writer_vtable = ZZDDS.DataWriter.Vtable{
 };
 
 fn writerGetAllocator(ctx: *anyopaque) std.mem.Allocator {
-    if (ctx == nil.NIL_PTR) return std.heap.c_allocator;
+    if (ctx == nil.NIL_PTR) return nil_allocator;
     const impl: *DataWriterImpl = @ptrCast(@alignCast(ctx));
     return impl.alloc;
 }
@@ -645,7 +683,7 @@ const nil_zzdds_dw_views = ZZDDS.DataWriter.CAbiViews{
 };
 
 fn writerGetCAbiHandleZzdds(ctx: *anyopaque) *anyopaque {
-    if (ctx == nil.NIL_PTR) return nil_zzdds_dw_c_abi.get(std.heap.c_allocator, ctx, &nil_zzdds_dw_views);
+    if (ctx == nil.NIL_PTR) return nil_zzdds_dw_c_abi.get(nil_allocator, ctx, &nil_zzdds_dw_views);
     const impl: *DataWriterImpl = @ptrCast(@alignCast(ctx));
     return impl.c_abi.get(impl.alloc, ctx, &DataWriterImpl.views);
 }
@@ -674,7 +712,7 @@ fn publisherCreateDataWriterEx(
 }
 
 fn publisherGetAllocator(ctx: *anyopaque) std.mem.Allocator {
-    if (ctx == nil.NIL_PTR) return std.heap.c_allocator;
+    if (ctx == nil.NIL_PTR) return nil_allocator;
     const impl: *PublisherImpl = @ptrCast(@alignCast(ctx));
     return impl.alloc;
 }
@@ -695,7 +733,7 @@ const nil_zzdds_pub_views = ZZDDS.Publisher.CAbiViews{
 };
 
 fn publisherGetCAbiHandleZzdds(ctx: *anyopaque) *anyopaque {
-    if (ctx == nil.NIL_PTR) return nil_zzdds_pub_c_abi.get(std.heap.c_allocator, ctx, &nil_zzdds_pub_views);
+    if (ctx == nil.NIL_PTR) return nil_zzdds_pub_c_abi.get(nil_allocator, ctx, &nil_zzdds_pub_views);
     const impl: *PublisherImpl = @ptrCast(@alignCast(ctx));
     return impl.c_abi.get(impl.alloc, ctx, &PublisherImpl.views);
 }
@@ -719,7 +757,7 @@ fn cftSetFilterExpression(
 }
 
 fn cftGetAllocator(ctx: *anyopaque) std.mem.Allocator {
-    if (ctx == nil.NIL_PTR) return std.heap.c_allocator;
+    if (ctx == nil.NIL_PTR) return nil_allocator;
     const impl: *ContentFilteredTopicImpl = @ptrCast(@alignCast(ctx));
     return impl.alloc;
 }
@@ -740,7 +778,7 @@ const nil_zzdds_cft_views = ZZDDS.ContentFilteredTopic.CAbiViews{
 };
 
 fn cftGetCAbiHandleZzdds(ctx: *anyopaque) *anyopaque {
-    if (ctx == nil.NIL_PTR) return nil_zzdds_cft_c_abi.get(std.heap.c_allocator, ctx, &nil_zzdds_cft_views);
+    if (ctx == nil.NIL_PTR) return nil_zzdds_cft_c_abi.get(nil_allocator, ctx, &nil_zzdds_cft_views);
     const impl: *ContentFilteredTopicImpl = @ptrCast(@alignCast(ctx));
     return impl.c_abi.get(impl.alloc, ctx, &ContentFilteredTopicImpl.views);
 }
@@ -769,7 +807,7 @@ fn subscriberCreateDataReaderEx(
 }
 
 fn subscriberGetAllocator(ctx: *anyopaque) std.mem.Allocator {
-    if (ctx == nil.NIL_PTR) return std.heap.c_allocator;
+    if (ctx == nil.NIL_PTR) return nil_allocator;
     const impl: *SubscriberImpl = @ptrCast(@alignCast(ctx));
     return impl.alloc;
 }
@@ -790,7 +828,7 @@ const nil_zzdds_sub_views = ZZDDS.Subscriber.CAbiViews{
 };
 
 fn subscriberGetCAbiHandleZzdds(ctx: *anyopaque) *anyopaque {
-    if (ctx == nil.NIL_PTR) return nil_zzdds_sub_c_abi.get(std.heap.c_allocator, ctx, &nil_zzdds_sub_views);
+    if (ctx == nil.NIL_PTR) return nil_zzdds_sub_c_abi.get(nil_allocator, ctx, &nil_zzdds_sub_views);
     const impl: *SubscriberImpl = @ptrCast(@alignCast(ctx));
     return impl.c_abi.get(impl.alloc, ctx, &SubscriberImpl.views);
 }
@@ -808,7 +846,7 @@ pub const reader_vtable = ZZDDS.DataReader.Vtable{
 };
 
 fn readerGetAllocator(ctx: *anyopaque) std.mem.Allocator {
-    if (ctx == nil.NIL_PTR) return std.heap.c_allocator;
+    if (ctx == nil.NIL_PTR) return nil_allocator;
     const impl: *DataReaderImpl = @ptrCast(@alignCast(ctx));
     return impl.alloc;
 }
@@ -851,7 +889,7 @@ const nil_zzdds_dr_views = ZZDDS.DataReader.CAbiViews{
 };
 
 fn readerGetCAbiHandleZzdds(ctx: *anyopaque) *anyopaque {
-    if (ctx == nil.NIL_PTR) return nil_zzdds_dr_c_abi.get(std.heap.c_allocator, ctx, &nil_zzdds_dr_views);
+    if (ctx == nil.NIL_PTR) return nil_zzdds_dr_c_abi.get(nil_allocator, ctx, &nil_zzdds_dr_views);
     const impl: *DataReaderImpl = @ptrCast(@alignCast(ctx));
     return impl.c_abi.get(impl.alloc, ctx, &DataReaderImpl.views);
 }
@@ -1037,7 +1075,7 @@ fn guardConditionCtor(alloc: std.mem.Allocator) !DDS.GuardCondition {
 /// doc comment for why a caller with its own side bookkeeping (a JNI global
 /// ref, a C++ `shared_ptr` keepalive, ...) needs this instead of maintaining
 /// a separate, inherently racy "is this already attached" cache of its own.
-pub export fn zzdds_waitset_attach_condition_with_release(
+pub fn zzdds_waitset_attach_condition_with_release(
     waitset: ?*anyopaque,
     condition: ?*anyopaque,
     release_ctx: ?*anyopaque,
@@ -1055,7 +1093,7 @@ pub export fn zzdds_waitset_attach_condition_with_release(
 /// For a binding's generated listener bridge: the listener call running on
 /// this thread failed (1: it threw; 2: its arguments could not be built).
 /// See zzdds_c.h.
-pub export fn zzdds_listener_invocation_failed(reason: c_int) callconv(.c) bool {
+pub fn zzdds_listener_invocation_failed(reason: c_int) callconv(.c) bool {
     const why: listener_box_mod.Failure = switch (reason) {
         1 => .exception,
         2 => .arguments,
@@ -1160,7 +1198,7 @@ fn finishLeased(
 
 /// DDS_WaitSet_wait for a binding that attached with
 /// zzdds_waitset_attach_condition_with_release: see zzdds_c.h.
-pub export fn zzdds_waitset_wait_leased(
+pub fn zzdds_waitset_wait_leased(
     waitset: ?*anyopaque,
     timeout: ?*const DDS.Duration_t,
     out: ?*?*WaitSetResult,
@@ -1175,7 +1213,7 @@ pub export fn zzdds_waitset_wait_leased(
 }
 
 /// DDS_WaitSet_get_conditions, leased: see zzdds_c.h.
-pub export fn zzdds_waitset_get_conditions_leased(waitset: ?*anyopaque, out: ?*?*WaitSetResult) callconv(.c) DDS.ReturnCode_t {
+pub fn zzdds_waitset_get_conditions_leased(waitset: ?*anyopaque, out: ?*?*WaitSetResult) callconv(.c) DDS.ReturnCode_t {
     const o = out orelse return DDS.RETCODE_BAD_PARAMETER;
     o.* = null;
     const impl = leasedWaitSet(waitset) orelse return DDS.RETCODE_BAD_PARAMETER;
@@ -1183,26 +1221,26 @@ pub export fn zzdds_waitset_get_conditions_leased(waitset: ?*anyopaque, out: ?*?
     return finishLeased(impl.alloc, &found, impl.getConditionsLeased(&found), o);
 }
 
-pub export fn zzdds_waitset_result_length(result: ?*const WaitSetResult) callconv(.c) u32 {
+pub fn zzdds_waitset_result_length(result: ?*const WaitSetResult) callconv(.c) u32 {
     const r = result orelse return 0;
     return @intCast(r.items.len);
 }
 
-pub export fn zzdds_waitset_result_release_ctx(result: ?*const WaitSetResult, index: u32) callconv(.c) ?*anyopaque {
+pub fn zzdds_waitset_result_release_ctx(result: ?*const WaitSetResult, index: u32) callconv(.c) ?*anyopaque {
     const r = result orelse return null;
     if (index >= r.items.len) return null;
     const l = r.items[index].lease orelse return null;
     return l.ctx;
 }
 
-pub export fn zzdds_waitset_result_condition(result: ?*const WaitSetResult, index: u32) callconv(.c) ?*anyopaque {
+pub fn zzdds_waitset_result_condition(result: ?*const WaitSetResult, index: u32) callconv(.c) ?*anyopaque {
     const r = result orelse return null;
     if (index >= r.items.len) return null;
     return r.handles[index];
 }
 
 /// Releases the result's leases, which may run release hooks, and frees it.
-pub export fn zzdds_waitset_result_free(result: ?*WaitSetResult) callconv(.c) void {
+pub fn zzdds_waitset_result_free(result: ?*WaitSetResult) callconv(.c) void {
     const r = result orelse return;
     waitset_mod.releaseLeased(r.items);
     r.alloc.free(r.items);
@@ -1227,7 +1265,7 @@ pub export fn zzdds_waitset_result_free(result: ?*WaitSetResult) callconv(.c) vo
 /// `malloc` here too, but out of scope for the embedded C/C++ showcase this
 /// was written for (see `zzdds_process_configure_from_file` below, which is
 /// the actual supported entry point for that).
-pub export fn zzdds_process_configure(config: *const ZZDDS.ProcessConfig) callconv(.c) DDS.ReturnCode_t {
+pub fn zzdds_process_configure(config: *const ZZDDS.ProcessConfig) callconv(.c) DDS.ReturnCode_t {
     const cloned = config.clone(std.heap.c_allocator) catch return DDS.RETCODE_OUT_OF_RESOURCES;
     process_config.configure(std.heap.c_allocator, cloned) catch |err| return switch (err) {
         error.ManualDefaultRuntime, error.NoHostedWorkers => DDS.RETCODE_BAD_PARAMETER,
@@ -1257,7 +1295,7 @@ pub export fn zzdds_process_configure(config: *const ZZDDS.ProcessConfig) callco
 /// `path` doesn't exist or fails to parse (a missing/malformed file is treated
 /// as a real error here, not silently ignored — a caller who named a specific
 /// path almost certainly wants to know if it didn't work).
-pub export fn zzdds_process_configure_from_file(
+pub fn zzdds_process_configure_from_file(
     path: [*:0]const u8,
     allocator: ?*const zidl_bindings.ZidlAllocator,
 ) callconv(.c) DDS.ReturnCode_t {
@@ -1294,7 +1332,7 @@ pub export fn zzdds_process_configure_from_file(
 /// Only valid for participants created through a FactoryOwner factory (i.e., via
 /// zzdds_DomainParticipantFactory_create → create_participant_ex). Returns NULL for NULL, or for any
 /// handle not issued by this implementation.
-pub export fn DDS_DomainParticipantFactory_as_zzdds_DomainParticipantFactory(factory: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_DomainParticipantFactory_as_zzdds_DomainParticipantFactory(factory: ?*anyopaque) callconv(.c) ?*anyopaque {
     // factory_vtable methods cast ctx to *FactoryOwner, so this conversion is
     // only valid for handles that were originally issued by a FactoryOwner
     // (which sets vtable = &dds_factory_vtable via the generated as_DomainParticipantFactory export).
@@ -1307,7 +1345,7 @@ pub export fn DDS_DomainParticipantFactory_as_zzdds_DomainParticipantFactory(fac
 /// Only valid for participants created through a FactoryOwner factory (i.e., via
 /// zzdds_DomainParticipantFactory_create → create_participant_ex). Returns NULL for NULL, or for any
 /// handle not issued by this implementation.
-pub export fn DDS_DomainParticipant_as_zzdds_DomainParticipant(participant: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_DomainParticipant_as_zzdds_DomainParticipant(participant: ?*anyopaque) callconv(.c) ?*anyopaque {
     const p = zidl_bindings.unboxAsView(DDS.DomainParticipant, participant orelse return null);
     if (p.vtable != &DomainParticipantImpl.vtable) return null;
     const r: ZZDDS.DomainParticipant = .{ .ptr = p.ptr, .vtable = &participant_vtable };
@@ -1316,7 +1354,7 @@ pub export fn DDS_DomainParticipant_as_zzdds_DomainParticipant(participant: ?*an
 
 /// Only valid for topics created through a FactoryOwner-owned participant.
 /// Returns NULL for NULL, or for any handle not issued by this implementation.
-pub export fn DDS_Topic_as_zzdds_Topic(topic: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_Topic_as_zzdds_Topic(topic: ?*anyopaque) callconv(.c) ?*anyopaque {
     const t = zidl_bindings.unboxAsView(DDS.Topic, topic orelse return null);
     if (t.vtable != &TopicImpl.topic_vtable) return null;
     const r: ZZDDS.Topic = .{ .ptr = t.ptr, .vtable = &topic_vtable };
@@ -1326,7 +1364,7 @@ pub export fn DDS_Topic_as_zzdds_Topic(topic: ?*anyopaque) callconv(.c) ?*anyopa
 /// Only valid for content-filtered topics created through a FactoryOwner-owned
 /// participant. Returns NULL for NULL, or for any handle not issued by
 /// this implementation.
-pub export fn DDS_ContentFilteredTopic_as_zzdds_ContentFilteredTopic(cft: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_ContentFilteredTopic_as_zzdds_ContentFilteredTopic(cft: ?*anyopaque) callconv(.c) ?*anyopaque {
     const c = zidl_bindings.unboxAsView(DDS.ContentFilteredTopic, cft orelse return null);
     if (c.vtable != &ContentFilteredTopicImpl.cft_vtable) return null;
     const r: ZZDDS.ContentFilteredTopic = .{ .ptr = c.ptr, .vtable = &cft_vtable };
@@ -1335,7 +1373,7 @@ pub export fn DDS_ContentFilteredTopic_as_zzdds_ContentFilteredTopic(cft: ?*anyo
 
 /// Only valid for writers created through a FactoryOwner-owned participant.
 /// Returns NULL for NULL, or for any handle not issued by this implementation.
-pub export fn DDS_DataWriter_as_zzdds_DataWriter(writer: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_DataWriter_as_zzdds_DataWriter(writer: ?*anyopaque) callconv(.c) ?*anyopaque {
     const w = zidl_bindings.unboxAsView(DDS.DataWriter, writer orelse return null);
     if (w.vtable != &DataWriterImpl.vtable) return null;
     const r: ZZDDS.DataWriter = .{ .ptr = w.ptr, .vtable = &writer_vtable };
@@ -1344,7 +1382,7 @@ pub export fn DDS_DataWriter_as_zzdds_DataWriter(writer: ?*anyopaque) callconv(.
 
 /// Only valid for readers created through a FactoryOwner-owned participant.
 /// Returns NULL for NULL, or for any handle not issued by this implementation.
-pub export fn DDS_DataReader_as_zzdds_DataReader(reader: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_DataReader_as_zzdds_DataReader(reader: ?*anyopaque) callconv(.c) ?*anyopaque {
     const rd = zidl_bindings.unboxAsView(DDS.DataReader, reader orelse return null);
     if (rd.vtable != &DataReaderImpl.vtable) return null;
     const r: ZZDDS.DataReader = .{ .ptr = rd.ptr, .vtable = &reader_vtable };
@@ -1353,7 +1391,7 @@ pub export fn DDS_DataReader_as_zzdds_DataReader(reader: ?*anyopaque) callconv(.
 
 /// Only valid for publishers owned by a FactoryOwner-owned participant.
 /// Returns NULL for NULL, or for any handle not issued by this implementation.
-pub export fn DDS_Publisher_as_zzdds_Publisher(publisher: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_Publisher_as_zzdds_Publisher(publisher: ?*anyopaque) callconv(.c) ?*anyopaque {
     const p = zidl_bindings.unboxAsView(DDS.Publisher, publisher orelse return null);
     if (p.vtable != &PublisherImpl.vtable) return null;
     const r: ZZDDS.Publisher = .{ .ptr = p.ptr, .vtable = &publisher_vtable };
@@ -1362,7 +1400,7 @@ pub export fn DDS_Publisher_as_zzdds_Publisher(publisher: ?*anyopaque) callconv(
 
 /// Only valid for subscribers owned by a FactoryOwner-owned participant.
 /// Returns NULL for NULL, or for any handle not issued by this implementation.
-pub export fn DDS_Subscriber_as_zzdds_Subscriber(subscriber: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_Subscriber_as_zzdds_Subscriber(subscriber: ?*anyopaque) callconv(.c) ?*anyopaque {
     const s = zidl_bindings.unboxAsView(DDS.Subscriber, subscriber orelse return null);
     if (s.vtable != &SubscriberImpl.vtable) return null;
     const r: ZZDDS.Subscriber = .{ .ptr = s.ptr, .vtable = &subscriber_vtable };
@@ -1384,21 +1422,21 @@ pub export fn DDS_Subscriber_as_zzdds_Subscriber(subscriber: ?*anyopaque) callco
 // identity checks waitset.zig's own vtAttach/vtDetach already use
 // internally. Condition is the only interface in zzdds with multiple
 // concrete sibling implementors, so it's the only hierarchy that needs this.
-pub export fn DDS_Condition_as_DDS_GuardCondition(base: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_Condition_as_DDS_GuardCondition(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     const c = zidl_bindings.unboxAsView(DDS.Condition, base orelse return null);
     if (c.vtable != &GuardConditionImpl.cond_vtable) return null;
     const r: DDS.GuardCondition = .{ .ptr = c.ptr, .vtable = &GuardConditionImpl.vtable };
     return r.vtable.get_c_abi_handle(r.ptr);
 }
 
-pub export fn DDS_Condition_as_DDS_StatusCondition(base: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_Condition_as_DDS_StatusCondition(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     const c = zidl_bindings.unboxAsView(DDS.Condition, base orelse return null);
     if (c.vtable != &StatusConditionImpl.cond_vtable) return null;
     const r: DDS.StatusCondition = .{ .ptr = c.ptr, .vtable = &StatusConditionImpl.vtable };
     return r.vtable.get_c_abi_handle(r.ptr);
 }
 
-pub export fn DDS_Condition_as_DDS_ReadCondition(base: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_Condition_as_DDS_ReadCondition(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     const c = zidl_bindings.unboxAsView(DDS.Condition, base orelse return null);
     if (c.vtable != &ReadConditionImpl.cond_vtable) return null;
     const r: DDS.ReadCondition = .{ .ptr = c.ptr, .vtable = &ReadConditionImpl.vtable };
@@ -1421,7 +1459,7 @@ pub export fn DDS_Condition_as_DDS_ReadCondition(base: ?*anyopaque) callconv(.c)
 /// unlike a naive expectation, and unlike this function's three siblings
 /// above (which all return the input `.ptr` unchanged, since none of them
 /// have an embedding wrinkle to correct for).
-pub export fn DDS_ReadCondition_as_DDS_QueryCondition(base: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_ReadCondition_as_DDS_QueryCondition(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     const c = zidl_bindings.unboxAsView(DDS.ReadCondition, base orelse return null);
     if (c.vtable != &QueryConditionImpl.rc_thunk_vtable) return null;
     const r: DDS.QueryCondition = .{ .ptr = c.ptr, .vtable = &QueryConditionImpl.vtable };
@@ -1444,42 +1482,42 @@ pub export fn DDS_ReadCondition_as_DDS_QueryCondition(base: ?*anyopaque) callcon
 // caught as an `UnsatisfiedLinkError: undefined symbol` at JNI library load,
 // not a compile-time error, since the C-ABI declaration alone was enough to
 // satisfy the generated caller's own compilation.
-pub export fn DDS_Entity_as_DDS_DomainParticipant(base: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_Entity_as_DDS_DomainParticipant(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     const e = zidl_bindings.unboxAsView(DDS.Entity, base orelse return null);
     if (e.vtable != &DomainParticipantImpl.entity_vtable) return null;
     const r: DDS.DomainParticipant = .{ .ptr = e.ptr, .vtable = &DomainParticipantImpl.vtable };
     return r.vtable.get_c_abi_handle(r.ptr);
 }
 
-pub export fn DDS_Entity_as_DDS_Topic(base: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_Entity_as_DDS_Topic(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     const e = zidl_bindings.unboxAsView(DDS.Entity, base orelse return null);
     if (e.vtable != &TopicImpl.entity_vtable) return null;
     const r: DDS.Topic = .{ .ptr = e.ptr, .vtable = &TopicImpl.topic_vtable };
     return r.vtable.get_c_abi_handle(r.ptr);
 }
 
-pub export fn DDS_Entity_as_DDS_Publisher(base: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_Entity_as_DDS_Publisher(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     const e = zidl_bindings.unboxAsView(DDS.Entity, base orelse return null);
     if (e.vtable != &PublisherImpl.entity_vtable) return null;
     const r: DDS.Publisher = .{ .ptr = e.ptr, .vtable = &PublisherImpl.vtable };
     return r.vtable.get_c_abi_handle(r.ptr);
 }
 
-pub export fn DDS_Entity_as_DDS_Subscriber(base: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_Entity_as_DDS_Subscriber(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     const e = zidl_bindings.unboxAsView(DDS.Entity, base orelse return null);
     if (e.vtable != &SubscriberImpl.entity_vtable) return null;
     const r: DDS.Subscriber = .{ .ptr = e.ptr, .vtable = &SubscriberImpl.vtable };
     return r.vtable.get_c_abi_handle(r.ptr);
 }
 
-pub export fn DDS_Entity_as_DDS_DataWriter(base: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_Entity_as_DDS_DataWriter(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     const e = zidl_bindings.unboxAsView(DDS.Entity, base orelse return null);
     if (e.vtable != &DataWriterImpl.entity_vtable) return null;
     const r: DDS.DataWriter = .{ .ptr = e.ptr, .vtable = &DataWriterImpl.vtable };
     return r.vtable.get_c_abi_handle(r.ptr);
 }
 
-pub export fn DDS_Entity_as_DDS_DataReader(base: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_Entity_as_DDS_DataReader(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     const e = zidl_bindings.unboxAsView(DDS.Entity, base orelse return null);
     if (e.vtable != &DataReaderImpl.entity_vtable) return null;
     const r: DDS.DataReader = .{ .ptr = e.ptr, .vtable = &DataReaderImpl.vtable };
@@ -1494,21 +1532,21 @@ pub export fn DDS_Entity_as_DDS_DataReader(base: ?*anyopaque) callconv(.c) ?*any
 // `DDS.TopicDescription` view can ever actually be one; the checked downcast
 // always returns null rather than comparing against a vtable nothing real ever
 // installs.
-pub export fn DDS_TopicDescription_as_DDS_Topic(base: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_TopicDescription_as_DDS_Topic(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     const td = zidl_bindings.unboxAsView(DDS.TopicDescription, base orelse return null);
     if (td.vtable != &TopicImpl.td_vtable) return null;
     const r: DDS.Topic = .{ .ptr = td.ptr, .vtable = &TopicImpl.topic_vtable };
     return r.vtable.get_c_abi_handle(r.ptr);
 }
 
-pub export fn DDS_TopicDescription_as_DDS_ContentFilteredTopic(base: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_TopicDescription_as_DDS_ContentFilteredTopic(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     const td = zidl_bindings.unboxAsView(DDS.TopicDescription, base orelse return null);
     if (td.vtable != &ContentFilteredTopicImpl.td_vtable) return null;
     const r: DDS.ContentFilteredTopic = .{ .ptr = td.ptr, .vtable = &ContentFilteredTopicImpl.cft_vtable };
     return r.vtable.get_c_abi_handle(r.ptr);
 }
 
-pub export fn DDS_TopicDescription_as_DDS_MultiTopic(base: ?*anyopaque) callconv(.c) ?*anyopaque {
+pub fn DDS_TopicDescription_as_DDS_MultiTopic(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     _ = base;
     return null;
 }
@@ -1557,7 +1595,7 @@ pub const ZzddsFieldGetFn = *const fn (
 /// actually a ContentFilteredTopic, matching filter.zig's own "no filter ==
 /// everything passes" convention rather than silently dropping samples on a
 /// caller error.
-pub export fn zzdds_cft_match_sample(
+pub fn zzdds_cft_match_sample(
     cft: ?*anyopaque,
     ctx: ?*anyopaque,
     get: ZzddsFieldGetFn,
@@ -1734,6 +1772,7 @@ fn factorySetDefaultParticipantConfig(ctx: *anyopaque, config: *const ZZDDS.Doma
 /// c_allocator-owned memory through the wrong allocator (or vice versa on a
 /// second call), an invalid free / memory corruption either way.
 fn factoryGetDefaultParticipantConfig(ctx: *anyopaque, config: *ZZDDS.DomainParticipantConfig) DDS.ReturnCode_t {
+    if (comptime builtin.os.tag == .freestanding) return DDS.RETCODE_UNSUPPORTED;
     if (ctx == nil.NIL_PTR) return DDS.RETCODE_BAD_PARAMETER;
     const owner: *FactoryOwner = @ptrCast(@alignCast(ctx));
     owner.mu.lock();
@@ -1768,6 +1807,7 @@ fn factorySetDefaultParticipantQos(ctx: *anyopaque, qos: *const DDS.DomainPartic
 /// a custom allocator (same class of bug as
 /// factoryGetDefaultParticipantConfig above; found while fixing that one).
 fn factoryGetDefaultParticipantQos(ctx: *anyopaque, qos: *DDS.DomainParticipantQos) DDS.ReturnCode_t {
+    if (comptime builtin.os.tag == .freestanding) return DDS.RETCODE_UNSUPPORTED;
     if (ctx == nil.NIL_PTR) return DDS.RETCODE_BAD_PARAMETER;
     const owner: *FactoryOwner = @ptrCast(@alignCast(ctx));
     owner.mu.lock();
@@ -1896,6 +1936,7 @@ fn readerSetListenerEx(
 /// export (mirroring zzdds_return_raw_samples) added to the C ABI first --
 /// tracked as follow-up work, not done here.
 fn readerTakeSerialized(ctx: *anyopaque, sample: *ZZDDS.SerializedSample) DDS.ReturnCode_t {
+    if (comptime builtin.os.tag == .freestanding) return DDS.RETCODE_UNSUPPORTED;
     if (ctx == nil.NIL_PTR) return DDS.RETCODE_BAD_PARAMETER;
     const impl: *DataReaderImpl = @ptrCast(@alignCast(ctx));
     if (impl.deleted()) return DDS.RETCODE_ALREADY_DELETED;
@@ -1955,6 +1996,7 @@ fn readerTakeNextInstanceSerialized(
     previous_instance: DDS.InstanceHandle_t,
     sample: *ZZDDS.SerializedSample,
 ) DDS.ReturnCode_t {
+    if (comptime builtin.os.tag == .freestanding) return DDS.RETCODE_UNSUPPORTED;
     if (ctx == nil.NIL_PTR) return DDS.RETCODE_BAD_PARAMETER;
     const impl: *DataReaderImpl = @ptrCast(@alignCast(ctx));
     if (impl.deleted()) return DDS.RETCODE_ALREADY_DELETED;

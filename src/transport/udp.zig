@@ -14,6 +14,7 @@
 //! the registered LocatorChangeHandler so RTPS can re-announce via SPDP.
 
 const std = @import("std");
+const WideValue = @import("../util/wide_value.zig").WideValue;
 const builtin = @import("builtin");
 const build_opts = @import("build_options");
 const posix = std.posix;
@@ -738,7 +739,7 @@ pub const UdpTransport = struct {
     send_nonblocking: std.atomic.Value(bool) = .init(false),
     /// Datagrams not sent because the send buffer was full; one per
     /// interface for a multicast send.
-    sends_would_block: std.atomic.Value(u64) = .init(0),
+    sends_would_block: WideValue(u64) = .init(0),
     /// The send sockets as output-only sources of `backend`, so a producer
     /// whose send would block can wait for them to drain
     /// (vtNotifyWritable). Set up with `backend`; each is registered with

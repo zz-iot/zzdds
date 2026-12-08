@@ -124,6 +124,31 @@ pub fn sendIovecs(transport: Transport, locator: *const Locator, iovecs: []const
     _ = try transport.sendGather(locator, iovecs);
 }
 
+pub fn sendBuilder(transport: Transport, locator: *const Locator, builder: *const msg.MessageBuilder) !void {
+    const ios = builder.checkedIovecs() catch |err| {
+        log.rtps.warn("RTPS message builder overflow; dropping message", .{});
+        return err;
+    };
+    return sendIovecs(transport, locator, ios);
+}
+
+fn sendDataBuilder(transport: Transport, locs: []const Locator, builder: *const msg.MessageBuilder, hold: bool) DataSend {
+    const ios = builder.checkedIovecs() catch {
+        log.rtps.warn("StatefulWriter: message builder overflow; dropping DATA", .{});
+        return .sent;
+    };
+    return sendData(transport, locs, ios, hold);
+}
+
+fn sendRefBuilder(transport: Transport, lender: Lender, loc: *const Locator, builder: *const msg.MessageBuilder, ref: PayloadRefParam) bool {
+    const ios = builder.checkedIovecs() catch {
+        log.rtps.warn("StatefulWriter: message builder overflow; dropping DATA ref", .{});
+        lender.takeBack(loc, ref);
+        return false;
+    };
+    return sendRef(transport, lender, loc, ios, ref);
+}
+
 /// Sends one DATA or DATA_FRAG message to each of a reader's locators.
 /// False when it would block, no locator took it and the writer holds
 /// readers (`hold`, StatefulWriter.resume_held): the reader did not get it,
@@ -371,7 +396,7 @@ pub const StatelessWriter = struct {
                 .key_hash = ch.key_hash,
                 .data_len = @intCast(ch.data.len),
             } });
-            sendIovecs(self.transport, &locator, builder.iovecs()) catch |err| switch (err) {
+            sendBuilder(self.transport, &locator, &builder) catch |err| switch (err) {
                 error.UnsupportedLocatorKind => {},
                 else => log.rtps.warn("StatelessWriter.sendChangesToLocked: send error: {}", .{err}),
             };
@@ -734,6 +759,8 @@ pub const StatefulWriter = struct {
     /// Fragment size in bytes. Payloads larger than this are sent as DATA_FRAG
     /// submessages. Configured per writer; fixed for the writer's lifetime.
     frag_size: u16,
+    /// Optional cap on matched remote readers (0 = unlimited).
+    max_matched_readers: u32 = 0,
     /// When true, replay history cache to newly matched readers (TRANSIENT_LOCAL
     /// and above). When false (VOLATILE), skip replay — late joiners only receive
     /// data written after they matched.
@@ -1123,7 +1150,7 @@ pub const StatefulWriter = struct {
         var params = changeDataParams(rp.guid.entity_id, self.guid.entity_id, self.keyed, self.lifespan, ch);
         params.payload_ref = ref;
         b.addData(params, &.{});
-        return sendRef(self.transport, self.lender.?, &rp.effectiveLocators()[0], b.iovecs(), ref);
+        return sendRefBuilder(self.transport, self.lender.?, &rp.effectiveLocators()[0], &b, ref);
     }
 
     pub fn setLifespan(self: *Self, ls: ?time_mod.RtpsDuration) void {
@@ -1622,6 +1649,11 @@ pub const StatefulWriter = struct {
                 return .refreshed;
             }
         }
+        if (self.max_matched_readers != 0 and self.reader_proxies.items.len >= self.max_matched_readers) {
+            log.rtps.warn("StatefulWriter: matched reader cap ({d}) reached; ignoring new match", .{self.max_matched_readers});
+            self.mu.unlock();
+            return error.OutOfMemory;
+        }
         self.reader_proxies.append(self.alloc, proxy) catch |err| {
             self.mu.unlock();
             return err;
@@ -2007,7 +2039,7 @@ pub const StatefulWriter = struct {
                     .lifespan = if (ch.kind == .alive) self.lifespan else null,
                 }, ch.data);
                 for (locs) |loc| {
-                    sendIovecs(self.transport, &loc, b.iovecs()) catch |err| switch (err) {
+                    sendBuilder(self.transport, &loc, &b) catch |err| switch (err) {
                         error.UnsupportedLocatorKind => {},
                         else => log.rtps.warn("StatefulWriter.addMatchedReader: replay error: {}", .{err}),
                     };
@@ -2333,8 +2365,8 @@ pub const StatefulWriter = struct {
                 }, if (c.ref == null) c.payload.bytes else &.{});
             }
             if (c.ref) |r| {
-                _ = sendRef(self_transport, self_lender.?, &locs_buf[0], b.iovecs(), r);
-            } else if (!sendDataIovecs(self_transport, locs_buf[0..n_locs], b.iovecs(), self_hold)) {
+                _ = sendRefBuilder(self_transport, self_lender.?, &locs_buf[0], &b, r);
+            } else if (sendDataBuilder(self_transport, locs_buf[0..n_locs], &b, self_hold) == .blocked) {
                 sent.blocked = true;
                 // What was lent for the rest goes back: it is sent again
                 // from the resume.
@@ -2475,7 +2507,7 @@ pub const StatefulWriter = struct {
             final,
             false,
         );
-        return sendHeartbeatIovecs(self.transport, locs, b.iovecs());
+        return sendHeartbeatIovecs(self.transport, locs, b.checkedIovecs() catch return true);
     }
 
     /// A pending on_reliable_reader_ready(false) transition, returned instead
@@ -2778,7 +2810,7 @@ pub const StatefulWriter = struct {
                 .count = self.hb_count,
                 .flags = if (final) 2 else 0,
             } });
-            const sent = sendHeartbeatIovecs(self.transport, locs, b.iovecs());
+            const sent = if (b.checkedIovecs()) |ios| sendHeartbeatIovecs(self.transport, locs, ios) else |_| true;
             // It asks for the acknowledgment, as solicitAckLocked would.
             if (!liveliness) {
                 rp.unasked_bytes = 0;
@@ -2970,7 +3002,7 @@ pub const StatefulWriter = struct {
                             var b = MessageBuilder.init(s, w.guid.prefix);
                             b.addInfoDst(proxy.guid.prefix);
                             b.addHeartbeatFrag(proxy.guid.entity_id, w.guid.entity_id, ch.sequence_number, num_frags, w.hb_count);
-                            for (proxy.effectiveLocators()) |loc| sendIovecs(w.transport, &loc, b.iovecs()) catch {};
+                            for (proxy.effectiveLocators()) |loc| sendBuilder(w.transport, &loc, &b) catch {};
                         }
                     } else {
                         var b = MessageBuilder.init(s, w.guid.prefix);
@@ -2990,7 +3022,7 @@ pub const StatefulWriter = struct {
                             .inline_qos_params = ch.inline_qos,
                             .lifespan = if (ch.kind == .alive) w.lifespan else null,
                         }, ch.data);
-                        for (proxy.effectiveLocators()) |loc| sendIovecs(w.transport, &loc, b.iovecs()) catch {};
+                        for (proxy.effectiveLocators()) |loc| sendBuilder(w.transport, &loc, &b) catch {};
                     }
                 }
             }.call;
@@ -3039,7 +3071,7 @@ pub const StatefulWriter = struct {
                                 eg.addInfoDst(rp.guid.prefix);
                                 eg.addGap(rp.guid.entity_id, self.guid.entity_id, sn, gap_list);
                                 for (locs) |loc|
-                                    sendIovecs(self.transport, &loc, eg.iovecs()) catch {};
+                                    sendBuilder(self.transport, &loc, &eg) catch {};
                             }
                             retransmit_count += 1;
                             repaired.set(sn);
@@ -3337,7 +3369,7 @@ pub const StatefulWriter = struct {
                     .inline_qos_params = ch_inline_qos,
                     .lifespan = if (ch_kind == .alive) self_lifespan else null,
                 }, held.bytes);
-                switch (sendData(self_transport, s.locs[0..s.n_locs], b.iovecs(), self_hold)) {
+                switch (sendDataBuilder(self_transport, s.locs[0..s.n_locs], &b, self_hold)) {
                     .sent => {},
                     .blocked => {
                         s.blocked = true;
@@ -3432,7 +3464,7 @@ pub const StatefulWriter = struct {
         }
         b.addHeartbeat(rp_guid.entity_id, self.guid.entity_id, hb_first_sn, last_sn, hb_count, final, false);
         for (locs) |loc| {
-            sendIovecs(self.transport, &loc, b.iovecs()) catch |err| switch (err) {
+            sendBuilder(self.transport, &loc, &b) catch |err| switch (err) {
                 error.UnsupportedLocatorKind => {},
                 else => log.rtps.warn("StatefulWriter.addMatchedReader: heartbeat error: {}", .{err}),
             };
@@ -3488,7 +3520,7 @@ pub const StatefulWriter = struct {
                 .writer_group_info = if (frag_num == 1) ch.writer_group_info else null,
                 .lifespan = if (frag_num == 1 and ch.kind == .alive) self.lifespan else null,
             }, ch.data[offset..][0..this_len]);
-            switch (sendData(self.transport, locs, b.iovecs(), self.resume_held)) {
+            switch (sendDataBuilder(self.transport, locs, &b, self.resume_held)) {
                 .sent => {},
                 .blocked => return frag_num,
                 // The reader can't complete the sample: the rest would only
@@ -3507,7 +3539,7 @@ pub const StatefulWriter = struct {
         var b = MessageBuilder.init(scratch, self.guid.prefix);
         b.addInfoDst(rp.guid.prefix);
         b.addHeartbeatFrag(rp.guid.entity_id, self.guid.entity_id, ch.sequence_number, num_frags, hb_count);
-        for (locs) |loc| sendIovecs(self.transport, &loc, b.iovecs()) catch {};
+        for (locs) |loc| sendBuilder(self.transport, &loc, &b) catch {};
         return null;
     }
 
@@ -3549,7 +3581,7 @@ pub const StatefulWriter = struct {
                 .writer_group_info = ch.writer_group_info,
                 .lifespan = if (ch.kind == .alive) self.lifespan else null,
             }, ch.data[0..@min(frag_size, ch.data.len)]);
-            switch (sendData(self.transport, locs, b.iovecs(), self.resume_held)) {
+            switch (sendDataBuilder(self.transport, locs, &b, self.resume_held)) {
                 .sent => {},
                 .blocked => return false,
                 // As for sendFragsToProxyLocked.
@@ -3562,7 +3594,7 @@ pub const StatefulWriter = struct {
             var hb = MessageBuilder.init(scratch, self.guid.prefix);
             hb.addInfoDst(rp.guid.prefix);
             hb.addHeartbeatFrag(rp.guid.entity_id, self.guid.entity_id, ch.sequence_number, num_frags, hb_count);
-            for (locs) |loc| sendIovecs(self.transport, &loc, hb.iovecs()) catch {};
+            for (locs) |loc| sendBuilder(self.transport, &loc, &hb) catch {};
         }
         return true;
     }
@@ -3628,7 +3660,7 @@ pub const StatefulWriter = struct {
                 }, ch.data[offset..][0..this_len]);
                 // A loss-reporting path that drops one has no room for the
                 // rest: the next sample's HEARTBEAT asks for them again.
-                if (sendData(self.transport, locs, b.iovecs(), false) == .dropped and rp.reports_loss) {
+                if (sendDataBuilder(self.transport, locs, &b, false) == .dropped and rp.reports_loss) {
                     rp.live_lost = true;
                     break;
                 }
@@ -3639,7 +3671,7 @@ pub const StatefulWriter = struct {
             var b = MessageBuilder.init(&scratch, self.guid.prefix);
             b.addInfoDst(rp.guid.prefix);
             b.addHeartbeatFrag(rp.guid.entity_id, self.guid.entity_id, writer_sn, num_frags, self.hb_count);
-            for (locs) |loc| sendIovecs(self.transport, &loc, b.iovecs()) catch {};
+            for (locs) |loc| sendBuilder(self.transport, &loc, &b) catch {};
             return;
         }
     }
@@ -3745,7 +3777,7 @@ pub const StatefulWriter = struct {
         var b = MessageBuilder.init(scratch, self.guid.prefix);
         b.addInfoDst(rp.guid.prefix);
         b.addData(m.dataParams(rp.guid.entity_id, self.guid.entity_id, rp.needs_pid_coherent_set_marker), &.{});
-        return sendDataIovecs(self.transport, rp.effectiveLocators(), b.iovecs(), self.resume_held);
+        return sendDataBuilder(self.transport, rp.effectiveLocators(), &b, self.resume_held) != .blocked;
     }
 
     /// Returns true if `sn` is inside the current coherent window and should

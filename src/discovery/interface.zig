@@ -155,6 +155,8 @@ pub const ParticipantAnnouncement = struct {
     /// as long as the plugin serves it. Null traces nothing. A plugin with
     /// no RTPS endpoints of its own ignores it.
     tracer: ?trace.Tracer = null,
+    /// Optional cap on distinct remote participants retained by SPDP (0 = unlimited).
+    max_remote_participants: u32 = 0,
 };
 
 /// Injected capability letting discovery (SPDP/SEDP, always UDP) ask whether a

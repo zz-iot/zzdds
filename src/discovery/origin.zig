@@ -9,6 +9,7 @@
 //! order. The must-understand bit is clear, so other vendors skip it.
 
 const std = @import("std");
+const WideValue = @import("../util/wide_value.zig").WideValue;
 
 pub const pid: u16 = 0x8003;
 pub const value_len: u16 = 24;
@@ -54,7 +55,7 @@ pub const Version = struct {
 /// values an entity skips are harmless.
 pub const Clock = struct {
     incarnation: [16]u8,
-    last: std.atomic.Value(u64) = .init(0),
+    last: WideValue(u64) = .init(0),
 
     pub fn init(incarnation: [16]u8) Clock {
         return .{ .incarnation = incarnation };

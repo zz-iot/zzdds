@@ -1,0 +1,415 @@
+//! Platform abstraction and constrained/MCU profile verification tests
+//! (docs/design/platform-abstraction.md):
+//!   - MessageBuilder scratch and MAX_IOVECS overflow detection
+//!   - RtpsTimestamp.fromTime(Time.invalid) and INFO_TS(I=1) no-RTC wire encoding
+//!   - Best-effort StatefulReader ignores HEARTBEAT_FRAG (emits zero NACK_FRAG)
+//!   - Unicast-only SPDP+SEDP (multicast_enabled = false on both peers) with
+//!     zero multicast joins/binds, long topic/type names, and fragmented DATA_FRAG
+//!   - Entity-count caps (max_matched_readers, max_matched_writers,
+//!     max_remote_participants, max_remote_endpoints) and Config.constrainedDefaults().
+
+const std = @import("std");
+const testing = std.testing;
+const zzdds = @import("zzdds");
+const DDS = @import("zzdds_generated").DDS;
+const manual_rt = @import("manual_runtime");
+
+const msg_builder = zzdds.rtps.message.builder;
+const msg_parser = zzdds.rtps.message.parser;
+const submsg = zzdds.rtps.message.submessage;
+const time_mod = zzdds.util.time;
+const guid_mod = zzdds.rtps.guid;
+const writer_sm = zzdds.rtps.writer_sm;
+const reader_sm = zzdds.rtps.reader_sm;
+const transport_if = zzdds.transport;
+const config_mod = zzdds.config;
+
+test "MessageBuilder detects scratch overflow and refuses to emit truncated iovecs" {
+    var tiny_scratch: [48]u8 = undefined; // fits RTPS header (20 B) + 1 INFO_TS (12 B), not 3 INFO_DSTs
+    const prefix = guid_mod.GuidPrefix{ .bytes = @splat(0x11) };
+    var b = msg_builder.MessageBuilder.init(&tiny_scratch, prefix);
+    try testing.expect(!b.hasOverflowed());
+
+    b.addInfoDst(prefix);
+    b.addInfoDst(prefix);
+    try testing.expect(b.hasOverflowed());
+
+    const before = msg_builder.overflow_count.load(.monotonic);
+    try testing.expectError(error.MessageTooLarge, b.checkedIovecs());
+    try testing.expectEqual(before + 1, msg_builder.overflow_count.load(.monotonic));
+}
+
+test "MessageBuilder detects MAX_IOVECS overflow" {
+    var scratch: [msg_builder.SCRATCH_SIZE]u8 = undefined;
+    const prefix = guid_mod.GuidPrefix{ .bytes = @splat(0x22) };
+    var b = msg_builder.MessageBuilder.init(&scratch, prefix);
+    const payload = "hello";
+    // Add MAX_IOVECS data submessages with payload (slot 0 is scratch, so
+    // MAX_IOVECS payloads exceeds the MAX_IOVECS array ceiling).
+    var i: usize = 0;
+    while (i < msg_builder.MAX_IOVECS) : (i += 1) {
+        b.addData(.{
+            .reader_entity_id = guid_mod.EntityIds.unknown,
+            .writer_entity_id = guid_mod.EntityIds.unknown,
+            .writer_sn = @intCast(i + 1),
+        }, payload);
+    }
+    try testing.expect(b.hasOverflowed());
+    try testing.expectError(error.MessageTooLarge, b.checkedIovecs());
+}
+
+test "RtpsTimestamp invalid round-trip and INFO_TS(I=1) wire encoding" {
+    const inv_rtps = time_mod.RtpsTimestamp.fromTime(time_mod.Time.invalid);
+    try testing.expect(inv_rtps.isInvalid());
+    try testing.expect(inv_rtps.toTime().isInvalid());
+
+    var scratch: [msg_builder.SCRATCH_SIZE]u8 = undefined;
+    const prefix = guid_mod.GuidPrefix{ .bytes = @splat(0x33) };
+    var b = msg_builder.MessageBuilder.init(&scratch, prefix);
+    b.addInfoTs(inv_rtps);
+    const payload = [_]u8{ 0x00, 0x07, 0x00, 0x00, 1, 2, 3, 4 };
+    b.addData(.{
+        .reader_entity_id = guid_mod.EntityIds.unknown,
+        .writer_entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 },
+        .writer_sn = 1,
+    }, &payload);
+    const ios = try b.checkedIovecs();
+
+    // Flatten into contiguous wire bytes and parse back through RTPS parser.
+    var wire: [256]u8 = undefined;
+    var pos: usize = 0;
+    for (ios) |iov| {
+        @memcpy(wire[pos..][0..iov.len], iov.base[0..iov.len]);
+        pos += iov.len;
+    }
+
+    var parsed = try msg_parser.MessageIterator.init(wire[0..pos]);
+    var param_buf: [32]submsg.InlineQosParam = undefined;
+    // First submessage must be INFO_TS with InvalidateFlag (I = 0x02) and octetsToNextHeader == 0.
+    const first = (try parsed.next(&param_buf)) orelse return error.TestUnexpectedResult;
+    switch (first) {
+        .info_ts => |info| try testing.expect(info.timestamp == null),
+        else => return error.TestUnexpectedResult,
+    }
+    const second = (try parsed.next(&param_buf)) orelse return error.TestUnexpectedResult;
+    switch (second) {
+        .data => |d| {
+            try testing.expectEqual(@as(i64, 1), d.writer_sn);
+            try testing.expectEqualSlices(u8, &payload, d.serialized_payload);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "BEST_EFFORT StatefulReader ignores HEARTBEAT_FRAG and emits zero NACK_FRAG" {
+    const net = try zzdds.mock_transport.MockNetwork.init(testing.allocator);
+    defer net.deinit();
+    const mock = try zzdds.mock_transport.MockTransport.init(
+        testing.allocator,
+        net,
+        &.{transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7411)},
+    );
+    defer mock.deinit();
+    const writer_mock = try zzdds.mock_transport.MockTransport.init(
+        testing.allocator,
+        net,
+        &.{transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7412)},
+    );
+    defer writer_mock.deinit();
+
+    const reader_guid = guid_mod.Guid{
+        .prefix = .{ .bytes = @splat(0x41) },
+        .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x07 },
+    };
+    const writer_guid = guid_mod.Guid{
+        .prefix = .{ .bytes = @splat(0x42) },
+        .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 },
+    };
+
+    const r = try reader_sm.StatefulReader.init(testing.allocator, reader_guid, mock.transport(), false);
+    defer r.deinit();
+    const wp = try reader_sm.WriterProxy.init(
+        testing.allocator,
+        writer_guid,
+        &.{transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7412)},
+        &.{},
+        false,
+    );
+    try r.addMatchedWriter(wp);
+
+    // Deliver fragment 2 of 4 (leaving fragment 1 missing), then HEARTBEAT_FRAG.
+    const frag_payload: [64]u8 = @splat(0xAB);
+    try r.handleDataFrag(writer_guid, time_mod.RtpsTimestamp.invalid, .{
+        .flags = submsg.FLAG_ENDIANNESS,
+        .reader_entity_id = reader_guid.entity_id,
+        .writer_entity_id = writer_guid.entity_id,
+        .writer_sn = 1,
+        .fragment_starting_num = 2,
+        .fragments_in_submessage = 1,
+        .fragment_size = 64,
+        .data_size = 256,
+        .inline_qos = null,
+        .serialized_payload = &frag_payload,
+    });
+    r.handleHeartbeatFrag(writer_guid, 1, 4, 1);
+
+    // Best-effort reader must emit zero NACK_FRAG datagrams.
+    try testing.expectEqual(@as(usize, 0), writer_mock.queueLen());
+}
+
+test "Entity-count caps bound matched proxies and Config.constrainedDefaults sets MCU limits" {
+    const cfg = config_mod.Config.constrainedDefaults();
+    try testing.expectEqual(@as(u16, 1280), cfg.rtps.fragment_size);
+    try testing.expectEqual(@as(u32, 8192), cfg.rtps.reassembly_max_bytes);
+    try testing.expectEqual(@as(usize, 8192), cfg.rtps.unmatched_max_bytes);
+    try testing.expectEqual(@as(usize, 12 * 1024), cfg.transport.ingress_byte_limit);
+    try testing.expectEqual(@as(u32, 16), cfg.discovery.max_remote_participants);
+    try testing.expectEqual(@as(u32, 32), cfg.discovery.max_remote_endpoints);
+    try testing.expectEqual(@as(u32, 8), cfg.rtps.max_matched_readers);
+    try testing.expectEqual(@as(u32, 8), cfg.rtps.max_matched_writers);
+
+    const net = try zzdds.mock_transport.MockNetwork.init(testing.allocator);
+    defer net.deinit();
+    const mock = try zzdds.mock_transport.MockTransport.init(
+        testing.allocator,
+        net,
+        &.{transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7411)},
+    );
+    defer mock.deinit();
+
+    const w_guid = guid_mod.Guid{
+        .prefix = .{ .bytes = @splat(0x51) },
+        .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 },
+    };
+    const w = try writer_sm.StatefulWriter.init(testing.allocator, w_guid, mock.transport(), .keep_last, 1, guid_mod.EntityIds.unknown, 1280, false);
+    defer w.deinit();
+    w.max_matched_readers = 1;
+
+    const r1 = try writer_sm.ReaderProxy.init(
+        testing.allocator,
+        .{ .prefix = .{ .bytes = @splat(0x61) }, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x07 } },
+        &.{transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7411)},
+        &.{},
+        false,
+        true,
+    );
+    try w.addMatchedReader(r1);
+
+    var r2 = try writer_sm.ReaderProxy.init(
+        testing.allocator,
+        .{ .prefix = .{ .bytes = @splat(0x62) }, .entity_id = .{ .entity_key = .{ 0, 0, 2 }, .entity_kind = 0x07 } },
+        &.{transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7412)},
+        &.{},
+        false,
+        true,
+    );
+    errdefer r2.deinit(testing.allocator);
+    try testing.expectError(error.OutOfMemory, w.addMatchedReader(r2));
+    r2.deinit(testing.allocator);
+}
+
+/// Wrapper transport counting multicast joins and multicast-port listens.
+const SpyTransport = struct {
+    inner: transport_if.Transport,
+    mc_joins: u32 = 0,
+    mc_port_listens: u32 = 0,
+    mc_port: u16,
+
+    const vtable: transport_if.Transport.Vtable = .{
+        .capabilities = .{ .unicast = true, .multicast = true },
+        .can_reach = canReach,
+        .send = send,
+        .send_gather = sendGather,
+        .listen = listen,
+        .join_multicast = joinMulticast,
+        .leave_multicast = leaveMulticast,
+        .unlisten = unlisten,
+        .unicast_locators = unicastLocators,
+        .set_locator_change_handler = setLocatorChangeHandler,
+        .close = close,
+    };
+
+    fn transport(self: *SpyTransport) transport_if.Transport {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+    fn cast(ctx: *anyopaque) *SpyTransport {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn canReach(ctx: *anyopaque, loc: *const transport_if.Locator) bool {
+        return cast(ctx).inner.canReach(loc);
+    }
+    fn send(ctx: *anyopaque, loc: *const transport_if.Locator, data: []const u8) anyerror!void {
+        return cast(ctx).inner.send(loc, data);
+    }
+    fn sendGather(ctx: *anyopaque, loc: *const transport_if.Locator, iovecs: []const transport_if.IoVec) anyerror!transport_if.SendOutcome {
+        return cast(ctx).inner.sendGather(loc, iovecs);
+    }
+    fn listen(ctx: *anyopaque, loc: *const transport_if.Locator, handler: transport_if.ReceiveHandler) anyerror!void {
+        const self = cast(ctx);
+        const port: u16 = switch (loc.*) {
+            .udp_v4 => |u| u.port,
+            .udp_v6 => |u| u.port,
+            else => 0,
+        };
+        if (port == self.mc_port) self.mc_port_listens += 1;
+        return self.inner.listen(loc, handler);
+    }
+    fn joinMulticast(ctx: *anyopaque, loc: *const transport_if.Locator) anyerror!void {
+        const self = cast(ctx);
+        self.mc_joins += 1;
+        return self.inner.joinMulticast(loc);
+    }
+    fn leaveMulticast(ctx: *anyopaque, loc: *const transport_if.Locator) void {
+        cast(ctx).inner.leaveMulticast(loc);
+    }
+    fn unlisten(ctx: *anyopaque, loc: *const transport_if.Locator, handler: transport_if.ReceiveHandler) void {
+        cast(ctx).inner.unlisten(loc, handler);
+    }
+    fn unicastLocators(ctx: *anyopaque, out: *std.ArrayListUnmanaged(transport_if.Locator), alloc: std.mem.Allocator) anyerror!void {
+        return cast(ctx).inner.unicastLocators(out, alloc);
+    }
+    fn setLocatorChangeHandler(ctx: *anyopaque, handler: ?transport_if.LocatorChangeHandler) void {
+        cast(ctx).inner.setLocatorChangeHandler(handler);
+    }
+    fn close(ctx: *anyopaque) void {
+        cast(ctx).inner.close();
+    }
+};
+
+test "unicast-only SPDP+SEDP (multicast_enabled = false on both peers) with long names and DATA_FRAG" {
+    var mrt: manual_rt.ManualRuntime = undefined;
+    mrt.init();
+    defer mrt.deinit();
+
+    const bus = try zzdds.memory_transport.MemoryBus.init(testing.allocator);
+    defer bus.deinit();
+
+    const mt_a = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 0);
+    defer mt_a.deinit();
+    const mt_b = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 1);
+    defer mt_b.deinit();
+
+    var spy_a: SpyTransport = .{ .inner = mt_a.transport(), .mc_port = 7400 };
+    var spy_b: SpyTransport = .{ .inner = mt_b.transport(), .mc_port = 7400 };
+
+    const disc_a = try zzdds.combined_discovery.SpdpSedpDiscovery.init(testing.allocator, spy_a.transport(), 0, 500);
+    defer disc_a.deinit();
+    const disc_b = try zzdds.combined_discovery.SpdpSedpDiscovery.init(testing.allocator, spy_b.transport(), 0, 500);
+    defer disc_b.deinit();
+
+    // Learn each memory transport's assigned fake IPv4 so we can seed initial_peers.
+    var locs_a: std.ArrayListUnmanaged(transport_if.Locator) = .empty;
+    defer locs_a.deinit(testing.allocator);
+    try spy_a.transport().unicastLocators(&locs_a, testing.allocator);
+    var locs_b: std.ArrayListUnmanaged(transport_if.Locator) = .empty;
+    defer locs_b.deinit(testing.allocator);
+    try spy_b.transport().unicastLocators(&locs_b, testing.allocator);
+
+    var peer_b_buf: [32]u8 = undefined;
+    const u_b = locs_b.items[0].udp_v4;
+    const peer_b_str = try std.fmt.bufPrint(&peer_b_buf, "{d}.{d}.{d}.{d}:{d}", .{ u_b.addr[0], u_b.addr[1], u_b.addr[2], u_b.addr[3], u_b.port });
+
+    var cfg_a = config_mod.Config.constrainedDefaults();
+    cfg_a.discovery.multicast_enabled = false;
+    cfg_a.discovery.initial_peers = &.{peer_b_str};
+    cfg_a.rtps.fragment_size = 1280;
+    cfg_a.rtps.reassembly_max_bytes = 64 * 1024;
+    cfg_a.transport.ingress_byte_limit = 64 * 1024;
+
+    var cfg_b = config_mod.Config.constrainedDefaults();
+    cfg_b.discovery.multicast_enabled = false;
+    cfg_b.rtps.fragment_size = 1280;
+    cfg_b.rtps.reassembly_max_bytes = 64 * 1024;
+    cfg_b.transport.ingress_byte_limit = 64 * 1024;
+
+    const fac_a = try zzdds.dcps.DomainParticipantFactoryImpl.init(
+        testing.allocator,
+        spy_a.transport(),
+        disc_a.toDiscovery(),
+        zzdds.noop_security.noop_security_plugins,
+        .spec_random,
+        cfg_a,
+    );
+    defer fac_a.deinit();
+    const fac_b = try zzdds.dcps.DomainParticipantFactoryImpl.init(
+        testing.allocator,
+        spy_b.transport(),
+        disc_b.toDiscovery(),
+        zzdds.noop_security.noop_security_plugins,
+        .spec_random,
+        cfg_b,
+    );
+    defer fac_b.deinit();
+
+    const dp_a = fac_a.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg_a, null) orelse return error.TestUnexpectedResult;
+    const dp_b = fac_b.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg_b, null) orelse return error.TestUnexpectedResult;
+
+    // Neither participant may bind the multicast port or call joinMulticast.
+    try testing.expectEqual(@as(u32, 0), spy_a.mc_joins);
+    try testing.expectEqual(@as(u32, 0), spy_b.mc_joins);
+    try testing.expectEqual(@as(u32, 0), spy_a.mc_port_listens);
+    try testing.expectEqual(@as(u32, 0), spy_b.mc_port_listens);
+
+    const long_topic = "zzdds_constrained_camera_demo/pico2w/arducam_mega_b0400/primary_jpeg_frame_stream";
+    const long_type = "zzdds_demo::embedded::camera::ArducamMegaHighResolutionJpegCameraFrameSample";
+
+    const topic_a = dp_a.toDDSParticipant().create_topic(long_topic, long_type, .{}, null, 0);
+    const topic_b = dp_b.toDDSParticipant().create_topic(long_topic, long_type, .{}, null, 0);
+    const pub_a = dp_a.toDDSParticipant().create_publisher(.{}, null, 0);
+    const sub_b = dp_b.toDDSParticipant().create_subscriber(.{}, null, 0);
+
+    var w_qos = DDS.DataWriterQos{};
+    w_qos.reliability.kind = .RELIABLE_RELIABILITY_QOS;
+    w_qos.history.kind = .KEEP_LAST_HISTORY_QOS;
+    w_qos.history.depth = 1;
+    var r_qos = DDS.DataReaderQos{};
+    r_qos.reliability.kind = .RELIABLE_RELIABILITY_QOS;
+    r_qos.history.kind = .KEEP_LAST_HISTORY_QOS;
+    r_qos.history.depth = 1;
+
+    const desc_b = @as(*zzdds.dcps.TopicImpl, @ptrCast(@alignCast(topic_b.ptr))).toTopicDescription();
+    const writer_h = pub_a.create_datawriter(topic_a, w_qos, null, 0);
+    const reader_h = sub_b.create_datareader(desc_b, r_qos, null, 0);
+
+    // Advance manual clock to let unicast SPDP + SEDP complete matching.
+    var matched = false;
+    var step: usize = 0;
+    while (step < 40) : (step += 1) {
+        mrt.advance(100 * std.time.ns_per_ms);
+        var status: DDS.PublicationMatchedStatus = .{};
+        _ = writer_h.get_publication_matched_status(&status);
+        if (status.current_count == 1) {
+            matched = true;
+            break;
+        }
+    }
+    try testing.expect(matched);
+
+    // Send a 10 KiB payload (> 1280 B fragment_size -> 9 DATA_FRAG fragments).
+    const payload = try testing.allocator.alloc(u8, 10 * 1024);
+    defer testing.allocator.free(payload);
+    for (payload, 0..) |*byte, idx| byte.* = @truncate((idx * 37) ^ 0x5A);
+
+    const overflows_before = msg_builder.overflow_count.load(.monotonic);
+    // Write with Time.invalid to verify INFO_TS(I=1) + DATA_FRAG end-to-end interop.
+    try zzdds.writeRawWithTimestamp(writer_h, .alive, @splat(0), payload, .{
+        .sec = time_mod.Time.invalid.sec,
+        .nanosec = time_mod.Time.invalid.nanosec,
+    });
+
+    var received: ?zzdds.OwnedRawSample = null;
+    step = 0;
+    while (step < 40) : (step += 1) {
+        mrt.advance(50 * std.time.ns_per_ms);
+        if (zzdds.takeRaw(reader_h)) |taken| {
+            received = taken;
+            break;
+        }
+    }
+    try testing.expect(received != null);
+    defer received.?.deinit();
+    try testing.expectEqualSlices(u8, payload, received.?.data);
+    try testing.expectEqual(time_mod.Time.invalid.sec, received.?.info.source_timestamp.sec);
+    try testing.expectEqual(time_mod.Time.invalid.nanosec, received.?.info.source_timestamp.nanosec);
+    try testing.expectEqual(overflows_before, msg_builder.overflow_count.load(.monotonic));
+}

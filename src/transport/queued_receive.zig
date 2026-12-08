@@ -5,6 +5,7 @@
 //! deliver while its sender holds locks, so nothing runs on that stack.
 
 const std = @import("std");
+const WideValue = @import("../util/wide_value.zig").WideValue;
 const iface = @import("interface.zig");
 const core = @import("../runtime/core.zig");
 const backend = @import("../runtime/backend.zig");
@@ -25,7 +26,7 @@ pub const QueuedReceive = struct {
     budget: *IngressBudget,
     /// Datagrams and closures dropped: a bound reached, the context closed,
     /// or no memory.
-    drops: std.atomic.Value(u64) = .init(0),
+    drops: WideValue(u64) = .init(0),
 
     /// Past this many queued bytes datagrams are dropped, as a full socket
     /// receive buffer drops them. A placeholder until measured.
@@ -113,7 +114,7 @@ pub const QueuedReceive = struct {
         admission: ?IngressBudget.Admission,
 
         fn of(req: *core.Request) *Item {
-            return @fieldParentPtr("req", req);
+            return @alignCast(@fieldParentPtr("req", req));
         }
 
         fn run(req: *core.Request, _: *core.Turn) core.Outcome {

@@ -9,7 +9,42 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const Mutex = if (builtin.os.tag == .windows) WindowsMutex else PosixMutex;
+pub const Mutex = switch (builtin.os.tag) {
+    .freestanding => blk: {
+        if (!builtin.single_threaded) {
+            @compileError("multi-threaded freestanding Mutex requires a Tier 3 RTOS implementation");
+        }
+        break :blk CooperativeMutex;
+    },
+    .windows => WindowsMutex,
+    else => PosixMutex,
+};
+
+/// Single-driver cooperative mutex for Tier 2 freestanding builds.
+/// Interrupt handlers and other cores must hand work off to the sole driver
+/// outside zzdds.
+const CooperativeMutex = struct {
+    held: bool = false,
+
+    pub fn deinit(self: *@This()) void {
+        std.debug.assert(!self.held);
+    }
+
+    pub fn lock(self: *@This()) void {
+        if (!self.tryLock()) @panic("recursive cooperative mutex acquisition");
+    }
+
+    pub fn unlock(self: *@This()) void {
+        std.debug.assert(self.held);
+        self.held = false;
+    }
+
+    pub fn tryLock(self: *@This()) bool {
+        if (self.held) return false;
+        self.held = true;
+        return true;
+    }
+};
 
 // ── POSIX ─────────────────────────────────────────────────────────────────────
 

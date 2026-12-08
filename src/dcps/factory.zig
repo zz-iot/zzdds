@@ -10,6 +10,7 @@
 //!   defer dp.deinit();
 
 const std = @import("std");
+const builtin = @import("builtin");
 const DDS = @import("zzdds_generated").DDS;
 const nil = @import("nil.zig");
 const participant_mod = @import("participant.zig");
@@ -154,7 +155,10 @@ pub const DomainParticipantFactoryImpl = struct {
         const selected = self.runtime;
         const retained = if (selected) |rt| rt.tryRetainOwner() else false;
         self.mu.unlock();
-        const rt = selected orelse default_registry.global.acquire() catch |err| {
+        const rt = selected orelse if (comptime builtin.os.tag == .freestanding) {
+            log_mod.dcps.warn("create_participant: freestanding requires an explicit runtime", .{});
+            return null;
+        } else default_registry.global.acquire() catch |err| {
             log_mod.dcps.warn("create_participant: no default runtime ({s})", .{@errorName(err)});
             return null;
         };
@@ -271,18 +275,18 @@ pub const DomainParticipantFactoryImpl = struct {
         return p.toDDSParticipant();
     }
 
-    /// A participant runs ordinary SPDP with peer discovery and multicast,
-    /// beside it a broker client as far as ACCEPT (participant_client.zig
-    /// `unsupported`), and nothing else yet: any other resolved discovery
-    /// fails creation rather than silently running something else.
+    /// A participant runs SPDP peer discovery (with or without multicast),
+    /// optionally beside a broker client as far as ACCEPT (participant_client.zig
+    /// `unsupported`). Broker-only (`!plan.peer_discovery`) and static discovery
+    /// still fail creation rather than silently running something else.
     fn discoverySupported(config: *const config_mod.Config) bool {
         const plan = config.resolveDiscovery() catch {
             log_mod.dcps.warn("create_participant: the discovery configuration is invalid", .{});
             return false;
         };
-        if (!plan.peer_discovery or !plan.multicast or plan.static) {
+        if (!plan.peer_discovery or plan.static) {
             log_mod.dcps.warn(
-                "create_participant: unsupported discovery (peer discovery {}, multicast {}, broker {}, static {}): only SPDP with peer discovery and multicast is implemented, with or without a broker",
+                "create_participant: unsupported discovery (peer discovery {}, multicast {}, broker {}, static {}): only SPDP peer discovery is implemented, with or without multicast or a broker",
                 .{ plan.peer_discovery, plan.multicast, plan.broker, plan.static },
             );
             return false;
@@ -311,8 +315,11 @@ pub const DomainParticipantFactoryImpl = struct {
         defer self.lifetime.release(self, destroy);
         if (!discoverySupported(&config)) return null;
 
-        // Generate a GUID prefix.
-        const prefix = guid_gen.generate(self.guid_strategy);
+        // Generate a GUID prefix (fails on freestanding if random strategy lacks entropy).
+        const prefix = guid_gen.tryGenerate(self.guid_strategy) catch {
+            log_mod.dcps.warn("create_participant: freestanding random GUID strategy requires configured hardware entropy", .{});
+            return null;
+        };
         const guid = participant_mod.Guid{
             .prefix = prefix,
             .entity_id = participant_mod.EntityIds.participant,
@@ -343,20 +350,22 @@ pub const DomainParticipantFactoryImpl = struct {
         // Only actual reclamation releases this factory's participant pin.
         p.on_destroy = .{ .ctx = self, .run = participantDestroyed };
         p.attachRuntime(rt);
-        // The participant's own TCP transport, for user data, runs on the
-        // runtime too.
-        if (p.owned_tcp_transport) |t| t.transport().attachBackend(rt.backend) catch |err| {
-            log_mod.dcps.warn("create_participant: the TCP transport cannot run on this runtime ({s})", .{@errorName(err)});
-            p.deinit();
-            return null;
-        };
-        // So does its shared-memory transport, and its sweep. Without the
-        // backend its inbox isn't read, and the participant runs without it.
-        if (p.owned_shmem_transport) |s| {
-            if (s.transport().attachBackend(rt.backend)) |_| {
-                s.transport().attachRuntime(rt);
-            } else |err| {
-                log_mod.dcps.warn("create_participant: shared memory cannot run on this runtime ({s}); running without it", .{@errorName(err)});
+        // The participant's own TCP and shared-memory transports run on the
+        // runtime too (hosted targets only).
+        if (comptime builtin.os.tag != .freestanding) {
+            if (p.owned_tcp_transport) |t| t.transport().attachBackend(rt.backend) catch |err| {
+                log_mod.dcps.warn("create_participant: the TCP transport cannot run on this runtime ({s})", .{@errorName(err)});
+                p.deinit();
+                return null;
+            };
+            // So does its shared-memory transport, and its sweep. Without the
+            // backend its inbox isn't read, and the participant runs without it.
+            if (p.owned_shmem_transport) |s| {
+                if (s.transport().attachBackend(rt.backend)) |_| {
+                    s.transport().attachRuntime(rt);
+                } else |err| {
+                    log_mod.dcps.warn("create_participant: shared memory cannot run on this runtime ({s}); running without it", .{@errorName(err)});
+                }
             }
         }
         // config_deinit_allocator is set AFTER participants.append so that p.deinit()

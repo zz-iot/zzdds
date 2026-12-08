@@ -18,6 +18,7 @@
 //! retired, or when the last reference of any kind goes. The box itself is
 //! freed with its last reference.
 const std = @import("std");
+const WideValue = @import("wide_value.zig").WideValue;
 const listener_lifecycle = @import("listener_lifecycle.zig");
 const listener_identity = @import("listener_identity.zig");
 const Mutex = @import("mutex.zig").Mutex;
@@ -145,9 +146,9 @@ pub const ChildWatch = struct {
 /// of those left unlogged since: a listener that fails every call does not
 /// flood the log. The reporting thread logs, after the call, with no lock held.
 const failure_log_interval_ns: i64 = 10 * std.time.ns_per_s;
-var failure_log_next_ns: std.atomic.Value(i64) = .init(std.math.minInt(i64));
-var failures_unlogged: std.atomic.Value(u64) = .init(0);
-var failures_logged: std.atomic.Value(u64) = .init(0);
+var failure_log_next_ns: WideValue(i64) = .init(std.math.minInt(i64));
+var failures_unlogged: WideValue(u64) = .init(0);
+var failures_logged: WideValue(u64) = .init(0);
 
 fn noteFailure(why: Failure) void {
     const now = time.monotonicNs();
@@ -218,7 +219,7 @@ pub fn ListenerBox(comptime T: type) type {
         const Self = @This();
 
         listener: T,
-        state: std.atomic.Value(u64),
+        state: WideValue(u64),
         /// Resolved by `adopt` for a listener with callbacks, else at first
         /// use (see `identity`).
         ident: std.atomic.Value(?*listener_identity.Identity) = .init(null),
