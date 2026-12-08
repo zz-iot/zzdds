@@ -45,8 +45,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: actions/checkout@v7
+      - uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
       - name: Schema registry, independent wire vectors and generated codec
@@ -64,15 +64,15 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
       - name: Install Python (Python binding smoke test)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -97,10 +97,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
@@ -111,7 +111,7 @@ jobs:
         run: zig build test -Ddebug-allocator=true
 
       - name: Install Python (Python binding smoke test)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -153,10 +153,10 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
@@ -180,12 +180,12 @@ jobs:
         run: zig build test -Ddebug-allocator=true
 
       - name: Install Python (Java codec runtime build)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Install JDK (java-binding needs jni.h, not just a JRE)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
@@ -254,10 +254,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
@@ -379,10 +379,10 @@ jobs:
 
     steps:
       - name: Check out zzdds
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
@@ -391,13 +391,13 @@ jobs:
         run: netsh advfirewall firewall add rule name="zzdds-test-udp" protocol=UDP dir=in action=allow
 
       - name: Install JDK (java-binding needs jni.h, not just a JRE)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Install Python (examples/'s build/run/smoke-test scripts)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -453,7 +453,7 @@ jobs:
 
       - name: Upload failure diagnostics
         if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: diagnostics-examples-${{ matrix.os }}
           path: |
@@ -478,10 +478,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
@@ -528,21 +528,21 @@ jobs:
 
     steps:
       - name: Check out zzdds
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
       - name: Install JDK (Java SDK and JNI)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Install Python (Java runtime and bundle verification)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -638,15 +638,15 @@ jobs:
 
     steps:
       - name: Check out zzdds
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
       - name: Install JDK (java-binding needs jni.h, not just a JRE)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
@@ -656,7 +656,7 @@ jobs:
         run: netsh advfirewall firewall add rule name="zzdds-test-udp" protocol=UDP dir=in action=allow
 
       - name: Install Python (integration-tests/'s build/run/interop scripts)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -700,7 +700,7 @@ jobs:
 
       - name: Upload failure diagnostics
         if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: diagnostics-integration-${{ matrix.scenario }}-${{ matrix.os }}
           path: |
@@ -738,10 +738,10 @@ jobs:
 
     steps:
       - name: Check out zzdds
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
@@ -989,15 +989,15 @@ jobs:
       ZZDDS_TEST_LOG_STUCK_STACKS: "1"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -1067,7 +1067,7 @@ jobs:
       # also catches the (schedule-only) nightly heavy matrix's logs above.
       - name: Upload stress logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stress-logs
           path: |
@@ -1098,15 +1098,15 @@ jobs:
       ZZDDS_TEST_LOG_STUCK_STACKS: "1"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -1133,7 +1133,7 @@ jobs:
 
       - name: Upload stress logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stress-logs-${{ matrix.os }}
           path: ${{ runner.temp }}/stress-logs
@@ -1160,10 +1160,10 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
@@ -1212,10 +1212,10 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
@@ -1223,7 +1223,7 @@ jobs:
       # linked to the distribution's stock libdw; no elfutils patch is needed.
       - name: Cache kcov
         id: cache-kcov
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             /tmp/kcov-src
@@ -1273,7 +1273,7 @@ jobs:
           PY
 
       - name: Upload to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           files: coverage/kcov-merged/cobertura.xml
           fail_ci_if_error: true
@@ -1281,7 +1281,7 @@ jobs:
 
       - name: Upload coverage report artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: kcov-coverage
           path: coverage/kcov-merged/
@@ -1417,13 +1417,13 @@ jobs:
 
     steps:
       - name: Check out zzdds
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: zzdds
           persist-credentials: false
 
       - name: Check out dds-rtps (${{ env.INTEROP_RTPS_REF }})
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: zz-iot/dds-rtps
           ref: ${{ env.INTEROP_RTPS_REF }}
@@ -1444,7 +1444,7 @@ jobs:
           (cd dds-rtps/srcZig/zzdds && python3 point_zon_at_symlinks.py)
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: "0.17.1"
 
@@ -1453,7 +1453,7 @@ jobs:
         run: zig build -Dtarget=x86_64-linux-gnu ${{ matrix.lane.build_flags }}
 
       - name: Upload zzdds binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zzdds-shape-linux-${{ matrix.lane.name }}
           path: dds-rtps/srcZig/zzdds/zig-out/bin/zzdds_shape_main_linux
@@ -1499,13 +1499,13 @@ jobs:
 
     steps:
       - name: Check out zzdds
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: zzdds
           persist-credentials: false
 
       - name: Check out dds-rtps (${{ env.INTEROP_RTPS_REF }})
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: zz-iot/dds-rtps
           ref: ${{ env.INTEROP_RTPS_REF }}
@@ -1513,7 +1513,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Python (match omg-dds/dds-rtps interop workflow)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11.4"
 
@@ -1521,7 +1521,7 @@ jobs:
         run: pip install --requirement dds-rtps/requirements.txt
 
       - name: Download zzdds binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: zzdds-shape-linux-${{ matrix.lane.binary }}
           path: bins/
@@ -1561,7 +1561,7 @@ jobs:
 
       - name: Upload report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.lane.report }}
           path: /tmp/${{ matrix.lane.report }}.xml
@@ -1591,13 +1591,13 @@ jobs:
 
     steps:
       - name: Check out zzdds
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: zzdds
           persist-credentials: false
 
       - name: Check out dds-rtps (${{ env.INTEROP_RTPS_REF }})
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: zz-iot/dds-rtps
           ref: ${{ env.INTEROP_RTPS_REF }}
@@ -1605,7 +1605,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Python (match omg-dds/dds-rtps interop workflow)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11.4"
 
@@ -1613,7 +1613,7 @@ jobs:
         run: pip install --requirement dds-rtps/requirements.txt
 
       - name: Download zzdds binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: zzdds-shape-linux-normal
           path: bins/
@@ -1654,7 +1654,7 @@ jobs:
 
       - name: Upload report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: interop-${{ matrix.vendor.name }}-${{ matrix.direction }}
           path: /tmp/interop-${{ matrix.vendor.name }}-${{ matrix.direction }}.xml
@@ -1682,13 +1682,13 @@ jobs:
 
     steps:
       - name: Check out zzdds
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: zzdds
           persist-credentials: false
 
       - name: Check out dds-rtps (${{ env.INTEROP_RTPS_REF }})
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: zz-iot/dds-rtps
           ref: ${{ env.INTEROP_RTPS_REF }}
@@ -1696,7 +1696,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Python (match omg-dds/dds-rtps interop workflow)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11.4"
 
@@ -1704,7 +1704,7 @@ jobs:
         run: pip install --requirement dds-rtps/requirements.txt
 
       - name: Download zzdds binary (TSan)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: zzdds-shape-linux-tsan
           path: bins/
@@ -1769,14 +1769,14 @@ jobs:
 
       - name: Upload TSan report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: interop-tsan-${{ matrix.vendor.name }}-${{ matrix.direction }}
           path: /tmp/interop-tsan-${{ matrix.vendor.name }}-${{ matrix.direction }}.xml
 
       - name: Upload packet capture
         if: failure() || (success() && steps.check.outputs.failed_tests != '0')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: interop-tsan-capture-${{ matrix.vendor.name }}-${{ matrix.direction }}
           path: /tmp/interop-tsan.pcap
@@ -1810,13 +1810,13 @@ jobs:
 
     steps:
       - name: Check out zzdds
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: zzdds
           persist-credentials: false
 
       - name: Check out dds-rtps (${{ env.INTEROP_RTPS_REF }})
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: zz-iot/dds-rtps
           ref: ${{ env.INTEROP_RTPS_REF }}
@@ -1824,7 +1824,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Python (match omg-dds/dds-rtps interop workflow)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11.4"
 
@@ -1832,7 +1832,7 @@ jobs:
         run: pip install --requirement dds-rtps/requirements.txt
 
       - name: Download zzdds binary (DebugAllocator)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: zzdds-shape-linux-debug-allocator
           path: bins/
@@ -1873,7 +1873,7 @@ jobs:
 
       - name: Upload DebugAllocator report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: interop-debug-allocator-${{ matrix.vendor.name }}-${{ matrix.direction }}
           path: /tmp/interop-debug-allocator-${{ matrix.vendor.name }}-${{ matrix.direction }}.xml

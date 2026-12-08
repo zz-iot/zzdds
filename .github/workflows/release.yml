@@ -32,7 +32,7 @@ jobs:
       full_version: ${{ steps.ver.outputs.full_version }}
       tag: ${{ steps.ver.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Compute version tag
         id: ver
@@ -46,7 +46,7 @@ jobs:
           echo "Tag will be: ${TAG}"
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: ${{ steps.ver.outputs.zig_version }}
 
@@ -93,10 +93,10 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: ${{ needs.prepare.outputs.zig_version }}
 
@@ -146,12 +146,12 @@ jobs:
 
       # Exercise the generated C/C++/Java/Python bindings on every release platform.
       - name: Install Python (Python binding + Java codec runtime build)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Install JDK (java-binding needs jni.h, not just a JRE)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
@@ -208,12 +208,12 @@ jobs:
 
     steps:
       - name: Check out zzdds
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: zzdds
 
       - name: Check out dds-rtps (${{ env.INTEROP_RTPS_REF }})
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: zz-iot/dds-rtps
           ref: ${{ env.INTEROP_RTPS_REF }}
@@ -233,12 +233,12 @@ jobs:
           (cd dds-rtps/srcZig/zzdds && python3 point_zon_at_symlinks.py)
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: ${{ needs.prepare.outputs.zig_version }}
 
       - name: Install Python (match omg-dds/dds-rtps interop workflow)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11.4"
 
@@ -262,7 +262,7 @@ jobs:
 
       - name: Upload report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-interop-results
           path: /tmp/interop-results.xml
@@ -329,21 +329,21 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        uses: zz-iot/setup-zig@v1
         with:
           version: ${{ needs.prepare.outputs.zig_version }}
 
       - name: Install JDK (Java SDK and JNI)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Install Python (Python binding, wheel build, and bundle verification)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -452,7 +452,7 @@ jobs:
           python scripts/verify_release_bundle.py --bundle "$bundle" --with-java --with-python --with-rust --wheel "${wheels[0]}" $args
 
       - name: Upload bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: libbundle-${{ matrix.name }}
           path: |
@@ -471,12 +471,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Download prebuilt library bundles
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: libbundle-*
           path: dist
