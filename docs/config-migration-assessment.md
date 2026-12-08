@@ -214,8 +214,8 @@ DDS construction.
 `resolveProcessConfig` code and `docs/decisions.md` deliberately allow AccessDenied
 fallback for the ambient file, whereas some comments mention only missing files.
 The opening ownership comments in resolve/process still warn that untouched/failed
-`applyToml` values cannot be deinitialized; the current zidl generator documents and
-emits `_toml_applied` guards and cleanup support. Reconcile those comments with actual
+`applyToml` values cannot be deinitialized; the current zidl generator frees a string
+unless it is empty or still its `@default`, so both are safe to deinitialize. Reconcile those comments with actual
 supported behavior and regression tests rather than treating stale prose as the
 migration contract. Repeated apply failure need not preserve earlier values atomically.
 

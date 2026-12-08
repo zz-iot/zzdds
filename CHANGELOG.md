@@ -17,6 +17,10 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   and is sent once the reader has the rest; a HEARTBEAT answering a first ACKNACK counts
   only once sent. A flood of 64 KiB samples goes from 22 to 278 MiB/s, and of 256 KiB
   from 90 to 347 MiB/s.
+- zidl v0.5.4: generated Zig config structs no longer carry `_toml_applied`. A config string
+  is owned unless it is empty or still its `@default`, the rule every generated struct
+  follows, so `deinit` is safe on an untouched or partly applied config. Zig code that sets a
+  config string must give it one `deinit` may free with the same allocator.
 
 ## 2026-12-07
 
