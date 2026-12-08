@@ -1043,3 +1043,34 @@ test "Transport.sendGather single-iovec fallback maps WouldBlock" {
     stub.would_block = false;
     try testing.expectEqual(transport_if.SendOutcome.completed, try tr.sendGather(&loc, &iov));
 }
+
+test "TCP transport rejects ingress_byte_limit whose peer share is below TcpTransport.max_message" {
+    var mrt: manual_rt.ManualRuntime = undefined;
+    mrt.init();
+    defer mrt.deinit();
+
+    const bus = try zzdds.memory_transport.MemoryBus.init(testing.allocator);
+    defer bus.deinit();
+    const mt = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 0);
+    defer mt.deinit();
+    const disc_bus = try zzdds.direct_discovery.DiscoveryBus.init(testing.allocator);
+    defer disc_bus.deinit();
+    const direct = try zzdds.direct_discovery.DirectDiscovery.init(testing.allocator, disc_bus);
+    defer direct.deinit();
+
+    var cfg = config_mod.Config.constrainedDefaults();
+    cfg.transport.tcp.enabled = true;
+
+    const fac = try zzdds.dcps.DomainParticipantFactoryImpl.init(
+        testing.allocator,
+        mt.transport(),
+        direct.toDiscovery(),
+        zzdds.noop_security.noop_security_plugins,
+        .spec_random,
+        cfg,
+    );
+    defer fac.deinit();
+
+    const dp = fac.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg, null);
+    try testing.expect(dp == null);
+}

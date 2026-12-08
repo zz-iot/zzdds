@@ -1350,6 +1350,19 @@ pub const DomainParticipantImpl = struct {
         errdefer if (comptime builtin.os.tag != .freestanding) if (owned_tcp) |t| t.deinit();
         const data_transport: Transport = if (config.transport.tcp.enabled) blk: {
             if (comptime builtin.os.tag == .freestanding) return error.UnsupportedTransport;
+            // A reliable TCP writer sends samples up to TcpTransport.max_message whole;
+            // ingress drops messages exceeding one peer's share of ingress_byte_limit.
+            if (TcpTransport.max_message > IngressBudget.peerShare(config.transport.ingress_byte_limit)) {
+                log_mod.dcps.warn(
+                    "create_participant: transport.ingress_byte_limit ({d}) is too small for TCP (peer share {d} < max_message {d})",
+                    .{
+                        config.transport.ingress_byte_limit,
+                        IngressBudget.peerShare(config.transport.ingress_byte_limit),
+                        TcpTransport.max_message,
+                    },
+                );
+                return error.InvalidConfig;
+            }
             const tcp = try TcpTransport.init(alloc, config.transport.tcp);
             owned_tcp = tcp;
             break :blk tcp.transport();
