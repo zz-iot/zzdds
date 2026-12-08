@@ -1060,3 +1060,70 @@ test "keyless topic: varying-content alive samples are one instance, delivered i
     try testing.expectEqual(state.handles.items[1], state.handles.items[2]);
     try testing.expect(state.handles.items[0] != 0);
 }
+
+test "synthetic NOT_ALIVE_NO_WRITERS carries empty payload when no key_only projection is cached" {
+    const alloc = testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit();
+
+    var dw_qos = DDS.DataWriterQos{};
+    dw_qos.writer_data_lifecycle.autodispose_unregistered_instances = false;
+    const pair = fx.makeWriterReader(dw_qos, .{});
+
+    const key_a = [16]u8{ 0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    _ = try pair.dw.writeRaw(.alive, RtpsTimestamp.now(), key_a, &PAYLOAD);
+    fx.settle();
+    if (pair.dr.takeRaw()) |alive| {
+        defer alloc.free(alive.data);
+        try testing.expect(alive.info.valid_data);
+    } else return error.ExpectedAliveSample;
+
+    // Writer loss synthesizes NOT_ALIVE_NO_WRITERS; without a key_only
+    // projection it must emit a 0-byte payload (not a bare 4-byte CDR header
+    // that causes keyed deserialize_key to fail with truncated input).
+    try testing.expectEqual(DDS.RETCODE_OK, fx.pub_w.vtable.delete_datawriter(fx.pub_w.ptr, pair.dw.toDDSDataWriter()));
+    fx.settle();
+    const synth = pair.dr.takeRaw() orelse return error.ExpectedSyntheticSample;
+    defer alloc.free(synth.data);
+    try testing.expect(!synth.info.valid_data);
+    try testing.expectEqual(DDS.NOT_ALIVE_NO_WRITERS_INSTANCE_STATE, synth.info.instance_state);
+    try testing.expectEqual(@as(usize, 0), synth.data.len);
+}
+
+test "synthetic NOT_ALIVE_NO_WRITERS reuses cached key_only projection when available" {
+    const alloc = testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit();
+
+    var dw_qos = DDS.DataWriterQos{};
+    dw_qos.writer_data_lifecycle.autodispose_unregistered_instances = false;
+    const pair = fx.makeWriterReader(dw_qos, .{});
+
+    const projected_key = [_]u8{ 0x00, 0x01, 0x00, 0x00, 0xbe, 0xba, 0xfe, 0xca };
+    const Project = struct {
+        fn project(_: *anyopaque, _: []const u8, a: std.mem.Allocator) ?[]u8 {
+            return a.dupe(u8, &projected_key) catch null;
+        }
+    };
+    var dummy: u8 = 0;
+    pair.dr.key_projection = .{
+        .ctx = @ptrCast(&dummy),
+        .project = Project.project,
+    };
+
+    const key_a = [16]u8{ 0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    _ = try pair.dw.writeRaw(.alive, RtpsTimestamp.now(), key_a, &PAYLOAD);
+    fx.settle();
+    if (pair.dr.takeRaw()) |alive| {
+        defer alloc.free(alive.data);
+        try testing.expect(alive.info.valid_data);
+    } else return error.ExpectedAliveSample;
+
+    try testing.expectEqual(DDS.RETCODE_OK, fx.pub_w.vtable.delete_datawriter(fx.pub_w.ptr, pair.dw.toDDSDataWriter()));
+    fx.settle();
+    const synth = pair.dr.takeRaw() orelse return error.ExpectedSyntheticSample;
+    defer alloc.free(synth.data);
+    try testing.expect(!synth.info.valid_data);
+    try testing.expectEqual(DDS.NOT_ALIVE_NO_WRITERS_INSTANCE_STATE, synth.info.instance_state);
+    try testing.expectEqualSlices(u8, &projected_key, synth.data);
+}
