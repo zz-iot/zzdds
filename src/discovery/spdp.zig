@@ -18,6 +18,7 @@
 //! PL-CDR encoding is hand-written (no dependency on zidl-generated code here).
 
 const std = @import("std");
+const WideValue = @import("../util/wide_value.zig").WideValue;
 const log = @import("../log.zig");
 const trace = @import("../trace.zig");
 const iface = @import("interface.zig");
@@ -234,7 +235,7 @@ pub const SpdpEndpoints = struct {
     // reply (which causes an N² burst when N participants start simultaneously).
     // Monotonic ns timestamp; 0 = not in fast mode. Written by discovery callbacks,
     // read by the announcement timer — accessed via atomic to avoid needing the mutex.
-    fast_announce_until_ns: std.atomic.Value(i64),
+    fast_announce_until_ns: WideValue(i64),
 
     // Liveness probe: when SPDP silence exceeds the probe trigger threshold,
     // SPDP calls begin_probe_fn to start a directed non-final HB probe via the
@@ -246,6 +247,13 @@ pub const SpdpEndpoints = struct {
     // default) means the local participant's data transport is the same as
     // this discovery transport — see filterKnownParticipantLocators.
     data_reachable: ?iface.DataLocatorReachability,
+
+    // Whether start() bound a receive handler on spdp_multicast_port.
+    multicast_listening: bool = false,
+    // Optional cap on distinct remote participants retained in `known` (0 = unlimited).
+    max_remote_participants: u32 = 0,
+    // Remote SPDP announcements dropped because `max_remote_participants` was reached.
+    remote_participant_drops: std.atomic.Value(u32) = .init(0),
 
     const Self = @This();
 
@@ -279,7 +287,7 @@ pub const SpdpEndpoints = struct {
             .on_participant_lost_sedp = null,
             .sedp_ctx = null,
             .lifecycle_mu = .{},
-            .fast_announce_until_ns = std.atomic.Value(i64).init(0),
+            .fast_announce_until_ns = WideValue(i64).init(0),
             .begin_probe_fn = null,
             .begin_probe_ctx = null,
             .data_reachable = null,
@@ -533,19 +541,28 @@ pub const SpdpEndpoints = struct {
         self.mu.lock();
         self.writer = new_writer;
         self.callbacks = callbacks;
+        self.max_remote_participants = local.max_remote_participants;
         self.alloc.free(self.domain_tag);
         self.domain_tag = domain_tag;
         self.mu.unlock();
         writer_published = true;
 
-        // Listen on SPDP multicast port and join the multicast group.
-        const listen_locator = Locator.udp4(.{ 0, 0, 0, 0 }, self.spdp_multicast_port);
-        // Non-fatal: writer still sends and unicast paths remain open if this fails.
-        self.transport.listen(&listen_locator, self.receiveHandler()) catch |err| log.spdp.warn("spdp: listen failed: {}", .{err});
-        for (local.metatraffic_multicast_locators) |loc| {
-            self.transport.joinMulticast(&loc) catch |err| {
-                log.spdp.warn("spdp: joinMulticast failed: {}", .{err});
-            };
+        // Listen on SPDP multicast port and join multicast groups only when
+        // multicast locators are configured (saving a UDP socket/PCB on
+        // unicast-only MCU deployments).
+        if (local.metatraffic_multicast_locators.len > 0) {
+            const listen_locator = Locator.udp4(.{ 0, 0, 0, 0 }, self.spdp_multicast_port);
+            // Non-fatal: writer still sends and unicast paths remain open if this fails.
+            if (self.transport.listen(&listen_locator, self.receiveHandler())) |_| {
+                self.multicast_listening = true;
+            } else |err| {
+                log.spdp.warn("spdp: listen failed: {}", .{err});
+            }
+            for (local.metatraffic_multicast_locators) |loc| {
+                self.transport.joinMulticast(&loc) catch |err| {
+                    log.spdp.warn("spdp: joinMulticast failed: {}", .{err});
+                };
+            }
         }
 
         // Send an immediate announcement before arming the timer, so there's
@@ -675,9 +692,12 @@ pub const SpdpEndpoints = struct {
             rt.cancelTimer(&self.announce_timer);
             rt.cancelTimer(&self.lease_timer);
         }
-        // Unlisten from transport.
-        const listen_locator = Locator.udp4(.{ 0, 0, 0, 0 }, self.spdp_multicast_port);
-        self.transport.unlisten(&listen_locator, self.receiveHandler());
+        // Unlisten from transport if we bound the multicast port.
+        if (self.multicast_listening) {
+            self.multicast_listening = false;
+            const listen_locator = Locator.udp4(.{ 0, 0, 0, 0 }, self.spdp_multicast_port);
+            self.transport.unlisten(&listen_locator, self.receiveHandler());
+        }
     }
 
     // ── Transport receive callback ────────────────────────────────────────────
@@ -833,6 +853,14 @@ pub const SpdpEndpoints = struct {
             self.mu.lock();
             defer self.mu.unlock();
 
+            if (self.max_remote_participants != 0 and
+                !self.known.contains(guid_prefix) and
+                self.known.count() >= self.max_remote_participants)
+            {
+                _ = self.remote_participant_drops.fetchAdd(1, .monotonic);
+                kp.deinit();
+                return;
+            }
             const gop = self.known.getOrPut(guid_prefix) catch return;
             const is_new = !gop.found_existing;
             if (gop.found_existing) {

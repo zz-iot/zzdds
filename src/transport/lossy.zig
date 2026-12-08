@@ -14,6 +14,7 @@
 //!   const t = lossy.transport();
 
 const std = @import("std");
+const WideValue = @import("../util/wide_value.zig").WideValue;
 const iface = @import("interface.zig");
 
 pub const Locator = iface.Locator;
@@ -94,11 +95,11 @@ pub const LossyTransport = struct {
     inner: Transport,
     policy: PacketPolicy,
     /// Monotonically increasing send sequence (1-indexed).
-    send_seq: std.atomic.Value(u64),
+    send_seq: WideValue(u64),
     /// Total packets forwarded.
-    sent: std.atomic.Value(u64),
+    sent: WideValue(u64),
     /// Total packets dropped.
-    dropped: std.atomic.Value(u64),
+    dropped: WideValue(u64),
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -109,9 +110,9 @@ pub const LossyTransport = struct {
         self.* = .{
             .inner = inner,
             .policy = policy,
-            .send_seq = std.atomic.Value(u64).init(0),
-            .sent = std.atomic.Value(u64).init(0),
-            .dropped = std.atomic.Value(u64).init(0),
+            .send_seq = WideValue(u64).init(0),
+            .sent = WideValue(u64).init(0),
+            .dropped = WideValue(u64).init(0),
         };
         return self;
     }

@@ -14,6 +14,7 @@
 //!   // pass iovecs to sendmsg / writev
 
 const std = @import("std");
+const build_options = @import("build_options");
 const Header = @import("header.zig").Header;
 const sub = @import("submessage.zig");
 const SubMessageHeader = sub.SubMessageHeader;
@@ -32,16 +33,15 @@ pub const IoVec = @import("../../transport/interface.zig").IoVec;
 
 // ── Limits ────────────────────────────────────────────────────────────────────
 
-/// Maximum number of iovecs per message. Each submessage contributes at most 2
-/// (header in scratch + optional payload slice). Plus the RTPS header iovec.
-/// 1 header + 64 submessages × 2 = 129; round up to a power of two.
-pub const MAX_IOVECS: usize = 128;
+/// Maximum number of iovecs per message (build-configurable: 128 hosted, 32 constrained).
+pub const MAX_IOVECS: usize = build_options.rtps_max_iovecs;
 
-/// Maximum scratch buffer size. The scratch buffer holds the RTPS Header and
-/// all submessage headers/inline fields. Sized for the worst case:
-///   20 (RTPS hdr) + 64 × ~80 bytes (max submessage header with inline QoS)
-///   = 20 + 5120 ≈ 5200; round to 6 KiB.
-pub const SCRATCH_SIZE: usize = 6144;
+/// Maximum scratch buffer size for RTPS header and submessage headers
+/// (build-configurable: 6144 hosted, 1536 constrained).
+pub const SCRATCH_SIZE: usize = build_options.rtps_scratch_size;
+
+/// Diagnostic count of RTPS messages rejected due to builder scratch or iovec overflow.
+pub var overflow_count: std.atomic.Value(u32) = .init(0);
 
 // ── Writer (scratch buffer cursor) ───────────────────────────────────────────
 
@@ -52,6 +52,7 @@ const ScratchWriter = struct {
     /// A submessage of length 0, extending to the end of the message, was
     /// written: none may follow it.
     ended: bool = false,
+    overflowed: bool = false,
 
     fn init(buf: []u8) ScratchWriter {
         return .{ .buf = buf, .pos = 0 };
@@ -72,8 +73,12 @@ const ScratchWriter = struct {
     }
 
     /// Reserve `n` bytes and return a mutable slice into them.
+    /// Marks `overflowed` if the scratch buffer cannot fit `n` bytes.
     fn reserve(self: *ScratchWriter, n: usize) ?[]u8 {
-        if (self.remaining() < n) return null;
+        if (self.remaining() < n) {
+            self.overflowed = true;
+            return null;
+        }
         const s = self.buf[self.pos .. self.pos + n];
         self.pos += n;
         return s;
@@ -153,6 +158,7 @@ pub const MessageBuilder = struct {
     scratch: ScratchWriter,
     ios: [MAX_IOVECS]IoVec,
     io_count: usize,
+    overflowed: bool = false,
     /// Byte offset in scratch where the RTPS header ends. Used for debug.
     _hdr_end: usize,
 
@@ -184,17 +190,32 @@ pub const MessageBuilder = struct {
         self.ios[0] = .{ .base = self.scratch.buf.ptr, .len = self.scratch.pos };
     }
 
-    /// Append a payload iovec (no copy).
+    /// Append a payload iovec (no copy). Marks `overflowed` if MAX_IOVECS is exceeded.
     fn addPayloadIov(self: *MessageBuilder, payload: []const u8) void {
-        if (self.io_count >= MAX_IOVECS) return;
+        if (self.io_count >= MAX_IOVECS) {
+            self.overflowed = true;
+            return;
+        }
         self.ios[self.io_count] = .{ .base = payload.ptr, .len = payload.len };
         self.io_count += 1;
+    }
+
+    /// True if any scratch write or payload iovec exceeded builder capacity.
+    pub fn hasOverflowed(self: *const MessageBuilder) bool {
+        return self.overflowed or self.scratch.overflowed;
     }
 
     // ── INFO_TS ───────────────────────────────────────────────────────────────
 
     /// Add an INFO_TS submessage with the given timestamp.
+    /// Per RTPS 2.5 §9.4.5.9 and docs/design/platform-abstraction.md, an
+    /// invalid timestamp (e.g., freestanding node without an RTC) is encoded
+    /// with the InvalidateFlag (`I = 0x02`) and zero timestamp bytes.
     pub fn addInfoTs(self: *MessageBuilder, ts: RtpsTimestamp) void {
+        if (ts.isInvalid()) {
+            self.addInfoTsInvalidate();
+            return;
+        }
         // content: 8 bytes (seconds u32 + fraction u32)
         writeSmHeader(&self.scratch, .info_ts, sub.FLAG_ENDIANNESS, 8);
         self.scratch.writeU32Le(ts.seconds);
@@ -625,7 +646,17 @@ pub const MessageBuilder = struct {
     /// Return the assembled iovec list. The first element covers the scratch
     /// buffer (RTPS header + all submessage headers). Subsequent elements are
     /// payload slices.
-    pub fn iovecs(self: *MessageBuilder) []const IoVec {
+    pub fn iovecs(self: *const MessageBuilder) []const IoVec {
+        return self.ios[0..self.io_count];
+    }
+
+    /// Return the assembled iovec list, or `error.MessageTooLarge` if any
+    /// scratch write or payload iovec overflowed builder capacity.
+    pub fn checkedIovecs(self: *const MessageBuilder) error{MessageTooLarge}![]const IoVec {
+        if (self.hasOverflowed()) {
+            _ = overflow_count.fetchAdd(1, .monotonic);
+            return error.MessageTooLarge;
+        }
         return self.ios[0..self.io_count];
     }
 

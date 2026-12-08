@@ -16,6 +16,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Mutex = @import("mutex.zig").Mutex;
 const Condvar = @import("condvar.zig").Condvar;
+const WideValue = @import("wide_value.zig").WideValue;
 
 // ── DCPS time types ───────────────────────────────────────────────────────────
 
@@ -62,6 +63,15 @@ pub const Time = extern struct {
 
     /// Current wall-clock time (CLOCK_REALTIME).
     pub fn now() Time {
+        if (comptime builtin.os.tag == .freestanding) {
+            const wall = freestanding_wall_clock orelse return .invalid;
+            const ns = wall.nowNs();
+            if (ns < 0) return .invalid;
+            return .{
+                .sec = std.math.cast(i32, @divFloor(ns, std.time.ns_per_s)) orelse return .invalid,
+                .nanosec = @intCast(@mod(ns, std.time.ns_per_s)),
+            };
+        }
         if (comptime builtin.os.tag == .windows) {
             const ticks = WinTime.RtlGetSystemTimePrecise() - WinTime.epoch_offset;
             return .{
@@ -115,6 +125,7 @@ pub const RtpsTimestamp = extern struct {
 
     /// Convert a DCPS Time to an RTPS Timestamp.
     pub fn fromTime(t: Time) RtpsTimestamp {
+        if (t.isInvalid()) return .invalid;
         // fraction = nanosec * 2^32 / 1e9 ≈ nanosec * 4.295, rounded to nearest
         // (not truncated) so this round-trips exactly back through toTime()
         // for any integer nanosecond value -- see toTime()'s matching comment.
@@ -127,6 +138,7 @@ pub const RtpsTimestamp = extern struct {
 
     /// Convert an RTPS Timestamp to a DCPS Time.
     pub fn toTime(self: RtpsTimestamp) Time {
+        if (self.isInvalid()) return .invalid;
         // Round to nearest, not truncate: a plain floor((fraction * 1e9) /
         // 2^32) composed with fromTime()'s own floor systematically loses up
         // to ~1ns on the round trip for nearly every nonzero nanosecond value
@@ -232,6 +244,8 @@ pub const RtpsDuration = extern struct {
 /// QueryPerformanceCounter on Windows). Suitable only for measuring elapsed
 /// intervals — the epoch is unspecified and not comparable across processes.
 pub fn monotonicNs() i64 {
+    if (comptime builtin.os.tag == .freestanding)
+        return (freestanding_timer_clock orelse @panic("freestanding DDS clock is unconfigured")).nowNs();
     if (comptime builtin.os.tag == .windows) {
         var freq: i64 = undefined;
         _ = WinTime.QueryPerformanceFrequency(&freq);
@@ -289,12 +303,32 @@ pub const Clock = struct {
     }
 };
 
+var freestanding_timer_clock: ?Clock = null;
+var freestanding_wall_clock: ?Clock = null;
+
+/// Install process-wide platform clocks before creating freestanding DDS
+/// entities (docs/design/platform-abstraction.md#global-hooks-lifecycle-time-and-identity).
+/// The backing clock contexts must outlive all DDS factories and entities.
+/// Omitting `wall` leaves wall-clock time unavailable (`Time.now() == .invalid`).
+pub fn configureFreestandingClocks(timer: Clock, wall: ?Clock) void {
+    freestanding_timer_clock = timer;
+    freestanding_wall_clock = wall;
+}
+
+/// Clear freestanding clocks when zero DDS entities are active (for tests).
+pub fn resetFreestandingClocksForTest() void {
+    freestanding_timer_clock = null;
+    freestanding_wall_clock = null;
+}
+
 /// Clock backed by CLOCK_REALTIME (nanosecond precision). Use as wire_clock.
 pub fn realtimeClock() Clock {
     const S = struct {
         var sentinel: u8 = 0;
         const vt: Clock.Vtable = .{ .now_ns = vtNow, .sleep_ns = vtSleep };
         fn vtNow(_: *anyopaque) i64 {
+            if (comptime builtin.os.tag == .freestanding)
+                return (freestanding_wall_clock orelse @panic("freestanding DDS wall clock is unconfigured")).nowNs();
             return nanoTimestamp();
         }
         fn vtSleep(_: *anyopaque, duration_ns: i64) void {
@@ -344,14 +378,14 @@ pub fn boottimeClock() Clock {
 /// It also wakes on a 10 ms real-time timeout so that timer threads shut
 /// down promptly when the owning component sets its shutdown flag.
 pub const ManualClock = struct {
-    ns: std.atomic.Value(i64),
+    ns: WideValue(i64),
     mu: Mutex = .{},
     cv: Condvar = .{},
 
     const vt: Clock.Vtable = .{ .now_ns = ManualClock.nowNs, .sleep_ns = ManualClock.sleepNs };
 
     pub fn init(start_ns: i64) ManualClock {
-        return .{ .ns = std.atomic.Value(i64).init(start_ns) };
+        return .{ .ns = WideValue(i64).init(start_ns) };
     }
 
     /// Advance by delta_ns nanoseconds and wake any sleeping callers.
@@ -407,19 +441,41 @@ const WinTime = if (builtin.os.tag == .windows) struct {
 
 // ── Platform helpers ──────────────────────────────────────────────────────────
 
-/// Current wall-clock time in nanoseconds (i64, like the old std.time.nanoTimestamp).
+/// Nanosecond time for wall-clock checks and internal elapsed-time intervals.
+/// Uses wall-clock time when available (always on hosted platforms, and on
+/// freestanding builds when a wall clock is configured); falls back to the
+/// monotonic clock on freestanding builds without a wall clock.
 pub fn nanoTimestamp() i64 {
+    if (comptime builtin.os.tag == .freestanding) {
+        const now = Time.now();
+        if (!now.isInvalid()) return now.toNs();
+        return monotonicNs();
+    }
     return Time.now().toNs();
 }
 
-/// Current wall-clock time in milliseconds (i64, like the old std.time.milliTimestamp).
+/// Current time in milliseconds (i64, like the old std.time.milliTimestamp).
+/// Uses wall-clock time when available, or falls back to the monotonic clock
+/// on freestanding builds without a wall clock.
 pub fn milliTimestamp() i64 {
+    if (comptime builtin.os.tag == .freestanding) {
+        const now = Time.now();
+        if (!now.isInvalid()) {
+            return @as(i64, now.sec) * 1000 + @divTrunc(@as(i64, now.nanosec), 1_000_000);
+        }
+        return @divTrunc(monotonicNs(), std.time.ns_per_ms);
+    }
     const t = Time.now();
     return @as(i64, t.sec) * 1000 + @divTrunc(@as(i64, t.nanosec), 1_000_000);
 }
 
 /// Blocking sleep for `ns` nanoseconds (replaces std.Thread.sleep / std.time.sleep).
 pub fn sleepNs(ns: u64) void {
+    if (comptime builtin.os.tag == .freestanding) {
+        const clock = freestanding_timer_clock orelse @panic("freestanding DDS clock is unconfigured");
+        clock.sleepNs(@intCast(ns));
+        return;
+    }
     if (comptime builtin.os.tag == .windows) {
         // NtDelayExecution uses negative 100-ns intervals for relative delay.
         var interval: i64 = -@as(i64, @intCast(ns / 100));

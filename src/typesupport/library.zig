@@ -3,13 +3,14 @@
 //! deinit, which requires the caller to stop concurrent manager operations first.
 //! Concurrent operations/final releases require a thread-safe backing allocator.
 const std = @import("std");
+const WideValue = @import("../util/wide_value.zig").WideValue;
 const abi = @import("zidl_typesupport");
 const dynamic = @import("dynamic_library.zig");
 pub const dynamic_loading_available = dynamic.available;
 const Mutex = @import("../util/mutex.zig").Mutex;
 pub const wire = abi;
 const Query = *const fn (u32, [*c][*c]const abi.Library) callconv(.c) u32;
-var next_generation: std.atomic.Value(u64) = .init(1);
+var next_generation: WideValue(u64) = .init(1);
 
 const Pool = struct {
     alloc: std.mem.Allocator,

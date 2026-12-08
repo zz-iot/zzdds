@@ -1253,7 +1253,7 @@ test "createParticipantWithConfig: discovery a participant does not run yet fail
 
     const addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse("udp://192.0.2.1:7400")};
     const two_addresses = [_]config_mod.BrokerAddress{ addresses[0], try config_mod.BrokerAddress.parse("tcp://192.0.2.1:7400") };
-    var configs: [8]config_mod.Config = @splat(.{});
+    var configs: [7]config_mod.Config = @splat(.{});
     configs[0].discovery.kind = .broker;
     configs[0].discovery.broker.addresses = &addresses;
     // A broker beside SPDP at two addresses: failover does not run yet.
@@ -1261,17 +1261,16 @@ test "createParticipantWithConfig: discovery a participant does not run yet fail
     configs[1].discovery.broker.addresses = &two_addresses;
     // Supported, but this discovery announces no participant sample for
     // the broker request to carry.
+    configs[5].discovery.broker.enabled = true;
+    configs[5].discovery.broker.addresses = &addresses;
     configs[6].discovery.broker.enabled = true;
     configs[6].discovery.broker.addresses = &addresses;
-    configs[7].discovery.broker.enabled = true;
-    configs[7].discovery.broker.addresses = &addresses;
-    configs[7].discovery.broker.startup = .require_ready;
+    configs[6].discovery.broker.startup = .require_ready;
+    configs[2].discovery.peer_discovery_enabled = false;
     configs[2].discovery.multicast_enabled = false;
-    configs[3].discovery.peer_discovery_enabled = false;
-    configs[3].discovery.multicast_enabled = false;
-    configs[4].discovery.kind = .static;
+    configs[3].discovery.kind = .static;
     // Invalid, not merely unsupported: multicast without peer discovery.
-    configs[5].discovery.peer_discovery_enabled = false;
+    configs[4].discovery.peer_discovery_enabled = false;
     const qos = DDS.DomainParticipantQos{};
     for (configs, 0..) |config, i| {
         errdefer std.debug.print("config {d}\n", .{i});
@@ -1281,6 +1280,13 @@ test "createParticipantWithConfig: discovery a participant does not run yet fail
         };
         try testing.expect(dp.ptr == nil.NIL_PTR);
     }
+
+    // Unicast-only SPDP (multicast_enabled = false) is supported.
+    var unicast_spdp = config_mod.Config{};
+    unicast_spdp.discovery.multicast_enabled = false;
+    const unicast_dp = factory.createParticipantWithConfig(test_domain.get(), &qos, null, 0, unicast_spdp);
+    try testing.expect(unicast_dp.ptr != nil.NIL_PTR);
+    try testing.expectEqual(DDS.RETCODE_OK, factory.toDDSFactory().delete_participant(unicast_dp));
 
     // Broker addresses alone enable nothing.
     var spdp = config_mod.Config{};

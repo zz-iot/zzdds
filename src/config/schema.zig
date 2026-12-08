@@ -45,6 +45,33 @@ pub const Config = struct {
         if (r.broker and d.broker.addresses.len == 0) return error.InvalidValue;
         return r;
     }
+
+    /// Bounded byte and entity-count defaults suitable for constrained MCU
+    /// targets (docs/design/platform-abstraction.md#byte-and-entity-limits).
+    pub fn constrainedDefaults() Config {
+        return .{
+            .rtps = .{
+                .fragment_size = 1280,
+                .reassembly_max_samples = 2,
+                .reassembly_max_bytes = 8192,
+                .unmatched_max_bytes = 8192,
+                .unmatched_max_writers = 4,
+                .unmatched_max_samples_per_writer = 4,
+                .unmatched_max_partials_per_writer = 2,
+                .max_matched_readers = 8,
+                .max_matched_writers = 8,
+            },
+            .transport = .{
+                .ingress_pending_limit = 32,
+                .ingress_byte_limit = 12 * 1024,
+            },
+            .discovery = .{
+                .ingress_pending_limit = 32,
+                .max_remote_participants = 16,
+                .max_remote_endpoints = 32,
+            },
+        };
+    }
 };
 
 /// What discovery a participant runs.
@@ -109,12 +136,25 @@ pub const RtpsConfig = struct {
     /// rtps/reassembly.zig's Limits). 0 is no bound.
     reassembly_max_samples: u32 = 16,
     reassembly_max_bytes: u32 = 256 * 1024 * 1024,
+    /// Bounds on pre-match data held per participant (see rtps/unmatched_cache.zig).
+    unmatched_max_bytes: usize = 16 * 1024 * 1024,
+    unmatched_max_writers: usize = 256,
+    unmatched_max_samples_per_writer: usize = 64,
+    unmatched_max_partials_per_writer: usize = 8,
+    /// Optional per-endpoint proxy caps (0 = unlimited).
+    max_matched_readers: u32 = 0,
+    max_matched_writers: u32 = 0,
 };
 
 pub const TransportConfig = struct {
     udp: UdpConfig = .{},
     tcp: TcpConfig = .{},
     shmem: ShmemConfig = .{},
+    /// Max datagrams queued on the participant ingress context.
+    ingress_pending_limit: u32 = 256,
+    /// Max aggregate bytes queued on the participant ingress context
+    /// (counted separately from any MCU adapter RX ring).
+    ingress_byte_limit: usize = 4 * 1024 * 1024,
 };
 
 /// User data to participants on the same host through shared memory
@@ -316,6 +356,13 @@ pub const DiscoveryConfig = struct {
     /// Multicast discovery traffic, not multicast user data; needs peer
     /// discovery. Null: the preset's.
     multicast_enabled: ?bool = null,
+
+    /// Max datagrams queued on the discovery ingress context.
+    ingress_pending_limit: u32 = 256,
+    /// Optional cap on distinct remote participants tracked by discovery (0 = unlimited).
+    max_remote_participants: u32 = 0,
+    /// Optional cap on total remote discovered endpoints tracked by the participant (0 = unlimited).
+    max_remote_endpoints: u32 = 0,
 
     broker: BrokerConfig = .{},
 };

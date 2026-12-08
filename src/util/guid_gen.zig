@@ -22,6 +22,45 @@ const builtin = @import("builtin");
 const GuidPrefix = @import("../rtps/guid.zig").GuidPrefix;
 const GuidStrategy = @import("../config/schema.zig").GuidStrategy;
 const VENDOR_ID = @import("../rtps/pid.zig").ZZDDS_VENDOR_ID;
+const time_mod = @import("time.zig");
+
+/// Hardware/platform entropy callback for freestanding builds
+/// (docs/design/platform-abstraction.md#global-hooks-lifecycle-time-and-identity).
+pub const EntropyFn = *const fn (buf: []u8) void;
+
+var freestanding_entropy: ?EntropyFn = null;
+
+/// Install fast, initialized hardware entropy before creating networked
+/// freestanding DDS participants.
+pub fn configureFreestandingEntropy(fill: EntropyFn) void {
+    freestanding_entropy = fill;
+}
+
+/// Clear freestanding entropy when zero DDS entities are active (for tests).
+pub fn resetFreestandingEntropyForTest() void {
+    freestanding_entropy = null;
+}
+
+/// True when OS or configured freestanding entropy is available.
+pub fn hasEntropy() bool {
+    return switch (builtin.os.tag) {
+        .linux, .macos, .ios, .watchos, .tvos, .freebsd, .openbsd, .netbsd, .dragonfly, .windows => true,
+        .freestanding => freestanding_entropy != null,
+        else => false,
+    };
+}
+
+/// Generate a GUID prefix, failing explicitly on freestanding if a random
+/// strategy is requested without hardware entropy installed.
+pub fn tryGenerate(strategy: GuidStrategy) error{EntropyUnconfigured}!GuidPrefix {
+    if (comptime builtin.os.tag == .freestanding) {
+        switch (strategy) {
+            .spec_random, .fully_random => if (freestanding_entropy == null) return error.EntropyUnconfigured,
+            .host_based => {},
+        }
+    }
+    return generate(strategy);
+}
 
 /// Generate a GUID prefix using the given strategy.
 pub fn generate(strategy: GuidStrategy) GuidPrefix {
@@ -82,6 +121,11 @@ fn tryOsEntropy(buf: []u8) bool {
             return true;
         },
         .windows => return ProcessPrng(buf.ptr, buf.len) != 0,
+        .freestanding => {
+            const fill = freestanding_entropy orelse return false;
+            fill(buf);
+            return true;
+        },
         else => return false,
     }
 }
@@ -131,6 +175,7 @@ fn monoNs() u64 {
             _ = std.os.windows.ntdll.RtlQueryPerformanceCounter(&counter);
             return @bitCast(counter);
         },
+        .freestanding => return @bitCast(time_mod.monotonicNs()),
         else => return 0xdeadbeefcafe0000,
     }
 }

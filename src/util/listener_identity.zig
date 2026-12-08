@@ -17,10 +17,39 @@
 //! invocation.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Mutex = @import("mutex.zig").Mutex;
 
 /// The process's registry: one identity domain per loaded core.
 pub var global: Registry = .{};
+
+/// Configure before creating freestanding DDS entities
+/// (docs/design/platform-abstraction.md#global-hooks-lifecycle-time-and-identity).
+/// Identities can be shared across factories, so this allocator must outlive
+/// every factory and entity created against it. Re-configuring is permitted
+/// only while zero listener identities are live.
+pub fn configureFreestandingAllocator(alloc: std.mem.Allocator) void {
+    if (comptime builtin.os.tag != .freestanding)
+        @compileError("the hosted listener registry owns its allocator");
+    if (global.live.load(.monotonic) != 0)
+        @panic("cannot reconfigure freestanding listener allocator while identities are live");
+    if (global.alloc) |old| {
+        for (&global.stripes) |*s| s.map.deinit(old);
+        global.stripes = @splat(.{});
+    }
+    global.alloc = alloc;
+}
+
+/// Clear the freestanding listener allocator when zero identities are live.
+pub fn resetFreestandingAllocatorForTest() void {
+    if (comptime builtin.os.tag != .freestanding) return;
+    std.debug.assert(global.live.load(.monotonic) == 0);
+    if (global.alloc) |old| {
+        for (&global.stripes) |*s| s.map.deinit(old);
+        global.stripes = @splat(.{});
+    }
+    global.alloc = null;
+}
 
 pub const Key = struct {
     ptr: usize,
@@ -132,11 +161,11 @@ pub const Identity = struct {
 pub const Registry = struct {
     stripes: [stripe_count]Stripe = @splat(.{}),
     /// Allocates records: never an entity's allocator.
-    alloc: std.mem.Allocator = std.heap.smp_allocator,
+    alloc: ?std.mem.Allocator = if (builtin.os.tag == .freestanding) null else std.heap.smp_allocator,
     /// Records alive; read by tests.
     live: std.atomic.Value(usize) = .init(0),
 
-    const stripe_count = 64;
+    const stripe_count: usize = if (builtin.single_threaded) 1 else 64;
 
     const Stripe = struct {
         mu: Mutex = .{},
@@ -147,7 +176,7 @@ pub const Registry = struct {
     pub fn deinit(self: *Registry) void {
         std.debug.assert(self.live.load(.monotonic) == 0);
         for (&self.stripes) |*s| {
-            s.map.deinit(self.alloc);
+            if (self.alloc) |alloc| s.map.deinit(alloc);
             s.mu.deinit();
         }
     }
@@ -155,10 +184,11 @@ pub const Registry = struct {
     /// A reference to `key`'s record, created if it has none.
     pub fn retain(self: *Registry, key: Key) error{OutOfMemory}!*Identity {
         if (key.kind == .registration) return self.create(key);
+        const alloc = self.alloc orelse return error.OutOfMemory;
         const s = self.stripe(key);
         s.mu.lock();
         defer s.mu.unlock();
-        const gop = try s.map.getOrPut(self.alloc, key);
+        const gop = try s.map.getOrPut(alloc, key);
         if (gop.found_existing) {
             gop.value_ptr.*.retain();
             return gop.value_ptr.*;
@@ -197,7 +227,8 @@ pub const Registry = struct {
     }
 
     fn create(self: *Registry, key: Key) error{OutOfMemory}!*Identity {
-        const id = try self.alloc.create(Identity);
+        const alloc = self.alloc orelse return error.OutOfMemory;
+        const id = try alloc.create(Identity);
         id.* = .{ .key = key };
         _ = self.live.fetchAdd(1, .monotonic);
         return id;
@@ -206,7 +237,7 @@ pub const Registry = struct {
     fn destroy(self: *Registry, id: *Identity) void {
         std.debug.assert(!id.held and id.head == null);
         id.mu.deinit();
-        self.alloc.destroy(id);
+        self.alloc.?.destroy(id);
         _ = self.live.fetchSub(1, .monotonic);
     }
 };

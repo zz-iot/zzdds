@@ -282,7 +282,7 @@ pub const Timer = struct {
     }
 
     fn timerRun(req: *Request, turn: *Turn) Outcome {
-        const self: *Timer = @fieldParentPtr("request", req);
+        const self: *Timer = @alignCast(@fieldParentPtr("request", req));
         const rt = turn.runtime;
         // A fire that found this turn claimed but not yet here is consumed
         // now, so the turn its `Request.rerun` queues has none to run.

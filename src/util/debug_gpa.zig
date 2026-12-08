@@ -26,24 +26,30 @@ const ZidlAllocator = zidl_bindings.ZidlAllocator;
 const Mutex = @import("mutex.zig").Mutex;
 const listener_lane = @import("../dcps/listener_lane.zig");
 
-const config: std.heap.DebugAllocatorConfig = if (build_options.debug_allocator_stack_traces) .{} else .{ .stack_trace_frames = 0 };
-var gpa: std.heap.DebugAllocator(config) = .{};
+const GpaType = if (build_options.debug_allocator)
+    std.heap.DebugAllocator(if (build_options.debug_allocator_stack_traces) .{} else .{ .stack_trace_frames = 0 })
+else
+    void;
+var gpa: GpaType = if (build_options.debug_allocator) .{} else {};
 var leak_check: LeakCheck = .{};
 
 /// Through the same C ABI adapter a generated C free uses, so a block passes
 /// the same alignment wherever it is allocated or freed.
 pub fn allocator() std.mem.Allocator {
+    if (comptime !build_options.debug_allocator) unreachable;
     return zidl_bindings.toAllocator(&c_abi_allocator);
 }
 
 /// Whether `alloc` is this allocator.
 pub fn owns(alloc: std.mem.Allocator) bool {
-    return build_options.debug_allocator and alloc.ptr == @as(*anyopaque, @ptrCast(@constCast(&c_abi_allocator)));
+    if (comptime !build_options.debug_allocator) return false;
+    return alloc.ptr == @as(*anyopaque, @ptrCast(@constCast(&c_abi_allocator)));
 }
 
 /// Holds off the leak check: by a factory on this allocator, from before it
 /// allocates anything, or by an entity freed after its factory.
 pub fn retain() void {
+    if (comptime !build_options.debug_allocator) return;
     leak_check.retain();
 }
 
@@ -52,7 +58,7 @@ pub fn retain() void {
 /// allocates anything, and never undone: whatever was allocated through it
 /// must be freed through it.
 pub fn registerForCAbi() void {
-    if (!build_options.c_abi) return;
+    if (comptime !build_options.debug_allocator or !build_options.c_abi) return;
     c_abi_mu.lock();
     defer c_abi_mu.unlock();
     if (c_abi_registered) return;
@@ -123,6 +129,7 @@ fn cAbiFree(_: ?*anyopaque, ptr: ?[*]u8, len: usize, alignment: usize) callconv(
 
 /// Checks for leaks if this was the last hold.
 pub fn release() void {
+    if (comptime !build_options.debug_allocator) return;
     const leaks = leak_check.release(&gpa, !listener_lane.inCallbackChain());
     if (leaks > 0) std.debug.panic("-Ddebug-allocator: {d} allocation(s) still live after the last factory was destroyed", .{leaks});
 }

@@ -9,6 +9,8 @@
 //! given locator based on `can_reach`.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
 const ProgressBackend = @import("../runtime/backend.zig").ProgressBackend;
 const Runtime = @import("../runtime/core.zig").Runtime;
 
@@ -436,9 +438,13 @@ pub const Channel = struct {
 
 // ── Output ────────────────────────────────────────────────────────────────────
 
-/// One piece of a gather list. Matches POSIX `struct iovec`, so a list goes
-/// to `sendmsg` as is.
-pub const IoVec = std.posix.iovec_const;
+/// One piece of a gather list. Matches POSIX `struct iovec` on hosted targets
+/// so a list goes to `sendmsg` as is, and uses a portable layout on
+/// freestanding targets (docs/design/platform-abstraction.md#posix-free-core-types).
+pub const IoVec = if (builtin.os.tag == .freestanding) extern struct {
+    base: [*]const u8,
+    len: usize,
+} else std.posix.iovec_const;
 
 /// What a send submission did with its bytes
 /// (docs/design/concurrency/transport-adapters.md#output-submission). A
@@ -718,9 +724,12 @@ pub const Transport = struct {
     pub fn send(self: Transport, locator: *const Locator, data: []const u8) anyerror!void {
         return self.vtable.send(self.ctx, locator, data);
     }
-    /// Largest message `sendGather` flattens for a transport without
+    /// Largest single message `sendGather` accepts over a transport implementing
     /// `send_gather`.
-    pub const max_flattened_send: usize = 65536;
+    pub const max_send_bytes: usize = 65536;
+    /// Largest message `sendGather` flattens on the stack for a transport
+    /// without `send_gather` (bounded on constrained/freestanding builds).
+    pub const max_flattened_send: usize = build_options.max_flattened_send;
 
     /// Sends one message given as a gather list. Fails with
     /// error.MessageTooLarge past the transport's `maxMessage` for the
@@ -728,8 +737,15 @@ pub const Transport = struct {
     pub fn sendGather(self: Transport, locator: *const Locator, iovecs: []const IoVec) anyerror!SendOutcome {
         var total: usize = 0;
         for (iovecs) |iov| total += iov.len;
-        if (total > self.maxMessage(locator) orelse max_flattened_send) return error.MessageTooLarge;
+        if (total > self.maxMessage(locator) orelse max_send_bytes) return error.MessageTooLarge;
         if (self.vtable.send_gather) |f| return f(self.ctx, locator, iovecs);
+        if (iovecs.len == 1) {
+            self.vtable.send(self.ctx, locator, iovecs[0].base[0..iovecs[0].len]) catch |err| switch (err) {
+                error.WouldBlock => return .would_block,
+                else => return err,
+            };
+            return .completed;
+        }
         if (total > max_flattened_send) return error.MessageTooLarge;
         var buf: [max_flattened_send]u8 = undefined;
         var pos: usize = 0;

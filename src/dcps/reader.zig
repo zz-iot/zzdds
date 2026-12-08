@@ -13,6 +13,8 @@
 //!   zidl wrapper → takeRaw() → dequeue from pending
 
 const std = @import("std");
+const builtin = @import("builtin");
+const WideValue = @import("../util/wide_value.zig").WideValue;
 const DDS = @import("zzdds_generated").DDS;
 const incompat_policies = @import("incompat_policies.zig");
 const ZZDDS = @import("zzdds_ext_generated").zzdds;
@@ -354,9 +356,15 @@ const InstanceEntry = struct {
     disposed_generation_count: i32 = 0,
     no_writers_generation_count: i32 = 0,
     /// TIME_BASED_FILTER: source timestamp (ns) of the last sample that passed
-    /// the window. Null until one does, and again once the instance is not
-    /// alive.
+    /// the window when it carried a valid source timestamp. Null until one
+    /// does, or when the last accepted sample had an invalid source timestamp,
+    /// and again once the instance is not alive.
     tbf_last_ns: ?i64 = null,
+    /// TIME_BASED_FILTER: local receive clock (ns, `timer_clock`) of the last
+    /// sample that passed the window. Used whenever either the current or
+    /// previous sample lacks a valid source timestamp so incompatible clock
+    /// epochs are never subtracted.
+    tbf_last_recv_ns: ?i64 = null,
     /// EXCLUSIVE ownership: the writer that owns the instance, whose strength
     /// is looked up in `writer_strengths` when compared, so it is never older
     /// than the writer's. Ownership is per instance: two writers of different
@@ -566,17 +574,17 @@ pub const DataReaderImpl = struct {
     /// What is read of `qos`'s changeable policies without `qos_mu`, by the
     /// timer checks and the receive path: `set_qos` swaps those policies in
     /// under it (`cacheChangeable`). The DEADLINE period in ns, 0 for none.
-    deadline_ns: std.atomic.Value(i64) = .init(0),
+    deadline_ns: WideValue(i64) = .init(0),
     /// TIME_BASED_FILTER's minimum separation in ns, 0 for none.
-    tbf_ns: std.atomic.Value(i64) = .init(0),
+    tbf_ns: WideValue(i64) = .init(0),
     /// READER_DATA_LIFECYCLE's autopurge delays in ns, 0 for never: zero, as
     /// the policy is zero-initialized, means never, like DURATION_INFINITE.
-    autopurge_nowriter_ns: std.atomic.Value(i64) = .init(0),
-    autopurge_disposed_ns: std.atomic.Value(i64) = .init(0),
+    autopurge_nowriter_ns: WideValue(i64) = .init(0),
+    autopurge_disposed_ns: WideValue(i64) = .init(0),
 
     /// Monotonic timestamp of the last sample received; used by DEADLINE checks.
     /// Initialized to creation time so the first deadline window starts at entity creation.
-    last_received_ns: std.atomic.Value(i64),
+    last_received_ns: WideValue(i64),
 
     /// WaitSet notification callbacks registered by attached ReadConditions.
     /// Guarded by `mu`.
@@ -1515,10 +1523,18 @@ pub const DataReaderImpl = struct {
         // rejected by CFT, resource-limits, or OOM does not advance it.
         const sep_ns = self.tbf_ns.load(.monotonic);
         const tbf_active = change.kind == .alive and sep_ns != 0;
-        const tbf_src_ns: i64 = if (tbf_active) change.source_timestamp.toTime().toNs() else 0;
+        const tbf_src_ns: ?i64 = if (tbf_active and !change.source_timestamp.isInvalid())
+            change.source_timestamp.toTime().toNs()
+        else
+            null;
+        const tbf_recv_ns: i64 = if (tbf_active) self.timer_clock.nowNs() else 0;
         if (tbf_active) {
-            if (entry.tbf_last_ns) |last| {
-                if (tbf_src_ns - last < sep_ns) return self.dropSampleUnlock(copy, coherent_queued, .filtered);
+            if (entry.tbf_last_recv_ns) |last_recv| {
+                const elapsed_ns = if (tbf_src_ns != null and entry.tbf_last_ns != null)
+                    tbf_src_ns.? - entry.tbf_last_ns.?
+                else
+                    tbf_recv_ns - last_recv;
+                if (elapsed_ns < sep_ns) return self.dropSampleUnlock(copy, coherent_queued, .filtered);
             }
         }
 
@@ -1550,7 +1566,7 @@ pub const DataReaderImpl = struct {
                 // immediately and reflects the writer's QoS at the time this sample
                 // was written, which may differ from what discovery last announced.
                 if (change.inline_lifespan_ns orelse self.writer_lifespans.get(change.writer_guid)) |ls_ns|
-                    src_time.toNs() + ls_ns
+                    lifespanExpiryNs(change.source_timestamp, ls_ns, time_mod.Time.now(), time_mod.nanoTimestamp())
                 else
                     null
             else
@@ -1574,9 +1590,13 @@ pub const DataReaderImpl = struct {
                 .expiry_ns = coh_expiry,
                 .key_hash = change.key_hash,
             };
-            if (tbf_active) entry.tbf_last_ns = tbf_src_ns;
+            if (tbf_active) {
+                entry.tbf_last_ns = tbf_src_ns;
+                entry.tbf_last_recv_ns = tbf_recv_ns;
+            }
             if (change.kind != .alive) {
                 entry.tbf_last_ns = null;
+                entry.tbf_last_recv_ns = null;
                 entry.owner = null;
             }
             wip.samples.append(self.alloc, pc) catch {
@@ -1657,7 +1677,7 @@ pub const DataReaderImpl = struct {
             // See the coherent-set branch above: inline PID_LIFESPAN takes
             // precedence over the SEDP-discovered default when present.
             if (change.inline_lifespan_ns orelse self.writer_lifespans.get(change.writer_guid)) |ls_ns|
-                src_time.toNs() + ls_ns
+                lifespanExpiryNs(change.source_timestamp, ls_ns, time_mod.Time.now(), time_mod.nanoTimestamp())
             else
                 null
         else
@@ -1689,10 +1709,14 @@ pub const DataReaderImpl = struct {
         };
         self.untrackIfUnregisterLocked(change, ih);
         // Stamp the TBF window now that the sample is committed to pending.
-        if (tbf_active) entry.tbf_last_ns = tbf_src_ns;
+        if (tbf_active) {
+            entry.tbf_last_ns = tbf_src_ns;
+            entry.tbf_last_recv_ns = tbf_recv_ns;
+        }
         // Instance going non-alive: release its window and owner.
         if (change.kind != .alive) {
             entry.tbf_last_ns = null;
+            entry.tbf_last_recv_ns = null;
             entry.owner = null;
         }
         self.markDataAvailableLocked();
@@ -3242,6 +3266,25 @@ pub const DataReaderImpl = struct {
         self.finalizeGenerationRanksLocked(out.items[start..]);
     }
 
+    /// Compute a sample's LIFESPAN expiry timestamp on the same clock domain as
+    /// `time_mod.nanoTimestamp()` (used by `purgeExpiredLocked`, `hasSelectableData`,
+    /// and `restoreLocked`). When either `source_timestamp` is invalid (no-RTC
+    /// writer) or this reader has no wall clock (`wall_now.isInvalid()`, where
+    /// freestanding `nanoTimestamp()` falls back to monotonic boot time), anchor
+    /// expiry to `clock_now_ns` so `now_ns >= expiry_ns` never mixes epochs.
+    fn lifespanExpiryNs(
+        source_timestamp: history_mod.RtpsTimestamp,
+        ls_ns: i64,
+        wall_now: time_mod.Time,
+        clock_now_ns: i64,
+    ) i64 {
+        const base_ns: i64 = if (!source_timestamp.isInvalid() and !wall_now.isInvalid())
+            source_timestamp.toTime().toNs()
+        else
+            clock_now_ns;
+        return base_ns +| ls_ns;
+    }
+
     /// Purges `pending` samples whose LIFESPAN has expired. Caller holds `mu`.
     fn purgeExpiredLocked(self: *Self) void {
         const now_ns = time_mod.nanoTimestamp();
@@ -4483,6 +4526,7 @@ pub const DataReaderImpl = struct {
             return DDS.RETCODE_BAD_PARAMETER;
         for (guids.items) |guid| {
             if (self.publicationHandle(guid) == handle) {
+                if (comptime builtin.os.tag == .freestanding) return DDS.RETCODE_UNSUPPORTED;
                 // topic_name/type_name must be duped into fresh, caller-owned
                 // storage here, not aliased to topic_desc's own strings directly
                 // -- see DomainParticipantImpl.vtGetDiscoveredTopicData's matching
@@ -6014,4 +6058,33 @@ test "ReadConditionImpl.deinit: a direct call (bypassing delete_readcondition) a
     try testing.expectEqual(@as(usize, 1), dr.read_conditions.items.len);
 
     dr.quiesce.release(dr, DataReaderImpl.reallyDeinit);
+}
+
+test "lifespanExpiryNs keeps expiry on same clock domain across wall-clock and no-RTC modes" {
+    const ls_ns: i64 = 5 * std.time.ns_per_s;
+    const epoch_src = history_mod.RtpsTimestamp.fromTime(.{ .sec = 1_700_000_000, .nanosec = 0 });
+    const wall_now = time_mod.Time{ .sec = 1_700_000_001, .nanosec = 0 };
+    const boot_now_ns: i64 = 10 * std.time.ns_per_s;
+
+    // Hosted / wall-clock reader + valid source timestamp: uses source timestamp.
+    try testing.expectEqual(
+        epoch_src.toTime().toNs() + ls_ns,
+        DataReaderImpl.lifespanExpiryNs(epoch_src, ls_ns, wall_now, wall_now.toNs()),
+    );
+    // Hosted / wall-clock reader + no-RTC writer: anchors to local clock.
+    try testing.expectEqual(
+        wall_now.toNs() + ls_ns,
+        DataReaderImpl.lifespanExpiryNs(.invalid, ls_ns, wall_now, wall_now.toNs()),
+    );
+    // No-RTC reader + hosted peer (valid Unix-epoch source_timestamp): anchors
+    // to local monotonic clock so expiry is reachable instead of epoch-mismatched.
+    try testing.expectEqual(
+        boot_now_ns + ls_ns,
+        DataReaderImpl.lifespanExpiryNs(epoch_src, ls_ns, .invalid, boot_now_ns),
+    );
+    // No-RTC reader + no-RTC writer: anchors to local monotonic clock.
+    try testing.expectEqual(
+        boot_now_ns + ls_ns,
+        DataReaderImpl.lifespanExpiryNs(.invalid, ls_ns, .invalid, boot_now_ns),
+    );
 }

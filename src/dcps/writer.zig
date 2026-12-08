@@ -10,6 +10,8 @@
 //!                          → StatefulWriter → transport
 
 const std = @import("std");
+const builtin = @import("builtin");
+const WideValue = @import("../util/wide_value.zig").WideValue;
 const DDS = @import("zzdds_generated").DDS;
 const incompat_policies = @import("incompat_policies.zig");
 const ZZDDS = @import("zzdds_ext_generated").zzdds;
@@ -196,7 +198,7 @@ pub const DataWriterImpl = struct {
     /// and `waitForAcks` read it from other threads. Plain `.monotonic` --
     /// there is no ordering dependency on other writer state, only tearing to
     /// avoid.
-    last_sn: std.atomic.Value(proto.SequenceNumber) = .init(0),
+    last_sn: WideValue(proto.SequenceNumber) = .init(0),
 
     /// Cumulative count of incompatible-QoS events. incompat_total_change/
     /// incompat_last_policy are now guarded by `mu` (see its doc comment --
@@ -248,13 +250,13 @@ pub const DataWriterImpl = struct {
     /// What is read of `qos`'s changeable policies without `qos_mu`, by the
     /// timer checks and unregistration: `set_qos` swaps those policies in
     /// under it (`cacheChangeable`). The DEADLINE period in ns, 0 for none.
-    deadline_ns: std.atomic.Value(i64) = .init(0),
+    deadline_ns: WideValue(i64) = .init(0),
     /// WRITER_DATA_LIFECYCLE's autodispose_unregistered_instances.
     autodispose: std.atomic.Value(bool) = .init(true),
 
     /// Monotonic timestamp of the last successful write; used by DEADLINE/LIVELINESS checks.
     /// Initialized to creation time so the first deadline window starts at entity creation.
-    last_write_ns: std.atomic.Value(i64),
+    last_write_ns: WideValue(i64),
 
     /// Monotonic timestamp of the last liveliness assertion; reset by write() for
     /// AUTOMATIC kind and by assert_liveliness() for MANUAL kinds. Also reset
@@ -262,7 +264,7 @@ pub const DataWriterImpl = struct {
     /// notifyLivelinessLost to once per lease, not every 100ms tick) -- that
     /// side effect makes this field unsafe to reuse as "was this writer ever
     /// really asserted" for anything else. See wlp_last_assert_ns.
-    liveliness_last_ns: std.atomic.Value(i64),
+    liveliness_last_ns: WideValue(i64),
 
     /// Monotonic timestamp of the last genuine RTPS §8.7.2.2.3 WLP-relevant
     /// assertion for this writer: write()/dispose()/unregister_instance()
@@ -274,7 +276,7 @@ pub const DataWriterImpl = struct {
     /// to see a false "just asserted" reading once per lease period even
     /// with zero application activity, keeping remote readers alive forever.
     /// Read by livelinessLastNsFn / participant.zig's WLP accumulation.
-    wlp_last_assert_ns: std.atomic.Value(i64),
+    wlp_last_assert_ns: WideValue(i64),
 
     /// The writer's instances, by key hash (docs/design/handle-registries.md).
     /// Each holds its key for get_key_value, or null until it has one: the
@@ -1741,6 +1743,7 @@ pub const DataWriterImpl = struct {
             return DDS.RETCODE_BAD_PARAMETER;
         for (guids.items) |guid| {
             if (self.subscriptionHandle(guid) == handle) {
+                if (comptime builtin.os.tag == .freestanding) return DDS.RETCODE_UNSUPPORTED;
                 // topic_name/type_name must be duped into fresh, caller-owned
                 // storage here, not aliased to self.topic_name/self.type_name
                 // directly -- see DomainParticipantImpl.vtGetDiscoveredTopicData's

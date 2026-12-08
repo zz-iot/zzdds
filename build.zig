@@ -513,9 +513,15 @@ pub fn build(b: *std.Build) void {
 
     // ── Build-time feature flags ──────────────────────────────────────────────
 
+    const freestanding = target.result.os.tag == .freestanding;
+    const constrained_profile = b.option(bool, "constrained-profile", "Use constrained MCU stack and buffer defaults (default: true on freestanding, false on hosted)") orelse freestanding;
+    const rtps_scratch_size = b.option(usize, "rtps-scratch-size", "MessageBuilder stack scratch bytes (default: 1536 constrained, 6144 hosted)") orelse if (constrained_profile) @as(usize, 1536) else @as(usize, 6144);
+    const rtps_max_iovecs = b.option(usize, "rtps-max-iovecs", "MessageBuilder max gather iovecs (default: 32 constrained, 128 hosted)") orelse if (constrained_profile) @as(usize, 32) else @as(usize, 128);
+    const max_flattened_send = b.option(usize, "max-flattened-send", "Transport.sendGather stack fallback ceiling in bytes (default: 2048 constrained, 65536 hosted)") orelse if (constrained_profile) @as(usize, 2048) else @as(usize, 65536);
+
     const ipv4 = b.option(bool, "ipv4", "Include IPv4 UDP transport (default: true)") orelse true;
-    const ipv6 = b.option(bool, "ipv6", "Include IPv6 UDP transport (default: true)") orelse true;
-    const interface_monitor = b.option(bool, "interface-monitor", "Include interface change monitoring; if false, interfaces are enumerated once at startup (default: true)") orelse true;
+    const ipv6 = b.option(bool, "ipv6", "Include IPv6 UDP transport (default: true)") orelse !freestanding;
+    const interface_monitor = b.option(bool, "interface-monitor", "Include interface change monitoring; if false, interfaces are enumerated once at startup (default: true on hosted, false on freestanding)") orelse !freestanding;
     const wire_trace = b.option(bool, "wire-trace", "Include the RTPS wire trace; each participant's config chooses what is traced and where (default: false)") orelse false;
 
     const xtypes = b.option(bool, "xtypes", "Include partial DDS-XTypes support: DataRepresentationQosPolicy and optional PID_TYPE_INFORMATION in SEDP; no TypeLookup service (default: true)") orelse true;
@@ -527,6 +533,10 @@ pub fn build(b: *std.Build) void {
     const build_options_lib = b.addOptions();
     for ([_]*std.Build.Step.Options{ build_options, build_options_lib }) |opts| {
         opts.addOption(bool, "config_authoring", config_authoring);
+        opts.addOption(bool, "constrained_profile", constrained_profile);
+        opts.addOption(usize, "rtps_scratch_size", rtps_scratch_size);
+        opts.addOption(usize, "rtps_max_iovecs", rtps_max_iovecs);
+        opts.addOption(usize, "max_flattened_send", max_flattened_send);
         opts.addOption(bool, "ipv4", ipv4);
         opts.addOption(bool, "ipv6", ipv6);
         opts.addOption(bool, "interface_monitor", interface_monitor);
@@ -597,7 +607,8 @@ pub fn build(b: *std.Build) void {
         // Downstream linked providers must use this exact ABI/runtime module.
         b.modules.put(b.graph.arena, b.dupe("zidl_typesupport"), ts) catch @panic("OOM");
     }
-    zzdds_mod.link_libc = true;
+    zzdds_mod.link_libc = !freestanding;
+    if (freestanding) zzdds_mod.single_threaded = true;
     var resource_authoring_source: ?std.Build.LazyPath = null;
     if (resource_authoring) {
         const gen = b.addRunArtifact(zidl_exe);
@@ -2535,6 +2546,7 @@ pub fn build(b: *std.Build) void {
         "test/dcps/writer_vtable_test.zig",
         "test/dcps/handle_retirement_test.zig",
         "test/dcps/discovery_race_test.zig",
+        "test/dcps/constrained_profile_test.zig",
     };
     const resource_test_step = b.step("test-resource-construction", "Test programmatic resource resolution and construction (requires -Dresource-construction=true)");
     for (dcps_test_files) |src| {
@@ -3228,4 +3240,196 @@ pub fn build(b: *std.Build) void {
     run_tsan_self_check.setEnvironmentVariable("TSAN_OPTIONS", "halt_on_error=1:exitcode=66");
     run_tsan_self_check.expectExitCode(66);
     tsan_self_check_step.dependOn(&run_tsan_self_check.step);
+
+    // ── Linked freestanding ELF CI gate (`zig build check-freestanding`) ──────
+    //
+    // Cross-links a complete freestanding smoke ELF for both Cortex-M33 ARM
+    // (`thumb-freestanding-eabihf`) and 32-bit RISC-V (`riscv32-freestanding`),
+    // exercising the representative MCU path (clock/entropy/reclaiming bounded
+    // allocator, generated typed wrappers, SpdpSedpDiscovery + stub transport,
+    // constrained Config, DATA_FRAG write, rt.drive, WaitSet, teardown), then
+    // scans both final ELF symbol tables for zero unresolved symbols, zero
+    // 64-bit atomic helpers, and zero hosted OS/libc/allocator references
+    // (docs/design/platform-abstraction.md#ci-and-validation).
+    const check_freestanding_step = b.step(
+        "check-freestanding",
+        "Cross-link thumb-freestanding-eabihf and riscv32-freestanding smoke ELFs and verify symbol tables",
+    );
+    const gen_fs_smoke = b.addRunArtifact(zidl_exe);
+    gen_fs_smoke.addArgs(&.{
+        "-b",                        "zig",
+        "--generate-zzdds-wrappers", "--no-typeobject-support",
+        "--single-file",             "-o",
+    });
+    const gen_fs_smoke_dir = gen_fs_smoke.addOutputDirectoryArg("zzdds-freestanding-smoke");
+    gen_fs_smoke.addFileArg(b.path("test/freestanding/smoke.idl"));
+
+    const check_elf_exe = b.addExecutable(.{
+        .name = "check_freestanding_elf",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/freestanding/check_elf.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run_check_elf = b.addRunArtifact(check_elf_exe);
+
+    const fs_targets = [_]struct {
+        name: []const u8,
+        query: std.Target.Query,
+    }{
+        .{
+            .name = "zzdds_smoke_thumb_m33",
+            .query = .{
+                .cpu_arch = .thumb,
+                .os_tag = .freestanding,
+                .abi = .eabihf,
+                .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m33 },
+            },
+        },
+        .{
+            .name = "zzdds_smoke_riscv32",
+            .query = .{
+                .cpu_arch = .riscv32,
+                .os_tag = .freestanding,
+                .abi = .eabi,
+                .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
+                .cpu_features_add = std.Target.riscv.featureSet(&.{ .m, .a, .c }),
+            },
+        },
+    };
+
+    const fs_opts = b.addOptions();
+    fs_opts.addOption(bool, "config_authoring", config_authoring);
+    fs_opts.addOption(bool, "constrained_profile", true);
+    fs_opts.addOption(usize, "rtps_scratch_size", 1536);
+    fs_opts.addOption(usize, "rtps_max_iovecs", 32);
+    fs_opts.addOption(usize, "max_flattened_send", 2048);
+    fs_opts.addOption(bool, "ipv4", true);
+    fs_opts.addOption(bool, "ipv6", false);
+    fs_opts.addOption(bool, "interface_monitor", false);
+    fs_opts.addOption(bool, "wire_trace", false);
+    fs_opts.addOption(bool, "xtypes", xtypes);
+    fs_opts.addOption(bool, "content_subscription_profile", false);
+    fs_opts.addOption(bool, "debug_allocator", false);
+    fs_opts.addOption(bool, "debug_allocator_stack_traces", false);
+    fs_opts.addOption(bool, "c_abi", false);
+    fs_opts.addOption(bool, "cdr_exports_in_library", false);
+    fs_opts.addOption(bool, "typesupport_library", false);
+    fs_opts.addOption(bool, "typesupport_dynamic", false);
+    fs_opts.addOption(bool, "resource_authoring", false);
+    fs_opts.addOption(bool, "resource_construction", false);
+
+    for (fs_targets) |spec| {
+        const fs_target = b.resolveTargetQuery(spec.query);
+        const fs_codec = b.createModule(.{
+            .root_source_file = zidl_dep.path("packages/zidl-cdr/src/root.zig"),
+            .target = fs_target,
+            .optimize = .ReleaseSmall,
+            .single_threaded = true,
+            .link_libc = false,
+        });
+        const fs_bindings = b.createModule(.{
+            .root_source_file = zidl_dep.path("packages/zidl-bindings/src/root.zig"),
+            .target = fs_target,
+            .optimize = .ReleaseSmall,
+            .single_threaded = true,
+            .link_libc = false,
+            .imports = &.{.{ .name = "zidl_cdr", .module = fs_codec }},
+        });
+        const fs_dcps = b.createModule(.{
+            .root_source_file = gen_output_dir.path(b, "dcps.zig"),
+            .target = fs_target,
+            .optimize = .ReleaseSmall,
+            .single_threaded = true,
+            .link_libc = false,
+            .imports = &.{
+                .{ .name = "zidl_cdr", .module = fs_codec },
+                .{ .name = "zidl_bindings", .module = fs_bindings },
+            },
+        });
+        const fs_ext = b.createModule(.{
+            .root_source_file = generated_zzdds_root,
+            .target = fs_target,
+            .optimize = .ReleaseSmall,
+            .single_threaded = true,
+            .link_libc = false,
+            .imports = &.{
+                .{ .name = "zidl_cdr", .module = fs_codec },
+                .{ .name = "zidl_bindings", .module = fs_bindings },
+                .{ .name = "zzdds_generated", .module = fs_dcps },
+            },
+        });
+        const fs_disc = b.createModule(.{
+            .root_source_file = gen_rtps_disc_dir.path(b, "rtps_discovery.zig"),
+            .target = fs_target,
+            .optimize = .ReleaseSmall,
+            .single_threaded = true,
+            .link_libc = false,
+            .imports = &.{
+                .{ .name = "zidl_cdr", .module = fs_codec },
+                .{ .name = "zidl_bindings", .module = fs_bindings },
+            },
+        });
+        const fs_broker = b.createModule(.{
+            .root_source_file = broker_gen_path,
+            .target = fs_target,
+            .optimize = .ReleaseSmall,
+            .single_threaded = true,
+            .link_libc = false,
+            .imports = &.{
+                .{ .name = "zidl_cdr", .module = fs_codec },
+                .{ .name = "zidl_bindings", .module = fs_bindings },
+            },
+        });
+        const fs_zzdds = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = fs_target,
+            .optimize = .ReleaseSmall,
+            .single_threaded = true,
+            .link_libc = false,
+            .imports = &.{
+                .{ .name = "zidl_cdr", .module = fs_codec },
+                .{ .name = "zidl_bindings", .module = fs_bindings },
+                .{ .name = "zzdds_generated", .module = fs_dcps },
+                .{ .name = "zzdds_ext_generated", .module = fs_ext },
+                .{ .name = "zzdds_disc_generated", .module = fs_disc },
+                .{ .name = "zzdds_broker_generated", .module = fs_broker },
+            },
+        });
+        fs_zzdds.addOptions("build_options", fs_opts);
+        fs_dcps.addImport("zzdds_provider", fs_zzdds);
+        fs_ext.addImport("zzdds_provider", fs_zzdds);
+
+        const fs_smoke_types = b.createModule(.{
+            .root_source_file = gen_fs_smoke_dir.path(b, "smoke.zig"),
+            .target = fs_target,
+            .optimize = .ReleaseSmall,
+            .single_threaded = true,
+            .link_libc = false,
+            .imports = &.{
+                .{ .name = "zidl_cdr", .module = fs_codec },
+                .{ .name = "zidl_bindings", .module = fs_bindings },
+                .{ .name = "zzdds", .module = fs_zzdds },
+            },
+        });
+        const fs_exe = b.addExecutable(.{
+            .name = spec.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/freestanding/smoke.zig"),
+                .target = fs_target,
+                .optimize = .ReleaseSmall,
+                .single_threaded = true,
+                .link_libc = false,
+                .strip = false,
+                .imports = &.{
+                    .{ .name = "zzdds", .module = fs_zzdds },
+                    .{ .name = "smoke_types", .module = fs_smoke_types },
+                },
+            }),
+        });
+        fs_exe.entry = .{ .symbol_name = "_start" };
+        run_check_elf.addArtifactArg(fs_exe);
+    }
+    check_freestanding_step.dependOn(&run_check_elf.step);
 }

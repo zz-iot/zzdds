@@ -16,6 +16,8 @@
 //! Never hold an RTPS lock while calling back up into the participant.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const WideValue = @import("../util/wide_value.zig").WideValue;
 const DDS = @import("zzdds_generated").DDS;
 const ZZDDS = @import("zzdds_ext_generated").zzdds;
 const extensions_mod = @import("../c_abi/extensions.zig");
@@ -42,8 +44,12 @@ const unmatched_mod = @import("../rtps/unmatched_cache.zig");
 const disc = @import("../discovery/interface.zig");
 const transport_if = @import("../transport/interface.zig");
 const IngressBudget = @import("../transport/ingress_budget.zig").IngressBudget;
-const TcpTransport = @import("../transport/tcp.zig").TcpTransport;
-const shmem_transport = @import("../transport/shmem/transport.zig");
+const hosted_transports = builtin.os.tag != .freestanding;
+const TcpTransport = if (hosted_transports) @import("../transport/tcp.zig").TcpTransport else void;
+const shmem_transport = if (hosted_transports) @import("../transport/shmem/transport.zig") else struct {
+    pub const ShmemTransport = void;
+    pub const Payloads = void;
+};
 const broker_client = @import("../broker/participant_client.zig");
 const broker_inventory = @import("../broker/inventory.zig");
 const broker_record = @import("../broker/origin_record.zig");
@@ -1277,10 +1283,12 @@ pub const DomainParticipantImpl = struct {
     /// it.
     ingress_budget: IngressBudget = IngressBudget.init(ingress_record_limit, ingress_byte_limit),
     /// Datagrams dropped at ingress: a bound reached, or no memory.
-    ingress_drops: std.atomic.Value(u64) = .init(0),
+    ingress_drops: WideValue(u64) = .init(0),
     /// User-data messages received, whatever became of them: for measuring
     /// how many messages a sample costs (perf/transport-bench).
-    ingress_messages: std.atomic.Value(u64) = .init(0),
+    ingress_messages: WideValue(u64) = .init(0),
+    /// Remote endpoints ignored because `config.discovery.max_remote_endpoints` was reached.
+    discovery_endpoint_drops: std.atomic.Value(u32) = .init(0),
     /// `checkTimers` runs as one timer in this context, armed for the
     /// earliest time anything is due rather than polled.
     timers: runtime_mod.Context = undefined,
@@ -1339,16 +1347,35 @@ pub const DomainParticipantImpl = struct {
         // this participant's DataWriter/DataReader traffic. SPDP/SEDP keep using
         // `transport` (renamed discovery_transport below) unconditionally.
         var owned_tcp: ?*TcpTransport = null;
-        errdefer if (owned_tcp) |t| t.deinit();
+        errdefer if (comptime builtin.os.tag != .freestanding) if (owned_tcp) |t| t.deinit();
         const data_transport: Transport = if (config.transport.tcp.enabled) blk: {
+            if (comptime builtin.os.tag == .freestanding) return error.UnsupportedTransport;
+            // A reliable TCP writer sends samples up to TcpTransport.max_message whole;
+            // ingress drops messages exceeding one peer's share of ingress_byte_limit.
+            if (TcpTransport.max_message > IngressBudget.peerShare(config.transport.ingress_byte_limit)) {
+                log_mod.dcps.warn(
+                    "create_participant: transport.ingress_byte_limit ({d}) is too small for TCP (peer share {d} < max_message {d})",
+                    .{
+                        config.transport.ingress_byte_limit,
+                        IngressBudget.peerShare(config.transport.ingress_byte_limit),
+                        TcpTransport.max_message,
+                    },
+                );
+                return error.InvalidConfig;
+            }
             const tcp = try TcpTransport.init(alloc, config.transport.tcp);
             owned_tcp = tcp;
             break :blk tcp.transport();
         } else transport;
         // Beside it, shared memory to participants on this host. Without it
         // the participant runs as it would with the option off.
-        const owned_shmem: ?*ShmemTransport = if (config.transport.shmem.enabled) createShmem(alloc, &config.transport.shmem) else null;
-        errdefer if (owned_shmem) |s| s.deinit();
+        const owned_shmem: ?*ShmemTransport = if (comptime builtin.os.tag == .freestanding)
+            null
+        else if (config.transport.shmem.enabled)
+            createShmem(alloc, &config.transport.shmem)
+        else
+            null;
+        errdefer if (comptime builtin.os.tag != .freestanding) if (owned_shmem) |s| s.deinit();
 
         const self = try alloc.create(Self);
         self.* = .{
@@ -1371,10 +1398,10 @@ pub const DomainParticipantImpl = struct {
             .discovery_transport = transport,
             .owned_tcp_transport = owned_tcp,
             .owned_shmem_transport = owned_shmem,
-            .shmem_payloads = if (owned_shmem) |s| if (s.payloads) |p| retained: {
+            .shmem_payloads = if (comptime hosted_transports) (if (owned_shmem) |s| if (s.payloads) |p| retained: {
                 p.retain();
                 break :retained p;
-            } else null else null,
+            } else null else null) else null,
             .discovery = discovery,
             .security = security,
             .config = config,
@@ -1393,7 +1420,16 @@ pub const DomainParticipantImpl = struct {
             .discovered_topics = .empty,
             .discovered_writers = .empty,
             .discovered_readers = .empty,
-            .unmatched = unmatched_mod.UnmatchedCache.init(alloc, UNMATCHED_LIMITS),
+            .unmatched = unmatched_mod.UnmatchedCache.init(alloc, .{
+                .max_bytes = config.rtps.unmatched_max_bytes,
+                .max_writers = config.rtps.unmatched_max_writers,
+                .max_samples_per_writer = config.rtps.unmatched_max_samples_per_writer,
+                .max_partials_per_writer = config.rtps.unmatched_max_partials_per_writer,
+            }),
+            .ingress_budget = IngressBudget.init(
+                @max(1, config.transport.ingress_pending_limit) -| 1,
+                config.transport.ingress_byte_limit,
+            ),
             .builtin_sub = null,
             .type_info_registry = .empty,
             .type_support_registry = .empty,
@@ -1411,6 +1447,7 @@ pub const DomainParticipantImpl = struct {
                 .on_reader_discovered = onReaderDiscovered,
                 .on_reader_lost = onReaderLost,
                 .on_wlp_alive = wlpAliveFromDiscovery,
+                .on_endpoint_dropped = onEndpointDropped,
             },
             .data_listen_port = 0,
             .meta_userdata_listen_port = 0,
@@ -1422,11 +1459,11 @@ pub const DomainParticipantImpl = struct {
         };
         errdefer alloc.destroy(self);
         self.discovery_status = .init(idleDiscoveryStatus(&self.config));
-        errdefer if (self.shmem_payloads) |p| p.release();
-        if (owned_shmem) |s| {
+        errdefer if (comptime hosted_transports) if (self.shmem_payloads) |p| p.release();
+        if (comptime hosted_transports) if (owned_shmem) |s| {
             self.composite = Composite.init(s.transport(), data_transport);
             self.transport = self.composite.transport();
-        }
+        };
         // Its own handle is its registry's first.
         self.instance_handle = (try self.entities.getOrPut(alloc, .{ .guid = guid })).handle;
         errdefer self.entities.deinit(alloc);
@@ -1494,7 +1531,9 @@ pub const DomainParticipantImpl = struct {
     comptime {
         // A reliable writer sends a sample of up to TCP's max_message whole:
         // ingress drops a message larger than one peer's share, on every retry.
-        std.debug.assert(TcpTransport.max_message <= IngressBudget.peerShare(ingress_byte_limit));
+        if (hosted_transports) {
+            std.debug.assert(TcpTransport.max_message <= IngressBudget.peerShare(ingress_byte_limit));
+        }
     }
     /// One under the context's limit: the context still counts the datagram
     /// its turn is processing once the budget has released it.
@@ -1504,7 +1543,8 @@ pub const DomainParticipantImpl = struct {
     /// taken for it. Call once, before `start`.
     pub fn attachRuntime(self: *Self, rt: *runtime_mod.Runtime) void {
         self.runtime = rt;
-        self.ingress = runtime_mod.Context.init(rt, ingress_pending_limit);
+        const pending_limit = @max(1, self.config.transport.ingress_pending_limit);
+        self.ingress = runtime_mod.Context.init(rt, pending_limit);
         self.ingress.on_closed = self.ingress_latch.hook();
         // Only timer fires run here, with internal credit.
         self.timers = runtime_mod.Context.init(rt, 0);
@@ -1541,7 +1581,7 @@ pub const DomainParticipantImpl = struct {
         admission: IngressBudget.Admission,
 
         fn of(req: *runtime_mod.Request) *Ingress {
-            return @fieldParentPtr("req", req);
+            return @alignCast(@fieldParentPtr("req", req));
         }
 
         fn run(req: *runtime_mod.Request, _: *runtime_mod.Turn) runtime_mod.Outcome {
@@ -1646,7 +1686,7 @@ pub const DomainParticipantImpl = struct {
         self.ingress.deinit();
         self.timers.deinit();
         // After ingress: a message queued there may still give back references.
-        if (self.shmem_payloads) |p| p.release();
+        if (comptime hosted_transports) if (self.shmem_payloads) |p| p.release();
         self.discovery_listeners.deinit();
         self.listener_group.deinit();
         self.discovery_status.deinit();
@@ -1685,14 +1725,14 @@ pub const DomainParticipantImpl = struct {
         //   UDP (default) → data_unicast_port override, or meta port + (D3 - D1)
         //     offset, exactly as before.
         // The inbox first: its locator is announced only once it is read.
-        if (self.owned_shmem_transport) |s| {
+        if (comptime hosted_transports) if (self.owned_shmem_transport) |s| {
             const loc = s.locator();
             if (s.transport().listen(&loc, self.userDataHandler())) |_| {
                 self.shmem_listening.store(true, .release);
             } else |err| {
                 log_mod.dcps.warn("participant: its shared-memory inbox is not read ({s}); running without it", .{@errorName(err)});
             }
-        }
+        };
         var data_locators: std.ArrayListUnmanaged(Locator) = .empty;
         defer data_locators.deinit(self.alloc);
         var mc_locs_buf: [1]Locator = undefined;
@@ -1715,11 +1755,10 @@ pub const DomainParticipantImpl = struct {
         const port_override: ?u16 = if (self.config.transport.tcp.enabled) null else udp_cfg.data_unicast_port;
         self.data_listen_port = port_override orelse firstPort(data_locators.items);
 
-        // SPDP metatraffic multicast locator derived from config. Always
-        // computed regardless of config.transport.tcp.enabled — this is
-        // SPDP's own rendezvous group (discovery is always UDP); it has
-        // nothing to do with which transport user-data traffic uses.
-        {
+        // SPDP metatraffic multicast locator derived from config, skipped when
+        // resolved discovery disables multicast (e.g., unicast-only MCU mode).
+        const disc_plan = self.config.resolveDiscovery() catch return error.InvalidConfig;
+        if (disc_plan.multicast) {
             const mc_port = config_mod.metatrafficMulticastPort(udp_cfg, self.domain_id);
             if (udp_cfg.multicast_group_v4.len > 0) {
                 const mc_ip = parseIpv4(udp_cfg.multicast_group_v4) catch blk: {
@@ -1767,7 +1806,7 @@ pub const DomainParticipantImpl = struct {
         const seeds = try std.mem.concat(self.alloc, []const u8, &.{ udp_cfg.initial_peers, self.config.discovery.initial_peers });
         defer self.alloc.free(seeds);
         // With the broker, SPDP announces this participant as its client.
-        const broker_enabled = (self.config.resolveDiscovery() catch return error.InvalidConfig).broker;
+        const broker_enabled = disc_plan.broker;
         var capability_buf: [broker_client.capability_parameter_capacity]u8 = undefined;
         const service_parameters: []const u8 = if (broker_enabled) broker_client.capabilityParameter(&capability_buf) else &.{};
         const ann = disc.ParticipantAnnouncement{
@@ -1787,6 +1826,8 @@ pub const DomainParticipantImpl = struct {
             .data_reachable = data_reachable,
             .tracer = self.discovery_tracer,
             .origin_clock = &self.origin_clock,
+            .max_remote_participants = self.config.discovery.max_remote_participants,
+            .max_remote_endpoints = self.config.discovery.max_remote_endpoints,
         };
         try self.discovery.start(&ann, &self.disc_callbacks);
         {
@@ -2131,13 +2172,15 @@ pub const DomainParticipantImpl = struct {
     /// own, or `meta`'s addresses on the data port (the data_unicast_port
     /// override, or the RTPS offset from the metatraffic port).
     fn appendDataLocators(self: *Self, meta: []const Locator, out: *std.ArrayListUnmanaged(Locator)) !void {
-        if (self.shmem_listening.load(.acquire)) try out.append(self.alloc, self.owned_shmem_transport.?.locator());
-        if (self.config.transport.tcp.enabled) {
-            var tcp_locs: std.ArrayListUnmanaged(Locator) = .empty;
-            defer tcp_locs.deinit(self.alloc);
-            try self.owned_tcp_transport.?.transport().unicastLocators(&tcp_locs, self.alloc);
-            try out.appendSlice(self.alloc, tcp_locs.items);
-            return;
+        if (comptime hosted_transports) {
+            if (self.shmem_listening.load(.acquire)) try out.append(self.alloc, self.owned_shmem_transport.?.locator());
+            if (self.config.transport.tcp.enabled) {
+                var tcp_locs: std.ArrayListUnmanaged(Locator) = .empty;
+                defer tcp_locs.deinit(self.alloc);
+                try self.owned_tcp_transport.?.transport().unicastLocators(&tcp_locs, self.alloc);
+                try out.appendSlice(self.alloc, tcp_locs.items);
+                return;
+            }
         }
         const udp_cfg = &self.config.transport.udp;
         for (meta) |loc| {
@@ -2216,11 +2259,11 @@ pub const DomainParticipantImpl = struct {
             self.transport.unlisten(&loc, self.userDataHandler());
         }
         self.data_listening = false;
-        if (self.shmem_listening.swap(false, .acq_rel)) {
+        if (comptime hosted_transports) if (self.shmem_listening.swap(false, .acq_rel)) {
             const s = self.owned_shmem_transport.?;
             const loc = s.locator();
             s.transport().unlisten(&loc, self.userDataHandler());
-        }
+        };
         // Mirror start()'s metatraffic-port fallback registration, if any --
         // otherwise a packet arriving on that port after this point calls
         // userDataOnReceive with a freed `self` (SEDP's own registration on
@@ -2392,8 +2435,10 @@ pub const DomainParticipantImpl = struct {
         // Torn down last: writers/readers above may still hold and use
         // self.transport (e.g. sending final BYE/unregister traffic) during
         // their own deinit.
-        if (self.owned_tcp_transport) |t| t.deinit();
-        if (self.owned_shmem_transport) |s| s.deinit();
+        if (comptime builtin.os.tag != .freestanding) {
+            if (self.owned_tcp_transport) |t| t.deinit();
+            if (self.owned_shmem_transport) |s| s.deinit();
+        }
 
         // One thread runs one turn at a time: at most one of these is set.
         if (deferred.timers) {
@@ -2750,6 +2795,7 @@ pub const DomainParticipantImpl = struct {
         );
         errdefer adapter.deinit();
         adapter.setTracer(self.tracer);
+        adapter.writer.max_matched_readers = self.config.rtps.max_matched_readers;
         if (self.runtime) |rt| adapter.attachRuntime(rt);
         adapter.setDropAcked(qos.reliability.kind == .RELIABLE_RELIABILITY_QOS and !replay_on_match);
         // {0,0} from codegen means unset → infinite (no lifespan enforcement),
@@ -2768,7 +2814,7 @@ pub const DomainParticipantImpl = struct {
         adapter.setKeyed(registered_keyed orelse false);
         // Large payloads from the participant's shared-memory segment, lent
         // to same-host readers by reference.
-        if (self.shmem_payloads) |p| if (p.segment != null) adapter.setLender(p.lender());
+        if (comptime hosted_transports) if (self.shmem_payloads) |p| if (p.segment != null) adapter.setLender(p.lender());
 
         const pw = adapter.toProtocolWriter();
 
@@ -2889,11 +2935,12 @@ pub const DomainParticipantImpl = struct {
         );
         errdefer adapter.deinit();
         adapter.setTracer(self.tracer);
+        adapter.reader.max_matched_writers = self.config.rtps.max_matched_writers;
         adapter.reader.setReassemblyLimits(.{
             .max_samples = self.config.rtps.reassembly_max_samples,
             .max_bytes = self.config.rtps.reassembly_max_bytes,
         });
-        if (self.config.transport.shmem.payloads) if (self.shmem_payloads) |p| {
+        if (comptime hosted_transports) if (self.config.transport.shmem.payloads) if (self.shmem_payloads) |p| {
             p.retain();
             adapter.reader.setClaims(claimHooks(p));
         };
@@ -3479,6 +3526,7 @@ pub const DomainParticipantImpl = struct {
     /// dropped.
     fn resolveRefs(self: *Self, raw: []const u8, src: *const Locator) Resolved {
         var out: Resolved = .{};
+        if (comptime !hosted_transports) return out;
         const p = self.payloads() orelse return out;
         if (src.* != .shmem) return out;
         var it = parser_mod.MessageIterator.init(raw) catch return out;
@@ -3527,7 +3575,7 @@ pub const DomainParticipantImpl = struct {
     }
 
     fn giveBackRefs(self: *const Self, raw: []const u8, src: *const Locator) void {
-        if (self.payloads()) |p| p.giveBackMessage(src, raw);
+        if (comptime hosted_transports) if (self.payloads()) |p| p.giveBackMessage(src, raw);
     }
 
     fn userDataOnReceive(ctx: *anyopaque, raw: []const u8, from: Locator, _: transport_if.Channel) void {
@@ -3551,7 +3599,7 @@ pub const DomainParticipantImpl = struct {
         while (it.next(&param_buf) catch return) |sm| {
             switch (sm) {
                 .info_ts => |info| {
-                    current_ts = info.timestamp orelse time_mod.RtpsTimestamp.now();
+                    current_ts = info.timestamp orelse time_mod.RtpsTimestamp.invalid;
                 },
                 .info_dst => |dst| {
                     dst_prefix = dst.guid_prefix;
@@ -4150,6 +4198,16 @@ pub const DomainParticipantImpl = struct {
         };
     }
 
+    fn onEndpointDropped(ctx: *anyopaque, guid: Guid, is_writer: bool) void {
+        const self = cast(ctx);
+        _ = self.discovery_endpoint_drops.fetchAdd(1, .monotonic);
+        if (is_writer) {
+            self.mu.lock();
+            self.settleWriterLocked(guid, null);
+            self.mu.unlock();
+        }
+    }
+
     fn onWriterDiscovered(ctx: *anyopaque, data: *const disc.WriterData) void {
         const self = cast(ctx);
         var push_dr: ?*reader_mod.DataReaderImpl = null;
@@ -4174,6 +4232,12 @@ pub const DomainParticipantImpl = struct {
                 self.mu.unlock();
                 return;
             }
+        }
+        if (self.isRemoteEndpointCapReachedLocked(data.guid)) {
+            _ = self.discovery_endpoint_drops.fetchAdd(1, .monotonic);
+            self.settleWriterLocked(data.guid, null);
+            self.mu.unlock();
+            return;
         }
         const pub_handle = self.guidHandleLocked(data.guid);
         // Each match below is installed only while this is the writer's
@@ -4493,6 +4557,11 @@ pub const DomainParticipantImpl = struct {
                 return;
             }
         }
+        if (self.isRemoteEndpointCapReachedLocked(data.guid)) {
+            _ = self.discovery_endpoint_drops.fetchAdd(1, .monotonic);
+            self.mu.unlock();
+            return;
+        }
         const sub_handle = self.guidHandleLocked(data.guid);
         // As in onWriterDiscovered.
         const gen = self.newDiscoveryGenLocked(data.guid);
@@ -4741,6 +4810,25 @@ pub const DomainParticipantImpl = struct {
     fn discoveredReaderQosLocked(self: *Self, guid: Guid) ?*const disc.DiscoveredReaderData {
         const dr = self.discovered_readers.getPtr(guid) orelse return null;
         return &dr.qos;
+    }
+
+    /// Returns true if admitting a newly discovered remote endpoint `guid` would
+    /// exceed `config.discovery.max_remote_endpoints`. Local endpoints of this
+    /// participant and refreshes of already-known endpoints are always permitted.
+    /// Must be called with `self.mu` held.
+    fn isRemoteEndpointCapReachedLocked(self: *const Self, guid: Guid) bool {
+        const cap = self.config.discovery.max_remote_endpoints;
+        if (cap == 0) return false;
+        if (guid.prefix.eql(self.guid.prefix)) return false;
+        if (self.discovered_writers.contains(guid) or self.discovered_readers.contains(guid)) return false;
+        var remote_count: usize = 0;
+        for (self.discovered_writers.keys()) |g| {
+            if (!g.prefix.eql(self.guid.prefix)) remote_count += 1;
+        }
+        for (self.discovered_readers.keys()) |g| {
+            if (!g.prefix.eql(self.guid.prefix)) remote_count += 1;
+        }
+        return remote_count >= cap;
     }
 
     /// Insert or refresh the persistent record for a discovered remote writer.
@@ -7108,6 +7196,7 @@ pub const DomainParticipantImpl = struct {
         defer self.mu.unlock();
         for (self.discovered_topics.values()) |dt| {
             if (dt.handle != handle) continue;
+            if (comptime builtin.os.tag == .freestanding) return DDS.RETCODE_UNSUPPORTED;
             // name/type_name must be duped into fresh, caller-owned storage here,
             // not aliased to dt.topic_name/dt.type_name directly: the C-ABI export
             // of this call (DDS_DomainParticipant_get_discovered_topic_data) always
@@ -7172,6 +7261,7 @@ pub const DomainParticipantImpl = struct {
             if (rc != DDS.RETCODE_OK) return rc;
         }
         const now = time_mod.Time.now();
+        if (now.isInvalid()) return DDS.RETCODE_UNSUPPORTED;
         current_time.* = .{
             .sec = now.sec,
             .nanosec = now.nanosec,
