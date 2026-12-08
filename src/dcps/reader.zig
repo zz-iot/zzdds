@@ -2117,18 +2117,19 @@ pub const DataReaderImpl = struct {
                 // Instance already non-alive (disposed/unregistered) — skip.
                 const si = self.instanceOfHandleLocked(ih) orelse continue;
                 if (si.instance_state != DDS.ALIVE_INSTANCE_STATE) continue;
-                // Build synthetic change. A real wire DISPOSE/UNREGISTER always carries
-                // at least a valid CDR encapsulation header (RTPS Ch. 10), even when the
-                // key itself is empty (unkeyed types) -- generated TypeSupport's
-                // deserializeKeyInto (called for any !valid_data sample, keyed or not)
-                // requires >=4 bytes just to read that header before it can even ask
-                // "does this type have key fields to decode." A genuinely empty (0-byte)
-                // buffer isn't a valid CDR payload at all, so any typed DataReader.take()/
-                // read() on this synthetic sample threw error.InvalidEncapsulation --
-                // found via the `coherent-sets` integration test (a real, if narrow, race:
-                // a synthesized NOT_ALIVE_NO_WRITERS can fire this early). XCDR1 LE, no
-                // options, matches every other binding's default representation.
-                const empty = self.alloc.dupe(u8, &.{ 0x00, 0x01, 0x00, 0x00 }) catch continue;
+                // Build synthetic NOT_ALIVE_NO_WRITERS change:
+                // - If the instance already holds a key-only CDR payload (`si.key` with
+                //   `key_only == true`), duplicate it so typed bindings can decode the
+                //   disappeared instance's key fields.
+                // - Otherwise leave the payload empty (`&.{}`): typed bindings treat a
+                //   0-byte `!valid_data` sample as carrying no inline key (callers can
+                //   still look up the key via `get_key_value(info.instance_handle)`),
+                //   whereas a bare 4-byte CDR header without key fields causes
+                //   `deserialize_key` on keyed types to fail with truncated-input errors.
+                const empty: []u8 = if (si.key) |key_val| blk: {
+                    if (key_val.key_only) break :blk self.alloc.dupe(u8, key_val.payload) catch continue;
+                    break :blk &.{};
+                } else &.{};
                 const states = self.applyChangeLocked(si, key_hash, .not_alive_unregistered);
                 const now = time_mod.Time.now();
                 const pc = self.alloc.create(PendingChange) catch {
