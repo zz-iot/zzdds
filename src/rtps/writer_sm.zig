@@ -4641,3 +4641,22 @@ test "StatefulWriter: a replay batch that runs out of memory takes back every re
     try testing.expect(fake.lent - lent > 1);
     try testing.expectEqual(fake.lent - lent, fake.taken_back - taken_back);
 }
+
+test "sendBuilder, sendDataBuilder, and sendRefBuilder drop overflowed builders and return lent refs" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    var fake: FakeLender = .{};
+    const loc = Locator.udp4(.{ 127, 0, 0, 1 }, 7411);
+
+    // Scratch too small even for a 20-byte RTPS header + submessage -> overflowed.
+    var tiny: [16]u8 = undefined;
+    var b = msg.MessageBuilder.init(&tiny, makeGuid(1, 0x02).prefix);
+    b.addInfoTs(ZERO_TS);
+    try testing.expect(b.overflowed or b.scratch.overflowed);
+
+    try testing.expectError(error.MessageTooLarge, sendBuilder(cap.transport(), &loc, &b));
+    try testing.expectEqual(DataSend.sent, sendDataBuilder(cap.transport(), &.{loc}, &b, false));
+    const ref: PayloadRefParam = .{ .segment = 1, .extent = 0, .offset = 0, .length = 4, .generation = 1, .charge = 4 };
+    try testing.expect(!sendRefBuilder(cap.transport(), fake.lender(), &loc, &b, ref));
+    try testing.expectEqual(@as(usize, 1), fake.taken_back);
+}

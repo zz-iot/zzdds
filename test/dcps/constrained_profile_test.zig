@@ -654,8 +654,10 @@ test "WriterProtocolAdapter splits large combined GROUP EOC marker batches acros
     defer adapter.deinit();
 
     // 110 markers (~6,600 B total) exceeds both constrained (1,536 B) and hosted (6,144 B) scratch.
-    var infos: [110]zzdds.protocol.EOCProxyInfo = undefined;
-    for (&infos, 0..) |*info, idx| {
+    // Include one entry for a second destination locator to exercise multi-destination grouping.
+    const r_loc_other = transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7423);
+    var infos: [111]zzdds.protocol.EOCProxyInfo = undefined;
+    for (infos[0..110], 0..) |*info, idx| {
         info.* = .{
             .writer_guid = w_guid,
             .reader_guid = .{
@@ -669,6 +671,18 @@ test "WriterProtocolAdapter splits large combined GROUP EOC marker batches acros
             .needs_pid_coherent_set_marker = true,
         };
     }
+    infos[110] = .{
+        .writer_guid = w_guid,
+        .reader_guid = .{
+            .prefix = .{ .bytes = @splat(0x73) },
+            .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x07 },
+        },
+        .reader_match_id = 111,
+        .locator = r_loc_other,
+        .eoc_sn = 111,
+        .group = .{ .first_gsn = 1, .end_gsn = 111, .writer_group_info = .{ 1, 2, 3, 4 } },
+        .needs_pid_coherent_set_marker = true,
+    };
 
     const CaptureState = struct {
         messages: usize = 0,
@@ -786,4 +800,246 @@ test "Protocol adapters free rejected proxies when max_matched_readers / max_mat
     try testing.expectError(error.OutOfMemory, pr.addMatchedWriter(&w2));
     try testing.expectError(error.OutOfMemory, pr.addMatchedWriter(&w2));
     try testing.expectEqual(@as(usize, 1), pr.matchedWriterCount());
+}
+
+test "DirectDiscovery enforces max_remote_endpoints in Participant writer and reader callbacks" {
+    var mrt: manual_rt.ManualRuntime = undefined;
+    mrt.init();
+    defer mrt.deinit();
+
+    const bus = try zzdds.memory_transport.MemoryBus.init(testing.allocator);
+    defer bus.deinit();
+    const mt_a = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 0);
+    defer mt_a.deinit();
+    const mt_b = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 1);
+    defer mt_b.deinit();
+
+    const disc_bus = try zzdds.direct_discovery.DiscoveryBus.init(testing.allocator);
+    defer disc_bus.deinit();
+    const direct_a = try zzdds.direct_discovery.DirectDiscovery.init(testing.allocator, disc_bus);
+    defer direct_a.deinit();
+    const direct_b = try zzdds.direct_discovery.DirectDiscovery.init(testing.allocator, disc_bus);
+    defer direct_b.deinit();
+
+    var cfg_a = config_mod.Config.constrainedDefaults();
+    cfg_a.discovery.multicast_enabled = false;
+    var cfg_b = config_mod.Config.constrainedDefaults();
+    cfg_b.discovery.multicast_enabled = false;
+    cfg_b.discovery.max_remote_endpoints = 1;
+
+    const fac_a = try zzdds.dcps.DomainParticipantFactoryImpl.init(
+        testing.allocator,
+        mt_a.transport(),
+        direct_a.toDiscovery(),
+        zzdds.noop_security.noop_security_plugins,
+        .spec_random,
+        cfg_a,
+    );
+    defer fac_a.deinit();
+    const fac_b = try zzdds.dcps.DomainParticipantFactoryImpl.init(
+        testing.allocator,
+        mt_b.transport(),
+        direct_b.toDiscovery(),
+        zzdds.noop_security.noop_security_plugins,
+        .spec_random,
+        cfg_b,
+    );
+    defer fac_b.deinit();
+
+    const dp_a = fac_a.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg_a, null) orelse return error.TestUnexpectedResult;
+    const dp_b = fac_b.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg_b, null) orelse return error.TestUnexpectedResult;
+
+    const t1 = dp_a.toDDSParticipant().create_topic("DirectCap1", "T", .{}, null, 0);
+    const t2 = dp_a.toDDSParticipant().create_topic("DirectCap2", "T", .{}, null, 0);
+    const pub_a = dp_a.toDDSParticipant().create_publisher(.{}, null, 0);
+    const sub_a = dp_a.toDDSParticipant().create_subscriber(.{}, null, 0);
+
+    // First remote writer fills B's cap (1); second writer and subsequent reader
+    // both hit Participant.onWriterDiscovered / onReaderDiscovered cap checks directly.
+    _ = pub_a.create_datawriter(t1, .{}, null, 0);
+    _ = pub_a.create_datawriter(t2, .{}, null, 0);
+    _ = sub_a.create_datareader(@as(*zzdds.dcps.TopicImpl, @ptrCast(@alignCast(t1.ptr))).toTopicDescription(), .{}, null, 0);
+    mrt.settle();
+
+    try testing.expect(dp_b.discovery_endpoint_drops.load(.monotonic) >= 2);
+    try testing.expectEqual(@as(usize, 1), dp_b.discovered_writers.count() + dp_b.discovered_readers.count());
+}
+
+test "SPDP max_remote_participants drops excess remote participants" {
+    var mrt: manual_rt.ManualRuntime = undefined;
+    mrt.init();
+    defer mrt.deinit();
+
+    const bus = try zzdds.memory_transport.MemoryBus.init(testing.allocator);
+    defer bus.deinit();
+    const mt_a = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 0);
+    defer mt_a.deinit();
+    const mt_b = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 1);
+    defer mt_b.deinit();
+    const mt_c = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 2);
+    defer mt_c.deinit();
+
+    const disc_a = try zzdds.combined_discovery.SpdpSedpDiscovery.init(testing.allocator, mt_a.transport(), 0, 500);
+    defer disc_a.deinit();
+    const disc_b = try zzdds.combined_discovery.SpdpSedpDiscovery.init(testing.allocator, mt_b.transport(), 0, 500);
+    defer disc_b.deinit();
+    const disc_c = try zzdds.combined_discovery.SpdpSedpDiscovery.init(testing.allocator, mt_c.transport(), 0, 500);
+    defer disc_c.deinit();
+
+    var locs_c: std.ArrayListUnmanaged(transport_if.Locator) = .empty;
+    defer locs_c.deinit(testing.allocator);
+    try mt_c.transport().unicastLocators(&locs_c, testing.allocator);
+    var peer_c_buf: [32]u8 = undefined;
+    const u_c = locs_c.items[0].udp_v4;
+    const peer_c_str = try std.fmt.bufPrint(&peer_c_buf, "{d}.{d}.{d}.{d}:{d}", .{ u_c.addr[0], u_c.addr[1], u_c.addr[2], u_c.addr[3], u_c.port });
+
+    var cfg_peer = config_mod.Config.constrainedDefaults();
+    cfg_peer.discovery.multicast_enabled = false;
+    cfg_peer.discovery.initial_peers = &.{peer_c_str};
+
+    var cfg_c = config_mod.Config.constrainedDefaults();
+    cfg_c.discovery.multicast_enabled = false;
+    cfg_c.discovery.max_remote_participants = 1;
+
+    const fac_a = try zzdds.dcps.DomainParticipantFactoryImpl.init(testing.allocator, mt_a.transport(), disc_a.toDiscovery(), zzdds.noop_security.noop_security_plugins, .spec_random, cfg_peer);
+    defer fac_a.deinit();
+    const fac_b = try zzdds.dcps.DomainParticipantFactoryImpl.init(testing.allocator, mt_b.transport(), disc_b.toDiscovery(), zzdds.noop_security.noop_security_plugins, .spec_random, cfg_peer);
+    defer fac_b.deinit();
+    const fac_c = try zzdds.dcps.DomainParticipantFactoryImpl.init(testing.allocator, mt_c.transport(), disc_c.toDiscovery(), zzdds.noop_security.noop_security_plugins, .spec_random, cfg_c);
+    defer fac_c.deinit();
+
+    _ = fac_a.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg_peer, null) orelse return error.TestUnexpectedResult;
+    _ = fac_b.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg_peer, null) orelse return error.TestUnexpectedResult;
+    _ = fac_c.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg_c, null) orelse return error.TestUnexpectedResult;
+
+    var step: usize = 0;
+    while (step < 30) : (step += 1) {
+        mrt.advance(100 * std.time.ns_per_ms);
+        if (disc_c.spdp.remote_participant_drops.load(.monotonic) >= 1) break;
+    }
+    mrt.settle();
+
+    try testing.expect(disc_c.spdp.remote_participant_drops.load(.monotonic) >= 1);
+    try testing.expectEqual(@as(usize, 1), disc_c.spdp.known.count());
+}
+
+test "Coherent set with finite LIFESPAN and dispose preserves expiry and resets TBF window" {
+    var mrt: manual_rt.ManualRuntime = undefined;
+    mrt.init();
+    defer mrt.deinit();
+
+    const bus = try zzdds.memory_transport.MemoryBus.init(testing.allocator);
+    defer bus.deinit();
+    const mt_a = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 0);
+    defer mt_a.deinit();
+    const mt_b = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 1);
+    defer mt_b.deinit();
+
+    const disc_bus = try zzdds.direct_discovery.DiscoveryBus.init(testing.allocator);
+    defer disc_bus.deinit();
+    const direct_a = try zzdds.direct_discovery.DirectDiscovery.init(testing.allocator, disc_bus);
+    defer direct_a.deinit();
+    const direct_b = try zzdds.direct_discovery.DirectDiscovery.init(testing.allocator, disc_bus);
+    defer direct_b.deinit();
+
+    var cfg = config_mod.Config.constrainedDefaults();
+    cfg.discovery.multicast_enabled = false;
+
+    const fac_a = try zzdds.dcps.DomainParticipantFactoryImpl.init(testing.allocator, mt_a.transport(), direct_a.toDiscovery(), zzdds.noop_security.noop_security_plugins, .spec_random, cfg);
+    defer fac_a.deinit();
+    const fac_b = try zzdds.dcps.DomainParticipantFactoryImpl.init(testing.allocator, mt_b.transport(), direct_b.toDiscovery(), zzdds.noop_security.noop_security_plugins, .spec_random, cfg);
+    defer fac_b.deinit();
+
+    const dp_a = fac_a.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg, null) orelse return error.TestUnexpectedResult;
+    const dp_b = fac_b.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg, null) orelse return error.TestUnexpectedResult;
+
+    const topic_a = dp_a.toDDSParticipant().create_topic("CohLifespanTopic", "CohType", .{}, null, 0);
+    const topic_b = dp_b.toDDSParticipant().create_topic("CohLifespanTopic", "CohType", .{}, null, 0);
+
+    var pub_qos = DDS.PublisherQos{};
+    pub_qos.presentation.access_scope = .TOPIC_PRESENTATION_QOS;
+    pub_qos.presentation.coherent_access = true;
+    var sub_qos = DDS.SubscriberQos{};
+    sub_qos.presentation.access_scope = .TOPIC_PRESENTATION_QOS;
+    sub_qos.presentation.coherent_access = true;
+
+    const pub_a = dp_a.toDDSParticipant().create_publisher(pub_qos, null, 0);
+    const sub_b = dp_b.toDDSParticipant().create_subscriber(sub_qos, null, 0);
+
+    var w_qos = DDS.DataWriterQos{};
+    w_qos.reliability.kind = .RELIABLE_RELIABILITY_QOS;
+    w_qos.history.kind = .KEEP_LAST_HISTORY_QOS;
+    w_qos.history.depth = 4;
+    w_qos.lifespan.duration = .{ .sec = 60, .nanosec = 0 };
+    var r_qos = DDS.DataReaderQos{};
+    r_qos.reliability.kind = .RELIABLE_RELIABILITY_QOS;
+    r_qos.history.kind = .KEEP_LAST_HISTORY_QOS;
+    r_qos.history.depth = 4;
+    r_qos.time_based_filter.minimum_separation = .{ .sec = 0, .nanosec = 50 * std.time.ns_per_ms };
+
+    const writer_h = pub_a.create_datawriter(topic_a, w_qos, null, 0);
+    const reader_h = sub_b.create_datareader(@as(*zzdds.dcps.TopicImpl, @ptrCast(@alignCast(topic_b.ptr))).toTopicDescription(), r_qos, null, 0);
+    mrt.settle();
+
+    try testing.expectEqual(DDS.RETCODE_OK, pub_a.begin_coherent_changes());
+    try zzdds.writeRawWithTimestamp(writer_h, .alive, @splat(0), "coh-alive", .{
+        .sec = time_mod.Time.invalid.sec,
+        .nanosec = time_mod.Time.invalid.nanosec,
+    });
+    try zzdds.writeRawWithTimestamp(writer_h, .dispose, @splat(0), &.{}, .{
+        .sec = time_mod.Time.invalid.sec,
+        .nanosec = time_mod.Time.invalid.nanosec,
+    });
+    try testing.expectEqual(DDS.RETCODE_OK, pub_a.end_coherent_changes());
+    mrt.settle();
+
+    try testing.expectEqual(DDS.RETCODE_OK, sub_b.begin_access());
+    const s1 = zzdds.takeRaw(reader_h) orelse return error.TestUnexpectedResult;
+    defer s1.deinit();
+    const s2 = zzdds.takeRaw(reader_h) orelse return error.TestUnexpectedResult;
+    defer s2.deinit();
+    try testing.expectEqual(DDS.RETCODE_OK, sub_b.end_access());
+
+    try testing.expectEqualSlices(u8, "coh-alive", s1.data);
+    try testing.expect(!s2.info.valid_data);
+}
+
+test "Transport.sendGather single-iovec fallback maps WouldBlock" {
+    const Stub = struct {
+        would_block: bool = true,
+        fn canReach(_: *anyopaque, _: *const transport_if.Locator) bool {
+            return true;
+        }
+        fn send(ctx: *anyopaque, _: *const transport_if.Locator, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.would_block) return error.WouldBlock;
+        }
+        fn listen(_: *anyopaque, _: *const transport_if.Locator, _: transport_if.ReceiveHandler) anyerror!void {}
+        fn joinMulticast(_: *anyopaque, _: *const transport_if.Locator) anyerror!void {}
+        fn leaveMulticast(_: *anyopaque, _: *const transport_if.Locator) void {}
+        fn unlisten(_: *anyopaque, _: *const transport_if.Locator, _: transport_if.ReceiveHandler) void {}
+        fn unicastLocators(_: *anyopaque, _: *std.ArrayListUnmanaged(transport_if.Locator), _: std.mem.Allocator) anyerror!void {}
+        fn setLocatorChangeHandler(_: *anyopaque, _: ?transport_if.LocatorChangeHandler) void {}
+        fn close(_: *anyopaque) void {}
+    };
+    const vt = transport_if.Transport.Vtable{
+        .capabilities = .{},
+        .can_reach = Stub.canReach,
+        .send = Stub.send,
+        .listen = Stub.listen,
+        .join_multicast = Stub.joinMulticast,
+        .leave_multicast = Stub.leaveMulticast,
+        .unlisten = Stub.unlisten,
+        .unicast_locators = Stub.unicastLocators,
+        .set_locator_change_handler = Stub.setLocatorChangeHandler,
+        .close = Stub.close,
+    };
+    var stub: Stub = .{};
+    const tr = transport_if.Transport{ .ctx = &stub, .vtable = &vt };
+    const loc = transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7400);
+    const payload = "hi";
+    const iov = [_]transport_if.IoVec{.{ .base = payload.ptr, .len = payload.len }};
+    try testing.expectEqual(transport_if.SendOutcome.would_block, try tr.sendGather(&loc, &iov));
+    stub.would_block = false;
+    try testing.expectEqual(transport_if.SendOutcome.completed, try tr.sendGather(&loc, &iov));
 }
