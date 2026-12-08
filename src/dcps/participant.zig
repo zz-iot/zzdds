@@ -1434,6 +1434,7 @@ pub const DomainParticipantImpl = struct {
                 .on_reader_discovered = onReaderDiscovered,
                 .on_reader_lost = onReaderLost,
                 .on_wlp_alive = wlpAliveFromDiscovery,
+                .on_endpoint_dropped = onEndpointDropped,
             },
             .data_listen_port = 0,
             .meta_userdata_listen_port = 0,
@@ -1813,6 +1814,7 @@ pub const DomainParticipantImpl = struct {
             .tracer = self.discovery_tracer,
             .origin_clock = &self.origin_clock,
             .max_remote_participants = self.config.discovery.max_remote_participants,
+            .max_remote_endpoints = self.config.discovery.max_remote_endpoints,
         };
         try self.discovery.start(&ann, &self.disc_callbacks);
         {
@@ -4181,6 +4183,16 @@ pub const DomainParticipantImpl = struct {
             .key_hash_fn = ar.key_hash_fn,
             .key_hash_only_fn = ar.key_hash_only_fn,
         };
+    }
+
+    fn onEndpointDropped(ctx: *anyopaque, guid: Guid, is_writer: bool) void {
+        const self = cast(ctx);
+        _ = self.discovery_endpoint_drops.fetchAdd(1, .monotonic);
+        if (is_writer) {
+            self.mu.lock();
+            self.settleWriterLocked(guid, null);
+            self.mu.unlock();
+        }
     }
 
     fn onWriterDiscovered(ctx: *anyopaque, data: *const disc.WriterData) void {

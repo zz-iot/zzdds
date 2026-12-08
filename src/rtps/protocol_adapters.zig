@@ -200,6 +200,7 @@ pub const RtpsProtocolWriter = struct {
             info.expects_inline_qos,
             info.reliability == .reliable,
         );
+        errdefer proxy.deinit(self.alloc);
         proxy.wants_replay = info.durability_kind != 0;
         proxy.needs_pid_coherent_set_marker = info.needs_pid_coherent_set_marker;
         self.writer.mu.lock();
@@ -681,6 +682,7 @@ pub const RtpsProtocolReader = struct {
             info.multicast_locators,
             info.reliability == .reliable,
         );
+        errdefer proxy.deinit(self.alloc);
         // Mark the proxy as awaiting history delivery when the remote writer offers
         // TRANSIENT_LOCAL (or stronger) history with RELIABLE reliability.
         proxy.history_established = !info.history_expected;

@@ -412,6 +412,7 @@ pub const SpdpSedpDiscovery = struct {
         // participant's start installed.
         self.setTracer(local.tracer orelse trace.Tracer.noop());
         // The sources report through the gate.
+        self.gate.setRemoteEndpointLimit(local.max_remote_endpoints, local.guid.prefix);
         const up = self.gate.start(cbs);
         errdefer self.gate.stop();
         try self.wlp.start(local, up);

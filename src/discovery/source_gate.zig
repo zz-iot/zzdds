@@ -66,6 +66,10 @@ pub const Gate = struct {
     locators: std.AutoHashMapUnmanaged([12]u8, DataLocators) = .empty,
     /// The broker view's endpoint records.
     kept: std.AutoHashMapUnmanaged([16]u8, Kept) = .empty,
+    /// Optional cap on distinct remote endpoints retained in `table` (0 = unlimited).
+    max_remote_endpoints: u32 = 0,
+    /// Prefix of the local participant (exempt from `max_remote_endpoints`).
+    local_prefix: GuidPrefix = GuidPrefix.unknown,
     /// What sources report to: the gate.
     up: Callbacks,
 
@@ -106,6 +110,37 @@ pub const Gate = struct {
         self.kept.clearRetainingCapacity();
         self.table.deinit();
         self.table = .init(self.alloc);
+        if (self.max_remote_endpoints != 0) {
+            self.table.max_guards = @min(evidence.default_max_guards, @as(usize, self.max_remote_endpoints) * 2);
+        }
+    }
+
+    /// Bound distinct remote endpoints retained by this gate (0 = unlimited).
+    /// Call before `start`.
+    pub fn setRemoteEndpointLimit(self: *Gate, limit: u32, local_prefix: GuidPrefix) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.max_remote_endpoints = limit;
+        self.local_prefix = local_prefix;
+        self.table.max_guards = if (limit != 0)
+            @min(evidence.default_max_guards, @as(usize, limit) * 2)
+        else
+            evidence.default_max_guards;
+    }
+
+    fn isRemoteEndpointCapReachedLocked(self: *const Gate, guid: [16]u8) bool {
+        if (self.max_remote_endpoints == 0) return false;
+        if (std.mem.eql(u8, guid[0..12], &self.local_prefix.bytes)) return false;
+        if (self.table.entries.contains(guid)) return false;
+        var count: usize = 0;
+        var it = self.table.entries.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.kind == .participant) continue;
+            if (kv.value_ptr.installed == null) continue;
+            if (std.mem.eql(u8, kv.key_ptr[0..12], &self.local_prefix.bytes)) continue;
+            count += 1;
+        }
+        return count >= self.max_remote_endpoints;
     }
 
     /// Discovery starts for a participant with `down`: what the sources
@@ -161,6 +196,10 @@ pub const Gate = struct {
         defer self.mu.unlock();
         const down = self.down orelse return;
         const guid = bytesOf(data.guid);
+        if (self.isRemoteEndpointCapReachedLocked(guid)) {
+            if (down.on_endpoint_dropped) |cb| cb(down.ctx, data.guid, true);
+            return;
+        }
         const d = self.table.put(guid, .writer, .direct, heldOf(data.origin, data.raw_parameter_list), self.admitted(.direct, .writer, guid)) catch return;
         told(d, .writer, guid);
         // A refresh too: SEDP repeats it when its participant's locators
@@ -175,6 +214,10 @@ pub const Gate = struct {
         defer self.mu.unlock();
         const down = self.down orelse return;
         const guid = bytesOf(data.guid);
+        if (self.isRemoteEndpointCapReachedLocked(guid)) {
+            if (down.on_endpoint_dropped) |cb| cb(down.ctx, data.guid, false);
+            return;
+        }
         const d = self.table.put(guid, .reader, .direct, heldOf(data.origin, data.raw_parameter_list), self.admitted(.direct, .reader, guid)) catch return;
         told(d, .reader, guid);
         if (d == .install or d == .refresh) down.on_reader_discovered(down.ctx, data);
@@ -254,6 +297,10 @@ pub const Gate = struct {
 
     /// A broker endpoint record: kept, and put as evidence if it decodes.
     fn brokerEndpoint(self: *Gate, down: Callbacks, guid: [16]u8, is_writer: bool, version: origin.Version, zzdds: bool, payload: []const u8) void {
+        if (self.isRemoteEndpointCapReachedLocked(guid)) {
+            if (down.on_endpoint_dropped) |cb| cb(down.ctx, guidOf(guid), is_writer);
+            return;
+        }
         // What SEDP would not deliver is no evidence.
         if (!sedp.isAnnouncement(self.alloc, payload, is_writer, zzdds)) {
             log.sedp.warn("discovery: dropped a broker endpoint record that is not an announcement", .{});
@@ -481,6 +528,7 @@ const Harness = struct {
         readers: u32 = 0,
         readers_lost: u32 = 0,
         alive: u32 = 0,
+        dropped: u32 = 0,
     };
 
     const prefix: GuidPrefix = .{ .bytes = @splat(0x71) };
@@ -506,6 +554,7 @@ const Harness = struct {
             .on_reader_discovered = onReader,
             .on_reader_lost = onReaderLost,
             .on_wlp_alive = onAlive,
+            .on_endpoint_dropped = onDropped,
         };
         self.up = self.gate.start(&self.down);
     }
@@ -641,6 +690,9 @@ const Harness = struct {
     }
     fn onAlive(ctx: *anyopaque, _: GuidPrefix, _: u8) void {
         of(ctx).heard.alive += 1;
+    }
+    fn onDropped(ctx: *anyopaque, _: Guid, _: bool) void {
+        of(ctx).heard.dropped += 1;
     }
 };
 
@@ -868,4 +920,73 @@ test "a participant's new locators reach its endpoints' matches, from either sou
     try testing.expectEqual(@as(u32, 3), h.heard.writers);
     h.directWriter(11, w);
     try testing.expectEqual(@as(u32, 4), h.heard.writers);
+}
+
+test "max_remote_endpoints bounds direct and broker retention without growing table or kept" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    const local_prefix: GuidPrefix = .{ .bytes = @splat(0x11) };
+    h.gate.setRemoteEndpointLimit(1, local_prefix);
+    try testing.expectEqual(@as(usize, 2), h.gate.table.max_guards);
+
+    const p = try Harness.participantRecord(7400);
+    defer testing.allocator.free(p);
+    const w = try Harness.writerRecord("T");
+    defer testing.allocator.free(w);
+    const r = try Harness.readerRecord();
+    defer testing.allocator.free(r);
+
+    h.directParticipant(1, p, 7400);
+    // First remote endpoint is admitted; refreshes of it continue to succeed.
+    h.directWriter(2, w);
+    try testing.expectEqual(@as(u32, 1), h.heard.writers);
+    h.directWriter(2, w);
+    try testing.expectEqual(@as(u32, 2), h.heard.writers);
+
+    // Second distinct remote endpoint (direct reader) is dropped before table insertion.
+    const r_qos: iface.DiscoveredReaderData = .{};
+    h.up.on_reader_discovered(h.up.ctx, &.{
+        .guid = Harness.reader,
+        .participant_guid = Harness.participant,
+        .topic_name = "T",
+        .type_name = "Ty",
+        .qos = &r_qos,
+        .unicast_locators = &.{},
+        .multicast_locators = &.{},
+        .origin = Harness.version(3),
+        .raw_parameter_list = r,
+    });
+    try testing.expectEqual(@as(u32, 0), h.heard.readers);
+    try testing.expectEqual(@as(u32, 1), h.heard.dropped);
+    try testing.expect(!h.gate.table.entries.contains(bytesOf(Harness.reader)));
+
+    // Same over the broker path: dropped before `kept` or `table` insertion.
+    h.brokerReader(4, r);
+    try testing.expectEqual(@as(u32, 0), h.heard.readers);
+    try testing.expectEqual(@as(u32, 2), h.heard.dropped);
+    try testing.expectEqual(@as(usize, 0), h.gate.kept.count());
+    try testing.expect(!h.gate.table.entries.contains(bytesOf(Harness.reader)));
+
+    // Local endpoints (matching local_prefix) are never blocked by the remote cap.
+    const local_reader: Guid = .{ .prefix = local_prefix, .entity_id = .{ .entity_key = .{ 0, 0, 9 }, .entity_kind = 0x07 } };
+    h.up.on_reader_discovered(h.up.ctx, &.{
+        .guid = local_reader,
+        .participant_guid = .{ .prefix = local_prefix, .entity_id = Harness.participant.entity_id },
+        .topic_name = "T",
+        .type_name = "Ty",
+        .qos = &r_qos,
+        .unicast_locators = &.{},
+        .multicast_locators = &.{},
+        .origin = Harness.version(5),
+        .raw_parameter_list = r,
+    });
+    try testing.expectEqual(@as(u32, 1), h.heard.readers);
+
+    // Clearing preserves the configured guard cap; resetting limit to 0 restores default.
+    h.gate.clear();
+    try testing.expectEqual(@as(usize, 2), h.gate.table.max_guards);
+    h.gate.setRemoteEndpointLimit(0, local_prefix);
+    try testing.expectEqual(evidence.default_max_guards, h.gate.table.max_guards);
 }

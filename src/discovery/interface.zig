@@ -157,6 +157,8 @@ pub const ParticipantAnnouncement = struct {
     tracer: ?trace.Tracer = null,
     /// Optional cap on distinct remote participants retained by SPDP (0 = unlimited).
     max_remote_participants: u32 = 0,
+    /// Optional cap on distinct remote endpoints retained by discovery (0 = unlimited).
+    max_remote_endpoints: u32 = 0,
 };
 
 /// Injected capability letting discovery (SPDP/SEDP, always UDP) ask whether a
@@ -454,6 +456,9 @@ pub const Callbacks = struct {
     /// The origin disposed an endpoint, with its removal's origin version:
     /// told instead of `on_writer_lost` or `on_reader_lost` when set.
     on_endpoint_removed: ?*const fn (ctx: *anyopaque, guid: Guid, is_writer: bool, removal: origin.Version) void = null,
+    /// A newly discovered remote endpoint was dropped by the discovery layer
+    /// because `max_remote_endpoints` was reached.
+    on_endpoint_dropped: ?*const fn (ctx: *anyopaque, guid: Guid, is_writer: bool) void = null,
 };
 
 /// Per-tick facts fed into a Discovery plugin's WLP periodic driver (RTPS

@@ -507,8 +507,17 @@ test "max_remote_endpoints rejects over-limit remote endpoints before matching o
     _ = r2_b.get_subscription_matched_status(&s2);
     // Exactly 1 of B's readers can match (the dropped second remote writer must NOT match).
     try testing.expectEqual(@as(i32, 1), s1.current_count + s2.current_count);
-    // Only 1 remote writer was admitted to discovered_writers.
+    // Only 1 remote writer was admitted to discovered_writers, and the
+    // discovery source gate did not retain the dropped endpoint either.
     try testing.expectEqual(@as(usize, 1), dp_b.discovered_writers.count());
+    var gate_remote_endpoints: usize = 0;
+    var gate_it = disc_b.gate.table.entries.iterator();
+    while (gate_it.next()) |kv| {
+        if (kv.value_ptr.kind == .participant) continue;
+        if (std.mem.eql(u8, kv.key_ptr[0..12], &dp_b.guid.prefix.bytes)) continue;
+        gate_remote_endpoints += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), gate_remote_endpoints);
 }
 
 test "No-RTC invalid source_timestamp falls back to receive time for TIME_BASED_FILTER and LIFESPAN" {
@@ -685,4 +694,96 @@ test "WriterProtocolAdapter splits large combined GROUP EOC marker batches acros
     for (infos) |info| try testing.expect(!info.blocked);
     try testing.expect(cap.messages >= 2);
     try testing.expectEqual(@as(usize, 110), cap.markers);
+}
+
+test "Protocol adapters free rejected proxies when max_matched_readers / max_matched_writers caps reject matches" {
+    const net = try zzdds.mock_transport.MockNetwork.init(testing.allocator);
+    defer net.deinit();
+    const w_mock = try zzdds.mock_transport.MockTransport.init(
+        testing.allocator,
+        net,
+        &.{transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7431)},
+    );
+    defer w_mock.deinit();
+    const r_mock = try zzdds.mock_transport.MockTransport.init(
+        testing.allocator,
+        net,
+        &.{transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7432)},
+    );
+    defer r_mock.deinit();
+
+    const w_guid = guid_mod.Guid{
+        .prefix = .{ .bytes = @splat(0x81) },
+        .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 },
+    };
+    const r_guid = guid_mod.Guid{
+        .prefix = .{ .bytes = @splat(0x82) },
+        .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x07 },
+    };
+
+    const pw_adapter = try zzdds.rtps.protocol_adapters.RtpsProtocolWriter.init(
+        testing.allocator,
+        w_guid,
+        w_mock.transport(),
+        .keep_last,
+        1,
+        guid_mod.EntityIds.unknown,
+        1280,
+        false,
+    );
+    defer pw_adapter.deinit();
+    pw_adapter.writer.max_matched_readers = 1;
+
+    const pr_adapter = try zzdds.rtps.protocol_adapters.RtpsProtocolReader.init(
+        testing.allocator,
+        r_guid,
+        r_mock.transport(),
+        true,
+    );
+    defer pr_adapter.deinit();
+    pr_adapter.reader.max_matched_writers = 1;
+
+    const uc = [_]transport_if.Locator{transport_if.Locator.udp4(.{ 127, 0, 0, 1 }, 7432)};
+    const mc = [_]transport_if.Locator{transport_if.Locator.udp4(.{ 239, 255, 0, 1 }, 7400)};
+
+    const r1 = zzdds.protocol.MatchedReaderInfo{
+        .guid = .{ .prefix = .{ .bytes = @splat(0x91) }, .entity_id = r_guid.entity_id },
+        .unicast_locators = &uc,
+        .multicast_locators = &mc,
+        .expects_inline_qos = false,
+        .reliability = .reliable,
+    };
+    const r2 = zzdds.protocol.MatchedReaderInfo{
+        .guid = .{ .prefix = .{ .bytes = @splat(0x92) }, .entity_id = r_guid.entity_id },
+        .unicast_locators = &uc,
+        .multicast_locators = &mc,
+        .expects_inline_qos = false,
+        .reliability = .reliable,
+    };
+
+    const pw = pw_adapter.toProtocolWriter();
+    try testing.expect(try pw.addMatchedReader(&r1));
+    // Repeated cap rejections must fail cleanly without leaking proxy locator lists.
+    try testing.expectError(error.OutOfMemory, pw.addMatchedReader(&r2));
+    try testing.expectError(error.OutOfMemory, pw.addMatchedReader(&r2));
+    try testing.expectEqual(@as(usize, 1), pw.matchedReaderCount());
+
+    const w1 = zzdds.protocol.MatchedWriterInfo{
+        .guid = .{ .prefix = .{ .bytes = @splat(0xA1) }, .entity_id = w_guid.entity_id },
+        .unicast_locators = &uc,
+        .multicast_locators = &mc,
+        .reliability = .reliable,
+    };
+    const w2 = zzdds.protocol.MatchedWriterInfo{
+        .guid = .{ .prefix = .{ .bytes = @splat(0xA2) }, .entity_id = w_guid.entity_id },
+        .unicast_locators = &uc,
+        .multicast_locators = &mc,
+        .reliability = .reliable,
+    };
+
+    const pr = pr_adapter.toProtocolReader();
+    try testing.expect(try pr.addMatchedWriter(&w1));
+    try testing.expectError(error.OutOfMemory, pr.addMatchedWriter(&w2));
+    try testing.expectError(error.OutOfMemory, pr.addMatchedWriter(&w2));
+    try testing.expectEqual(@as(usize, 1), pr.matchedWriterCount());
 }

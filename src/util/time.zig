@@ -441,16 +441,30 @@ const WinTime = if (builtin.os.tag == .windows) struct {
 
 // ── Platform helpers ──────────────────────────────────────────────────────────
 
-/// Nanosecond time for internal elapsed-time checks. Hosted callers also use
-/// this as an epoch timestamp; freestanding builds use the monotonic clock.
+/// Nanosecond time for wall-clock checks and internal elapsed-time intervals.
+/// Uses wall-clock time when available (always on hosted platforms, and on
+/// freestanding builds when a wall clock is configured); falls back to the
+/// monotonic clock on freestanding builds without a wall clock.
 pub fn nanoTimestamp() i64 {
-    if (comptime builtin.os.tag == .freestanding) return monotonicNs();
+    if (comptime builtin.os.tag == .freestanding) {
+        const now = Time.now();
+        if (!now.isInvalid()) return now.toNs();
+        return monotonicNs();
+    }
     return Time.now().toNs();
 }
 
-/// Current wall-clock time in milliseconds (i64, like the old std.time.milliTimestamp).
+/// Current time in milliseconds (i64, like the old std.time.milliTimestamp).
+/// Uses wall-clock time when available, or falls back to the monotonic clock
+/// on freestanding builds without a wall clock.
 pub fn milliTimestamp() i64 {
-    if (comptime builtin.os.tag == .freestanding) return @divTrunc(monotonicNs(), std.time.ns_per_ms);
+    if (comptime builtin.os.tag == .freestanding) {
+        const now = Time.now();
+        if (!now.isInvalid()) {
+            return @as(i64, now.sec) * 1000 + @divTrunc(@as(i64, now.nanosec), 1_000_000);
+        }
+        return @divTrunc(monotonicNs(), std.time.ns_per_ms);
+    }
     const t = Time.now();
     return @as(i64, t.sec) * 1000 + @divTrunc(@as(i64, t.nanosec), 1_000_000);
 }
