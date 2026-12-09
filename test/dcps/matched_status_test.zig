@@ -1117,3 +1117,167 @@ test "on_reader_match_changed / on_writer_match_changed: set_listener_ex enables
     try testing.expectEqual(@as(usize, 1), matched_true);
     try testing.expectEqual(@as(usize, 1), matched_false);
 }
+
+test "on_reader_match_changed: peer B handshake cannot flush peer A unmatch ahead of peer A ready(false)" {
+    const alloc = testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit();
+
+    const zpub = zzdds.asZzddsPublisher(fx.pub_w).?;
+    var log = PeerEventLog{};
+    const dw = zpub.create_datawriter_ex(fx.topic_w, bestEffortWriterQos(), .{
+        .listener_data = &log,
+        .on_reader_match_changed = PeerEventLog.onMatch,
+        .on_reliable_reader_ready = PeerEventLog.onReady,
+    }, 0);
+    try testing.expect(dw.ptr != zzdds.dcps.NIL_PTR);
+    defer _ = fx.pub_w.vtable.delete_datawriter(fx.pub_w.ptr, dw);
+    const dw_impl: *DataWriterImpl = @ptrCast(@alignCast(dw.ptr));
+    const zdw = zzdds.asZzddsDataWriter(dw).?;
+    log.dw = zdw;
+    fx.settle();
+
+    const guid_a = zzdds.protocol.Guid{
+        .prefix = .{ .bytes = @as([12]u8, @splat(0x71)) },
+        .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x04 },
+    };
+    const guid_b = zzdds.protocol.Guid{
+        .prefix = .{ .bytes = @as([12]u8, @splat(0x72)) },
+        .entity_id = .{ .entity_key = .{ 0, 0, 2 }, .entity_kind = 0x04 },
+    };
+    const rtps_a: ZZDDS.RtpsGuid = .{ .value = std.mem.asBytes(&guid_a).* };
+    const rtps_b: ZZDDS.RtpsGuid = .{ .value = std.mem.asBytes(&guid_b).* };
+
+    // Match A (best-effort -> immediately ready) and B (reliable -> awaits handshake).
+    _ = try dw_impl.proto_writer.addMatchedReader(&.{
+        .guid = guid_a,
+        .handle = 101,
+        .unicast_locators = &.{},
+        .multicast_locators = &.{},
+        .expects_inline_qos = false,
+        .reliability = .best_effort,
+    });
+    _ = try dw_impl.proto_writer.addMatchedReader(&.{
+        .guid = guid_b,
+        .handle = 102,
+        .unicast_locators = &.{},
+        .multicast_locators = &.{},
+        .expects_inline_qos = false,
+        .reliability = .reliable,
+    });
+    DataWriterImpl.notifyPublicationMatched(dw_impl);
+    fx.settle();
+    const start_len = log.len;
+
+    // Remove A deferred (records match(A, false, awaiting_not_ready=true)) without
+    // firing ready(A, false) yet, then interleave both B's handshake and A rematching.
+    const deferred_a = dw_impl.proto_writer.removeMatchedReaderDeferred(guid_a) orelse return error.TestUnexpectedResult;
+    _ = try dw_impl.proto_writer.addMatchedReader(&.{
+        .guid = guid_a,
+        .handle = 103,
+        .unicast_locators = &.{},
+        .multicast_locators = &.{},
+        .expects_inline_qos = false,
+        .reliability = .reliable,
+    });
+    DataWriterImpl.notifyReaderProtocolReady(dw_impl, guid_b, true);
+    DataWriterImpl.notifyPublicationMatched(dw_impl);
+    fx.settle();
+
+    // B's ready(true) must have fired, while A's unmatch and subsequent rematch
+    // remain held back until ready(A, false) is queued.
+    try testing.expect(indexOfEvent(log.slice()[start_len..], .ready, rtps_b, true) != null);
+    try testing.expect(indexOfEvent(log.slice()[start_len..], .match, rtps_a, false) == null);
+    try testing.expect(indexOfEvent(log.slice()[start_len..], .match, rtps_a, true) == null);
+
+    // Now deliver deferred ready(A, false): order must be ready(A, false) ->
+    // match(A, false) -> match(A, true).
+    deferred_a.on_ready(deferred_a.ctx, guid_a, false);
+    DataWriterImpl.notifyPublicationMatched(dw_impl);
+    fx.settle();
+
+    const tail = log.slice()[start_len..];
+    const r_false = indexOfEvent(tail, .ready, rtps_a, false) orelse return error.TestUnexpectedResult;
+    const m_false = indexOfEvent(tail, .match, rtps_a, false) orelse return error.TestUnexpectedResult;
+    const m_rematch = indexOfEvent(tail, .match, rtps_a, true) orelse return error.TestUnexpectedResult;
+    try testing.expect(r_false < m_false);
+    try testing.expect(m_false < m_rematch);
+}
+
+test "on_writer_match_changed: peer B handshake cannot flush peer A unmatch ahead of peer A ready(false)" {
+    const alloc = testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit();
+
+    const zsub = zzdds.asZzddsSubscriber(fx.sub_r).?;
+    var log = PeerEventLog{};
+    const dr = zsub.create_datareader_ex(topicDesc(fx.topic_r), bestEffortReaderQos(), .{
+        .listener_data = &log,
+        .on_writer_match_changed = PeerEventLog.onMatch,
+        .on_reliable_writer_ready = PeerEventLog.onReady,
+    }, 0);
+    try testing.expect(dr.ptr != zzdds.dcps.NIL_PTR);
+    defer _ = fx.sub_r.vtable.delete_datareader(fx.sub_r.ptr, dr);
+    const dr_impl: *DataReaderImpl = @ptrCast(@alignCast(dr.ptr));
+    const zdr = zzdds.asZzddsDataReader(dr).?;
+    log.dr = zdr;
+    fx.settle();
+
+    const guid_a = zzdds.protocol.Guid{
+        .prefix = .{ .bytes = @as([12]u8, @splat(0x81)) },
+        .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x03 },
+    };
+    const guid_b = zzdds.protocol.Guid{
+        .prefix = .{ .bytes = @as([12]u8, @splat(0x82)) },
+        .entity_id = .{ .entity_key = .{ 0, 0, 2 }, .entity_kind = 0x03 },
+    };
+    const rtps_a: ZZDDS.RtpsGuid = .{ .value = std.mem.asBytes(&guid_a).* };
+    const rtps_b: ZZDDS.RtpsGuid = .{ .value = std.mem.asBytes(&guid_b).* };
+
+    _ = try dr_impl.proto_reader.addMatchedWriter(&.{
+        .guid = guid_a,
+        .handle = 201,
+        .unicast_locators = &.{},
+        .multicast_locators = &.{},
+        .reliability = .best_effort,
+    });
+    _ = try dr_impl.proto_reader.addMatchedWriter(&.{
+        .guid = guid_b,
+        .handle = 202,
+        .unicast_locators = &.{},
+        .multicast_locators = &.{},
+        .reliability = .reliable,
+    });
+    DataReaderImpl.notifySubscriptionMatched(dr_impl);
+    fx.settle();
+    const start_len = log.len;
+
+    const deferred_a = dr_impl.proto_reader.removeMatchedWriterDeferred(guid_a);
+    const ready_a = deferred_a.ready orelse return error.TestUnexpectedResult;
+    _ = try dr_impl.proto_reader.addMatchedWriter(&.{
+        .guid = guid_a,
+        .handle = 203,
+        .unicast_locators = &.{},
+        .multicast_locators = &.{},
+        .reliability = .reliable,
+    });
+    DataReaderImpl.notifyWriterProtocolReady(dr_impl, guid_b, true);
+    DataReaderImpl.notifySubscriptionMatched(dr_impl);
+    fx.settle();
+
+    try testing.expect(indexOfEvent(log.slice()[start_len..], .ready, rtps_b, true) != null);
+    try testing.expect(indexOfEvent(log.slice()[start_len..], .match, rtps_a, false) == null);
+    try testing.expect(indexOfEvent(log.slice()[start_len..], .match, rtps_a, true) == null);
+
+    ready_a.on_ready(ready_a.ctx, guid_a, false);
+    if (deferred_a.unmatched_fn) |f| f(deferred_a.unmatched_ctx.?, guid_a);
+    DataReaderImpl.notifySubscriptionMatched(dr_impl);
+    fx.settle();
+
+    const tail = log.slice()[start_len..];
+    const r_false = indexOfEvent(tail, .ready, rtps_a, false) orelse return error.TestUnexpectedResult;
+    const m_false = indexOfEvent(tail, .match, rtps_a, false) orelse return error.TestUnexpectedResult;
+    const m_rematch = indexOfEvent(tail, .match, rtps_a, true) orelse return error.TestUnexpectedResult;
+    try testing.expect(r_false < m_false);
+    try testing.expect(m_false < m_rematch);
+}

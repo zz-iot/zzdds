@@ -106,7 +106,9 @@ pub const MatchCommit = struct {
 /// as MatchCommit.
 pub const UnmatchCommit = struct {
     ctx: *anyopaque,
-    remove: *const fn (ctx: *anyopaque, guid: Guid) void,
+    /// `will_notify_not_ready` is true iff a deferred protocol-ready(false)
+    /// callback will be fired for this removal after locks are released.
+    remove: *const fn (ctx: *anyopaque, guid: Guid, will_notify_not_ready: bool) void,
 };
 
 /// What adding a match did.
@@ -2551,7 +2553,8 @@ pub const StatefulWriter = struct {
                 out.removed = true;
             }
         }
-        if (out.removed) if (unmatch) |u| u.remove(u.ctx, guid);
+        const will_notify_not_ready = was_ready and self.protocol_ready_fn != null;
+        if (out.removed) if (unmatch) |u| u.remove(u.ctx, guid, will_notify_not_ready);
         // The removed reader may have been the last to acknowledge.
         if (out.removed) self.trimAckedLocked();
         // Removing a reliable reader may settle an acknowledgment wait even

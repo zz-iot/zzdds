@@ -383,6 +383,12 @@ pub fn Retired(comptime T: type) type {
         pub fn install(self: *Self, mu: *Mutex, slot: **Box, new_box: *Box) u64 {
             mu.lock();
             defer mu.unlock();
+            return self.installLocked(slot, new_box);
+        }
+
+        /// Same as `install`, with `mu` already held so callers can update
+        /// listener-derived state atomically with the swap.
+        pub fn installLocked(self: *Self, slot: **Box, new_box: *Box) u64 {
             const old = slot.*;
             slot.* = new_box;
             self.seq += 1;

@@ -668,7 +668,8 @@ pub const StatefulReader = struct {
                 out.removed = true;
             }
         }
-        if (out.removed) if (unmatch) |u| u.remove(u.ctx, guid);
+        const will_notify_not_ready = was_ready and self.protocol_ready_fn != null;
+        if (out.removed) if (unmatch) |u| u.remove(u.ctx, guid, will_notify_not_ready);
         if (out.removed) self.settleHistoryWaitsLocked();
         if (lost > 0) if (self.callback) |cb| if (cb.on_sample_lost) |f| {
             out.lost = .{ .fn_ptr = f, .ctx = cb.ctx, .count = lost };

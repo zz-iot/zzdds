@@ -654,8 +654,9 @@ pub const WriterMatchCallback = struct {
     on_writer_matching: ?*const fn (ctx: *anyopaque, info: *const MatchedWriterInfo, is_new: bool) void = null,
     on_writer_matched: *const fn (ctx: *anyopaque, info: *const MatchedWriterInfo) void,
     /// Optional: removes the reader's state for a writer whose proxy is
-    /// being removed.
-    on_writer_unmatching: ?*const fn (ctx: *anyopaque, guid: Guid) void = null,
+    /// being removed. `will_notify_not_ready` is true iff a deferred
+    /// `on_reliable_writer_ready(false)` will fire for this removal.
+    on_writer_unmatching: ?*const fn (ctx: *anyopaque, guid: Guid, will_notify_not_ready: bool) void = null,
     on_writer_unmatched: *const fn (ctx: *anyopaque, guid: Guid) void,
     /// Optional: called when a DATA or HEARTBEAT is received from the writer,
     /// indicating the writer is still alive. Used for LIVELINESS tracking.
@@ -672,7 +673,7 @@ pub const ReaderMatchCallback = struct {
     ctx: *anyopaque,
     /// `is_new` unless the match refreshes an existing one.
     on_reader_matching: *const fn (ctx: *anyopaque, guid: Guid, handle: i32, is_new: bool) void,
-    on_reader_unmatching: *const fn (ctx: *anyopaque, guid: Guid) void,
+    on_reader_unmatching: *const fn (ctx: *anyopaque, guid: Guid, will_notify_not_ready: bool) void,
 };
 
 fn defaultSetReaderMatchCallback(_: *anyopaque, _: ReaderMatchCallback) void {}
