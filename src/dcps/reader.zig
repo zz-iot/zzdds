@@ -46,6 +46,17 @@ const extensions_mod = @import("../c_abi/extensions.zig");
 const Guid = proto.Guid;
 const GuidPrefix = proto.GuidPrefix;
 
+const PendingPeerEvent = struct {
+    kind: listener_lane.ReadyEvent.Kind = .match,
+    guid: Guid,
+    flag: bool,
+    /// True while a deferred `on_reliable_writer_ready(false)` is owed for
+    /// this removal, preventing unrelated flushes from queueing
+    /// `match(false)` — or a racing rematch's `match(true)`/`ready(true)` —
+    /// ahead of `ready(false)`.
+    awaiting_not_ready: bool = false,
+};
+
 /// Build the unified listener representation from a plain `set_listener()`
 /// (base OMG API) call, with the extension callback unset. Mirrors
 /// writer.zig's identical widen/narrow scheme for DataWriterListenerEx.
@@ -63,6 +74,7 @@ pub fn listenerExFromBase(l: DDS.DataReaderListener) ZZDDS.DataReaderListenerEx 
         .on_subscription_matched = l.on_subscription_matched,
         .on_sample_lost = l.on_sample_lost,
         .on_reliable_writer_ready = null,
+        .on_writer_match_changed = null,
     };
 }
 
@@ -721,6 +733,20 @@ pub const DataReaderImpl = struct {
     /// `publication_handles` the other way, for `resolvePublicationGuid`: a
     /// handle given before a rematch still names its writer. Guarded by `mu`.
     publication_guids: std.AutoHashMapUnmanaged(DDS.InstanceHandle_t, Guid) = .empty,
+    /// Non-coalescing per-peer match/unmatch transitions recorded under `mu`
+    /// inside `onWriterMatchingCb`/`onWriterUnmatchingCb` when a listener has
+    /// `on_writer_match_changed` installed, then drained onto `listeners`
+    /// once `proto_reader`/`participant` locks are released.
+    pending_match_events: std.ArrayListUnmanaged(PendingPeerEvent) = .empty,
+    /// True while the installed `listener_ex_box` provides
+    /// `on_writer_match_changed`. Avoids queueing events when unused.
+    has_match_cb: std.atomic.Value(bool) = .init(false),
+    /// Serializes draining `pending_match_events` with posting `ready` events
+    /// onto `listeners` when a runtime group is attached, so a racing
+    /// `notifyWriterProtocolReady(..., true)` never queues ahead of its
+    /// `match(true)`. Never held across user callbacks or acquired inside
+    /// `onWriterMatchingCb`/`onWriterUnmatchingCb`.
+    match_event_mu: Mutex = .{},
 
     // ── Instances ─────────────────────────────────────────────────────────────
     // Guarded by `mu`.
@@ -793,6 +819,7 @@ pub const DataReaderImpl = struct {
             .qos = .{},
             .listener_ex_box = undefined,
             .listener_mask = mask,
+            .has_match_cb = .init(listener.on_writer_match_changed != null),
             .instance_handle = instance_handle,
             .guid = guid,
             .status_changes = 0,
@@ -1013,6 +1040,7 @@ pub const DataReaderImpl = struct {
         self.writer_instances.deinit(self.alloc);
         self.publication_handles.deinit(self.alloc);
         self.publication_guids.deinit(self.alloc);
+        self.pending_match_events.deinit(self.alloc);
         self.deinitInstances(self.alloc);
         self.qos.deinit(self.alloc);
         // NOTE: proto_reader lifecycle is owned by the participant (via
@@ -1933,7 +1961,15 @@ pub const DataReaderImpl = struct {
             // else: re-announcement of an already-alive writer; update lease/timestamp only.
             self.timersChanged();
         }
-        if (is_new) self.subscriptionMatchedLocked(info.handle, true);
+        if (is_new) {
+            self.subscriptionMatchedLocked(info.handle, true);
+            if (self.has_match_cb.load(.acquire)) {
+                self.pending_match_events.append(self.alloc, .{
+                    .guid = info.guid,
+                    .flag = true,
+                }) catch {};
+            }
+        }
     }
 
     /// Raises what onWriterMatchingCb changed, once the protocol reader's
@@ -1952,6 +1988,7 @@ pub const DataReaderImpl = struct {
         if (!self.quiesce.acquire()) return;
         defer self.quiesce.release(self, reallyDeinit);
         self.raise(DDS.SUBSCRIPTION_MATCHED_STATUS);
+        self.flushPeerEvents(null);
         self.raise(DDS.LIVELINESS_CHANGED_STATUS);
     }
 
@@ -2067,7 +2104,7 @@ pub const DataReaderImpl = struct {
     /// installed, the instances it owned, and the matched status; an
     /// instance it leaves with no writer gets a NOT_ALIVE_NO_WRITERS sample.
     /// onWriterUnmatchedCb raises what changed.
-    fn onWriterUnmatchingCb(ctx: *anyopaque, guid: Guid) void {
+    fn onWriterUnmatchingCb(ctx: *anyopaque, guid: Guid, will_notify_not_ready: bool) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         if (!self.quiesce.acquire()) return;
         defer self.quiesce.release(self, reallyDeinit);
@@ -2077,6 +2114,13 @@ pub const DataReaderImpl = struct {
         // forgotten now.
         defer self.reclaimInstancesLocked();
         self.subscriptionMatchedLocked(self.publicationHandleLocked(guid), false);
+        if (self.has_match_cb.load(.acquire)) {
+            self.pending_match_events.append(self.alloc, .{
+                .guid = guid,
+                .flag = false,
+                .awaiting_not_ready = will_notify_not_ready,
+            }) catch {};
+        }
         _ = self.writer_strengths.remove(guid);
         _ = self.writer_lifespans.remove(guid);
         // Discard any in-progress coherent set from this writer.  If the writer
@@ -2202,6 +2246,7 @@ pub const DataReaderImpl = struct {
         if (!self.quiesce.acquire()) return;
         defer self.quiesce.release(self, reallyDeinit);
         self.raise(DDS.SUBSCRIPTION_MATCHED_STATUS);
+        self.flushPeerEvents(null);
         self.raise(DDS.LIVELINESS_CHANGED_STATUS);
         self.mu.lock();
         const no_writers = self.no_writers_pending;
@@ -3481,6 +3526,7 @@ pub const DataReaderImpl = struct {
         if (!self.quiesce.acquire()) return;
         defer self.quiesce.release(self, reallyDeinit);
         self.raise(DDS.SUBSCRIPTION_MATCHED_STATUS);
+        self.flushPeerEvents(null);
     }
 
     /// For tests: a writer matched or unmatched, without its proxy, then
@@ -4162,7 +4208,13 @@ pub const DataReaderImpl = struct {
         // Owns the registration it was given (`adopt`): on failure the
         // old one stays installed and this one is released.
         const new_box = ListenerBox(ZZDDS.DataReaderListenerEx).adopt(self.alloc, new_listener_ex) catch return DDS.RETCODE_OUT_OF_RESOURCES;
-        const upto = self.retired_listeners.install(&self.listener_mu, &self.listener_ex_box, new_box);
+        const upto = blk: {
+            self.listener_mu.lock();
+            defer self.listener_mu.unlock();
+            const seq = self.retired_listeners.installLocked(&self.listener_ex_box, new_box);
+            self.has_match_cb.store(new_listener_ex.on_writer_match_changed != null, .release);
+            break :blk seq;
+        };
         @atomicStore(DDS.StatusMask, &self.listener_mask, mask, .monotonic);
         // From application code, returns once no callback uses what it
         // replaced (docs/design/concurrency/listeners.md#replacement-completion).
@@ -4199,15 +4251,107 @@ pub const DataReaderImpl = struct {
             self.mu.unlock();
             if (match_pending) self.raise(DDS.SUBSCRIPTION_MATCHED_STATUS);
         }
-        const event: listener_lane.ReadyEvent = .{ .guid = writer_guid, .ready = ready };
+        self.flushPeerEvents(.{ .kind = .ready, .guid = writer_guid, .ready = ready });
+    }
+
+    fn dispatchOrPostEvent(self: *Self, event: listener_lane.ReadyEvent) void {
         if (!self.listeners.postReady(event)) dispatchReadyFn(self, event);
+    }
+
+    fn isGuidBlockedLocked(self: *const Self, guid: Guid) bool {
+        for (self.pending_match_events.items) |ev| {
+            if (ev.awaiting_not_ready and ev.guid.eql(guid)) return true;
+        }
+        return false;
+    }
+
+    /// Extracts all unblocked peer transitions under `mu`, optionally
+    /// releasing the oldest pending not-ready barrier for `release_not_ready_for`.
+    /// Entries blocked on a pending `ready(false)` — and any later entries for
+    /// the same peer GUID — stay queued in order.
+    fn takeUnblockedMatchEventsLocked(
+        self: *Self,
+        out: *std.ArrayListUnmanaged(listener_lane.ReadyEvent),
+        release_not_ready_for: ?Guid,
+    ) void {
+        if (release_not_ready_for) |g| {
+            for (self.pending_match_events.items) |*ev| {
+                if (ev.guid.eql(g) and ev.kind == .match and !ev.flag and ev.awaiting_not_ready) {
+                    ev.awaiting_not_ready = false;
+                    break;
+                }
+            }
+        }
+        out.ensureUnusedCapacity(self.alloc, self.pending_match_events.items.len) catch return;
+        var kept: usize = 0;
+        for (self.pending_match_events.items) |ev| {
+            var blocked = ev.awaiting_not_ready;
+            if (!blocked) {
+                for (self.pending_match_events.items[0..kept]) |k| {
+                    if (k.guid.eql(ev.guid)) {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if (blocked) {
+                self.pending_match_events.items[kept] = ev;
+                kept += 1;
+            } else {
+                out.appendAssumeCapacity(.{ .kind = ev.kind, .guid = ev.guid, .ready = ev.flag });
+            }
+        }
+        self.pending_match_events.items.len = kept;
+    }
+
+    /// Drains unblocked per-peer match transitions alongside an optional
+    /// protocol-ready transition onto `self.listeners`: `ready=true` queues
+    /// strictly after unblocked matches (or defers behind its peer's pending
+    /// `ready=false` barrier if a rematch raced departure), while `ready=false`
+    /// queues first and releases its matching departure event strictly after it.
+    fn flushPeerEvents(self: *Self, ready_event: ?listener_lane.ReadyEvent) void {
+        const has_group = self.listeners.group != null;
+        if (has_group) self.match_event_mu.lock();
+        defer if (has_group) self.match_event_mu.unlock();
+        var batch: std.ArrayListUnmanaged(listener_lane.ReadyEvent) = .empty;
+        defer batch.deinit(self.alloc);
+        if (ready_event) |ev| {
+            if (!ev.ready) {
+                self.dispatchOrPostEvent(ev);
+                self.mu.lock();
+                self.takeUnblockedMatchEventsLocked(&batch, ev.guid);
+                self.mu.unlock();
+                for (batch.items) |m| self.dispatchOrPostEvent(m);
+                return;
+            }
+        }
+        var deferred_ready = false;
+        self.mu.lock();
+        if (ready_event) |ev| {
+            if (self.isGuidBlockedLocked(ev.guid)) {
+                self.pending_match_events.append(self.alloc, .{
+                    .kind = .ready,
+                    .guid = ev.guid,
+                    .flag = true,
+                }) catch {};
+                deferred_ready = true;
+            }
+        }
+        self.takeUnblockedMatchEventsLocked(&batch, null);
+        self.mu.unlock();
+        for (batch.items) |m| self.dispatchOrPostEvent(m);
+        if (!deferred_ready) if (ready_event) |ev| self.dispatchOrPostEvent(ev);
     }
 
     fn dispatchReadyFn(ctx: *anyopaque, event: listener_lane.ReadyEvent) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         const box = self.acquireListener();
         defer box.releaseRef(self.alloc);
-        if (box.listener.on_reliable_writer_ready) |cb| {
+        const maybe_cb = switch (event.kind) {
+            .ready => box.listener.on_reliable_writer_ready,
+            .match => box.listener.on_writer_match_changed,
+        };
+        if (maybe_cb) |cb| {
             if (!listener_lane.admit(box)) return;
             listener_box_mod.enterCall();
             defer listener_box_mod.leaveCall();

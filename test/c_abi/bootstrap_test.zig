@@ -1299,12 +1299,38 @@ test "extensions: RTPS GUIDs identify participants and endpoints" {
         zdr.vtable.get_matched_publication_rtps_guid(zdr.ptr, DDS.HANDLE_NIL, &resolved_guid),
     );
 
-    // Keep the association after unmatching: samples already queued in the
-    // reader can continue to carry this publication_handle.
-    try testing.expectEqual(DDS.RETCODE_OK, fx.pub_w.delete_datawriter(pair.dw));
+    // Keep the association after unmatching on both sides: reader samples and
+    // writer unmatch/not-ready callbacks can still expand the peer's handle.
+    try testing.expectEqual(DDS.RETCODE_OK, fx.sub_r.delete_datareader(pair.dr));
+    fx.mr.settle();
     try testing.expectEqual(
         DDS.RETCODE_OK,
-        zdr.vtable.get_matched_publication_rtps_guid(zdr.ptr, publication_handle, &resolved_guid),
+        zdw.vtable.get_matched_subscription_rtps_guid(zdw.ptr, subscription_handle, &resolved_reader_guid),
+    );
+    try testing.expectEqualSlices(u8, &reader_guid.value, &resolved_reader_guid.value);
+
+    // Re-match a second reader to verify reader-side retention when the writer
+    // is deleted first.
+    const td = @as(*TopicImpl, @ptrCast(@alignCast(fx.topic_r.ptr))).toTopicDescription();
+    const dr2 = fx.sub_r.create_datareader(td, .{}, null, 0);
+    try testing.expect(dr2.ptr != zzdds.dcps.NIL_PTR);
+    defer _ = fx.sub_r.delete_datareader(dr2);
+    fx.mr.settle();
+    const zdr2 = zidl_bindings.unboxAsView(
+        ZZDDS.DataReader,
+        extensions.DDS_DataReader_as_zzdds_DataReader(dr2.vtable.get_c_abi_handle(dr2.ptr)).?,
+    );
+    var pub_handles2: DDS.InstanceHandleSeq = .{};
+    defer if (pub_handles2._buffer) |buffer| alloc.free(buffer[0..pub_handles2._maximum]);
+    try testing.expectEqual(DDS.RETCODE_OK, dr2.get_matched_publications(&pub_handles2));
+    try testing.expectEqual(@as(u32, 1), pub_handles2._length);
+    const pub_handle2 = pub_handles2._buffer.?[0];
+
+    try testing.expectEqual(DDS.RETCODE_OK, fx.pub_w.delete_datawriter(pair.dw));
+    fx.mr.settle();
+    try testing.expectEqual(
+        DDS.RETCODE_OK,
+        zdr2.vtable.get_matched_publication_rtps_guid(zdr2.ptr, pub_handle2, &resolved_guid),
     );
     try testing.expectEqualSlices(u8, &writer_guid.value, &resolved_guid.value);
 }

@@ -48,6 +48,8 @@ public class Publisher {
             public void on_reliable_reader_ready(int readerHandle, boolean isReady) {
                 if (isReady) state.readerReady.set(true);
             }
+
+            public void on_reader_match_changed(int readerHandle, boolean matched) {}
         };
     }
 

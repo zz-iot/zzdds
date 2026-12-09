@@ -486,6 +486,13 @@ module zzdds {
         void on_reliable_reader_ready(
             in DDS::InstanceHandle_t reader_handle,
             in boolean               is_ready);
+        // Non-coalescing per-peer SEDP match/unmatch transition. Fires on
+        // the writer's serialized listener lane in causal order with
+        // on_reliable_reader_ready: (matched=true) before (is_ready=true),
+        // and (is_ready=false) before (matched=false) on unmatch.
+        void on_reader_match_changed(
+            in DDS::InstanceHandle_t reader_handle,
+            in boolean               matched);
     };
 
     // Reader-side counterpart of DataWriterListenerEx.on_reliable_reader_ready:
@@ -500,6 +507,11 @@ module zzdds {
         void on_reliable_writer_ready(
             in DDS::InstanceHandle_t writer_handle,
             in boolean               is_ready);
+        // Non-coalescing per-peer SEDP match/unmatch transition; reader-side
+        // counterpart of DataWriterListenerEx.on_reader_match_changed.
+        void on_writer_match_changed(
+            in DDS::InstanceHandle_t writer_handle,
+            in boolean               matched);
     };
 
     // create_datawriter/create_datareader with an extended listener installed
@@ -536,7 +548,10 @@ module zzdds {
             in DataWriterListenerEx a_listener,
             in DDS::StatusMask      mask);
         DDS::ReturnCode_t get_rtps_guid(inout RtpsGuid result);
-        // Expands a handle returned by get_matched_subscriptions().
+        // Expands a handle returned by get_matched_subscriptions(),
+        // on_publication_matched, on_reader_match_changed, or
+        // on_reliable_reader_ready. Associations survive unmatching so
+        // unmatch/not-ready callbacks can still resolve the peer's GUID.
         DDS::ReturnCode_t get_matched_subscription_rtps_guid(
             in DDS::InstanceHandle_t subscription_handle,
             inout RtpsGuid result);

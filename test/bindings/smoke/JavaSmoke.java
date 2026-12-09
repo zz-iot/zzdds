@@ -65,6 +65,7 @@ public class JavaSmoke {
             public void on_reliable_writer_ready(int writerHandle, boolean isReady) {
                 if (isReady) ready.countDown();
             }
+            public void on_writer_match_changed(int writerHandle, boolean matched) {}
         };
         Dcps.DDS.DataReader a = zdSubscriber.create_datareader_ex(topic, qos, shared, 0xFFFFFFFF);
         Dcps.DDS.DataReader b = zdSubscriber.create_datareader_ex(topic, qos, shared, 0xFFFFFFFF);
@@ -103,6 +104,7 @@ public class JavaSmoke {
 
     static class ProbeEx extends Probe implements Zzdds.zzdds.DataWriterListenerEx {
         public void on_reliable_reader_ready(int readerHandle, boolean isReady) {}
+        public void on_reader_match_changed(int readerHandle, boolean matched) {}
     }
 
     static final class Rejection {
@@ -548,6 +550,8 @@ public class JavaSmoke {
         final CountDownLatch dataAvailable = new CountDownLatch(1);
         final AtomicInteger dataCount = new AtomicInteger();
 
+        final CountDownLatch readerMatched = new CountDownLatch(1);
+        final CountDownLatch writerMatched = new CountDownLatch(1);
         // Protocol-ready RELIABLE readiness signal — deliberately not
         // on_publication_matched (fires on bare SEDP discovery, before the
         // reader can actually receive anything reliably). See
@@ -559,6 +563,9 @@ public class JavaSmoke {
             public void on_publication_matched(Dcps.DDS.DataWriter w, Dcps.DDS.PublicationMatchedStatus s) {}
             public void on_reliable_reader_ready(int readerHandle, boolean isReady) {
                 if (isReady) readerReady.countDown();
+            }
+            public void on_reader_match_changed(int readerHandle, boolean matched) {
+                if (matched) readerMatched.countDown();
             }
         };
         Dcps.DDS.DataWriter rawWriter = zdPublisher.create_datawriter_ex(topicWriter, writerQos, writerListener, 0xFFFFFFFF);
@@ -581,11 +588,16 @@ public class JavaSmoke {
             public void on_reliable_writer_ready(int writerHandle, boolean isReady) {
                 if (isReady) writerReady.countDown();
             }
+            public void on_writer_match_changed(int writerHandle, boolean matched) {
+                if (matched) writerMatched.countDown();
+            }
         };
 
         Dcps.DDS.DataReader rawReader = zdSubscriber.create_datareader_ex(topicReader, readerQos, listener, 0xFFFFFFFF);
         check(rawReader != null, "create_datareader_ex() returned non-null");
 
+        check(readerMatched.await(20, TimeUnit.SECONDS), "on_reader_match_changed fired within 20s");
+        check(writerMatched.await(20, TimeUnit.SECONDS), "on_writer_match_changed fired within 20s");
         check(readerReady.await(20, TimeUnit.SECONDS), "on_reliable_reader_ready fired within 20s (real UDP discovery + RELIABLE handshake)");
         System.out.println("  reliable reader ready: OK");
         check(writerReady.await(20, TimeUnit.SECONDS), "on_reliable_writer_ready fired within 20s");

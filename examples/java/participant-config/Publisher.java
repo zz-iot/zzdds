@@ -174,6 +174,8 @@ public class Publisher {
                 if (isReady) readerReady.set(true);
                 System.out.println("on_reliable_reader_ready() is_ready=" + isReady);
             }
+
+            public void on_reader_match_changed(int readerHandle, boolean matched) {}
         };
         Dcps.DDS.DataWriter rawWriter = zdPublisher.create_datawriter_ex(topic, dwQos, writerListener, Dcps.DDS.PUBLICATION_MATCHED_STATUS.value);
         if (rawWriter == null) {
