@@ -156,8 +156,8 @@ its driver's context. A registration is withdrawn, with its records, a lease aft
 last proved challenge was sent (or, unproved, a lease after confirmation). The client
 counts its first lease from the broker's establishment timeout after ACCEPT, since the
 broker cannot challenge before it confirms. The lease is capped by the participant lease
-the client's SPDP sample advertises, and refused as UNSUPPORTED below the broker's
-shortest; a later, shorter SPDP lease does not yet cap an existing registration's
+the client's SPDP sample advertises (the client refuses an ACCEPT exceeding it), and
+refused as UNSUPPORTED below the broker's shortest; a later, shorter SPDP lease does not yet cap an existing registration's
 deadline. That client needs one address, `udp://` or `tcp://`,
 IPv4 or IPv6, and the whole view; either startup policy (`src/dcps/factory.zig` runs
 REQUIRE_READY's startup wait). It announces its service capabilities

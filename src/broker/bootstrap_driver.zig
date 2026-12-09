@@ -376,8 +376,8 @@ pub const ClientDriver = struct {
     }
 
     /// No challenge came for a whole lease: the session is lost, and its
-    /// channel is closed so the broker side sees the path go. Nothing
-    /// reconnects it yet.
+    /// channel is closed (over TCP, the broker sees its connection go).
+    /// Nothing reconnects it yet.
     fn leaseLapsed(self: *ClientDriver) void {
         log_mod.dcps.warn("participant: heard no broker lease challenge for a lease; the session is lost", .{});
         self.lease_lapsed = true;
