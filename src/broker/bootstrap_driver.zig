@@ -1453,9 +1453,14 @@ test "a registration whose client never confirms ACCEPT retires at its deadline,
     try testing.expect(lossy.dropped.load(.monotonic) > 0);
     try testing.expectEqual(@as(usize, 0), sessionCount(server));
     try testing.expect(outcome.confirmed == null);
-    // Never challenged, it lapses at that deadline, not before.
-    try testing.expect(!client.lease_lapsed or client.nowNs() >= deadline);
-    while (!client.lease_lapsed) {
+    // Never challenged, it lapses at that deadline, not before: each check
+    // follows the turns that could have lapsed it, whose clocks were no
+    // later.
+    while (true) {
+        if (client.lease_lapsed) {
+            try testing.expect(client.nowNs() >= deadline);
+            break;
+        }
         if (client.nowNs() >= deadline + 1 * sec) return error.SessionKept;
         try mp.drive(50 * ms);
     }
