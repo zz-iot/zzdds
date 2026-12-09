@@ -432,8 +432,9 @@ pub fn parseParticipant(payload: []const u8, domain_id: u32, domain_tag: []const
 }
 
 /// An RTPS Duration_t (seconds, 2^-32 fractions) in nanoseconds, rounded
-/// to nearest as RTPS durations are encoded; null for DURATION_INFINITE,
-/// zero for a negative one.
+/// to nearest, which undoes a truncating encoder as `RtpsDuration` does;
+/// null for DURATION_INFINITE, zero for a negative one. The broker's wire
+/// code keeps to its own decoding rather than the DCPS time types.
 fn leaseNs(seconds: i32, fraction: u32) ?u64 {
     if (seconds == std.math.maxInt(i32) and fraction == std.math.maxInt(u32)) return null;
     if (seconds < 0) return 0;

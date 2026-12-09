@@ -1801,6 +1801,7 @@ test "the origin lease never exceeds the participant lease the client's SPDP adv
     const Case = struct { sample: []const u8, want: ?u64 };
     const five_s = withLease(&hex("020008000500000000000000"));
     const half_s = withLease(&hex("020008000000000000000080"));
+    const one_s = withLease(&hex("020008000100000000000000"));
     const infinite = withLease(&hex("02000800ffffff7fffffffff"));
     const cases = [_]Case{
         // Shorter than requested: capped.
@@ -1808,7 +1809,8 @@ test "the origin lease never exceeds the participant lease the client's SPDP adv
         // Infinite, or the default 100 s when absent: the request stands.
         .{ .sample = &infinite, .want = 10 * sec },
         .{ .sample = &golden_client, .want = 10 * sec },
-        // Shorter than the broker's shortest: refused.
+        // The broker's shortest is enough; shorter is refused.
+        .{ .sample = &one_s, .want = 1 * sec },
         .{ .sample = &half_s, .want = null },
     };
     for (cases) |c| {

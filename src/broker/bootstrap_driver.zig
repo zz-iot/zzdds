@@ -771,6 +771,10 @@ pub const ServerDriver = struct {
                 },
             }
         }
+        // A registration past its deadline is gone before its traffic
+        // counts, though the timer turn that would retire it is still queued.
+        self.server.poll(self.pump.now());
+        self.retireSessions();
         if (self.sessionOn(&path, data)) |session| session.streams.?.onMessage(data);
         self.retireSessions();
         self.pump.bringForward(self.server.nextDeadline());
