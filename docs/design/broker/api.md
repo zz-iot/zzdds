@@ -153,12 +153,13 @@ challenging its lease. Each confirmed registration holds an
 [origin lease](protocol.md#origin-lease-renewal): the broker challenges it every third of
 the lease on CONTROL, the first at confirmation, and the client proves each at once from
 its driver's context. A registration is withdrawn, with its records, a lease after its
-last proved challenge was sent (or, unproved, a lease after confirmation). The client
-counts its first lease from the broker's establishment timeout after ACCEPT, since the
-broker cannot challenge before it confirms. The lease is capped by the participant lease
-the client's SPDP sample advertises (the client refuses an ACCEPT exceeding it), and
-refused as UNSUPPORTED below the broker's shortest; a later, shorter SPDP lease does not yet cap an existing registration's
-deadline. That client needs one address, `udp://` or `tcp://`,
+last challenge proved in time was sent (or, unproved, a lease after confirmation). The
+client counts its first lease from the broker's establishment timeout after ACCEPT, since
+the broker cannot challenge before it confirms. The lease is capped by the participant
+lease the client's SPDP sample advertises (the client refuses an ACCEPT exceeding it),
+and refused as UNSUPPORTED below the broker's shortest; a later, shorter SPDP lease does
+not yet cap an existing registration's deadline. That client needs one address,
+`udp://` or `tcp://`,
 IPv4 or IPv6, and the whole view; either startup policy (`src/dcps/factory.zig` runs
 REQUIRE_READY's startup wait). It announces its service capabilities
 in SPDP. Over UDP it sends the directed request from the metatraffic unicast port, on the

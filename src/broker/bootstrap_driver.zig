@@ -1074,7 +1074,7 @@ pub const ServerDriver = struct {
     }
 
     /// Drops the streams of each registration the server no longer holds:
-    /// expired unconfirmed, closed, or gone with its path.
+    /// expired, closed, or gone with its path.
     fn retireSessions(self: *ServerDriver) void {
         for (self.sessions) |*session| {
             if (session.streams != null and self.server.registration(session.token) == null) dropSession(session);
