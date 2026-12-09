@@ -372,11 +372,13 @@ pub const ClientDriver = struct {
         return earlier(self.client.nextDeadline(), self.lease_deadline);
     }
 
-    /// No challenge came for a whole lease: the session is lost. Nothing
+    /// No challenge came for a whole lease: the session is lost, and its
+    /// channel is closed so the broker side sees the path go. Nothing
     /// reconnects it yet.
     fn leaseLapsed(self: *ClientDriver) void {
         log_mod.dcps.warn("participant: the broker stopped renewing its registration; the session is lost", .{});
         self.lease_lapsed = true;
+        self.dropChannel();
         self.dropStreams();
     }
 
@@ -1490,7 +1492,8 @@ test "a confirmed session holds its origin lease through the client's proofs; un
     // The challenges were the driver's, not passed on.
     try testing.expectEqual(@as(usize, 0), outcome.challenges_to_client);
 
-    // Unproved, the broker withdraws it within a lease, and its streams.
+    // Unproved, the broker withdraws it, and its streams; the exact deadline
+    // is server_admission's to pin, this bound only that it happens.
     cut.cut = true;
     try driveUntilGone(&mp, server, token, 3 * sec);
     try testing.expectEqual(@as(usize, 0), sessionCount(server));
@@ -1502,6 +1505,8 @@ test "a confirmed session holds its origin lease through the client's proofs; un
     }
     try testing.expect(client.lease_lapsed);
     try testing.expectEqual(null, client.lease_deadline);
+    // And closes its channel, so a TCP broker sees the path go.
+    try testing.expect(client.channel.isNone());
 }
 
 test "an admitted client's inventory commits at the broker, the reply held until ACCEPT is confirmed, and its records go with its session, lost when its replies cannot be kept" {

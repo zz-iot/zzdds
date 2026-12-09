@@ -277,15 +277,16 @@ pub const Server = struct {
 
     /// The owner saw the registration's first valid established control
     /// message: it no longer retires at its establishment deadline, but
-    /// holds its origin lease from now, its first challenge a renewal
-    /// period away.
+    /// holds a lease's grace from now, which only a proof extends. Its first
+    /// challenge is due at once, so the client's first renewal does not wait
+    /// out a period its own lease clock is already counting.
     pub fn confirm(self: *Server, now: u64, token: Token) bool {
         self.expire(now);
         const s = self.slotFor(token) orelse return false;
         if (s.registration.confirmed) return true;
         s.registration.confirmed = true;
         s.registration.origin_deadline = now +| s.registration.origin_lease_ns;
-        s.next_challenge = now +| s.registration.renewal_period_ns;
+        s.next_challenge = now;
         s.challenge = null;
         return true;
     }
@@ -1722,18 +1723,21 @@ test "a confirmed registration holds its origin lease only through timely proofs
     try testing.expectEqual(null, server.nextChallenge(4 * sec));
     try testing.expectEqual(@as(?u64, 5 * sec), server.nextDeadline());
 
+    // Confirmed, it holds a lease's grace, and its first challenge is due
+    // at once.
     const confirmed = 1 * sec;
     try testing.expect(server.confirm(confirmed, token));
     try testing.expectEqual(confirmed + lease, reg.origin_deadline);
-    try testing.expectEqual(@as(?u64, confirmed + period), server.nextDeadline());
-    try testing.expectEqual(null, server.nextChallenge(confirmed + period - 1));
-    // A repeated confirmation moves nothing.
+    try testing.expectEqual(@as(?u64, confirmed), server.nextDeadline());
+    const t1 = confirmed;
+    const c1 = server.nextChallenge(t1).?;
+    try testing.expectEqual(@as(?u64, t1 + period), server.nextDeadline());
+    // A repeated confirmation moves nothing, nor re-challenges.
     try testing.expect(server.confirm(confirmed + 1, token));
     try testing.expectEqual(confirmed + lease, reg.origin_deadline);
+    try testing.expectEqual(null, server.nextChallenge(confirmed + 1));
 
-    // The first challenge, once due; one at a time.
-    const t1 = confirmed + period;
-    const c1 = server.nextChallenge(t1).?;
+    // One at a time.
     try testing.expect(c1.token.eql(token));
     try testing.expectEqual(null, server.nextChallenge(t1));
     var wrong = c1.nonce;

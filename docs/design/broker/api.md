@@ -151,9 +151,9 @@ freshness marker, and a lost session reports FAILED, since nothing reconnects it
 with TRANSPORT_FAILURE when its path closes, with TIMEOUT when the broker stops
 challenging its lease. Each confirmed registration holds an
 [origin lease](protocol.md#origin-lease-renewal): the broker challenges it every third of
-the lease on CONTROL, the client proves each at once from its discovery context, and an
-unproved registration is withdrawn, with its records, at the challenge's send time plus
-the lease. The lease is capped by the participant lease the client's SPDP sample advertises,
+the lease on CONTROL, the first at confirmation, and the client proves each at once from
+its discovery context. A registration is withdrawn, with its records, a lease after its
+last proved challenge was sent (or, unproved, a lease after confirmation). The lease is capped by the participant lease the client's SPDP sample advertises,
 and refused as UNSUPPORTED below the broker's shortest; a later, shorter SPDP lease does
 not yet cap an existing registration's deadline. That client needs one address, `udp://` or `tcp://`,
 IPv4 or IPv6, and the whole view; either startup policy (`src/dcps/factory.zig` runs
