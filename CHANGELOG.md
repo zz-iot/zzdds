@@ -10,11 +10,12 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-09
 
-- Broker origin lease: the broker challenges each registration every third of its lease,
-  the client answers, and a registration left unanswered for a lease is withdrawn with
-  its endpoint records. A client that hears no challenge for a lease (its first counted
-  from ACCEPT plus the broker's establishment timeout) reports its session FAILED with
-  TIMEOUT and closes its connection. The lease never exceeds the participant lease the
+- Broker origin lease: the broker challenges each confirmed registration at confirmation
+  and then every third of its lease, the client answers, and a registration left
+  unanswered for a lease is withdrawn with its records. A client that hears no challenge
+  for a lease (its first counted from ACCEPT plus the broker's establishment timeout)
+  reports its session FAILED with TIMEOUT and closes its channel (over TCP, its
+  connection). The lease never exceeds the participant lease the
   client's SPDP advertises; a participant whose SPDP lease is below the broker's shortest
   is now refused as UNSUPPORTED (before, it was admitted at the shortest).
 - `BROKER_REQUIRE_READY`: creating a participant whose broker uses it waits, up to the

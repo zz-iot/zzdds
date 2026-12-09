@@ -152,7 +152,7 @@ with TRANSPORT_FAILURE when its path closes, with TIMEOUT when the broker stops
 challenging its lease. Each confirmed registration holds an
 [origin lease](protocol.md#origin-lease-renewal): the broker challenges it every third of
 the lease on CONTROL, the first at confirmation, and the client proves each at once from
-its discovery context. A registration is withdrawn, with its records, a lease after its
+its driver's context. A registration is withdrawn, with its records, a lease after its
 last proved challenge was sent (or, unproved, a lease after confirmation). The client
 counts its first lease from the broker's establishment timeout after ACCEPT, since the
 broker cannot challenge before it confirms. The lease is capped by the participant lease

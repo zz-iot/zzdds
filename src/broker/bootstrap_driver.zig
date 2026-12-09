@@ -378,7 +378,7 @@ pub const ClientDriver = struct {
     /// channel is closed so the broker side sees the path go. Nothing
     /// reconnects it yet.
     fn leaseLapsed(self: *ClientDriver) void {
-        log_mod.dcps.warn("participant: the broker stopped renewing its registration; the session is lost", .{});
+        log_mod.dcps.warn("participant: heard no broker lease challenge for a lease; the session is lost", .{});
         self.lease_lapsed = true;
         self.dropChannel();
         self.dropStreams();

@@ -16,10 +16,10 @@
 //!   outcome, replayed to an identical retry until the result deadline;
 //! * registrations: one per participant GUID, unconfirmed until the owner
 //!   sees its first established control message. A confirmed one holds an
-//!   origin lease (protocol.md "Origin lease renewal"): each renewal period
-//!   the owner sends the nonce `nextChallenge` issues, and a timely proof
-//!   of it sets the deadline to its send time plus the lease. Past the
-//!   deadline the registration expires.
+//!   origin lease (protocol.md "Origin lease renewal"): at confirmation and
+//!   then each renewal period the owner sends the nonce `nextChallenge`
+//!   issues, and a timely proof of it sets the deadline to its send time
+//!   plus the lease. Past the deadline the registration expires.
 //!
 //! Lookup never creates state: an unknown cookie or introduction ID gets
 //! silence. Duplicates never extend a deadline.
@@ -1719,13 +1719,14 @@ test "a confirmed registration holds its origin lease only through timely proofs
     const period = reg.renewal_period_ns;
     try testing.expectEqual(10 * sec, lease);
     try testing.expectEqual(lease / 3, period);
-    // Unconfirmed: no challenge, only the establishment deadline.
+    // Unconfirmed, its introduction's replay window over: no challenge, only
+    // the establishment deadline.
     try testing.expectEqual(null, server.nextChallenge(4 * sec));
     try testing.expectEqual(@as(?u64, 5 * sec), server.nextDeadline());
 
     // Confirmed, it holds a lease's grace, and its first challenge is due
     // at once.
-    const confirmed = 1 * sec;
+    const confirmed = 4 * sec;
     try testing.expect(server.confirm(confirmed, token));
     try testing.expectEqual(confirmed + lease, reg.origin_deadline);
     try testing.expectEqual(@as(?u64, confirmed), server.nextDeadline());
