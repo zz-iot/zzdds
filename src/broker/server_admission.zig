@@ -57,7 +57,9 @@ pub const Config = struct {
     view_modes: []const u16 = &.{ schema.VIEW_ALL, schema.VIEW_TOPIC_CANDIDATES, schema.VIEW_TOPIC_PARTITION_CANDIDATES },
     /// What this broker receives on established endpoints, sent in ACCEPT.
     receive_limits: schema.ReceiveLimits,
-    /// Requested leases are clamped into this range; renewal is a third.
+    /// Requested leases are clamped into this range, then capped by the
+    /// participant lease the client's SPDP advertises (one below
+    /// `min_lease_ns` is refused UNSUPPORTED); renewal is a third.
     min_lease_ns: u64,
     max_lease_ns: u64,
     establishment_timeout_ns: u64,
@@ -348,7 +350,8 @@ pub const Server = struct {
         self.expire(now);
     }
 
-    /// When `poll` next has work.
+    /// When `poll` or `nextChallenge` next has work; an owner calls both
+    /// then, since only `nextChallenge` moves a challenge that is due.
     pub fn nextDeadline(self: *const Server) ?u64 {
         var next: ?u64 = null;
         for (self.pending) |*p| if (p.state != .free) earliest(&next, p.expiry);
