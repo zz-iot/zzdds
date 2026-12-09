@@ -157,10 +157,10 @@ last challenge proved in time was sent (or, unproved, a lease after confirmation
 client counts its first lease from the broker's establishment timeout after ACCEPT, since
 the broker cannot challenge before it confirms. The lease is capped by the participant
 lease the client's SPDP sample advertises (the client refuses an ACCEPT exceeding it),
-and refused as UNSUPPORTED below the broker's shortest; a later, shorter SPDP lease does
-not yet cap an existing registration's deadline. That client needs one address,
-`udp://` or `tcp://`,
-IPv4 or IPv6, and the whole view; either startup policy (`src/dcps/factory.zig` runs
+and a participant whose SPDP lease is below the broker's shortest is refused as
+UNSUPPORTED; a later, shorter SPDP lease does not yet cap an existing registration's
+deadline. That client needs one address, `udp://` or `tcp://`, IPv4 or IPv6, and the
+whole view; either startup policy (`src/dcps/factory.zig` runs
 REQUIRE_READY's startup wait). It announces its service capabilities
 in SPDP. Over UDP it sends the directed request from the metatraffic unicast port, on the
 address's family, where SPDP already ignores service introductions; over TCP it
