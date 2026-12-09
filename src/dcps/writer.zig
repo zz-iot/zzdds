@@ -114,12 +114,14 @@ fn baseFromListenerEx(l: ZZDDS.DataWriterListenerEx) DDS.DataWriterListener {
 
 const InstanceRegistry = handle_registry.HandleRegistry([16]u8, ?KeyValue);
 
-const PendingMatchEvent = struct {
+const PendingPeerEvent = struct {
+    kind: listener_lane.ReadyEvent.Kind = .match,
     guid: Guid,
-    matched: bool,
+    flag: bool,
     /// True while a deferred `on_reliable_reader_ready(false)` is owed for
     /// this removal, preventing unrelated flushes from queueing
-    /// `match(false)` ahead of `ready(false)`.
+    /// `match(false)` — or a racing rematch's `match(true)`/`ready(true)` —
+    /// ahead of `ready(false)`.
     awaiting_not_ready: bool = false,
 };
 
@@ -248,7 +250,7 @@ pub const DataWriterImpl = struct {
     /// inside `onReaderMatchingCb`/`onReaderUnmatchingCb` when a listener has
     /// `on_reader_match_changed` installed, then drained onto `listeners`
     /// once `proto_writer`/`participant` locks are released.
-    pending_match_events: std.ArrayListUnmanaged(PendingMatchEvent) = .empty,
+    pending_match_events: std.ArrayListUnmanaged(PendingPeerEvent) = .empty,
     /// True while the installed `listener_ex_box` provides
     /// `on_reader_match_changed`. Avoids queueing events when unused.
     has_match_cb: std.atomic.Value(bool) = .init(false),
@@ -1011,7 +1013,7 @@ pub const DataWriterImpl = struct {
             if (self.has_match_cb.load(.acquire)) {
                 self.pending_match_events.append(self.alloc, .{
                     .guid = guid,
-                    .matched = true,
+                    .flag = true,
                 }) catch {};
             }
         }
@@ -1027,7 +1029,7 @@ pub const DataWriterImpl = struct {
         if (self.has_match_cb.load(.acquire)) {
             self.pending_match_events.append(self.alloc, .{
                 .guid = guid,
-                .matched = false,
+                .flag = false,
                 .awaiting_not_ready = will_notify_not_ready,
             }) catch {};
         }
@@ -1239,7 +1241,14 @@ pub const DataWriterImpl = struct {
         if (!self.listeners.postReady(event)) dispatchReadyFn(self, event);
     }
 
-    /// Extracts all unblocked match transitions under `mu`, optionally
+    fn isGuidBlockedLocked(self: *const Self, guid: Guid) bool {
+        for (self.pending_match_events.items) |ev| {
+            if (ev.awaiting_not_ready and ev.guid.eql(guid)) return true;
+        }
+        return false;
+    }
+
+    /// Extracts all unblocked peer transitions under `mu`, optionally
     /// releasing the oldest pending not-ready barrier for `release_not_ready_for`.
     /// Entries blocked on a pending `ready(false)` — and any later entries for
     /// the same peer GUID — stay queued in order.
@@ -1250,7 +1259,7 @@ pub const DataWriterImpl = struct {
     ) void {
         if (release_not_ready_for) |g| {
             for (self.pending_match_events.items) |*ev| {
-                if (ev.guid.eql(g) and !ev.matched and ev.awaiting_not_ready) {
+                if (ev.guid.eql(g) and ev.kind == .match and !ev.flag and ev.awaiting_not_ready) {
                     ev.awaiting_not_ready = false;
                     break;
                 }
@@ -1272,7 +1281,7 @@ pub const DataWriterImpl = struct {
                 self.pending_match_events.items[kept] = ev;
                 kept += 1;
             } else {
-                out.appendAssumeCapacity(.{ .kind = .match, .guid = ev.guid, .ready = ev.matched });
+                out.appendAssumeCapacity(.{ .kind = ev.kind, .guid = ev.guid, .ready = ev.flag });
             }
         }
         self.pending_match_events.items.len = kept;
@@ -1280,8 +1289,9 @@ pub const DataWriterImpl = struct {
 
     /// Drains unblocked per-peer match transitions alongside an optional
     /// protocol-ready transition onto `self.listeners`: `ready=true` queues
-    /// strictly after unblocked matches, while `ready=false` queues first and
-    /// releases its matching departure event strictly after it.
+    /// strictly after unblocked matches (or defers behind its peer's pending
+    /// `ready=false` barrier if a rematch raced departure), while `ready=false`
+    /// queues first and releases its matching departure event strictly after it.
     fn flushPeerEvents(self: *Self, ready_event: ?listener_lane.ReadyEvent) void {
         const has_group = self.listeners.group != null;
         if (has_group) self.match_event_mu.lock();
@@ -1298,11 +1308,22 @@ pub const DataWriterImpl = struct {
                 return;
             }
         }
+        var deferred_ready = false;
         self.mu.lock();
+        if (ready_event) |ev| {
+            if (self.isGuidBlockedLocked(ev.guid)) {
+                self.pending_match_events.append(self.alloc, .{
+                    .kind = .ready,
+                    .guid = ev.guid,
+                    .flag = true,
+                }) catch {};
+                deferred_ready = true;
+            }
+        }
         self.takeUnblockedMatchEventsLocked(&batch, null);
         self.mu.unlock();
         for (batch.items) |m| self.dispatchOrPostEvent(m);
-        if (ready_event) |ev| self.dispatchOrPostEvent(ev);
+        if (!deferred_ready) if (ready_event) |ev| self.dispatchOrPostEvent(ev);
     }
 
     fn dispatchReadyFn(ctx: *anyopaque, event: listener_lane.ReadyEvent) void {

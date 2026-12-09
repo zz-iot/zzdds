@@ -1170,7 +1170,8 @@ test "on_reader_match_changed: peer B handshake cannot flush peer A unmatch ahea
     const start_len = log.len;
 
     // Remove A deferred (records match(A, false, awaiting_not_ready=true)) without
-    // firing ready(A, false) yet, then interleave both B's handshake and A rematching.
+    // firing ready(A, false) yet, then interleave both B's handshake and A
+    // rematching as best-effort (which immediately signals ready(A, true)).
     const deferred_a = dw_impl.proto_writer.removeMatchedReaderDeferred(guid_a) orelse return error.TestUnexpectedResult;
     _ = try dw_impl.proto_writer.addMatchedReader(&.{
         .guid = guid_a,
@@ -1178,20 +1179,21 @@ test "on_reader_match_changed: peer B handshake cannot flush peer A unmatch ahea
         .unicast_locators = &.{},
         .multicast_locators = &.{},
         .expects_inline_qos = false,
-        .reliability = .reliable,
+        .reliability = .best_effort,
     });
     DataWriterImpl.notifyReaderProtocolReady(dw_impl, guid_b, true);
     DataWriterImpl.notifyPublicationMatched(dw_impl);
     fx.settle();
 
     // B's ready(true) must have fired, while A's unmatch and subsequent rematch
-    // remain held back until ready(A, false) is queued.
+    // (including its immediate ready(true)) remain held back until ready(A, false).
     try testing.expect(indexOfEvent(log.slice()[start_len..], .ready, rtps_b, true) != null);
     try testing.expect(indexOfEvent(log.slice()[start_len..], .match, rtps_a, false) == null);
     try testing.expect(indexOfEvent(log.slice()[start_len..], .match, rtps_a, true) == null);
+    try testing.expect(indexOfEvent(log.slice()[start_len..], .ready, rtps_a, true) == null);
 
     // Now deliver deferred ready(A, false): order must be ready(A, false) ->
-    // match(A, false) -> match(A, true).
+    // match(A, false) -> match(A, true) -> ready(A, true).
     deferred_a.on_ready(deferred_a.ctx, guid_a, false);
     DataWriterImpl.notifyPublicationMatched(dw_impl);
     fx.settle();
@@ -1200,8 +1202,10 @@ test "on_reader_match_changed: peer B handshake cannot flush peer A unmatch ahea
     const r_false = indexOfEvent(tail, .ready, rtps_a, false) orelse return error.TestUnexpectedResult;
     const m_false = indexOfEvent(tail, .match, rtps_a, false) orelse return error.TestUnexpectedResult;
     const m_rematch = indexOfEvent(tail, .match, rtps_a, true) orelse return error.TestUnexpectedResult;
+    const r_rematch = indexOfEvent(tail, .ready, rtps_a, true) orelse return error.TestUnexpectedResult;
     try testing.expect(r_false < m_false);
     try testing.expect(m_false < m_rematch);
+    try testing.expect(m_rematch < r_rematch);
 }
 
 test "on_writer_match_changed: peer B handshake cannot flush peer A unmatch ahead of peer A ready(false)" {
@@ -1259,7 +1263,7 @@ test "on_writer_match_changed: peer B handshake cannot flush peer A unmatch ahea
         .handle = 203,
         .unicast_locators = &.{},
         .multicast_locators = &.{},
-        .reliability = .reliable,
+        .reliability = .best_effort,
     });
     DataReaderImpl.notifyWriterProtocolReady(dr_impl, guid_b, true);
     DataReaderImpl.notifySubscriptionMatched(dr_impl);
@@ -1268,6 +1272,7 @@ test "on_writer_match_changed: peer B handshake cannot flush peer A unmatch ahea
     try testing.expect(indexOfEvent(log.slice()[start_len..], .ready, rtps_b, true) != null);
     try testing.expect(indexOfEvent(log.slice()[start_len..], .match, rtps_a, false) == null);
     try testing.expect(indexOfEvent(log.slice()[start_len..], .match, rtps_a, true) == null);
+    try testing.expect(indexOfEvent(log.slice()[start_len..], .ready, rtps_a, true) == null);
 
     ready_a.on_ready(ready_a.ctx, guid_a, false);
     if (deferred_a.unmatched_fn) |f| f(deferred_a.unmatched_ctx.?, guid_a);
@@ -1278,6 +1283,8 @@ test "on_writer_match_changed: peer B handshake cannot flush peer A unmatch ahea
     const r_false = indexOfEvent(tail, .ready, rtps_a, false) orelse return error.TestUnexpectedResult;
     const m_false = indexOfEvent(tail, .match, rtps_a, false) orelse return error.TestUnexpectedResult;
     const m_rematch = indexOfEvent(tail, .match, rtps_a, true) orelse return error.TestUnexpectedResult;
+    const r_rematch = indexOfEvent(tail, .ready, rtps_a, true) orelse return error.TestUnexpectedResult;
     try testing.expect(r_false < m_false);
     try testing.expect(m_false < m_rematch);
+    try testing.expect(m_rematch < r_rematch);
 }
