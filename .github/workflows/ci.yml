@@ -329,7 +329,7 @@ jobs:
     needs: test-linux
     permissions:
       contents: read
-    uses: zz-iot/rmw_zzdds/.github/workflows/ci.yml@2bb7453cd6b7544b580907f2f6da209b9d818683
+    uses: zz-iot/rmw_zzdds/.github/workflows/ci.yml@fe58fd347d0fe1c6274b123fda893bbd760a957d
     with:
       mode: zzdds-pr
       zzdds_repo: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
