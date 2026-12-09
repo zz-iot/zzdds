@@ -264,9 +264,10 @@ pub const ClientDriver = struct {
     /// The request ID of the VIEW_REQUEST that confirmed the session's
     /// ACCEPT, for generation `first_view_generation`.
     first_view_request: wire.schema.Id128 = @splat(0),
-    /// While `streams` is up: a lease past the last challenge heard, or the
-    /// session's start. Unchallenged by then, the broker has withdrawn the
-    /// registration, or cannot reach the client.
+    /// While `streams` is up: a lease past the last challenge heard or,
+    /// before the first, past ACCEPT and the broker's establishment timeout.
+    /// Unchallenged by then, the broker has withdrawn the registration, or
+    /// cannot reach the client.
     lease_deadline: ?u64 = null,
     /// The session was lost to its lease lapsing, not its path closing.
     lease_lapsed: bool = false,
@@ -1182,15 +1183,21 @@ const Outcome = struct {
     to_client: usize = 0,
     /// Lease challenges the client driver passed on.
     challenges_to_client: usize = 0,
+    /// Lease proofs the server driver saw.
+    proofs_to_server: usize = 0,
 
     fn confirm(ctx: *anyopaque, t: server_admission.Token) void {
         const self: *Outcome = @ptrCast(@alignCast(ctx));
         self.confirmed = t;
         self.confirmations += 1;
     }
-    fn serverFrame(ctx: *anyopaque, _: server_admission.Token, _: established.Class, _: wire.Frame) void {
+    /// Lease proofs, which answer the broker's challenges whenever they
+    /// fall, are counted apart.
+    fn serverFrame(ctx: *anyopaque, _: server_admission.Token, _: established.Class, frame: wire.Frame) void {
         const self: *Outcome = @ptrCast(@alignCast(ctx));
-        self.to_server += 1;
+        if (frame.operation == .lease_proof) {
+            self.proofs_to_server += 1;
+        } else self.to_server += 1;
     }
     fn clientFrame(ctx: *anyopaque, _: established.Class, frame: wire.Frame) void {
         const self: *Outcome = @ptrCast(@alignCast(ctx));
@@ -1467,12 +1474,16 @@ test "a confirmed session holds its origin lease through the client's proofs; un
     const server_port: u16 = 7400 + 2 * 193 + 10;
     const client_port: u16 = 7400 + 2 * 194 + 10;
     var outcome: Outcome = .{};
+    var server_config = serverAdmission();
+    const establishment = 4 * sec;
+    server_config.establishment_timeout_ns = establishment;
     const server = try ServerDriver.create(alloc, udp.transport(), &mp.runtime, .{
-        .admission = serverAdmission(),
+        .admission = server_config,
         .local = Locator.udp4(.{ 0, 0, 0, 0 }, server_port),
         .transport_kind = .udp,
         .on_admitted = .{ .ctx = &outcome, .run = Outcome.admitted },
         .on_confirmed = .{ .ctx = &outcome, .run = Outcome.confirm },
+        .on_frame = .{ .ctx = &outcome, .run = Outcome.serverFrame },
         .seed = @splat(7),
     });
     defer server.destroy();
@@ -1503,12 +1514,15 @@ test "a confirmed session holds its origin lease through the client's proofs; un
     try testing.expect(confirmed_at - @as(u64, @intCast(cut.held_from.?)) >= 2 * sec);
     try testing.expect(client.streams != null);
 
-    // A lease and a half on, it is still held, renewed past its first
-    // deadline.
-    const held_until = mp.runtime.clock.nowNs() + 3 * sec;
+    // Past the client's first deadline, a lease after ACCEPT and the
+    // establishment timeout, it is still held at both ends: the broker's
+    // renewed by the client's proofs, the client's by the broker's
+    // challenges.
+    const held_until = cut.held_from.? + establishment + 2 * sec + 500 * ms;
     while (mp.runtime.clock.nowNs() < held_until) try mp.drive(100 * ms);
     const reg = server.server.registration(token) orelse return error.LeaseLapsed;
     try testing.expect(reg.origin_deadline > confirmed_at + 2 * sec);
+    try testing.expect(outcome.proofs_to_server > 0);
     try testing.expect(client.streams != null);
     try testing.expect(!client.lease_lapsed);
     // The challenges were the driver's, not passed on.
@@ -1516,6 +1530,7 @@ test "a confirmed session holds its origin lease through the client's proofs; un
 
     // Unproved, the broker withdraws it, and its streams; the exact deadline
     // is server_admission's to pin, this bound only that it happens.
+    const closed_before = lossy.channels_closed.load(.monotonic);
     cut.cut = true;
     try driveUntilGone(&mp, server, token, 4 * sec);
     try testing.expectEqual(@as(usize, 0), sessionCount(server));
@@ -1529,7 +1544,7 @@ test "a confirmed session holds its origin lease through the client's proofs; un
     try testing.expectEqual(null, client.lease_deadline);
     // And closes its channel, which over TCP is its connection.
     try testing.expect(client.channel.isNone());
-    try testing.expectEqual(@as(u64, 1), lossy.channels_closed.load(.monotonic));
+    try testing.expectEqual(closed_before + 1, lossy.channels_closed.load(.monotonic));
 }
 
 test "an admitted client's inventory commits at the broker, the reply held until ACCEPT is confirmed, and its records go with its session, lost when its replies cannot be kept" {

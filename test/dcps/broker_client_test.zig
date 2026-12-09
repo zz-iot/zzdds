@@ -561,10 +561,14 @@ test "a READY participant whose broker stops renewing its registration reports t
     const p: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
     try testing.expect(p.discoveryStatus().ready);
 
-    // A lease and a half on, its proofs keep it READY.
+    // A lease and a half on, its proofs keep its registration at the
+    // broker, and the broker's challenges keep it READY.
     const held_until = fx.mp.runtime.clock.nowNs() + 3 * sec;
     while (fx.mp.runtime.clock.nowNs() < held_until) try fx.mp.drive(100 * std.time.ns_per_ms);
     try testing.expect(p.discoveryStatus().ready);
+    var held: usize = 0;
+    for (fx.server.?.sessions) |sn| held += @intFromBool(sn.streams != null);
+    try testing.expectEqual(@as(usize, 1), held);
 
     // The broker goes silent: no more challenges.
     const server = fx.server.?;
