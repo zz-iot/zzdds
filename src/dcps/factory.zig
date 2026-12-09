@@ -299,6 +299,15 @@ pub const DomainParticipantFactoryImpl = struct {
         return true;
     }
 
+    /// The finite startup wait (api.md "Startup default") when the broker
+    /// runs with BROKER_REQUIRE_READY; null otherwise.
+    fn startupWaitMs(config: *const config_mod.Config) ?u32 {
+        const plan = config.resolveDiscovery() catch return null;
+        if (!plan.broker or config.discovery.broker.startup != .require_ready) return null;
+        const limits = config.discovery.broker.bootstrap.resolve() catch return null;
+        return limits.startup_timeout_ms;
+    }
+
     pub fn createParticipantWithConfigOwned(
         self: *Self,
         domain_id: DDS.DomainId_t,
@@ -315,6 +324,14 @@ pub const DomainParticipantFactoryImpl = struct {
         if (!self.lifetime.acquire()) return null;
         defer self.lifetime.release(self, destroy);
         if (!discoverySupported(&config)) return null;
+        // Read once, so the participant is started exactly when it is enabled.
+        const autoenable = self.autoenableCreated();
+        const startup_wait_ms = startupWaitMs(&config);
+        // No caller could enable it during a construction-time wait.
+        if (startup_wait_ms != null and !autoenable) {
+            log_mod.dcps.warn("create_participant: BROKER_REQUIRE_READY needs a participant the factory enables (ENTITY_FACTORY autoenable_created_entities); use BROKER_ALLOW_DEGRADED, enable it, then wait_discovery_ready", .{});
+            return null;
+        }
 
         // Generate a GUID prefix (fails on freestanding if random strategy lacks entropy).
         const prefix = guid_gen.tryGenerate(self.guid_strategy) catch {
@@ -373,8 +390,6 @@ pub const DomainParticipantFactoryImpl = struct {
         // on any failure path below doesn't free config — the caller retains ownership
         // and handles cleanup on error.
 
-        // Read once, so the participant is started exactly when it is enabled.
-        const autoenable = self.autoenableCreated();
         p.enabled.store(autoenable, .release);
 
         // Start discovery; if it fails we still own the participant and must clean up.
@@ -392,6 +407,21 @@ pub const DomainParticipantFactoryImpl = struct {
                 self.freeParticipant(p);
                 return null;
             };
+        }
+
+        // BROKER_REQUIRE_READY: READY within the startup deadline, before
+        // anyone can look the participant up, or no participant.
+        if (startup_wait_ms) |ms| {
+            const wait: DDS.Duration_t = .{ .sec = @intCast(ms / 1000), .nanosec = (ms % 1000) * std.time.ns_per_ms };
+            const rc = p.waitDiscoveryReady(wait);
+            if (rc != DDS.RETCODE_OK) {
+                const status = p.discoveryStatus();
+                log_mod.dcps.warn("create_participant: BROKER_REQUIRE_READY: the participant is not READY (phase {s}, failure {s}, wait returned {d}; startup deadline {d} ms)", .{
+                    @tagName(status.phase), @tagName(status.failure), rc, ms,
+                });
+                self.freeParticipant(p);
+                return null;
+            }
         }
 
         self.mu.lock();

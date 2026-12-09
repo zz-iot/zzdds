@@ -1253,7 +1253,7 @@ test "createParticipantWithConfig: discovery a participant does not run yet fail
 
     const addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse("udp://192.0.2.1:7400")};
     const two_addresses = [_]config_mod.BrokerAddress{ addresses[0], try config_mod.BrokerAddress.parse("tcp://192.0.2.1:7400") };
-    var configs: [7]config_mod.Config = @splat(.{});
+    var configs: [6]config_mod.Config = @splat(.{});
     configs[0].discovery.kind = .broker;
     configs[0].discovery.broker.addresses = &addresses;
     // A broker beside SPDP at two addresses: failover does not run yet.
@@ -1263,9 +1263,6 @@ test "createParticipantWithConfig: discovery a participant does not run yet fail
     // the broker request to carry.
     configs[5].discovery.broker.enabled = true;
     configs[5].discovery.broker.addresses = &addresses;
-    configs[6].discovery.broker.enabled = true;
-    configs[6].discovery.broker.addresses = &addresses;
-    configs[6].discovery.broker.startup = .require_ready;
     configs[2].discovery.peer_discovery_enabled = false;
     configs[2].discovery.multicast_enabled = false;
     configs[3].discovery.kind = .static;
@@ -1294,6 +1291,43 @@ test "createParticipantWithConfig: discovery a participant does not run yet fail
     const dp = factory.createParticipantWithConfig(test_domain.get(), &qos, null, 0, spdp);
     try testing.expect(dp.ptr != nil.NIL_PTR);
     try testing.expectEqual(DDS.RETCODE_OK, factory.toDDSFactory().delete_participant(dp));
+}
+
+test "createParticipantWithConfig: BROKER_REQUIRE_READY refuses a participant the factory would create disabled" {
+    const net = try MockNetwork.init(testing.allocator);
+    defer net.deinit();
+    const t = try MockTransport.init(testing.allocator, net, &.{Locator.udp4(.{ 127, 0, 0, 0x93 }, 7993)});
+    defer t.deinit();
+    // Counts what the factory allocates, participants included.
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const factory = try DomainParticipantFactoryImpl.init(counting.allocator(), t.transport(), noopDisc(), noop_security, .spec_random, .{});
+    defer factory.deinit();
+    var factory_qos = DDS.DomainParticipantFactoryQos{};
+    factory_qos.entity_factory.autoenable_created_entities = false;
+    try testing.expectEqual(DDS.RETCODE_OK, factory.toDDSFactory().set_qos(factory_qos));
+
+    const addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse("udp://192.0.2.1:7400")};
+    var config = config_mod.Config{};
+    config.discovery.broker.enabled = true;
+    config.discovery.broker.addresses = &addresses;
+    const qos = DDS.DomainParticipantQos{};
+
+    // Staged creation: a disabled participant, enabled and waited for later.
+    const staged = factory.createParticipantWithConfig(test_domain.get(), &qos, null, 0, config);
+    try testing.expect(staged.ptr != nil.NIL_PTR);
+    try testing.expectEqual(DDS.RETCODE_OK, factory.toDDSFactory().delete_participant(staged));
+
+    // A startup wait no caller could end by enabling it: refused before
+    // any participant is built, rather than built and its wait failed.
+    config.discovery.broker.startup = .require_ready;
+    const allocations = counting.allocations;
+    const refused = factory.createParticipantWithConfig(test_domain.get(), &qos, null, 0, config);
+    defer if (refused.ptr != nil.NIL_PTR) {
+        _ = factory.toDDSFactory().delete_participant(refused);
+    };
+    try testing.expect(refused.ptr == nil.NIL_PTR);
+    try testing.expectEqual(allocations, counting.allocations);
+    try testing.expect(factory.toDDSFactory().lookup_participant(test_domain.get()).ptr == nil.NIL_PTR);
 }
 
 const SeedDisc = struct {

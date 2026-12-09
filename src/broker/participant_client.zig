@@ -35,12 +35,11 @@ const Locator = tr.Locator;
 const ClientDriver = driver_mod.ClientDriver;
 
 /// Why a broker configuration cannot run yet, or null when it can: one
-/// address, UDP or TCP, IPv4 or IPv6; the whole view; and no startup wait,
-/// since readiness needs synchronization, which comes later.
+/// address, UDP or TCP, IPv4 or IPv6, and the whole view. Either startup
+/// policy runs; the factory waits for BROKER_REQUIRE_READY.
 pub fn unsupported(broker: *const config_mod.BrokerConfig) ?[]const u8 {
     if (broker.addresses.len != 1) return "only one broker address is implemented";
     if (broker.view != .all) return "only the whole broker view is implemented";
-    if (broker.startup != .allow_degraded) return "a broker startup wait needs readiness, which is not implemented";
     return null;
 }
 
@@ -718,6 +717,8 @@ test "one address of either transport and family, the whole view and no startup 
     for ([_]config_mod.BrokerAddress{ udp, tcp, v6 }) |a| {
         const broker: config_mod.BrokerConfig = .{ .enabled = true, .addresses = &.{a} };
         try testing.expectEqual(null, unsupported(&broker));
+        const ready: config_mod.BrokerConfig = .{ .enabled = true, .addresses = &.{a}, .startup = .require_ready };
+        try testing.expectEqual(null, unsupported(&ready));
     }
 
     const cases = [_]config_mod.BrokerConfig{
@@ -725,7 +726,6 @@ test "one address of either transport and family, the whole view and no startup 
         .{ .enabled = true, .addresses = &.{ udp, tcp } },
         .{ .enabled = true, .addresses = &.{udp}, .view = .topic_candidates },
         .{ .enabled = true, .addresses = &.{udp}, .view = .topic_partition_candidates },
-        .{ .enabled = true, .addresses = &.{udp}, .startup = .require_ready },
     };
     for (&cases) |*c| try testing.expect(unsupported(c) != null);
 }
