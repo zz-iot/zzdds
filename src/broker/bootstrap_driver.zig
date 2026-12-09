@@ -15,7 +15,8 @@
 //! it every renewal period on CONTROL, the client proves each challenge,
 //! and the broker withdraws a registration left unproved past its deadline
 //! (protocol.md "Origin lease renewal"). A client that hears no challenge
-//! for a whole lease takes its session as lost.
+//! for a whole lease (the first counted from ACCEPT plus the broker's
+//! establishment timeout) takes its session as lost.
 
 const std = @import("std");
 const wire = @import("wire.zig");
@@ -537,6 +538,8 @@ pub const ClientDriver = struct {
     fn onLeaseChallenge(self: *ClientDriver, frame: wire.Frame) void {
         const streams = self.streams orelse return;
         const env = wire.decodeEnvelope(frame) catch return;
+        // A challenge that beats the lapse's timer turn renews the lease, late
+        // or not: the broker is evidently still there.
         var challenge: wire.schema.LeaseChallenge.View = .{};
         env.decodeBody(wire.schema.LeaseChallenge, &challenge, std.mem.Allocator.failing) catch return;
         self.lease_deadline = self.pump.now() +| self.client.session().origin_lease_ns;
@@ -1438,8 +1441,10 @@ test "a registration whose client never confirms ACCEPT retires at its deadline,
     try testing.expect(outcome.confirmed == null);
 }
 
-test "a confirmed session holds its origin lease through the client's proofs; unproved, the broker withdraws it and the client takes it as lost" {
+test "a confirmed session holds its origin lease through the client's proofs; unproved, the broker withdraws it and its records, and the client takes it as lost" {
     const alloc = testing.allocator;
+    const inventory = @import("inventory.zig");
+    const origin_upload = @import("origin_upload.zig");
     var mp: rt_testing.ManualPoll = undefined;
     try mp.init(alloc);
     defer mp.deinit();
@@ -1477,6 +1482,8 @@ test "a confirmed session holds its origin lease through the client's proofs; un
     var server_config = serverAdmission();
     const establishment = 4 * sec;
     server_config.establishment_timeout_ns = establishment;
+    // Room for the participant record it uploads.
+    server_config.receive_limits = .{ .maximum_frame_bytes = 8192, .maximum_records = 4, .maximum_record_bytes = 1024, .maximum_inventory_bytes = 4096 };
     const server = try ServerDriver.create(alloc, udp.transport(), &mp.runtime, .{
         .admission = server_config,
         .local = Locator.udp4(.{ 0, 0, 0, 0 }, server_port),
@@ -1528,12 +1535,32 @@ test "a confirmed session holds its origin lease through the client's proofs; un
     // The challenges were the driver's, not passed on.
     try testing.expectEqual(@as(usize, 0), outcome.challenges_to_client);
 
+    // Its participant record, committed at the broker.
+    const identity: origin_store.Identity = .{ .participant_guid = reg.participant_guid, .incarnation = reg.incarnation_id };
+    const p_bytes = try TestSample.make(identity, .participant, identity.participant_guid, 1);
+    const items = try alloc.alloc(inventory.Item, 1);
+    items[0] = .{ .key = (try TestSample.record.decode(p_bytes)).key, .revision = 1, .bytes = p_bytes };
+    const inventory_cut: inventory.Cut = .{ .items = items, .total_bytes = p_bytes.len };
+    defer inventory_cut.deinit(alloc);
+    var upload = origin_upload.Upload.init(alloc, @splat(0x3c), 4, 4);
+    defer upload.deinit();
+    var frames: origin_upload.Frames = .empty;
+    defer origin_upload.freeFrames(alloc, &frames);
+    try upload.begin(&inventory_cut, &frames);
+    for (frames.items) |f| try client.streams.?.send(.state, f);
+    const committed_by = mp.runtime.clock.nowNs() + 1 * sec;
+    while (server.store.countOf(identity) == 0) {
+        if (mp.runtime.clock.nowNs() >= committed_by) return error.NotCommitted;
+        try mp.drive(100 * ms);
+    }
+
     // Unproved, the broker withdraws it, and its streams; the exact deadline
     // is server_admission's to pin, this bound only that it happens.
     const closed_before = lossy.channels_closed.load(.monotonic);
     cut.cut = true;
     try driveUntilGone(&mp, server, token, 4 * sec);
     try testing.expectEqual(@as(usize, 0), sessionCount(server));
+    try testing.expectEqual(@as(usize, 0), server.store.countOf(identity));
     // Unchallenged for a lease, the client takes its session as lost.
     const until = mp.runtime.clock.nowNs() + 4 * sec;
     while (client.streams != null) {
@@ -1552,7 +1579,6 @@ test "an admitted client's inventory commits at the broker, the reply held until
     const record = @import("origin_record.zig");
     const inventory = @import("inventory.zig");
     const origin_upload = @import("origin_upload.zig");
-    const origin = @import("../discovery/origin.zig");
     var mp: rt_testing.ManualPoll = undefined;
     try mp.init(alloc);
     defer mp.deinit();
@@ -1675,30 +1701,7 @@ test "an admitted client's inventory commits at the broker, the reply held until
     try testing.expectEqual(before + 2, turns.count);
 
     // A participant record, and later a writer's.
-    const Sample = struct {
-        fn make(owner: origin_store.Identity, kind: record.RecordKind, entity: [16]u8, revision: u64) ![]u8 {
-            var buf: [80]u8 = undefined;
-            buf[0..4].* = .{ 0, 0x03, 0, 0 };
-            std.mem.writeInt(u16, buf[4..6], if (kind == .participant) 0x0050 else 0x005a, .little);
-            std.mem.writeInt(u16, buf[6..8], 16, .little);
-            buf[8..24].* = entity;
-            buf[24..52].* = (origin.Version{ .incarnation = owner.incarnation, .revision = revision }).encode(.little);
-            // The admitted domain: 7, "prod".
-            buf[52..60].* = .{ 0x0f, 0, 4, 0, 7, 0, 0, 0 };
-            buf[60..76].* = .{ 0x14, 0x40, 12, 0, 5, 0, 0, 0, 'p', 'r', 'o', 'd', 0, 0, 0, 0 };
-            buf[76..80].* = .{ 1, 0, 0, 0 };
-            return record.encode(testing.allocator, .{
-                .key = .{ .participant_guid = owner.participant_guid, .incarnation = owner.incarnation, .kind = kind, .entity_guid = entity },
-                .revision = revision,
-                .change = .upsert,
-                .encoding = .pl_cdr_le,
-                .protocol_version = .{ 2, 5 },
-                .vendor_id = .{ 1, 0x1b },
-                .metadata = &record.metadata_full_data,
-                .payload = &buf,
-            });
-        }
-    };
+    const Sample = TestSample;
     const p_bytes = try Sample.make(identity, .participant, identity.participant_guid, 1);
     const p_key = (try record.decode(p_bytes)).key;
     const items = try alloc.alloc(inventory.Item, 1);
@@ -1771,6 +1774,36 @@ test "an admitted client's inventory commits at the broker, the reply held until
     server.retireSessions();
     try testing.expectEqual(@as(usize, 0), server.store.countOf(identity));
 }
+
+/// A participant or writer origin record of `owner`'s, in the admitted
+/// domain, for uploads.
+const TestSample = struct {
+    const record = @import("origin_record.zig");
+    const origin = @import("../discovery/origin.zig");
+
+    fn make(owner: origin_store.Identity, kind: record.RecordKind, entity: [16]u8, revision: u64) ![]u8 {
+        var buf: [80]u8 = undefined;
+        buf[0..4].* = .{ 0, 0x03, 0, 0 };
+        std.mem.writeInt(u16, buf[4..6], if (kind == .participant) 0x0050 else 0x005a, .little);
+        std.mem.writeInt(u16, buf[6..8], 16, .little);
+        buf[8..24].* = entity;
+        buf[24..52].* = (origin.Version{ .incarnation = owner.incarnation, .revision = revision }).encode(.little);
+        // The admitted domain: 7, "prod".
+        buf[52..60].* = .{ 0x0f, 0, 4, 0, 7, 0, 0, 0 };
+        buf[60..76].* = .{ 0x14, 0x40, 12, 0, 5, 0, 0, 0, 'p', 'r', 'o', 'd', 0, 0, 0, 0 };
+        buf[76..80].* = .{ 1, 0, 0, 0 };
+        return record.encode(testing.allocator, .{
+            .key = .{ .participant_guid = owner.participant_guid, .incarnation = owner.incarnation, .kind = kind, .entity_guid = entity },
+            .revision = revision,
+            .change = .upsert,
+            .encoding = .pl_cdr_le,
+            .protocol_version = .{ 2, 5 },
+            .vendor_id = .{ 1, 0x1b },
+            .metadata = &record.metadata_full_data,
+            .payload = &buf,
+        });
+    }
+};
 
 fn freeFramesInPlace(alloc: std.mem.Allocator, frames: *@import("origin_upload.zig").Frames) void {
     for (frames.items) |f| alloc.free(f);
