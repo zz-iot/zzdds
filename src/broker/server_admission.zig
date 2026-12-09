@@ -1769,13 +1769,17 @@ test "a confirmed registration holds its origin lease only through timely proofs
 
     // Unproved from here, the registration expires at its deadline.
     var t = t3;
+    var last: ?Challenge = null;
     while (t + period < t3 + lease) {
         t += period;
-        try testing.expect(server.nextChallenge(t) != null);
+        last = server.nextChallenge(t).?;
     }
     server.poll(t3 + lease - 1);
     try testing.expect(server.registration(token) != null);
     try testing.expectEqual(@as(?u64, t3 + lease), server.nextDeadline());
+    // A proof of the outstanding challenge at the deadline is too late.
+    try testing.expect(!server.onLeaseProof(t3 + lease, token, &last.?.nonce));
+    try testing.expectEqual(null, server.registration(token));
     server.poll(t3 + lease);
     try testing.expectEqual(null, server.registration(token));
     try testing.expectEqual(null, server.nextChallenge(t3 + lease + period));

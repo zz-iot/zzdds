@@ -375,8 +375,7 @@ pub const Participant = struct {
     /// From the origin-version parameter, when the sample has one.
     incarnation_id: ?schema.Id128,
     /// The participant lease the sample advertises, to the nearest
-    /// nanosecond; null for
-    /// an infinite one. Absent, it is RTPS's default.
+    /// nanosecond; null for an infinite one. Absent, it is RTPS's default.
     lease_ns: ?u64 = default_participant_lease_ns,
 
     /// The broker discovery descriptor.
@@ -734,6 +733,8 @@ test "a participant's advertised lease is read in its byte order, rounded to nea
         // 12.7 s as RTPS encodes it: 0xb3333333 fractions, which truncate to
         // a nanosecond short.
         .{ .le = &hex("020008000c000000333333b3"), .be = &hex("000200080000000cb3333333"), .want = 12_700_000_000 },
+        // A fraction that rounds up carries into the seconds.
+        .{ .le = &hex("0200080005000000ffffffff"), .be = &hex("0002000800000005ffffffff"), .want = 6_000_000_000 },
         .{ .le = &hex("02000800ffffff7fffffffff"), .be = &hex("000200087fffffffffffffff"), .want = null },
         .{ .le = &hex("02000800ffffffff00000000"), .be = &hex("00020008ffffffff00000000"), .want = 0 },
     };

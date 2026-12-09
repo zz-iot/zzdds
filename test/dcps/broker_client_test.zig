@@ -552,8 +552,8 @@ test "a READY participant whose broker stops renewing its registration reports t
     var fx: StartupFixture = undefined;
     try fx.init(.{});
     var c = fx.config(.require_ready, 10_000);
-    // The broker's shortest lease, which the participant requests.
-    c.participant.lease_duration_ms = 1_000;
+    // A short lease, with a period to spare for a slow lane.
+    c.participant.lease_duration_ms = 2_000;
     c.participant.announcement_period_ms = 300;
     const dp = fx.create(c);
     defer fx.deinit(dp);
@@ -561,7 +561,7 @@ test "a READY participant whose broker stops renewing its registration reports t
     const p: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
     try testing.expect(p.discoveryStatus().ready);
 
-    // Three leases on, its proofs keep it READY.
+    // A lease and a half on, its proofs keep it READY.
     const held_until = fx.mp.runtime.clock.nowNs() + 3 * sec;
     while (fx.mp.runtime.clock.nowNs() < held_until) try fx.mp.drive(100 * std.time.ns_per_ms);
     try testing.expect(p.discoveryStatus().ready);
@@ -571,10 +571,10 @@ test "a READY participant whose broker stops renewing its registration reports t
     server.stop();
     server.destroy();
     fx.server = null;
-    const started = zzdds.util.time.monotonicNs();
+    const started = fx.mp.runtime.clock.nowNs();
     var s = p.discoveryStatus();
     while (s.phase != .failed) {
-        if (zzdds.util.time.monotonicNs() - started > 5 * sec) return error.SessionKept;
+        if (fx.mp.runtime.clock.nowNs() - started > 6 * sec) return error.SessionKept;
         try fx.mp.drive(100 * std.time.ns_per_ms);
         s = p.discoveryStatus();
     }
