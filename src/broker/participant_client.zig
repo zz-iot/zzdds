@@ -641,10 +641,10 @@ pub const Client = struct {
                 s.retry_pending = true;
             },
             .failed => s.phase = .failed,
-            // Nothing reconnects a session whose path closed yet.
+            // Nothing reconnects a lost session yet.
             .established => if (self.driver.streams == null) {
                 s.phase = .failed;
-                s.failure = .transport_failure;
+                s.failure = if (self.driver.lease_lapsed) .timeout else .transport_failure;
             } else {
                 const session = admission.session();
                 s.has_session = true;

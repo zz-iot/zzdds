@@ -547,6 +547,39 @@ test "BROKER_REQUIRE_READY creation returns a participant only once it is READY"
     try testing.expect(fx.factory.toDDSFactory().lookup_participant(test_domain.get()).ptr == dp.ptr);
 }
 
+test "a READY participant whose broker stops renewing its registration reports the session FAILED with TIMEOUT" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: StartupFixture = undefined;
+    try fx.init(.{});
+    var c = fx.config(.require_ready, 10_000);
+    // The broker's shortest lease, which the participant's SPDP caps.
+    c.participant.lease_duration_ms = 1_000;
+    c.participant.announcement_period_ms = 300;
+    const dp = fx.create(c);
+    defer fx.deinit(dp);
+    try testing.expect(dp.ptr != nil.NIL_PTR);
+    const p: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
+    try testing.expect(p.discoveryStatus().ready);
+
+    // The broker goes silent: no more challenges.
+    const server = fx.server.?;
+    server.stop();
+    server.destroy();
+    fx.server = null;
+    const started = zzdds.util.time.monotonicNs();
+    var s = p.discoveryStatus();
+    while (s.phase != .failed) {
+        if (zzdds.util.time.monotonicNs() - started > 5 * sec) return error.SessionKept;
+        try fx.mp.drive(100 * std.time.ns_per_ms);
+        s = p.discoveryStatus();
+    }
+    try testing.expectEqual(zzdds.broker.discovery_status.Failure.timeout, s.failure);
+    try testing.expect(!s.ready and !s.has_session);
+    // Within about a lease of the last challenge.
+    try testing.expect(zzdds.util.time.monotonicNs() - started < 2 * sec);
+    try testing.expectEqual(DDS.RETCODE_ERROR, p.waitDiscoveryReady(zero_wait));
+}
+
 test "BROKER_REQUIRE_READY creation with no broker answering fails at the startup deadline and leaves nothing behind" {
     if (!ManualPoll.supported) return error.SkipZigTest;
     var fx: StartupFixture = undefined;

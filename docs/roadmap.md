@@ -62,8 +62,9 @@ Forward-looking only: known gaps, planned features, and open design questions.
   (`src/broker/origin_upload.zig`, `src/broker/view_stage.zig`), reconciled with SPDP
   and SEDP evidence in discovery (`src/discovery/source_gate.zig`), and the readiness
   wait, discovery status and its listener (`src/broker/discovery_status.zig`), and
-  `BROKER_REQUIRE_READY` startup (`src/dcps/factory.zig`). Next: reconnect and leases,
-  which bring the freshness marker into READY.
+  `BROKER_REQUIRE_READY` startup (`src/dcps/factory.zig`), and the origin lease
+  (`src/broker/server_admission.zig`, `src/broker/bootstrap_driver.zig`). Next: the
+  aggregate freshness marker in READY, then reconnect.
 - **MTU-aware fragment sizing** — `rtps.fragment_size` is a static config value. Add an
   interface-MTU / path-MTU aware default (accounting for IP / UDP / RTPS / future security
   overhead) while keeping the explicit override for deterministic tests.

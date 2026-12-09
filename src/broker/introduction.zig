@@ -363,12 +363,19 @@ const pid_domain_id: u16 = 0x000f;
 const pid_domain_tag: u16 = 0x4014;
 
 /// What admission needs from a canonical SPDP payload.
+/// RTPS's PID_PARTICIPANT_LEASE_DURATION, and its default when absent.
+const pid_participant_lease_duration: u16 = 0x0002;
+pub const default_participant_lease_ns: u64 = 100 * std.time.ns_per_s;
+
 pub const Participant = struct {
     guid: [16]u8,
     capabilities: schema.ServiceCapabilities,
     service_index: usize,
     /// From the origin-version parameter, when the sample has one.
     incarnation_id: ?schema.Id128,
+    /// The participant lease the sample advertises, rounded down; null for
+    /// an infinite one. Absent, it is RTPS's default.
+    lease_ns: ?u64 = default_participant_lease_ns,
 
     /// The broker discovery descriptor.
     pub fn service(self: *const Participant) *const schema.ServiceDescriptor {
@@ -407,6 +414,10 @@ pub fn parseParticipant(payload: []const u8, domain_id: u32, domain_tag: []const
         if (v.value.len < 24) return error.Invalid;
         out.incarnation_id = v.value[0..16].*;
     }
+    if (findPayloadParameter(payload, pid_participant_lease_duration) catch return error.Invalid) |lease| {
+        if (lease.value.len < 8) return error.Invalid;
+        out.lease_ns = leaseNs(std.mem.readInt(i32, lease.value[0..4], lease.endian), std.mem.readInt(u32, lease.value[4..8], lease.endian));
+    }
     const caps = (findPayloadParameter(payload, pid_capabilities) catch return error.Invalid) orelse return error.Incompatible;
     caps.decode(schema.ServiceCapabilities, &out.capabilities) catch |e| return switch (e) {
         error.UnsupportedDescriptorVersion => error.Incompatible,
@@ -417,6 +428,15 @@ pub fn parseParticipant(payload: []const u8, domain_id: u32, domain_tag: []const
     if (descriptor.roles & role == 0) return error.Incompatible;
     out.service_index = (@intFromPtr(descriptor) - @intFromPtr(out.capabilities.services.slice().ptr)) / @sizeOf(schema.ServiceDescriptor);
     return out;
+}
+
+/// An RTPS Duration_t (seconds, 2^-32 fractions) in nanoseconds, rounded
+/// down; null for DURATION_INFINITE, zero for a negative one.
+fn leaseNs(seconds: i32, fraction: u32) ?u64 {
+    if (seconds == std.math.maxInt(i32) and fraction == std.math.maxInt(u32)) return null;
+    if (seconds < 0) return 0;
+    const frac_ns = (@as(u64, fraction) * std.time.ns_per_s) >> 32;
+    return @as(u64, @intCast(seconds)) * std.time.ns_per_s + frac_ns;
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
@@ -698,4 +718,36 @@ test "feature selection keeps requirements, offers and dependencies" {
     try testing.expectError(error.InvalidServiceValue, checkSelection(&.{2}, &.{1}, &.{}));
     try testing.expectError(error.RequiredFeatureUnavailable, checkSelection(&.{2}, &.{ 1, 2 }, &.{1}));
     try testing.expectError(error.InvalidServiceValue, checkSelection(&.{6}, &.{ 1, 6 }, &.{}));
+}
+
+test "a participant's advertised lease is read in its byte order, rounded down, infinite as null" {
+    // The golden samples advertise none: RTPS's default.
+    for ([_]*const Golden{ &golden_le, &golden_be }) |g| {
+        const p = try parseParticipant(g.client_spdp, 7, "prod", schema.ROLE_CLIENT);
+        try testing.expectEqual(@as(?u64, default_participant_lease_ns), p.lease_ns);
+    }
+    const Case = struct { le: []const u8, be: []const u8, want: ?u64 };
+    const cases = [_]Case{
+        // 12 s and half a second, plus one 2^-32 fraction: rounded down.
+        .{ .le = &hex("020008000c00000001000080"), .be = &hex("000200080000000c80000001"), .want = 12_500_000_000 },
+        .{ .le = &hex("02000800ffffff7fffffffff"), .be = &hex("000200087fffffffffffffff"), .want = null },
+        .{ .le = &hex("02000800ffffffff00000000"), .be = &hex("00020008ffffffff00000000"), .want = 0 },
+    };
+    for (cases) |c| {
+        for ([_]struct { g: *const Golden, param: []const u8 }{ .{ .g = &golden_le, .param = c.le }, .{ .g = &golden_be, .param = c.be } }) |v| {
+            var sample: [512]u8 = undefined;
+            @memcpy(sample[0..4], v.g.client_spdp[0..4]);
+            @memcpy(sample[4..][0..v.param.len], v.param);
+            const rest = v.g.client_spdp[4..];
+            @memcpy(sample[4 + v.param.len ..][0..rest.len], rest);
+            const p = try parseParticipant(sample[0 .. v.g.client_spdp.len + v.param.len], 7, "prod", schema.ROLE_CLIENT);
+            try testing.expectEqual(c.want, p.lease_ns);
+        }
+    }
+    // Too short for a Duration_t.
+    var short: [512]u8 = undefined;
+    @memcpy(short[0..4], golden_le.client_spdp[0..4]);
+    @memcpy(short[4..12], &hex("020004000c000000"));
+    @memcpy(short[12..][0 .. golden_le.client_spdp.len - 4], golden_le.client_spdp[4..]);
+    try testing.expectError(error.Invalid, parseParticipant(short[0 .. golden_le.client_spdp.len + 8], 7, "prod", schema.ROLE_CLIENT));
 }
