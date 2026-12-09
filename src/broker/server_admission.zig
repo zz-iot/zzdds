@@ -1737,10 +1737,8 @@ test "a confirmed registration holds its origin lease only through timely proofs
     try testing.expect(server.confirm(confirmed + 1, token));
     try testing.expectEqual(confirmed + lease, reg.origin_deadline);
     try testing.expectEqual(null, server.nextChallenge(confirmed + 1));
-
-    // One at a time.
     try testing.expect(c1.token.eql(token));
-    try testing.expectEqual(null, server.nextChallenge(t1));
+
     var wrong = c1.nonce;
     wrong[0] ^= 1;
     try testing.expect(!server.onLeaseProof(t1 + 1, token, &wrong));

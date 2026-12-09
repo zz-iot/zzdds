@@ -194,7 +194,8 @@ pub const ClientDriver = struct {
         /// Called in the driver's context once ACCEPT is validated and the
         /// session's streams are installed.
         on_established: ?Callback = null,
-        /// Each established frame the broker sends, in the driver's context.
+        /// Each established frame the broker sends, in the driver's context,
+        /// except CONTROL LEASE_CHALLENGEs, which the driver proves itself.
         on_frame: ?established.FrameHandler = null,
         /// Called in the driver's context at the end of each timer turn;
         /// `wake` brings one forward.
@@ -1382,7 +1383,7 @@ test "a due timer fires while received messages keep its context busy" {
     rt.deinit();
 }
 
-test "a registration whose client never confirms ACCEPT retires at its deadline, its streams with it" {
+test "a registration whose client never confirms ACCEPT retires at its deadline, its streams with it, and the unchallenged client lapses a lease after it" {
     const alloc = testing.allocator;
     var mp: rt_testing.ManualPoll = undefined;
     try mp.init(alloc);
@@ -1418,8 +1419,10 @@ test "a registration whose client never confirms ACCEPT retires at its deadline,
         .seed = @splat(5),
     });
     defer server.destroy();
+    var admission = clientAdmission(.udp);
+    admission.requested_lease_ns = 1 * sec;
     const client = try ClientDriver.create(alloc, lossy.transport(), &mp.runtime, .{
-        .admission = clientAdmission(.udp),
+        .admission = admission,
         .local = Locator.udp4(.{ 0, 0, 0, 0 }, client_port),
         .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
         .on_established = .{ .ctx = &outcome, .run = Outcome.accepted },
@@ -1432,17 +1435,30 @@ test "a registration whose client never confirms ACCEPT retires at its deadline,
     try client.start();
     defer client.stop();
 
+    var before: u64 = 0;
     for (0..100) |_| {
         if (outcome.session != null) break;
+        before = client.nowNs();
         try mp.drive(100 * ms);
     }
     const token = outcome.token orelse return error.NotEstablished;
     try testing.expect(outcome.session != null);
+    // The client's first lease runs from ACCEPT and the broker's
+    // establishment timeout, since it cannot be challenged before then.
+    const first = 300 * ms + 1 * sec;
+    const deadline = client.lease_deadline orelse return error.NoLeaseDeadline;
+    try testing.expect(deadline >= before + first and deadline <= client.nowNs() + first);
     try testing.expectEqual(@as(usize, 1), sessionCount(server));
     try driveUntilGone(&mp, server, token, 3 * sec);
     try testing.expect(lossy.dropped.load(.monotonic) > 0);
     try testing.expectEqual(@as(usize, 0), sessionCount(server));
     try testing.expect(outcome.confirmed == null);
+    // Never challenged, it lapses at that deadline.
+    while (!client.lease_lapsed) {
+        if (client.nowNs() >= deadline + 1 * sec) return error.SessionKept;
+        try mp.drive(50 * ms);
+    }
+    try testing.expect(client.streams == null);
 }
 
 test "a confirmed session holds its origin lease through the client's proofs; unproved, the broker withdraws it and its records, and the client takes it as lost" {
@@ -1565,8 +1581,10 @@ test "a confirmed session holds its origin lease through the client's proofs; un
     try driveUntilGone(&mp, server, token, 4 * sec);
     try testing.expectEqual(@as(usize, 0), sessionCount(server));
     try testing.expectEqual(@as(usize, 0), server.store.countOf(identity));
-    // Unchallenged for a lease, the client takes its session as lost.
-    const until = mp.runtime.clock.nowNs() + 4 * sec;
+    // Unchallenged for a lease, the client takes its session as lost: a
+    // lease after the last challenge, sent at most a period before the
+    // broker withdrew it.
+    const until = mp.runtime.clock.nowNs() + 2 * sec + 600 * ms;
     while (client.streams != null) {
         if (mp.runtime.clock.nowNs() >= until) return error.SessionKept;
         try mp.drive(100 * ms);
@@ -1692,8 +1710,8 @@ test "an admitted client's inventory commits at the broker, the reply held until
     }
     _ = outcome.session orelse return error.NotEstablished;
 
-    // Established, the client has no deadline of its own: a wake from
-    // inside a turn still brings another.
+    // Established, the client has no deadline due soon: a wake from inside
+    // a turn still brings another.
     for (0..5) |_| try mp.drive(10 * ms);
     const before = turns.count;
     turns.wake_inside = true;
