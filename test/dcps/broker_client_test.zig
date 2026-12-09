@@ -496,13 +496,14 @@ const StartupFixture = struct {
         return @intCast(7400 + 250 * test_domain.get() + 10 + 2 * 62);
     }
 
-    /// A configuration using the broker, with short retries.
+    /// A configuration using the broker, with short retries: several
+    /// attempts fit in the startup deadline.
     fn config(self: *const StartupFixture, startup: config_mod.BrokerStartupPolicy, startup_timeout_ms: u32) config_mod.Config {
         var c = config_mod.Config{};
         c.discovery.broker.enabled = true;
         c.discovery.broker.addresses = &self.addresses;
         c.discovery.broker.startup = startup;
-        c.discovery.broker.bootstrap.attempt_timeout_ms = @min(1_000, startup_timeout_ms);
+        c.discovery.broker.bootstrap.attempt_timeout_ms = @max(50, @min(1_000, startup_timeout_ms / 4));
         c.discovery.broker.bootstrap.startup_timeout_ms = startup_timeout_ms;
         c.discovery.broker.bootstrap.retry_min_delay_ms = 50;
         c.discovery.broker.bootstrap.retry_max_delay_ms = 200;
@@ -550,12 +551,19 @@ test "BROKER_REQUIRE_READY creation with no broker answering fails at the startu
     if (!ManualPoll.supported) return error.SkipZigTest;
     var fx: StartupFixture = undefined;
     try fx.init(.{ .server = false });
-    const refused = fx.create(fx.config(.require_ready, 300));
+    // A 1 s deadline over 250 ms attempts and 50-200 ms backoff: it holds
+    // across the retries, neither ending at the first attempt's timeout
+    // nor restarting with each attempt, and isn't the 10 s default.
+    const started = zzdds.util.time.monotonicNs();
+    const refused = fx.create(fx.config(.require_ready, 1_000));
+    const elapsed = zzdds.util.time.monotonicNs() - started;
     try testing.expect(refused.ptr == nil.NIL_PTR);
+    try testing.expect(elapsed >= 1 * sec);
+    try testing.expect(elapsed < 5 * sec);
     try testing.expect(fx.factory.toDDSFactory().lookup_participant(test_domain.get()).ptr == nil.NIL_PTR);
     // The rolled-back participant released its ports: the same
     // configuration, degraded, creates one at once.
-    const dp = fx.create(fx.config(.allow_degraded, 300));
+    const dp = fx.create(fx.config(.allow_degraded, 1_000));
     defer fx.deinit(dp);
     try testing.expect(dp.ptr != nil.NIL_PTR);
 }

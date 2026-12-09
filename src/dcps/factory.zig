@@ -308,6 +308,16 @@ pub const DomainParticipantFactoryImpl = struct {
         return limits.startup_timeout_ms;
     }
 
+    /// Whether `config`'s startup policy can run for a participant created
+    /// enabled (`autoenable`) or not, logging why not: BROKER_REQUIRE_READY
+    /// waits during creation, when no caller could enable the participant.
+    /// The public factory asks before building a participant's stack.
+    pub fn startupPolicyAllowed(config: *const config_mod.Config, autoenable: bool) bool {
+        if (autoenable or startupWaitMs(config) == null) return true;
+        log_mod.dcps.warn("create_participant: BROKER_REQUIRE_READY needs a participant the factory enables (ENTITY_FACTORY autoenable_created_entities); use BROKER_ALLOW_DEGRADED, enable it, then wait_discovery_ready", .{});
+        return false;
+    }
+
     pub fn createParticipantWithConfigOwned(
         self: *Self,
         domain_id: DDS.DomainId_t,
@@ -326,12 +336,8 @@ pub const DomainParticipantFactoryImpl = struct {
         if (!discoverySupported(&config)) return null;
         // Read once, so the participant is started exactly when it is enabled.
         const autoenable = self.autoenableCreated();
+        if (!startupPolicyAllowed(&config, autoenable)) return null;
         const startup_wait_ms = startupWaitMs(&config);
-        // No caller could enable it during a construction-time wait.
-        if (startup_wait_ms != null and !autoenable) {
-            log_mod.dcps.warn("create_participant: BROKER_REQUIRE_READY needs a participant the factory enables (ENTITY_FACTORY autoenable_created_entities); use BROKER_ALLOW_DEGRADED, enable it, then wait_discovery_ready", .{});
-            return null;
-        }
 
         // Generate a GUID prefix (fails on freestanding if random strategy lacks entropy).
         const prefix = guid_gen.tryGenerate(self.guid_strategy) catch {
