@@ -8,6 +8,17 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-09
+
+- `BROKER_REQUIRE_READY`: creating a participant whose broker uses it waits, up to the
+  broker's `startup_timeout_ms` (default 10 s), for the participant to be READY, by the
+  readiness wait's own rule, before returning it. If it isn't READY by then, or the broker
+  refuses it sooner, creation deletes it and returns nil, logging the phase and failure.
+  Retries during the wait don't extend the deadline. A factory that creates participants
+  disabled (`autoenable_created_entities = false`) can't use it, since nothing could
+  enable the participant during the wait: creation refuses at once. Staged startup uses
+  `BROKER_ALLOW_DEGRADED`, `enable()`, then `wait_discovery_ready`.
+
 ## 2026-12-08
 
 - TCP throughput from 24 KiB samples up: a writer's request for acknowledgment (a

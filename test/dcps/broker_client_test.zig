@@ -432,6 +432,154 @@ test "a broker the participant cannot use fails its readiness wait, and its stat
     try testing.expectEqual(DDS.RETCODE_ERROR, fx.p.waitDiscoveryReady(zero_wait));
 }
 
+/// A factory on a manual runtime, and optionally a broker already
+/// serving on it, for creating BROKER_REQUIRE_READY participants: their
+/// creation waits on the runtime, so the broker starts first.
+const StartupFixture = struct {
+    mp: ManualPoll,
+    udp: *UdpTransport,
+    disc: *SpdpSedpDiscovery,
+    factory: *DomainParticipantFactoryImpl,
+    address_buf: [32]u8,
+    addresses: [1]config_mod.BrokerAddress,
+    server_udp: ?*UdpTransport = null,
+    sample: []u8 = &.{},
+    server: ?*ServerDriver = null,
+
+    const Options = struct {
+        /// Whether a broker serves; null view modes for its default, all.
+        server: bool = true,
+        server_view_modes: ?[]const u16 = null,
+    };
+
+    /// In place: the runtime must not move.
+    fn init(self: *StartupFixture, options: Options) !void {
+        const alloc = testing.allocator;
+        const domain = test_domain.get();
+        self.server_udp = null;
+        self.sample = &.{};
+        self.server = null;
+        try self.mp.init(alloc);
+        errdefer self.mp.deinit();
+        try zzdds.runtime.default_registry.global.install(&self.mp.runtime);
+        errdefer zzdds.runtime.default_registry.global.clear();
+        self.udp = try UdpTransport.init(alloc, .{ .participant_id = 3, .ipv6_enabled = false }, domain, null);
+        errdefer self.udp.deinit();
+        self.disc = try SpdpSedpDiscovery.init(alloc, self.udp.transport(), domain, 1_000);
+        errdefer self.disc.deinit();
+        self.factory = try DomainParticipantFactoryImpl.init(alloc, self.udp.transport(), self.disc.toDiscovery(), noop_security, .spec_random, .{});
+        errdefer self.factory.deinit();
+        const address_text = try std.fmt.bufPrint(&self.address_buf, "udp://127.0.0.1:{d}", .{brokerPort()});
+        self.addresses = .{try config_mod.BrokerAddress.parse(address_text)};
+        if (!options.server) return;
+
+        const server_udp = try UdpTransport.init(alloc, .{ .participant_id = 62, .ipv6_enabled = false }, domain, null);
+        errdefer server_udp.deinit();
+        try server_udp.transport().attachBackend(self.mp.runtime.backend);
+        const sample = try serverSample(alloc, domain);
+        errdefer alloc.free(sample);
+        var admission = serverAdmission(domain, sample);
+        if (options.server_view_modes) |modes| admission.view_modes = modes;
+        const server = try ServerDriver.create(alloc, server_udp.transport(), &self.mp.runtime, .{
+            .admission = admission,
+            .local = Locator.udp4(.{ 0, 0, 0, 0 }, brokerPort()),
+            .transport_kind = .udp,
+        });
+        errdefer server.destroy();
+        try server.start();
+        self.server_udp = server_udp;
+        self.sample = sample;
+        self.server = server;
+    }
+
+    fn brokerPort() u16 {
+        return @intCast(7400 + 250 * test_domain.get() + 10 + 2 * 62);
+    }
+
+    /// A configuration using the broker, with short retries: several
+    /// attempts fit in the startup deadline.
+    fn config(self: *const StartupFixture, startup: config_mod.BrokerStartupPolicy, startup_timeout_ms: u32) config_mod.Config {
+        var c = config_mod.Config{};
+        c.discovery.broker.enabled = true;
+        c.discovery.broker.addresses = &self.addresses;
+        c.discovery.broker.startup = startup;
+        c.discovery.broker.bootstrap.attempt_timeout_ms = @max(50, @min(1_000, startup_timeout_ms / 4));
+        c.discovery.broker.bootstrap.startup_timeout_ms = startup_timeout_ms;
+        c.discovery.broker.bootstrap.retry_min_delay_ms = 50;
+        c.discovery.broker.bootstrap.retry_max_delay_ms = 200;
+        return c;
+    }
+
+    fn create(self: *StartupFixture, c: config_mod.Config) DDS.DomainParticipant {
+        return self.factory.createParticipantWithConfig(test_domain.get(), &.{}, null, 0, c);
+    }
+
+    /// Deletes `dp` first, unless nil.
+    fn deinit(self: *StartupFixture, dp: DDS.DomainParticipant) void {
+        if (self.server) |server| {
+            server.stop();
+            server.destroy();
+        }
+        if (self.server_udp) |t| t.deinit();
+        testing.allocator.free(self.sample);
+        if (dp.ptr != nil.NIL_PTR) _ = self.factory.toDDSFactory().delete_participant(dp);
+        self.factory.deinit();
+        self.disc.deinit();
+        self.udp.deinit();
+        zzdds.runtime.default_registry.global.clear();
+        self.mp.deinit();
+    }
+};
+
+test "BROKER_REQUIRE_READY creation returns a participant only once it is READY" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: StartupFixture = undefined;
+    try fx.init(.{});
+    // Creation itself runs the manual runtime until the broker has it READY.
+    const dp = fx.create(fx.config(.require_ready, 10_000));
+    defer fx.deinit(dp);
+    try testing.expect(dp.ptr != nil.NIL_PTR);
+    const p: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
+    const s = p.discoveryStatus();
+    try testing.expectEqual(zzdds.broker.discovery_status.Phase.ready, s.phase);
+    try testing.expect(s.ready and s.has_session and s.view_complete);
+    try testing.expectEqual(DDS.RETCODE_OK, p.waitDiscoveryReady(zero_wait));
+    try testing.expect(fx.factory.toDDSFactory().lookup_participant(test_domain.get()).ptr == dp.ptr);
+}
+
+test "BROKER_REQUIRE_READY creation with no broker answering fails at the startup deadline and leaves nothing behind" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: StartupFixture = undefined;
+    try fx.init(.{ .server = false });
+    // A 1 s deadline over 250 ms attempts and 50-200 ms backoff: it holds
+    // across the retries, neither ending at the first attempt's timeout
+    // nor restarting with each attempt, and isn't the 10 s default.
+    const started = zzdds.util.time.monotonicNs();
+    const refused = fx.create(fx.config(.require_ready, 1_000));
+    const elapsed = zzdds.util.time.monotonicNs() - started;
+    try testing.expect(refused.ptr == nil.NIL_PTR);
+    try testing.expect(elapsed >= 1 * sec);
+    try testing.expect(elapsed < 5 * sec);
+    try testing.expect(fx.factory.toDDSFactory().lookup_participant(test_domain.get()).ptr == nil.NIL_PTR);
+    // The rolled-back participant released its ports: the same
+    // configuration, degraded, creates one at once.
+    const dp = fx.create(fx.config(.allow_degraded, 1_000));
+    defer fx.deinit(dp);
+    try testing.expect(dp.ptr != nil.NIL_PTR);
+}
+
+test "BROKER_REQUIRE_READY creation fails without waiting out its deadline once the broker refuses the participant" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: StartupFixture = undefined;
+    // It serves no view of everything, which the participant asks for.
+    try fx.init(.{ .server_view_modes = &.{schema.VIEW_TOPIC_CANDIDATES} });
+    const started = zzdds.util.time.monotonicNs();
+    const refused = fx.create(fx.config(.require_ready, 60_000));
+    defer fx.deinit(refused);
+    try testing.expect(refused.ptr == nil.NIL_PTR);
+    try testing.expect(zzdds.util.time.monotonicNs() - started < 30 * sec);
+}
+
 const FailureSeen = struct {
     p: *DomainParticipantImpl,
     fn done(self: @This()) bool {

@@ -149,7 +149,8 @@ implemented as specified below (`src/broker/discovery_status.zig`,
 `src/dcps/participant.zig`), except that READY does not yet require the aggregate
 freshness marker, and a session whose path closes reports FAILED with TRANSPORT_FAILURE,
 since nothing reconnects it yet. That client needs one address, `udp://` or `tcp://`,
-IPv4 or IPv6, the whole view and ALLOW_DEGRADED. It announces its service capabilities
+IPv4 or IPv6, and the whole view; either startup policy (`src/dcps/factory.zig` runs
+REQUIRE_READY's startup wait). It announces its service capabilities
 in SPDP. Over UDP it sends the directed request from the metatraffic unicast port, on the
 address's family, where SPDP already ignores service introductions; over TCP it
 connects on a transport of its own. Creation fails, with a logged reason, for any other resolved
@@ -259,7 +260,8 @@ Accepted creation rule: require_ready plus effective autoenable=false is an inco
 configuration, diagnosed locally through the existing nil-constructor/error-reporting
 convention. Do not silently enable the participant or wait for a timeout while no caller
 can yet enable it. Applications needing staged creation use allow_degraded, enable the
-participant when ready, then call wait_discovery_ready explicitly. This is an accepted specification requirement, not an existing implementation behavior.
+participant when ready, then call wait_discovery_ready explicitly. Implemented: creation
+logs the reason and returns nil before allocating anything.
 
 <a id="configuration-validation-and-status-semantics"></a>
 ### Configuration validation and status semantics

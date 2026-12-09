@@ -267,6 +267,21 @@ const FactoryOwner = struct {
         defer self.lifetime.release(self, destroy);
         const lease = self.leaseSelectedRuntime();
         defer if (lease) |rt| rt.releaseOwner();
+
+        // Clone QoS under the lock so the snapshot owns its heap memory and
+        // is safe to use after the lock is released. Taken before the stack,
+        // so a startup policy the factory QoS rules out builds nothing.
+        self.mu.lock();
+        var dp_qos_snap = self.default_dp_qos.clone(self.alloc) catch |e| {
+            self.mu.unlock();
+            return e;
+        };
+        const fac_qos_snap = self.factory_qos;
+        self.mu.unlock();
+        defer dp_qos_snap.deinit(self.alloc);
+        if (!DomainParticipantFactoryImpl.startupPolicyAllowed(&config, fac_qos_snap.entity_factory.autoenable_created_entities))
+            return error.ParticipantFailed;
+
         const stack = try ParticipantStack.init(self.alloc, domain_id, config);
         if (!self.lifetime.acquire()) {
             stack.deinit();
@@ -276,17 +291,6 @@ const FactoryOwner = struct {
         errdefer stack.deinit();
         // Held by the stack's factory from here, for its participant.
         if (lease) |rt| stack.factory.selectRuntime(rt) catch unreachable;
-
-        // Clone QoS under the lock so the snapshot owns its heap memory and
-        // is safe to use after the lock is released.
-        self.mu.lock();
-        var dp_qos_snap = self.default_dp_qos.clone(self.alloc) catch |e| {
-            self.mu.unlock();
-            return e;
-        };
-        const fac_qos_snap = self.factory_qos;
-        self.mu.unlock();
-        defer dp_qos_snap.deinit(self.alloc);
 
         if (stack.factory_handle.vtable.set_default_participant_qos(stack.factory_handle.ptr, &dp_qos_snap) != DDS.RETCODE_OK)
             std.log.warn("createParticipant: failed to propagate default_dp_qos to inner factory; PARTICIPANT_QOS_DEFAULT will use defaults", .{});
@@ -2061,6 +2065,28 @@ test "zzdds extension factory creates participant with generated default config"
 
     const dds_factory = factory.vtable.as_DomainParticipantFactory(factory.ptr);
     try std.testing.expectEqual(DDS.RETCODE_OK, dds_factory.delete_participant(dp));
+}
+
+test "the public factory refuses BROKER_REQUIRE_READY for a participant it would create disabled before building its stack" {
+    const testing = std.testing;
+    var counting = testing.FailingAllocator.init(testing.allocator, .{});
+    const factory = try createFactoryWith(counting.allocator());
+    defer factory.vtable.deinit(factory.ptr);
+    var factory_qos = DDS.DomainParticipantFactoryQos{};
+    factory_qos.entity_factory.autoenable_created_entities = false;
+    try testing.expectEqual(DDS.RETCODE_OK, factory.vtable.as_DomainParticipantFactory(factory.ptr).set_qos(factory_qos));
+
+    const addresses = [_]config_mod.BrokerAddress{try config_mod.BrokerAddress.parse("udp://192.0.2.1:7400")};
+    var config = config_mod.Config{};
+    config.discovery.broker.enabled = true;
+    config.discovery.broker.addresses = &addresses;
+    config.discovery.broker.startup = .require_ready;
+    const owner: *FactoryOwner = @ptrCast(@alignCast(factory.ptr));
+    const allocations = counting.allocations;
+    try testing.expectError(error.ParticipantFailed, owner.createParticipant(213, &.{}, null, 0, config, null));
+    // No participant stack (transports, discovery, inner factory) was built.
+    try testing.expectEqual(allocations, counting.allocations);
+    try testing.expectEqual(@as(usize, 0), owner.stacks.items.len);
 }
 
 test "zzdds_cft_match_sample: real filter evaluation through the C ABI" {
