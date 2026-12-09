@@ -62,7 +62,13 @@ pub const NOTIFY_DATA_AVAILABLE: DDS.StatusMask = 1 << 30;
 /// (`set_discovery_listener`); not a DDS status bit.
 pub const DISCOVERY_STATUS: DDS.StatusMask = 1 << 29;
 
-pub const ReadyEvent = struct { guid: Guid, ready: bool };
+pub const ReadyEvent = struct {
+    kind: Kind = .ready,
+    guid: Guid,
+    ready: bool,
+
+    pub const Kind = enum { ready, match };
+};
 
 /// Listener invocations tracked here on this thread's stack.
 threadlocal var invoking: u32 = 0;

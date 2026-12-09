@@ -637,6 +637,55 @@ test "DCPS: DCPSParticipant gives each discovered participant its own instance, 
     try testing.expect(seen[0] != seen[1]);
 }
 
+test "DCPS: onParticipantLost disposes the lost participant on DCPSParticipant" {
+    var h = try Harness.init(0x7C);
+    defer h.deinit();
+
+    const alloc = testing.allocator;
+    const dpf = h.factory.toDDSFactory();
+    const dp = dpf.create_participant(test_domain.get(), .{}, null, 0);
+    defer _ = dpf.delete_participant(dp);
+    const dp_impl: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
+    const part_dr = dp_impl.builtin_sub.?.part_dr;
+    while (part_dr.takeRaw()) |s| alloc.free(s.data);
+
+    const peer_guid: iface.Guid = .{
+        .prefix = .{ .bytes = .{ 0xB1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
+        .entity_id = EntityIds.participant,
+    };
+    const data = iface.ParticipantData{
+        .guid = peer_guid,
+        .domain_id = 0,
+        .name = "",
+        .metatraffic_unicast_locators = &.{},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+        .vendor_id = .{ .bytes = .{ 0x00, 0x00 } },
+    };
+    dp_impl.disc_callbacks.on_participant_discovered(dp_impl.disc_callbacks.ctx, &data);
+
+    const alive = part_dr.takeRaw() orelse return error.NoSample;
+    defer alloc.free(alive.data);
+    try testing.expectEqual(DDS.ALIVE_INSTANCE_STATE, alive.info.instance_state);
+    try testing.expect(alive.info.valid_data);
+    const peer_handle = alive.info.instance_handle;
+
+    dp_impl.disc_callbacks.on_participant_lost(dp_impl.disc_callbacks.ctx, peer_guid);
+
+    const disposed = part_dr.takeRaw() orelse return error.NoSample;
+    defer alloc.free(disposed.data);
+    try testing.expectEqual(DDS.NOT_ALIVE_DISPOSED_INSTANCE_STATE, disposed.info.instance_state);
+    try testing.expect(!disposed.info.valid_data);
+    try testing.expectEqual(peer_handle, disposed.info.instance_handle);
+
+    // A duplicate/unknown loss must not emit another disposal sample.
+    dp_impl.disc_callbacks.on_participant_lost(dp_impl.disc_callbacks.ctx, peer_guid);
+    try testing.expect(part_dr.takeRaw() == null);
+}
+
 test "DCPS: get_discovered_topics returns handle for a SEDP-discovered writer's topic" {
     var h = try Harness.init(0x0B);
     defer h.deinit();

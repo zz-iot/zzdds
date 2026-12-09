@@ -3831,10 +3831,11 @@ pub const DomainParticipantImpl = struct {
         defer lost_writers.deinit(self.alloc);
         var lost_readers: std.ArrayListUnmanaged(Lost) = .empty;
         defer lost_readers.deinit(self.alloc);
+        var participant_dr: ?*reader_mod.DataReaderImpl = null;
         var publication_dr: ?*reader_mod.DataReaderImpl = null;
         var subscription_dr: ?*reader_mod.DataReaderImpl = null;
         self.mu.lock();
-        _ = self.discovered_participants.swapRemove(guid.prefix);
+        const lost_participant = self.discovered_participants.fetchSwapRemove(guid.prefix);
         self.releaseGuidHandleIfGoneLocked(guid);
         // As in onWriterLost and onReaderLost, for each of its endpoints.
         self.withdrawDiscoveryGensOfLocked(guid.prefix);
@@ -3859,6 +3860,7 @@ pub const DomainParticipantImpl = struct {
             }) catch {};
         }
         if (self.builtin_sub) |bs| {
+            participant_dr = bs.part_dr;
             publication_dr = bs.pub_dr;
             subscription_dr = bs.sub_dr;
         }
@@ -3995,6 +3997,10 @@ pub const DomainParticipantImpl = struct {
                 pushBuiltinEndpointDisposed(dr, e.guid, e.handle);
             if (subscription_dr) |dr| for (lost_readers.items) |e|
                 pushBuiltinEndpointDisposed(dr, e.guid, e.handle);
+        }
+        if (lost_participant) |lp| {
+            if (participant_dr) |dr|
+                pushBuiltinEndpointDisposed(dr, lp.value.guid, lp.value.handle);
         }
     }
 

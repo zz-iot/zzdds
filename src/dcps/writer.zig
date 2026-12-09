@@ -93,6 +93,7 @@ pub fn listenerExFromBase(l: DDS.DataWriterListener) ZZDDS.DataWriterListenerEx 
         .on_liveliness_lost = l.on_liveliness_lost,
         .on_publication_matched = l.on_publication_matched,
         .on_reliable_reader_ready = null,
+        .on_reader_match_changed = null,
     };
 }
 
@@ -225,11 +226,29 @@ pub const DataWriterImpl = struct {
     pub_matched_current_change: i32 = 0,
     pub_matched_last_handle: DDS.InstanceHandle_t = 0,
     /// Each reader matched so far, with the handle the participant gave it
-    /// at the match: the matched status, `get_matched_subscriptions` and
-    /// on_reliable_reader_ready name it by that. Kept after the reader is
-    /// unmatched, as a ready event can follow; a rematch updates it. Guarded
-    /// by `mu`.
+    /// at the match: the matched status, `get_matched_subscriptions`,
+    /// `on_reader_match_changed`, and `on_reliable_reader_ready` name it by
+    /// that. Kept after the reader is unmatched, as a ready/unmatch event can
+    /// follow; a rematch updates it. Guarded by `mu`.
     subscription_handles: std.AutoHashMapUnmanaged(Guid, DDS.InstanceHandle_t) = .empty,
+    /// `subscription_handles` the other way, for `matchedSubscriptionGuid`: a
+    /// handle given before an unmatch or rematch still resolves to its reader
+    /// GUID. Guarded by `mu`.
+    subscription_guids: std.AutoHashMapUnmanaged(DDS.InstanceHandle_t, Guid) = .empty,
+    /// Non-coalescing per-peer match/unmatch transitions recorded under `mu`
+    /// inside `onReaderMatchingCb`/`onReaderUnmatchingCb` when a listener has
+    /// `on_reader_match_changed` installed, then drained onto `listeners`
+    /// once `proto_writer`/`participant` locks are released.
+    pending_match_events: std.ArrayListUnmanaged(listener_lane.ReadyEvent) = .empty,
+    /// True while the installed `listener_ex_box` provides
+    /// `on_reader_match_changed`. Avoids queueing events when unused.
+    has_match_cb: std.atomic.Value(bool) = .init(false),
+    /// Serializes draining `pending_match_events` with posting `ready` events
+    /// onto `listeners` when a runtime group is attached, so a racing
+    /// `notifyReaderProtocolReady(..., true)` never queues ahead of its
+    /// `match(true)`. Never held across user callbacks or acquired inside
+    /// `onReaderMatchingCb`/`onReaderUnmatchingCb`.
+    match_event_mu: Mutex = .{},
 
     /// Cumulative count of offered-deadline-missed events; written from
     /// participant.checkTimers() (participant.mu held).
@@ -354,6 +373,7 @@ pub const DataWriterImpl = struct {
             .qos = .{},
             .listener_ex_box = undefined,
             .listener_mask = mask,
+            .has_match_cb = .init(listener.on_reader_match_changed != null),
             .instance_handle = instance_handle,
             .guid = guid,
             .status_changes = 0,
@@ -490,6 +510,8 @@ pub const DataWriterImpl = struct {
         }
         if (self.key_projection) |kp| kp.release();
         self.subscription_handles.deinit(self.alloc);
+        self.subscription_guids.deinit(self.alloc);
+        self.pending_match_events.deinit(self.alloc);
         self.instances.deinit(self.alloc);
         // NOTE: proto_writer lifecycle is owned by the participant (via
         // pubDestroyProtoWriter callback), not by DataWriterImpl.
@@ -974,9 +996,17 @@ pub const DataWriterImpl = struct {
         defer self.quiesce.release(self, reallyDeinit);
         self.mu.lock();
         defer self.mu.unlock();
-        // Out of memory, the reader is named HANDLE_NIL.
-        self.subscription_handles.put(self.alloc, guid, handle) catch {};
-        if (is_new) self.publicationMatchedLocked(handle, true);
+        self.rememberSubscriptionLocked(guid, handle);
+        if (is_new) {
+            self.publicationMatchedLocked(handle, true);
+            if (self.has_match_cb.load(.acquire)) {
+                self.pending_match_events.append(self.alloc, .{
+                    .kind = .match,
+                    .guid = guid,
+                    .ready = true,
+                }) catch {};
+            }
+        }
     }
 
     fn onReaderUnmatchingCb(ctx: *anyopaque, guid: Guid) void {
@@ -986,6 +1016,19 @@ pub const DataWriterImpl = struct {
         self.mu.lock();
         defer self.mu.unlock();
         self.publicationMatchedLocked(self.subscriptionHandleLocked(guid), false);
+        if (self.has_match_cb.load(.acquire)) {
+            self.pending_match_events.append(self.alloc, .{
+                .kind = .match,
+                .guid = guid,
+                .ready = false,
+            }) catch {};
+        }
+    }
+
+    fn rememberSubscriptionLocked(self: *Self, guid: Guid, handle: DDS.InstanceHandle_t) void {
+        // Out of memory, the reader is named HANDLE_NIL.
+        self.subscription_handles.put(self.alloc, guid, handle) catch return;
+        if (handle != DDS.HANDLE_NIL) self.subscription_guids.put(self.alloc, handle, guid) catch {};
     }
 
     /// `subscriptionHandleLocked`, taking `mu`.
@@ -1000,18 +1043,12 @@ pub const DataWriterImpl = struct {
         return self.subscription_handles.get(guid) orelse DDS.HANDLE_NIL;
     }
 
-    /// The matched reader that `handle` names, if any.
+    /// The reader `handle` names, matched now or before.
     pub fn matchedSubscriptionGuid(self: *Self, handle: DDS.InstanceHandle_t) ?Guid {
         if (handle == DDS.HANDLE_NIL) return null;
-        var guids: std.ArrayListUnmanaged(Guid) = .empty;
-        defer guids.deinit(self.alloc);
-        self.proto_writer.listMatchedReaders(self.alloc, &guids) catch return null;
         self.mu.lock();
         defer self.mu.unlock();
-        for (guids.items) |guid| {
-            if (self.subscriptionHandleLocked(guid) == handle) return guid;
-        }
-        return null;
+        return self.subscription_guids.get(handle);
     }
 
     /// Caller holds `mu`.
@@ -1037,6 +1074,7 @@ pub const DataWriterImpl = struct {
         if (!self.quiesce.acquire()) return;
         defer self.quiesce.release(self, reallyDeinit);
         self.raise(DDS.PUBLICATION_MATCHED_STATUS);
+        self.flushPeerEvents(null);
     }
 
     /// For tests: a reader matched or unmatched, without its proxy, then
@@ -1185,16 +1223,41 @@ pub const DataWriterImpl = struct {
             const match_pending = self.status_changes & DDS.PUBLICATION_MATCHED_STATUS != 0;
             self.mu.unlock();
             if (match_pending) self.raise(DDS.PUBLICATION_MATCHED_STATUS);
+            self.flushPeerEvents(.{ .kind = .ready, .guid = reader_guid, .ready = true });
+            return;
         }
-        const event: listener_lane.ReadyEvent = .{ .guid = reader_guid, .ready = ready };
+        const event: listener_lane.ReadyEvent = .{ .kind = .ready, .guid = reader_guid, .ready = false };
+        const has_group = self.listeners.group != null;
+        if (has_group) self.match_event_mu.lock();
+        defer if (has_group) self.match_event_mu.unlock();
         if (!self.listeners.postReady(event)) dispatchReadyFn(self, event);
+    }
+
+    /// Drains pending per-peer match transitions (and, when `ready_event` is
+    /// non-null, appends it strictly after them) onto `self.listeners`.
+    fn flushPeerEvents(self: *Self, ready_event: ?listener_lane.ReadyEvent) void {
+        const has_group = self.listeners.group != null;
+        if (has_group) self.match_event_mu.lock();
+        defer if (has_group) self.match_event_mu.unlock();
+        var batch: std.ArrayListUnmanaged(listener_lane.ReadyEvent) = .empty;
+        defer batch.deinit(self.alloc);
+        self.mu.lock();
+        batch = self.pending_match_events;
+        self.pending_match_events = .empty;
+        self.mu.unlock();
+        for (batch.items) |ev| if (!self.listeners.postReady(ev)) dispatchReadyFn(self, ev);
+        if (ready_event) |ev| if (!self.listeners.postReady(ev)) dispatchReadyFn(self, ev);
     }
 
     fn dispatchReadyFn(ctx: *anyopaque, event: listener_lane.ReadyEvent) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         const box = self.acquireListenerEx();
         defer box.releaseRef(self.alloc);
-        if (box.listener.on_reliable_reader_ready) |cb| {
+        const maybe_cb = switch (event.kind) {
+            .ready => box.listener.on_reliable_reader_ready,
+            .match => box.listener.on_reader_match_changed,
+        };
+        if (maybe_cb) |cb| {
             if (!listener_lane.admit(box)) return;
             listener_box_mod.enterCall();
             defer listener_box_mod.leaveCall();
@@ -1238,6 +1301,7 @@ pub const DataWriterImpl = struct {
         // old one stays installed and this one is released.
         const new_box = ListenerBox(ZZDDS.DataWriterListenerEx).adopt(self.alloc, new_listener_ex) catch return DDS.RETCODE_OUT_OF_RESOURCES;
         const upto = self.retired_listeners.install(&self.listener_mu, &self.listener_ex_box, new_box);
+        self.has_match_cb.store(new_listener_ex.on_reader_match_changed != null, .release);
         @atomicStore(DDS.StatusMask, &self.listener_mask, mask, .monotonic);
         // From application code, returns once no callback uses what it
         // replaced (docs/design/concurrency/listeners.md#replacement-completion).
