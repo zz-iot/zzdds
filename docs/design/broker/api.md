@@ -180,8 +180,22 @@ with LIMIT, and the client retries. The client grants each participant the remai
 time, shortened for a 0.1% clock-rate tolerance. A remote participant reaches discovery
 only while it holds a grant, and leaves it when the grant lapses, though the view keeps
 its records; a later grant brings it back. That client needs one address, `udp://` or `tcp://`, IPv4 or IPv6, and the
-whole view; either startup policy (`src/dcps/factory.zig` runs
-REQUIRE_READY's startup wait). It announces its service capabilities
+whole view or its topic candidates (`BROKER_VIEW_TOPIC_CANDIDATES`, feature 1, which it
+advertises and then requires, with no fallback to the whole view: a broker not offering
+the feature fails admission as incompatible, and one offering it without the view mode
+refuses the registration). In a topic-candidate view (`src/broker/view_feed.zig`) the broker shows
+another origin's endpoint only while the client's own inventory has an endpoint of the
+opposite direction on its topic, and an origin's participant only while one of its
+endpoints is shown. Filtering keeps what may match: another origin's endpoint record
+without a readable topic name is always shown, and one of the client's own without one
+makes every opposite-direction endpoint a candidate. As the client's endpoints come and
+go, the broker sends the newly matching records and withdraws, with
+`REASON_VIEW_INTEREST`, those no longer matching; freshness markers cover the
+participants shown. An interest change bringing more records than the broker holds
+unacknowledged (`max_pending_deltas`) invalidates the view, and the client requests it
+anew. Topic/partition candidates are not yet served: the broker refuses to be
+configured to offer them, and the client to request them. Either startup policy runs
+(`src/dcps/factory.zig` runs REQUIRE_READY's startup wait). It announces its service capabilities
 in SPDP. Over UDP it sends the directed request from the metatraffic unicast port, on the
 address's family, where SPDP already ignores service introductions; over TCP it
 connects on a transport of its own. Creation fails, with a logged reason, for any other resolved

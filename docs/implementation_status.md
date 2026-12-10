@@ -25,7 +25,7 @@ design decisions with rationale.
 | `SpdpSedpDiscovery` (SPDP + SEDP over UDP) | Complete | `src/discovery/spdp.zig`, `sedp.zig` |
 | `DirectDiscovery` (in-process, synchronous) | Complete | `src/discovery/direct.zig` |
 | Static config discovery | Not implemented | — |
-| Centralized broker discovery | Partial: a participant beside SPDP is admitted by the broker over one UDP or TCP address, IPv4 or IPv6, uploads its inventory, installs the broker's view into discovery, keeping remote participants only while the broker's freshness markers hold them, and reports readiness (`wait_discovery_ready`, `get_discovery_status`, `set_discovery_listener`); a lost session is re-admitted afresh; broker-only discovery (`DISCOVERY_BROKER`) runs, its own endpoints matching with the broker out; WLP does not yet reach participants known only through the broker | `src/broker/` |
+| Centralized broker discovery | Partial: a participant beside SPDP is admitted by the broker over one UDP or TCP address, IPv4 or IPv6, uploads its inventory, installs the broker's view into discovery, keeping remote participants only while the broker's freshness markers hold them, and reports readiness (`wait_discovery_ready`, `get_discovery_status`, `set_discovery_listener`); a lost session is re-admitted afresh; broker-only discovery (`DISCOVERY_BROKER`) runs, its own endpoints matching with the broker out; the view can be narrowed to topic candidates (`BROKER_VIEW_TOPIC_CANDIDATES`), not yet to topic/partition candidates; WLP does not yet reach participants known only through the broker | `src/broker/` |
 | mDNS / DNS-SD discovery | Not implemented | Extension point only |
 
 ## RTPS Protocol

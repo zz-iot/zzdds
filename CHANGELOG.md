@@ -10,6 +10,14 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-10
 
+- Broker topic candidates: `discovery.broker.view = BROKER_VIEW_TOPIC_CANDIDATES` is now
+  supported. The participant's broker client advertises and requires the topic-candidate
+  feature, and the broker sends it only other origins' endpoints whose topic the
+  participant has an endpoint on in the opposite direction, plus their participants. As
+  the participant creates or deletes endpoints, matching records arrive or are
+  withdrawn. Endpoint records without a readable topic name are kept as candidates. A
+  broker that does not serve the view refuses the participant; there is no fallback to
+  the whole view. `BROKER_VIEW_TOPIC_PARTITION_CANDIDATES` is still refused.
 - Broker-only discovery: a participant configured with `DISCOVERY_BROKER` (or peer
   discovery off with the broker enabled) is now created. SPDP announces to no one and
   ignores what peers announce, so remote participants come only from the broker's

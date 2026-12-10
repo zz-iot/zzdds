@@ -66,7 +66,11 @@ Forward-looking only: known gaps, planned features, and open design questions.
   aggregate freshness marker, which gates broker evidence and READY
   (`src/broker/freshness.zig`), and reconnect, a lost session re-admitted afresh
   (`src/broker/client_admission.zig`), and broker-only discovery, whose own endpoints
-  match with the broker out (`src/discovery/spdp.zig`). Next: candidate filtering.
+  match with the broker out (`src/discovery/spdp.zig`), and topic candidate views, the
+  broker sending each client only the endpoints matching its own topics
+  (`src/broker/view_feed.zig`). Next: topic/partition candidate views. Later: one
+  topic index shared by every candidate view, rather than each session's own copy of
+  the other origins' endpoints.
   Gaps: WLP does not reach participants known only through the broker, so their
   MANUAL_BY_PARTICIPANT (and idle best-effort AUTOMATIC) writers' liveliness is not
   asserted to readers here, nor ours to theirs; a later, shorter SPDP
