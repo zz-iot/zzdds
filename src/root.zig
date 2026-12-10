@@ -213,6 +213,7 @@ test {
     _ = @import("broker/origin_store.zig");
     _ = @import("broker/origin_upload.zig");
     _ = @import("broker/view_feed.zig");
+    _ = @import("broker/freshness.zig");
     _ = @import("broker/view_stage.zig");
     _ = @import("broker/participant_client.zig");
     _ = @import("broker/discovery_status.zig");

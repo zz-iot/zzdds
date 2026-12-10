@@ -146,8 +146,8 @@ reconciles with what SPDP and SEDP find
 (`src/broker/participant_client.zig`, `src/broker/established.zig`,
 `src/discovery/source_gate.zig`). `wait_discovery_ready`, `get_discovery_status` and the discovery status listener are
 implemented as specified below (`src/broker/discovery_status.zig`,
-`src/dcps/participant.zig`), except that READY does not yet require the aggregate
-freshness marker, and a lost session reports FAILED, since nothing reconnects it yet:
+`src/dcps/participant.zig`), except that a lost session reports FAILED, since nothing
+reconnects it yet:
 with TRANSPORT_FAILURE when its path closes, with TIMEOUT when the broker stops
 challenging its lease. Each confirmed registration holds an
 [origin lease](protocol.md#origin-lease-renewal): the broker challenges it every third of
@@ -159,7 +159,18 @@ the broker cannot challenge before it confirms. The lease is capped by the parti
 lease the client's SPDP sample advertises (the client refuses an ACCEPT exceeding it),
 and a participant whose SPDP lease is below the broker's shortest is refused as
 UNSUPPORTED; a later, shorter SPDP lease does not yet cap an existing registration's
-deadline. That client needs one address, `udp://` or `tcp://`, IPv4 or IPv6, and the
+deadline. READY also needs an
+[aggregate freshness marker](protocol.md#ordered-aggregate-freshness-revision) applied to
+the installed view (`src/broker/freshness.zig`). The client queries once the view
+installs, again when a participant joins it, and again halfway to the soonest deadline
+the last marker granted (at least 250 ms apart; an unanswered query is abandoned after
+5 s). The broker answers with a common horizon up to its longest lease and an exception
+for each participant below it, within the client's exception count and marker byte
+budget. It answers queries for one view at most every 100 ms; a sooner one is refused
+with LIMIT, and the client retries. The client grants each participant the remaining lease from the query's send
+time, shortened for a 0.1% clock-rate tolerance. A remote participant reaches discovery
+only while it holds a grant, and leaves it when the grant lapses, though the view keeps
+its records; a later grant brings it back. That client needs one address, `udp://` or `tcp://`, IPv4 or IPv6, and the
 whole view; either startup policy (`src/dcps/factory.zig` runs
 REQUIRE_READY's startup wait). It announces its service capabilities
 in SPDP. Over UDP it sends the directed request from the metatraffic unicast port, on the

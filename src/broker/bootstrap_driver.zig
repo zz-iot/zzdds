@@ -27,6 +27,7 @@ const bootstrap = @import("bootstrap_rtps.zig");
 const established = @import("established.zig");
 const origin_store = @import("origin_store.zig");
 const view_feed = @import("view_feed.zig");
+const freshness = @import("freshness.zig");
 const parser = @import("../rtps/message/parser.zig");
 const tr = @import("../transport/interface.zig");
 const QueuedReceive = @import("../transport/queued_receive.zig").QueuedReceive;
@@ -587,6 +588,10 @@ pub const ServerDriver = struct {
         /// Deltas a session's view holds unacknowledged; past them, or the
         /// client's view bytes, it is resynced.
         max_pending_deltas: u32 = 256,
+        /// What a freshness marker grants an origin whose records the owner
+        /// committed to `store` itself, under no registration (a bridge, or
+        /// a test): zero leaves it inactive at every client.
+        unregistered_lease_ns: u64 = 0,
         seed: ?Seed = null,
     };
 
@@ -888,7 +893,8 @@ pub const ServerDriver = struct {
         };
     }
 
-    /// A confirmed session's VIEW_REQUEST, APPLIED or RESYNC_REQUIRED.
+    /// A confirmed session's VIEW_REQUEST, APPLIED, RESYNC_REQUIRED or
+    /// FRESHNESS_QUERY.
     fn onView(self: *ServerDriver, session: *Session, frame: wire.Frame) void {
         const feed = &(session.feed orelse return);
         const env = wire.decodeEnvelope(frame) catch return;
@@ -921,11 +927,62 @@ pub const ServerDriver = struct {
                 feed.onResync(v.view_generation);
                 break :blk true;
             },
+            .freshness_query => blk: {
+                var v: wire.schema.FreshnessQuery.View = .{};
+                env.decodeBody(wire.schema.FreshnessQuery, &v, std.mem.Allocator.failing) catch break :blk true;
+                break :blk if (self.onFreshnessQuery(session, env.request_id, .{ .view_generation = v.view_generation, .challenge_nonce = v.challenge_nonce }, out)) |_| true else |_| false;
+            },
             else => true,
         };
         // Without memory for its view's frames, the session cannot go on.
         if (!ok) _ = self.server.close(session.token);
         self.deliver(session, &state, &control);
+    }
+
+    /// Captures the participants `session`'s view shows, each with what
+    /// remains of its registration's lease, for the feed's marker. Its
+    /// receive has already expired what was due, and withdrawn it ahead. A
+    /// query the feed would not answer with a marker captures nothing.
+    fn onFreshnessQuery(self: *ServerDriver, session: *Session, request_id: wire.schema.Id128, query: wire.schema.FreshnessQuery, out: view_feed.Out) error{OutOfMemory}!void {
+        const feed = &session.feed.?;
+        const reg = self.server.registration(session.token) orelse return;
+        const now = self.pump.now();
+        const limits = reg.client_receive_limits;
+        const bounds: freshness.Bounds = .{
+            .max_exceptions = limits.maximum_freshness_exceptions,
+            .max_marker_bytes = limits.maximum_freshness_marker_bytes,
+            .max_frame_bytes = limits.maximum_frame_bytes,
+            .target_ns = self.config.admission.max_lease_ns,
+        };
+        if (!feed.takesQuery(query, now)) return feed.onFreshnessQuery(request_id, query, now, &.{}, bounds, out);
+        var deadlines = try self.originDeadlines();
+        defer deadlines.deinit(self.alloc);
+        var members: std.ArrayList(freshness.Member) = .empty;
+        defer members.deinit(self.alloc);
+        var it = self.store.entries.iterator();
+        while (it.next()) |e| {
+            const k = e.key_ptr.*;
+            if (k.kind != .participant or e.value_ptr.change != .upsert or !feed.shows(k)) continue;
+            const origin: freshness.Origin = .{ .participant_guid = k.participant_guid, .incarnation = k.incarnation };
+            try members.append(self.alloc, .{
+                .origin = origin,
+                .remaining_ns = if (deadlines.get(origin)) |at| at -| now else self.config.unregistered_lease_ns,
+            });
+        }
+        try feed.onFreshnessQuery(request_id, query, now, members.items, bounds, out);
+    }
+
+    /// Each confirmed registration's origin deadline, by its origin.
+    fn originDeadlines(self: *const ServerDriver) error{OutOfMemory}!std.AutoHashMapUnmanaged(freshness.Origin, u64) {
+        var map: std.AutoHashMapUnmanaged(freshness.Origin, u64) = .empty;
+        errdefer map.deinit(self.alloc);
+        for (self.sessions) |*s| {
+            if (s.streams == null) continue;
+            const r = self.server.registration(s.token) orelse continue;
+            if (!r.confirmed) continue;
+            try map.put(self.alloc, .{ .participant_guid = r.participant_guid, .incarnation = r.incarnation_id }, r.origin_deadline);
+        }
+        return map;
     }
 
     /// An established frame from a session's client. The first valid
@@ -1579,6 +1636,14 @@ test "a confirmed session holds its origin lease through the client's proofs; un
         if (mp.runtime.clock.nowNs() >= committed_by) return error.NotCommitted;
         try mp.drive(100 * ms);
     }
+    // A marker grants its origin what remains of its registration's lease.
+    const now: u64 = @intCast(mp.runtime.clock.nowNs());
+    var deadlines = try server.originDeadlines();
+    defer deadlines.deinit(alloc);
+    try testing.expectEqual(@as(u32, 1), deadlines.count());
+    const at = deadlines.get(.{ .participant_guid = identity.participant_guid, .incarnation = identity.incarnation }).?;
+    try testing.expectEqual(server.server.registration(token).?.origin_deadline, at);
+    try testing.expect(at > now and at - now <= 2 * sec);
 
     // Unproved, the broker withdraws it, and its streams; the exact deadline
     // is server_admission's to pin, this bound only that it happens.

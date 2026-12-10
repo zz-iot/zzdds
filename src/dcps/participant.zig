@@ -1964,7 +1964,7 @@ pub const DomainParticipantImpl = struct {
         };
         // What the broker's view holds goes to discovery, reconciled there
         // with what discovery itself finds. Set before the client runs.
-        if (self.discovery.takesBrokerEvidence()) client.view.observer = .{ .ctx = self, .changed = brokerViewChanged };
+        if (self.discovery.takesBrokerEvidence()) client.observer = .{ .ctx = self, .changed = brokerViewChanged };
         // Local endpoint changes follow to the broker from here; what
         // committed before is in the inventory cut.
         self.broker_mu.lock();

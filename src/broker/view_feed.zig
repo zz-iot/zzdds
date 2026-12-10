@@ -21,6 +21,7 @@ const std = @import("std");
 const wire = @import("wire.zig");
 const record = @import("origin_record.zig");
 const origin_store = @import("origin_store.zig");
+const freshness = @import("freshness.zig");
 
 const schema = wire.schema;
 const Key = record.Key;
@@ -62,6 +63,11 @@ pub const Request = struct {
 /// invalidated one for capacity.
 pub const resync_retry_ns: u64 = 250 * std.time.ns_per_ms;
 
+/// The least time between the freshness queries a view answers: one
+/// sooner is refused with LIMIT, so a client cannot make the broker
+/// capture its view without bound.
+pub const min_query_gap_ns: u64 = 100 * std.time.ns_per_ms;
+
 pub const Feed = struct {
     alloc: std.mem.Allocator,
     /// The session's own participant: its origin's records are left out.
@@ -77,6 +83,9 @@ pub const Feed = struct {
     last_request: schema.Id128 = @splat(0),
     last_body: ?Request = null,
     view: ?View = null,
+    /// When the view last admitted a freshness query to capture, marker or
+    /// not.
+    last_query_at: ?u64 = null,
 
     const View = struct {
         generation: u64,
@@ -191,9 +200,12 @@ pub const Feed = struct {
             .ready_through_delivery_seq = 0,
         }));
         self.view = .{ .generation = gen, .cut = store.cut };
+        // A new view's first query is not held to the old one's gap.
+        self.last_query_at = null;
     }
 
-    fn shows(self: *const Feed, key: Key) bool {
+    /// Whether the view shows `key`: every origin but the session's own.
+    pub fn shows(self: *const Feed, key: Key) bool {
         return !std.mem.eql(u8, &key.participant_guid, &self.owner);
     }
 
@@ -265,6 +277,50 @@ pub const Feed = struct {
         for (v.pending.items[0..n]) |b| v.pending_bytes -= b;
         v.pending.replaceRangeAssumeCapacity(0, n, &.{});
         v.applied = applied.applied_delivery_seq;
+    }
+
+    /// Whether a FRESHNESS_QUERY for the current view at `now` would be
+    /// answered with a marker, so is worth the caller's capture.
+    pub fn takesQuery(self: *const Feed, query: schema.FreshnessQuery, now: u64) bool {
+        const v = self.view orelse return false;
+        if (query.view_generation != v.generation) return false;
+        const last = self.last_query_at orelse return true;
+        return now -| last >= min_query_gap_ns;
+    }
+
+    /// FRESHNESS_QUERY at `now`: a marker of `members`, the view's
+    /// participants as the caller captured them with expiries already
+    /// applied, goes on STATE after every delta sent so far. A query for
+    /// another generation, or before any view, is ignored: the client's
+    /// times out. One within `min_query_gap_ns` of the last admitted is
+    /// refused with LIMIT, to retry later; a zero nonce, or a marker the
+    /// client's bounds cannot hold, is refused for good. `members` is
+    /// sorted in place.
+    pub fn onFreshnessQuery(self: *Feed, request_id: schema.Id128, query: schema.FreshnessQuery, now: u64, members: []freshness.Member, bounds: freshness.Bounds, out: Out) error{OutOfMemory}!void {
+        const v = self.view orelse return;
+        if (query.view_generation != v.generation) return;
+        if (!self.takesQuery(query, now)) return self.fail(request_id, schema.ERROR_LIMIT, schema.RECOVERY_RETRY_SAME, out);
+        // Admitted: whatever comes of it counts against the gap.
+        self.last_query_at = now;
+        if (std.mem.allEqual(u8, &query.challenge_nonce, 0)) return self.fail(request_id, schema.ERROR_MALFORMED, schema.RECOVERY_TERMINAL, out);
+        const c = freshness.capture(members, bounds) catch return self.fail(request_id, schema.ERROR_LIMIT, schema.RECOVERY_TERMINAL, out);
+        var marker: schema.FreshnessMarker = .{
+            .view_generation = v.generation,
+            .challenge_nonce = query.challenge_nonce,
+            .view_delivery_seq = v.next_seq - 1,
+            .common_remaining_lease_ns = c.horizon_ns,
+        };
+        for (c.exceptions) |m| marker.exceptions.appendAssumeCapacity(.{
+            .participant_guid = m.origin.participant_guid,
+            .incarnation_id = m.origin.incarnation,
+            .remaining_lease_ns = m.remaining_ns,
+        });
+        try out.state.ensureUnusedCapacity(self.alloc, 1);
+        const buf = try self.alloc.alloc(u8, @intCast(freshness.markerFrameLen(c.exceptions.len)));
+        errdefer self.alloc.free(buf);
+        const frame = wire.writeEnvelope(buf, .freshness_marker, self.request(), &.{}, marker) catch unreachable; // Sized for it.
+        std.debug.assert(frame.len == buf.len);
+        out.state.appendAssumeCapacity(buf);
     }
 
     /// The client's RESYNC_REQUIRED: it abandoned the view, whose work is
@@ -762,4 +818,109 @@ test "a delta that cannot be made, nor its RESYNC_REQUIRED, leaves no view to co
     try testing.expectEqual(@as(?u64, null), feed.generation());
     try feed.onChange(.{ .key = key, .kind = .upsert, .revision = 3, .bytes = p }, sent.out());
     try testing.expectEqual(@as(usize, 0), sent.state.items.len + sent.control.items.len);
+}
+
+test "a freshness marker follows the deltas sent, with the horizon and exceptions of its capture" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    try oa.inventory(&store, 1, &.{try oa.make(.participant, a, 1, .upsert, 0)});
+    var feed = Feed.init(testing.allocator, b, roomy, @splat(9));
+    defer feed.deinit();
+    var sent: Sent = .{};
+    defer sent.deinit();
+    var relay: Relay = .{ .feed = &feed, .sent = &sent };
+    store.observer = .{ .ctx = &relay, .changed = Relay.changed };
+    defer store.observer = null;
+    const bounds: freshness.Bounds = .{ .max_exceptions = 4, .max_marker_bytes = 4096, .max_frame_bytes = 8192, .target_ns = 10 };
+    const query: schema.FreshnessQuery = .{ .view_generation = 1, .challenge_nonce = @splat(5) };
+    var members = [_]freshness.Member{
+        .{ .origin = .{ .participant_guid = a, .incarnation = incarnation }, .remaining_ns = 20 },
+        .{ .origin = .{ .participant_guid = participantOf(3), .incarnation = incarnation }, .remaining_ns = 4 },
+    };
+    // Before any view: nothing.
+    try feed.onFreshnessQuery(@splat(1), query, 0, &members, bounds, sent.out());
+    try testing.expectEqual(@as(usize, 0), sent.state.items.len + sent.control.items.len);
+
+    try feed.onRequest(&store, @splat(1), viewAll(1), sent.out());
+    try oa.mutate(&store, try oa.make(.writer, endpointOf(a, 1), 2, .upsert, 0));
+    try feed.onFreshnessQuery(@splat(2), query, 0, &members, bounds, sent.out());
+    // BEGIN, RECORD, END, DELTA 1, then the marker.
+    try testing.expectEqual(@as(usize, 5), sent.state.items.len);
+    const frame = sent.state.items[4];
+    try testing.expectEqual(wire.Operation.freshness_marker, try Sent.op(frame));
+    var m: schema.FreshnessMarker.View = .{};
+    try Sent.decode(schema.FreshnessMarker, frame, &m);
+    try testing.expectEqual(@as(u64, 1), m.view_generation);
+    try testing.expectEqualSlices(u8, &query.challenge_nonce, &m.challenge_nonce);
+    try testing.expectEqual(@as(u64, 1), m.view_delivery_seq);
+    try testing.expectEqual(@as(u64, 10), m.common_remaining_lease_ns);
+    try testing.expectEqual(@as(usize, 1), m.exceptions.len);
+    try testing.expectEqualSlices(u8, &participantOf(3), &m.exceptions.slice()[0].participant_guid);
+    try testing.expectEqual(@as(u64, 4), m.exceptions.slice()[0].remaining_lease_ns);
+    try testing.expectEqual(@as(usize, 0), sent.control.items.len);
+    sent.clear();
+
+    // Another generation: ignored. One sooner than the gap after the last
+    // admitted: LIMIT, to retry. A zero nonce, or bounds that hold no
+    // marker: refused for good, though each counts against the gap.
+    const gap = min_query_gap_ns;
+    try testing.expect(!feed.takesQuery(.{ .view_generation = 2, .challenge_nonce = @splat(6) }, gap));
+    try feed.onFreshnessQuery(@splat(3), .{ .view_generation = 2, .challenge_nonce = @splat(6) }, gap, &members, bounds, sent.out());
+    try testing.expectEqual(@as(usize, 0), sent.state.items.len + sent.control.items.len);
+    try testing.expect(!feed.takesQuery(query, gap - 1));
+    try feed.onFreshnessQuery(@splat(5), .{ .view_generation = 1, .challenge_nonce = @splat(6) }, gap - 1, &members, bounds, sent.out());
+    try feed.onFreshnessQuery(@splat(4), .{ .view_generation = 1, .challenge_nonce = @splat(0) }, gap, &members, bounds, sent.out());
+    try testing.expect(!feed.takesQuery(query, gap + 1));
+    try feed.onFreshnessQuery(@splat(6), .{ .view_generation = 1, .challenge_nonce = @splat(6) }, gap + 1, &members, bounds, sent.out());
+    var tight = bounds;
+    tight.max_marker_bytes = freshness.markerBodyLen(0) - 1;
+    try feed.onFreshnessQuery(@splat(7), .{ .view_generation = 1, .challenge_nonce = @splat(8) }, 2 * gap, &members, tight, sent.out());
+    try testing.expect(!feed.takesQuery(query, 3 * gap - 1));
+    try testing.expectEqual(@as(usize, 0), sent.state.items.len);
+    try testing.expectEqual(@as(usize, 4), sent.control.items.len);
+    const codes = [_]struct { u16, u16, u8 }{
+        .{ schema.ERROR_LIMIT, schema.RECOVERY_RETRY_SAME, 5 },
+        .{ schema.ERROR_MALFORMED, schema.RECOVERY_TERMINAL, 4 },
+        .{ schema.ERROR_LIMIT, schema.RECOVERY_RETRY_SAME, 6 },
+        .{ schema.ERROR_LIMIT, schema.RECOVERY_TERMINAL, 7 },
+    };
+    for (sent.control.items, codes) |f, e| {
+        var err: schema.ErrorBody.View = .{};
+        try Sent.decode(schema.ErrorBody, f, &err);
+        try testing.expectEqual(e[0], err.error_code);
+        try testing.expectEqual(e[1], err.recovery_action);
+        try testing.expectEqualSlices(u8, &@as([16]u8, @splat(e[2])), &err.related_request);
+    }
+    sent.clear();
+    // Past the gap, answered again.
+    try testing.expect(feed.takesQuery(query, 3 * gap));
+    try feed.onFreshnessQuery(@splat(9), .{ .view_generation = 1, .challenge_nonce = @splat(9) }, 3 * gap, &members, bounds, sent.out());
+    try testing.expectEqual(@as(usize, 1), sent.state.items.len);
+    // A new view's first query is answered at once.
+    try feed.onRequest(&store, @splat(10), viewAll(2), sent.out());
+    sent.clear();
+    try feed.onFreshnessQuery(@splat(11), .{ .view_generation = 2, .challenge_nonce = @splat(9) }, 3 * gap + 1, &members, bounds, sent.out());
+    try testing.expectEqual(@as(usize, 1), sent.state.items.len);
+    try testing.expectEqual(wire.Operation.freshness_marker, try Sent.op(sent.state.items[0]));
+}
+
+test "a marker that cannot be allocated leaves nothing queued" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    var feed = Feed.init(testing.allocator, participantOf(2), roomy, @splat(9));
+    defer feed.deinit();
+    var sent: Sent = .{};
+    defer sent.deinit();
+    try feed.onRequest(&store, @splat(1), viewAll(1), sent.out());
+    sent.clear();
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    feed.alloc = failing.allocator();
+    defer feed.alloc = testing.allocator;
+    const bounds: freshness.Bounds = .{ .max_exceptions = 4, .max_marker_bytes = 4096, .max_frame_bytes = 8192, .target_ns = 10 };
+    try testing.expectError(error.OutOfMemory, feed.onFreshnessQuery(@splat(2), .{ .view_generation = 1, .challenge_nonce = @splat(5) }, 0, &.{}, bounds, sent.out()));
+    try testing.expectEqual(@as(usize, 0), sent.state.items.len);
 }
