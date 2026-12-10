@@ -87,7 +87,7 @@ pub const Client = struct {
     driver: *ClientDriver,
     /// For a TCP broker: the client's own transport, apart from user data.
     tcp: ?*TcpTransport = null,
-    /// Set once the broker's ACCEPT is validated.
+    /// Set while a session the broker's ACCEPT admitted holds.
     established: std.atomic.Value(bool) = .init(false),
     source: Source,
     participant_guid: [16]u8,
@@ -285,6 +285,7 @@ pub const Client = struct {
             .on_frame = .{ .ctx = self, .run = onFrame },
             .on_turn = .{ .ctx = self, .run = onTurn },
             .on_settled = .{ .ctx = self, .run = onSettled },
+            .on_lost = .{ .ctx = self, .run = onLost },
             .extra_queued = max_outstanding_mutations,
             .seed = params.seed,
         });
@@ -374,6 +375,9 @@ pub const Client = struct {
         self.broker_limits = session.broker_receive_limits;
         self.established.store(true, .release);
         log_mod.dcps.info("participant: admitted by the broker", .{});
+        // A new session's upload starts afresh.
+        self.retry_at = null;
+        self.retry_delay_ns = 0;
         self.drain();
         self.uploadCut();
         self.settle();
@@ -383,12 +387,28 @@ pub const Client = struct {
         std.debug.assert(generation == driver_mod.first_view_generation);
         self.view_request = self.driver.first_view_request;
         self.view_retry_at = null;
+        self.view_delay_ns = 0;
         // A new session's queries start over, and no marker of an earlier
         // one counts for its views.
         self.query = null;
         self.query_due = null;
         self.marker_generation = 0;
         self.refused_generation = 0;
+    }
+
+    /// In the driver's context: the session is lost. Nothing sent in it is
+    /// awaited, and the next session uploads a fresh inventory. What the
+    /// view installed stays, its participants in discovery while their
+    /// grants last, until the next session's first snapshot replaces it.
+    fn onLost(ctx: *anyopaque) void {
+        const self: *Client = @ptrCast(@alignCast(ctx));
+        self.established.store(false, .release);
+        self.upload.lose();
+        self.retry_at = null;
+        self.view.abandon(self.view.generation);
+        self.view_retry_at = null;
+        self.query = null;
+        self.query_due = null;
     }
 
     /// In the driver's context: the queued changes go to the upload, and a
@@ -456,9 +476,11 @@ pub const Client = struct {
     }
 
     /// A failed upload with no result awaited is retried after a delay
-    /// that grows with each failure in a row.
+    /// that grows with each failure in a row; without a session, by the
+    /// next one's inventory.
     fn settle(self: *Client) void {
         if (self.upload.state != .failed or self.upload.outstanding.count() != 0 or self.retry_at != null) return;
+        if (self.driver.streams == null) return;
         self.retry_at = self.driver.nowNs() +| self.retry_delay_ns;
         self.retry_delay_ns = std.math.clamp(self.retry_delay_ns *| 2, min_retry_delay_ns, max_retry_delay_ns);
     }
@@ -868,11 +890,8 @@ pub const Client = struct {
                 s.retry_pending = true;
             },
             .failed => s.phase = .failed,
-            // Nothing reconnects a lost session yet.
-            .established => if (self.driver.streams == null) {
-                s.phase = .failed;
-                s.failure = if (self.driver.lease_lapsed) .timeout else .transport_failure;
-            } else {
+            // A lost session is no longer established: admission backs off.
+            .established => {
                 const session = admission.session();
                 s.has_session = true;
                 s.broker_epoch = session.broker_epoch;
@@ -898,6 +917,7 @@ pub const Client = struct {
             .none => .no_failure,
             .transaction_expired => .timeout,
             .path_closed => .transport_failure,
+            .lease_lapsed => .timeout,
             // The rest by name.
             inline else => |tag| @field(discovery_status.Failure, @tagName(tag)),
         };

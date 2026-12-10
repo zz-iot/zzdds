@@ -10,6 +10,13 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-10
 
+- Broker reconnect: a participant whose broker session is lost (its path closes, or
+  the broker stops challenging its lease) no longer reports FAILED. It reports BACKOFF
+  with TRANSPORT_FAILURE or TIMEOUT, retries admission afresh with backoff, and once
+  re-admitted uploads a fresh inventory and installs the broker's view anew, becoming
+  READY again with a new marker. Meanwhile remote participants known through the
+  broker stay in discovery only while their freshness grants last, and a readiness wait
+  follows the recovery to its deadline.
 - Broker freshness: a participant's broker client asks for a freshness marker once
   the broker's view installs, when a participant joins it, and again halfway to the
   soonest deadline the last marker granted. The broker answers with how long each

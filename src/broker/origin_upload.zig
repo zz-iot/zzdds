@@ -65,6 +65,7 @@ pub const Upload = struct {
     end_request: schema.Id128 = @splat(0),
     /// The revision the broker has, or will have, of each entity: the
     /// current cut's, then each MUTATE's. A removal sent drops the entity.
+    /// Once the upload fails, the local changes since, unsent.
     in_cut: std.AutoHashMapUnmanaged(Key, u64) = .empty,
     /// Changes held, by entity, in the order made, each owned.
     held: std.AutoArrayHashMapUnmanaged(Key, Held) = .empty,
@@ -76,6 +77,10 @@ pub const Upload = struct {
     /// Refused records `rejected` had no room for: counted apart, perhaps
     /// a record twice, rather than not at all.
     rejected_unrecorded: u64 = 0,
+    /// The session was lost: the broker has none of the records, all
+    /// pending until a fresh cut. Once the upload fails, `in_cut` follows
+    /// the local changes.
+    lost: bool = false,
 
     const Held = struct { revision: u64, change: record.ChangeKind, bytes: []u8 };
     const Sent = struct { key: Key, revision: u64 };
@@ -147,6 +152,7 @@ pub const Upload = struct {
         // Committed to this cut from here.
         self.in_cut.deinit(self.alloc);
         self.in_cut = in_cut;
+        self.lost = false;
         self.generation = generation;
         self.end_request = end_request;
         self.state = .uploading;
@@ -159,7 +165,16 @@ pub const Upload = struct {
     /// changes, the upload fails (`error.Overflow`) and drops them: a fresh
     /// cut covers them.
     pub fn change(self: *Upload, c: Change, out: *Frames) error{ OutOfMemory, FrameTooLarge, Overflow }!void {
-        if (self.state == .failed) return;
+        if (self.state == .failed) {
+            // Not sent: the next cut covers it. Tracked, best effort, for
+            // the count should the session be lost before then.
+            if (self.in_cut.get(c.key)) |rev| if (c.revision <= rev) return;
+            switch (c.change) {
+                .upsert => self.in_cut.put(self.alloc, c.key, c.revision) catch {},
+                .remove => _ = self.in_cut.remove(c.key),
+            }
+            return;
+        }
         if (self.held.getPtr(c.key)) |h| {
             if (c.revision <= h.revision) return;
             // Created after the cut and removed before the gate opened:
@@ -228,6 +243,19 @@ pub const Upload = struct {
         self.outstanding.clearRetainingCapacity();
     }
 
+    /// The session is lost, and the broker's copy with it: as `abandon`,
+    /// and every local record is pending until a fresh cut commits.
+    pub fn lose(self: *Upload) void {
+        // What the broker was sent or held: the local records, as far as
+        // the upload knows them.
+        for (self.held.keys(), self.held.values()) |k, h| switch (h.change) {
+            .upsert => self.in_cut.put(self.alloc, k, h.revision) catch {},
+            .remove => _ = self.in_cut.remove(k),
+        };
+        self.abandon();
+        self.lost = true;
+    }
+
     /// A COMMIT. The current inventory's opens the gate and sends what was
     /// held; a mutation's resolves it. Another is stale, and ignored.
     pub fn onCommit(self: *Upload, reply: schema.CommitReply, out: *Frames) error{ OutOfMemory, FrameTooLarge }!void {
@@ -280,7 +308,7 @@ pub const Upload = struct {
     /// the broker refused, each record counted once.
     pub fn pendingRecords(self: *const Upload) u64 {
         var n: u64 = self.rejectedRecords();
-        if (self.state == .uploading) {
+        if (self.state == .uploading or self.lost) {
             var keys = self.in_cut.keyIterator();
             while (keys.next()) |k| {
                 if (!self.rejected.contains(k.*)) n += 1;
@@ -306,7 +334,7 @@ pub const Upload = struct {
     /// Whether `key` is counted already as refused or in the inventory
     /// awaiting its COMMIT.
     fn counted(self: *const Upload, key: Key) bool {
-        return self.rejected.contains(key) or (self.state == .uploading and self.in_cut.contains(key));
+        return self.rejected.contains(key) or ((self.state == .uploading or self.lost) and self.in_cut.contains(key));
     }
 
     /// Whether no MUTATE awaits its result, and the gate is open.
@@ -759,6 +787,55 @@ test "pending records count each entity once, and refused ones stay until an inv
     try up.onCommit(.{ .related_request = up.end_request, .commit_kind = schema.COMMIT_INVENTORY, .store_cut = 2, .inventory_generation = up.generation, .entity = .{}, .origin_revision = 0 }, &frames);
     try testing.expectEqual(@as(u64, 0), up.rejectedRecords());
     try testing.expectEqual(@as(u64, 0), up.pendingRecords());
+}
+
+test "a lost session leaves every local record pending, following the changes made meanwhile, until a fresh cut" {
+    var made: Made = .{};
+    defer made.deinit();
+    var up = Upload.init(testing.allocator, @splat(0xac), 8, 1);
+    defer up.deinit();
+    var frames: Frames = .empty;
+    defer freeFrames(testing.allocator, &frames);
+    const p = try made.change(.participant, participant_guid, 1, .upsert);
+    const w1 = try made.change(.writer, endpointGuid(1, 2), 2, .upsert);
+    const cut = try made.cut(&.{ p, w1 });
+    defer cut.deinit(testing.allocator);
+    try up.begin(&cut, &frames);
+    try up.onCommit(.{ .related_request = up.end_request, .commit_kind = schema.COMMIT_INVENTORY, .store_cut = 1, .inventory_generation = up.generation, .entity = .{}, .origin_revision = 0 }, &frames);
+    // One MUTATE outstanding, one held behind it.
+    try up.change(try made.change(.reader, endpointGuid(2, 7), 3, .upsert), &frames);
+    try up.change(try made.change(.reader, endpointGuid(3, 7), 4, .upsert), &frames);
+    try testing.expectEqual(@as(usize, 1), up.outstanding.count());
+    try testing.expectEqual(@as(usize, 1), up.held.count());
+    try testing.expectEqual(@as(u64, 2), up.pendingRecords());
+
+    // Lost: all four are pending, none awaited.
+    const sent = frames.items.len;
+    up.lose();
+    try testing.expectEqual(State.failed, up.state);
+    try testing.expectEqual(@as(usize, 0), up.outstanding.count() + up.held.count());
+    try testing.expectEqual(@as(u64, 4), up.pendingRecords());
+    // Meanwhile: one created, one removed, one changed.
+    try up.change(try made.change(.writer, endpointGuid(4, 2), 5, .upsert), &frames);
+    try up.change(try made.change(.writer, endpointGuid(1, 2), 6, .remove), &frames);
+    try up.change(try made.change(.participant, participant_guid, 7, .upsert), &frames);
+    // Nothing sent: a fresh cut covers them.
+    try testing.expectEqual(sent, frames.items.len);
+    try testing.expectEqual(@as(u64, 4), up.pendingRecords());
+    // The next session's cut covers them; once it commits, none.
+    try up.begin(&cut, &frames);
+    try testing.expect(!up.lost);
+    try testing.expectEqual(@as(u64, 2), up.pendingRecords());
+    try up.onCommit(.{ .related_request = up.end_request, .commit_kind = schema.COMMIT_INVENTORY, .store_cut = 2, .inventory_generation = up.generation, .entity = .{}, .origin_revision = 0 }, &frames);
+    try testing.expectEqual(@as(u64, 0), up.pendingRecords());
+
+    // Failed before the loss: a change made in between is counted too.
+    up.fail();
+    const unsent = frames.items.len;
+    try up.change(try made.change(.reader, endpointGuid(5, 7), 8, .upsert), &frames);
+    try testing.expectEqual(unsent, frames.items.len);
+    up.lose();
+    try testing.expectEqual(@as(u64, 3), up.pendingRecords());
 }
 
 test "a refused record there is no room to remember is still counted" {

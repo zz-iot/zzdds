@@ -204,6 +204,10 @@ pub const ClientDriver = struct {
         /// Called in the driver's context at the end of everything it
         /// runs there: timer turns, receives and channel closes.
         on_settled: ?Notify = null,
+        /// Called in the driver's context once an established session is
+        /// lost, its streams and channel gone: admission backs off, and a
+        /// fresh attempt follows.
+        on_lost: ?Notify = null,
         /// Frames each class queues past the writer's room, beyond an
         /// inventory's: the broker's `maximum_records`, its BEGIN and END.
         extra_queued: u32 = 0,
@@ -272,8 +276,9 @@ pub const ClientDriver = struct {
     /// Unchallenged by then, the broker has withdrawn the registration, or
     /// cannot reach the client.
     lease_deadline: ?u64 = null,
-    /// The session was lost to its lease lapsing, not its path closing.
-    lease_lapsed: bool = false,
+    /// Lease challenges heard in the session. The broker sends the first
+    /// at confirmation: the second, a renewal period on, proves it lasts.
+    challenges: u32 = 0,
 
     pub const CreateError = bootstrap.WriteError || error{ UnsupportedEndian, MessageTooLarge, OutOfMemory };
 
@@ -378,12 +383,18 @@ pub const ClientDriver = struct {
 
     /// No challenge came for a whole lease: the session is lost, and its
     /// channel is closed (over TCP, the broker sees its connection go).
-    /// Nothing reconnects it yet.
     fn leaseLapsed(self: *ClientDriver) void {
-        log_mod.dcps.warn("participant: heard no broker lease challenge for a lease; the session is lost", .{});
-        self.lease_lapsed = true;
-        self.dropChannel();
+        log_mod.dcps.warn("participant: heard no broker lease challenge for a lease; the session is lost, and admission starts afresh", .{});
+        self.loseSession(.lease_lapsed);
+    }
+
+    /// The established session's streams and channel go, and admission
+    /// backs off for a fresh attempt, on a path of its own.
+    fn loseSession(self: *ClientDriver, failure: client_admission.Failure) void {
         self.dropStreams();
+        self.dropChannel();
+        _ = self.client.sessionLost(self.pump.now(), failure);
+        if (self.config.on_lost) |h| h.run(h.ctx);
     }
 
     fn settled(self: *ClientDriver) void {
@@ -415,9 +426,10 @@ pub const ClientDriver = struct {
         self.channel_fresh = false;
     }
 
-    /// The current attempt's path closed: it ends, and the next opens
-    /// another after backoff.
+    /// The current attempt's or session's path closed: it ends, and the
+    /// next attempt opens another after backoff.
     fn pathLost(self: *ClientDriver) void {
+        if (self.client.phase == .established) return self.loseSession(.path_closed);
         self.dropChannel();
         _ = self.client.pathClosed(self.pump.now());
     }
@@ -426,9 +438,6 @@ pub const ClientDriver = struct {
         const self: *ClientDriver = @ptrCast(@alignCast(ctx));
         if (!self.opened.load(.acquire)) return;
         if (channel.isNone() or !std.meta.eql(channel, self.channel)) return;
-        // An established session's streams go with its path. Nothing
-        // reconnects it yet.
-        self.dropStreams();
         defer self.settled();
         if (self.client.phase == .idle) {
             // Before the first attempt: it opens another channel when its
@@ -488,18 +497,19 @@ pub const ClientDriver = struct {
                 self.send(bootstrap.writeIntroduction(self.out, self.local_prefix, self.broker_prefix, self.introduction_sn, frame) catch unreachable);
             },
             .established => {
-                self.establish(self.client.session());
+                if (!self.establish(self.client.session())) return;
                 if (self.config.on_established) |cb| cb.run(cb.ctx, self.client.session());
             },
         }
     }
 
     /// Installs the session's streams on the admission's channel and
-    /// confirms ACCEPT with a VIEW_REQUEST for the admitted view. Failing
-    /// that, the broker retires the unconfirmed registration at its
-    /// establishment deadline.
-    fn establish(self: *ClientDriver, session: *const client_admission.Session) void {
+    /// confirms ACCEPT with a VIEW_REQUEST for the admitted view. Without
+    /// the streams, the session is lost at once, and the broker retires the
+    /// unconfirmed registration at its establishment deadline.
+    fn establish(self: *ClientDriver, session: *const client_admission.Session) bool {
         std.debug.assert(self.streams == null);
+        self.challenges = 0;
         const streams = established.Streams.create(self.alloc, self.transport, self.pump.runtime, .{
             .local = session.client_endpoints,
             .remote = session.broker_endpoints,
@@ -510,7 +520,7 @@ pub const ClientDriver = struct {
             .fragment_size = self.config.fragment_size,
             .max_queued = session.broker_receive_limits.maximum_records +| 2 +| self.config.extra_queued,
             .on_frame = .{ .ctx = self, .run = onFrame },
-        }) catch return;
+        }) catch return self.notEstablished();
         self.streams = streams;
         // The broker challenges only once this VIEW_REQUEST confirms the
         // registration, which it may, repaired, until its establishment
@@ -522,8 +532,17 @@ pub const ClientDriver = struct {
         var buf: [view_request_capacity]u8 = undefined;
         const body: wire.schema.ViewRequest = .{ .view_mode = session.view_mode, .view_generation = first_view_generation };
         const frame = wire.writeEnvelope(&buf, .view_request, request_id, &.{}, body) catch unreachable;
-        streams.startOutput() catch return;
+        streams.startOutput() catch return self.notEstablished();
         streams.send(.control, frame) catch {};
+        return true;
+    }
+
+    fn notEstablished(self: *ClientDriver) bool {
+        log_mod.dcps.warn("participant: cannot set up its broker session; admission starts afresh", .{});
+        self.dropStreams();
+        self.dropChannel();
+        _ = self.client.sessionLost(self.pump.now(), .local_resource_failure);
+        return false;
     }
 
     /// The broker's established frames: lease challenges are proved here,
@@ -545,6 +564,8 @@ pub const ClientDriver = struct {
         var challenge: wire.schema.LeaseChallenge.View = .{};
         env.decodeBody(wire.schema.LeaseChallenge, &challenge, std.mem.Allocator.failing) catch return;
         self.lease_deadline = self.pump.now() +| self.client.session().origin_lease_ns;
+        self.challenges +|= 1;
+        if (self.challenges == 2) self.client.sessionProved();
         var request_id: wire.schema.Id128 = undefined;
         self.prng.random().bytes(&request_id);
         var buf: [lease_frame_capacity]u8 = undefined;
@@ -1250,6 +1271,21 @@ const Outcome = struct {
     challenges_to_client: usize = 0,
     /// Lease proofs the server driver saw.
     proofs_to_server: usize = 0,
+    /// Sessions the client driver lost, and whether each was all gone,
+    /// with admission backing off, when it was told.
+    lost: usize = 0,
+    lost_clean: bool = true,
+    lost_failure: client_admission.Failure = .none,
+    client: ?*ClientDriver = null,
+
+    fn sessionLost(ctx: *anyopaque) void {
+        const self: *Outcome = @ptrCast(@alignCast(ctx));
+        self.lost += 1;
+        const c = self.client.?;
+        self.lost_failure = c.client.failure;
+        self.lost_clean = self.lost_clean and c.streams == null and c.channel.isNone() and
+            c.lease_deadline == null and c.client.phase == .backoff;
+    }
 
     fn confirm(ctx: *anyopaque, t: server_admission.Token) void {
         const self: *Outcome = @ptrCast(@alignCast(ctx));
@@ -1483,10 +1519,12 @@ test "a registration whose client never confirms ACCEPT retires at its deadline,
         .local = Locator.udp4(.{ 0, 0, 0, 0 }, client_port),
         .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
         .on_established = .{ .ctx = &outcome, .run = Outcome.accepted },
+        .on_lost = .{ .ctx = &outcome, .run = Outcome.sessionLost },
         .seed = @splat(6),
     });
     defer client.destroy();
     after_accept.client = client;
+    outcome.client = client;
     try server.start();
     defer server.stop();
     try client.start();
@@ -1514,14 +1552,15 @@ test "a registration whose client never confirms ACCEPT retires at its deadline,
     // follows the turns that could have lapsed it, whose clocks were no
     // later.
     while (true) {
-        if (client.lease_lapsed) {
+        if (outcome.lost != 0) {
             try testing.expect(client.nowNs() >= deadline);
             break;
         }
         if (client.nowNs() >= deadline + 1 * sec) return error.SessionKept;
         try mp.drive(50 * ms);
     }
-    try testing.expect(client.streams == null);
+    try testing.expect(outcome.lost_clean);
+    try testing.expectEqual(client_admission.Failure.lease_lapsed, outcome.lost_failure);
 }
 
 test "a confirmed session holds its origin lease through the client's proofs; unproved, the broker withdraws it and its records, and the client takes it as lost" {
@@ -1586,10 +1625,12 @@ test "a confirmed session holds its origin lease through the client's proofs; un
         .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
         .on_established = .{ .ctx = &outcome, .run = Outcome.accepted },
         .on_frame = .{ .ctx = &outcome, .run = Outcome.clientFrame },
+        .on_lost = .{ .ctx = &outcome, .run = Outcome.sessionLost },
         .seed = @splat(8),
     });
     defer client.destroy();
     cut.client = client;
+    outcome.client = client;
     try server.start();
     defer server.stop();
     try client.start();
@@ -1614,7 +1655,7 @@ test "a confirmed session holds its origin lease through the client's proofs; un
     try testing.expect(reg.origin_deadline > confirmed_at + 2 * sec);
     try testing.expect(outcome.proofs_to_server > 0);
     try testing.expect(client.streams != null);
-    try testing.expect(!client.lease_lapsed);
+    try testing.expectEqual(@as(usize, 0), outcome.lost);
     // The challenges were the driver's, not passed on.
     try testing.expectEqual(@as(usize, 0), outcome.challenges_to_client);
 
@@ -1654,17 +1695,45 @@ test "a confirmed session holds its origin lease through the client's proofs; un
     try testing.expectEqual(@as(usize, 0), server.store.countOf(identity));
     // Unchallenged for a lease, the client takes its session as lost: a
     // lease after the last challenge, sent at most a period before the
-    // broker withdrew it.
+    // broker withdrew it. It closes its channel, which over TCP is its
+    // connection, and backs off to be admitted afresh.
     const until = mp.runtime.clock.nowNs() + 2 * sec + 600 * ms;
-    while (client.streams != null) {
+    while (outcome.lost == 0) {
         if (mp.runtime.clock.nowNs() >= until) return error.SessionKept;
         try mp.drive(100 * ms);
     }
-    try testing.expect(client.lease_lapsed);
-    try testing.expectEqual(null, client.lease_deadline);
-    // And closes its channel, which over TCP is its connection.
-    try testing.expect(client.channel.isNone());
-    try testing.expectEqual(closed_before + 1, lossy.channels_closed.load(.monotonic));
+    try testing.expectEqual(@as(usize, 1), outcome.lost);
+    try testing.expect(outcome.lost_clean);
+    try testing.expectEqual(client_admission.Failure.lease_lapsed, outcome.lost_failure);
+    try testing.expect(lossy.channels_closed.load(.monotonic) > closed_before);
+
+    // Reachable again, it is: a fresh attempt on a new channel, a new
+    // session, confirmed and challenged.
+    const first_session = outcome.session.?.session_id;
+    const proofs_before = outcome.proofs_to_server;
+    cut.cut = false;
+    const again_by = mp.runtime.clock.nowNs() + 8 * sec;
+    while (outcome.confirmations < 2 or client.challenges < 1) {
+        if (mp.runtime.clock.nowNs() >= again_by) return error.NotReadmitted;
+        try mp.drive(100 * ms);
+    }
+    // Challenged at confirmation, it has not yet lasted: lost now, it would
+    // back off as after the failed attempts.
+    if (client.challenges == 1) try testing.expect(client.client.failures_in_row != 0);
+    while (client.challenges < 2) {
+        if (mp.runtime.clock.nowNs() >= again_by) return error.NotRenewed;
+        try mp.drive(100 * ms);
+    }
+    try testing.expectEqual(client_admission.Phase.established, client.client.phase);
+    try testing.expect(client.streams != null and !client.channel.isNone());
+    try testing.expectEqual(client_admission.Failure.none, client.client.failure);
+    // Renewed a period after confirmation, it proved itself: the backoff
+    // after the attempts the cut failed starts over.
+    try testing.expect(outcome.proofs_to_server > proofs_before);
+    try testing.expectEqual(@as(u32, 0), client.client.failures_in_row);
+    try testing.expect(!std.mem.eql(u8, &first_session, &outcome.session.?.session_id));
+    try testing.expectEqual(@as(usize, 1), sessionCount(server));
+    try testing.expectEqual(@as(usize, 1), outcome.lost);
 }
 
 test "an admitted client's inventory commits at the broker, the reply held until ACCEPT is confirmed, and its records go with its session, lost when its replies cannot be kept" {
