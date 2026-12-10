@@ -138,8 +138,15 @@ converting the config refuses more than 16 or one over 1024 bytes.
 
 Implemented so far: the configuration, resolved and checked as above when converted and
 again at participant creation. `discovery.initial_peers` now seeds SPDP with the UDP
-transport's `initial_peers`. A participant runs SPDP with peer discovery and
-multicast, and beside it, with the broker enabled, a client that is admitted, confirms
+transport's `initial_peers`. A participant runs SPDP, with or without multicast, or is
+broker-only (`DISCOVERY_BROKER`, or peer discovery off with the broker enabled). Broker-only,
+SPDP announces to no one and ignores what peers announce, so remote participants come
+only from the broker's view, at most `discovery.max_remote_participants` of them (those
+beyond it wait for room; beside SPDP, SPDP caps what it learns, and the broker installs
+only while fewer than the cap are installed from either source); the
+participant's own endpoints still match through its own SEDP, broker or no broker. WLP
+does not yet reach participants known only through the broker. With the broker enabled,
+a participant runs a client that is admitted, confirms
 ACCEPT on the session's reliable CONTROL stream, uploads the participant's origin
 inventory and its later changes, and installs the broker's view, which discovery
 reconciles with what SPDP and SEDP find

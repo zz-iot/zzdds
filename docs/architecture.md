@@ -291,8 +291,8 @@ initial_peers = []       # ordinary SPDP seeds, with transport.udp.initial_peers
 static_config_file = ""
 # peer_discovery_enabled = true   # overrides the preset; unset takes the preset's
 # multicast_enabled = true        # needs peer discovery
-# Only SPDP with peer discovery and multicast runs yet: a participant whose resolved
-# discovery is anything else (STATIC, the broker, either override false) is not created.
+# SPDP (with or without multicast), the broker beside it, or the broker alone run: a
+# participant whose resolved discovery is STATIC, or none at all, is not created.
 
 [discovery.broker]       # one broker authority; filling addresses alone enables nothing
 # enabled = false        # unset takes the preset's: on for DISCOVERY_BROKER

@@ -276,18 +276,18 @@ pub const DomainParticipantFactoryImpl = struct {
         return p.toDDSParticipant();
     }
 
-    /// A participant runs SPDP peer discovery (with or without multicast),
-    /// optionally beside a broker client as far as ACCEPT (participant_client.zig
-    /// `unsupported`). Broker-only (`!plan.peer_discovery`) and static discovery
-    /// still fail creation rather than silently running something else.
+    /// A participant runs SPDP peer discovery (with or without multicast), a
+    /// broker client (participant_client.zig `unsupported`), or both. Static
+    /// discovery, and none at all, still fail creation rather than silently
+    /// running something else.
     fn discoverySupported(config: *const config_mod.Config) bool {
         const plan = config.resolveDiscovery() catch {
             log_mod.dcps.warn("create_participant: the discovery configuration is invalid", .{});
             return false;
         };
-        if (!plan.peer_discovery or plan.static) {
+        if (plan.static or !(plan.peer_discovery or plan.broker)) {
             log_mod.dcps.warn(
-                "create_participant: unsupported discovery (peer discovery {}, multicast {}, broker {}, static {}): only SPDP peer discovery is implemented, with or without multicast or a broker",
+                "create_participant: unsupported discovery (peer discovery {}, multicast {}, broker {}, static {}): only SPDP peer discovery and the broker are implemented",
                 .{ plan.peer_discovery, plan.multicast, plan.broker, plan.static },
             );
             return false;

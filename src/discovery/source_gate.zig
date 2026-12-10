@@ -22,6 +22,7 @@
 //! lock, since decoding takes SPDP's.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const iface = @import("interface.zig");
 const evidence = @import("evidence.zig");
 const spdp = @import("spdp.zig");
@@ -70,8 +71,41 @@ pub const Gate = struct {
     max_remote_endpoints: u32 = 0,
     /// Prefix of the local participant (exempt from `max_remote_endpoints`).
     local_prefix: GuidPrefix = GuidPrefix.unknown,
+    /// Optional cap on distinct remote participants the broker installs
+    /// (0 = unlimited), counting those installed from any source: SPDP caps
+    /// its own.
+    max_remote_participants: u32 = 0,
+    /// Broker participants refused at `max_remote_participants`.
+    remote_participant_drops: u64 = 0,
+    /// Broker participants refused at the cap, their records as the view
+    /// gave them, in the order refused: the first installs once there is
+    /// room, as the view repeats nothing it holds. Forgotten once the broker
+    /// withdraws them. At most the client's view of them.
+    waiting: std.AutoArrayHashMapUnmanaged([12]u8, Waiting) = .empty,
+    /// A participant was uninstalled: the waiting may have room, once the
+    /// lock is released (decoding takes SPDP's).
+    room: bool = false,
+    test_hooks: if (builtin.is_test) TestHooks else void = if (builtin.is_test) .{} else {},
+    wait_seq: u64 = 0,
     /// What sources report to: the gate.
     up: Callbacks,
+
+    /// Seams for deterministic tests of races; absent outside test builds.
+    pub const TestHooks = struct {
+        /// Runs once in admission, after a waiting record is decoded and
+        /// before the lock is taken again to install it.
+        while_admitting: ?*const fn (self: *Gate) void = null,
+    };
+
+    const Waiting = struct {
+        guid: Guid,
+        /// Changes with each record of it kept.
+        seq: u64,
+        /// Owned.
+        payload: []u8,
+        vendor_id: iface.VendorId,
+        version: origin.Version,
+    };
 
     pub fn init(self: *Gate, alloc: std.mem.Allocator, sp: *spdp.SpdpEndpoints, se: *sedp.SedpEndpoints) void {
         self.* = .{
@@ -98,6 +132,7 @@ pub const Gate = struct {
         self.table.deinit();
         self.locators.deinit(self.alloc);
         self.kept.deinit(self.alloc);
+        self.waiting.deinit(self.alloc);
         self.mu.deinit();
     }
 
@@ -108,6 +143,9 @@ pub const Gate = struct {
         var kept = self.kept.valueIterator();
         while (kept.next()) |k| self.alloc.free(k.payload);
         self.kept.clearRetainingCapacity();
+        for (self.waiting.values()) |w| self.alloc.free(w.payload);
+        self.waiting.clearRetainingCapacity();
+        self.room = false;
         self.table.deinit();
         self.table = .init(self.alloc);
         if (self.max_remote_endpoints != 0) {
@@ -126,6 +164,28 @@ pub const Gate = struct {
             @min(evidence.default_max_guards, @as(usize, limit) * 2)
         else
             evidence.default_max_guards;
+    }
+
+    /// Bound distinct remote participants the broker installs (0 =
+    /// unlimited). Call before `start`.
+    pub fn setRemoteParticipantLimit(self: *Gate, limit: u32) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.max_remote_participants = limit;
+    }
+
+    fn isRemoteParticipantCapReachedLocked(self: *const Gate, prefix: [12]u8) bool {
+        if (self.max_remote_participants == 0) return false;
+        if (std.mem.eql(u8, &prefix, &self.local_prefix.bytes)) return false;
+        var count: usize = 0;
+        var it = self.table.entries.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.kind != .participant or kv.value_ptr.installed == null) continue;
+            if (std.mem.eql(u8, kv.key_ptr[0..12], &prefix)) return false;
+            if (std.mem.eql(u8, kv.key_ptr[0..12], &self.local_prefix.bytes)) continue;
+            count += 1;
+        }
+        return count >= self.max_remote_participants;
     }
 
     fn isRemoteEndpointCapReachedLocked(self: *const Gate, guid: [16]u8) bool {
@@ -174,6 +234,7 @@ pub const Gate = struct {
 
     fn onParticipantDiscovered(ctx: *anyopaque, data: *const iface.ParticipantData) void {
         const self = fromCtx(ctx);
+        defer self.admitWaiting();
         self.mu.lock();
         defer self.mu.unlock();
         const down = self.down orelse return;
@@ -184,6 +245,7 @@ pub const Gate = struct {
 
     fn onParticipantLost(ctx: *anyopaque, guid: Guid) void {
         const self = fromCtx(ctx);
+        defer self.admitWaiting();
         self.mu.lock();
         defer self.mu.unlock();
         const down = self.down orelse return;
@@ -253,6 +315,7 @@ pub const Gate = struct {
     /// A change to what the broker's view holds. Not under a lock the
     /// sources' callbacks take.
     pub fn broker(self: *Gate, ev: *const iface.BrokerEvidence) void {
+        defer self.admitWaiting();
         const guid = guidOf(ev.guid);
         if (ev.kind == .participant) if (ev.change == .upsert) {
             const u = ev.change.upsert;
@@ -290,9 +353,90 @@ pub const Gate = struct {
         self.mu.lock();
         defer self.mu.unlock();
         const down = self.down orelse return;
+        const prefix = guid.prefix.bytes;
+        if (self.isRemoteParticipantCapReachedLocked(prefix)) {
+            if (self.remote_participant_drops == 0) log.spdp.warn("discovery: at max_remote_participants ({d}); broker participants beyond it wait for room", .{self.max_remote_participants});
+            self.remote_participant_drops +|= 1;
+            self.wait(guid, payload, vendor_id, version);
+            return;
+        }
+        // Kept for the next room, rather than lost.
+        if (!self.installLocked(down, guid, version, digest(payload), &kp.data)) return self.wait(guid, payload, vendor_id, version);
+        // It supersedes whatever of it waited.
+        if (self.waiting.fetchOrderedRemove(prefix)) |kv| self.alloc.free(kv.value.payload);
+    }
+
+    /// Whether the table could hold it.
+    fn installLocked(self: *Gate, down: Callbacks, guid: Guid, version: origin.Version, payload_digest: u64, data: *const iface.ParticipantData) bool {
         const bytes = bytesOf(guid);
-        const d = self.table.put(bytes, .participant, .broker, .{ .version = version, .digest = digest(payload) }, self.admitted(.broker, .participant, bytes)) catch return;
-        self.participantDecided(down, d, &kp.data);
+        const d = self.table.put(bytes, .participant, .broker, .{ .version = version, .digest = payload_digest }, self.admitted(.broker, .participant, bytes)) catch return false;
+        self.participantDecided(down, d, data);
+        return true;
+    }
+
+    /// Keeps a refused record, in its place if one of the participant
+    /// waits already, under a new sequence; best effort.
+    fn wait(self: *Gate, guid: Guid, payload: []const u8, vendor_id: iface.VendorId, version: origin.Version) void {
+        const copy = self.alloc.dupe(u8, payload) catch return;
+        const gop = self.waiting.getOrPut(self.alloc, guid.prefix.bytes) catch {
+            self.alloc.free(copy);
+            return;
+        };
+        if (gop.found_existing) self.alloc.free(gop.value_ptr.payload);
+        self.wait_seq +%= 1;
+        gop.value_ptr.* = .{ .guid = guid, .payload = copy, .vendor_id = vendor_id, .version = version, .seq = self.wait_seq };
+    }
+
+    /// Installs the broker participants waiting for room, first refused
+    /// first, while there is room. Each is decoded outside the lock, as it
+    /// arrived, and stays waiting meanwhile: installed only if no
+    /// withdrawal or newer record of it came in between.
+    fn admitWaiting(self: *Gate) void {
+        while (true) {
+            self.mu.lock();
+            if (!self.room or self.down == null or self.waiting.count() == 0 or
+                self.isRemoteParticipantCapReachedLocked(self.waiting.keys()[0]))
+            {
+                self.room = false;
+                self.mu.unlock();
+                return;
+            }
+            const w = self.waiting.values()[0];
+            const payload = self.alloc.dupe(u8, w.payload) catch {
+                self.room = false;
+                self.mu.unlock();
+                return;
+            };
+            self.mu.unlock();
+            defer self.alloc.free(payload);
+            var kp = self.spdp.decodeBrokerParticipant(w.guid.prefix, payload, w.vendor_id, w.version) orelse {
+                // It decoded when it came: out of memory, so stop.
+                self.mu.lock();
+                self.room = false;
+                self.mu.unlock();
+                return;
+            };
+            defer kp.deinit();
+            if (builtin.is_test) if (self.test_hooks.while_admitting) |hook| {
+                self.test_hooks.while_admitting = null;
+                hook(self);
+            };
+            self.mu.lock();
+            defer self.mu.unlock();
+            const down = self.down orelse return;
+            const prefix = w.guid.prefix.bytes;
+            // Withdrawn meanwhile, or replaced: the next turn takes what
+            // waits now.
+            const current = self.waiting.get(prefix) orelse continue;
+            if (current.seq != w.seq) continue;
+            if (self.isRemoteParticipantCapReachedLocked(prefix) or
+                !self.installLocked(down, w.guid, w.version, digest(payload), &kp.data))
+            {
+                self.room = false;
+                return;
+            }
+            if (self.waiting.fetchOrderedRemove(prefix)) |kv| self.alloc.free(kv.value.payload);
+        }
     }
 
     /// A broker endpoint record: kept, and put as evidence if it decodes.
@@ -443,6 +587,7 @@ pub const Gate = struct {
     /// last.
     fn withdrawParticipant(self: *Gate, down: Callbacks, prefix: [12]u8, source: evidence.Source) void {
         if (source == .broker) {
+            if (self.waiting.fetchOrderedRemove(prefix)) |kv| self.alloc.free(kv.value.payload);
             var it = self.kept.iterator();
             while (it.next()) |kv| {
                 if (!std.mem.eql(u8, kv.key_ptr[0..12], &prefix)) continue;
@@ -472,6 +617,8 @@ pub const Gate = struct {
         self.table.uninstallParticipant(guid.prefix.bytes);
         if (self.locators.fetchRemove(guid.prefix.bytes)) |kv| kv.value.deinit(self.alloc);
         down.on_participant_lost(down.ctx, guid);
+        // Room, perhaps, for one waiting.
+        if (self.waiting.count() != 0) self.room = true;
     }
 };
 
@@ -920,6 +1067,188 @@ test "a participant's new locators reach its endpoints' matches, from either sou
     try testing.expectEqual(@as(u32, 3), h.heard.writers);
     h.directWriter(11, w);
     try testing.expectEqual(@as(u32, 4), h.heard.writers);
+}
+
+test "max_remote_participants bounds the participants the broker installs" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    h.gate.setRemoteParticipantLimit(1);
+    const p = try Harness.participantRecord(7400);
+    defer testing.allocator.free(p);
+    h.brokerParticipant(1, p);
+    try testing.expectEqual(@as(u32, 1), h.heard.participants);
+    // Another is refused, before the table holds it.
+    const other: Guid = .{ .prefix = .{ .bytes = @splat(0x77) }, .entity_id = Harness.participant.entity_id };
+    const data = [_]Locator{Locator.udp4(.{ 127, 0, 0, 1 }, 7402)};
+    const q = try spdp.encodeSpdpParticipant(testing.allocator, &.{
+        .guid = other,
+        .domain_id = 0,
+        .name = "",
+        .metatraffic_unicast_locators = &.{},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &data,
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+    });
+    defer testing.allocator.free(q);
+    h.gate.broker(&.{ .kind = .participant, .guid = bytesOf(other), .change = .{ .upsert = .{ .version = Harness.version(1), .vendor_id = VENDOR_ID, .payload = q } } });
+    try testing.expectEqual(@as(u32, 1), h.heard.participants);
+    try testing.expectEqual(@as(u64, 1), h.gate.remote_participant_drops);
+    try testing.expect(!h.gate.table.entries.contains(bytesOf(other)));
+    // The one installed is still refreshed.
+    h.brokerParticipant(2, p);
+    try testing.expectEqual(@as(u32, 2), h.heard.participants);
+    // A writer of the waiting participant is kept, undelivered, until it
+    // installs.
+    const w_other = try sedp.encodeWriterData(testing.allocator, &.{
+        .guid = .{ .prefix = other.prefix, .entity_id = Harness.writer.entity_id },
+        .participant_guid = other,
+        .topic_name = "T",
+        .type_name = "Ty",
+        .qos = .{},
+        .type_object = &.{},
+        .type_info_cdr = &.{},
+    });
+    defer testing.allocator.free(w_other);
+    var w_guid: [16]u8 = undefined;
+    w_guid[0..12].* = other.prefix.bytes;
+    w_guid[12..16].* = bytesOf(Harness.writer)[12..16].*;
+    h.gate.broker(&.{ .kind = .writer, .guid = w_guid, .change = .{ .upsert = .{ .version = Harness.version(1), .vendor_id = VENDOR_ID, .payload = w_other } } });
+    const writers = h.heard.writers;
+    // Once the first goes, the other, waiting, installs, though the view
+    // does not repeat it, and its writer with it.
+    h.brokerGone(.participant, Harness.participant, null);
+    try testing.expectEqual(writers + 1, h.heard.writers);
+    try testing.expectEqual(@as(u32, 3), h.heard.participants);
+    try testing.expect(h.gate.table.entries.contains(bytesOf(other)));
+    try testing.expect(!h.gate.room);
+    try testing.expectEqual(@as(usize, 0), h.gate.waiting.count());
+    // Now the first waits, and is forgotten once the view drops it.
+    h.brokerParticipant(3, p);
+    try testing.expectEqual(@as(usize, 1), h.gate.waiting.count());
+    h.brokerGone(.participant, Harness.participant, null);
+    try testing.expectEqual(@as(usize, 0), h.gate.waiting.count());
+    h.brokerGone(.participant, other, null);
+    try testing.expectEqual(@as(u32, 3), h.heard.participants);
+    try testing.expectEqual(@as(u32, 2), h.heard.participants_lost);
+}
+
+test "a broker participant waiting for room installs once a direct participant is lost" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    h.gate.setRemoteParticipantLimit(1);
+    const p = try Harness.participantRecord(7400);
+    defer testing.allocator.free(p);
+    h.directParticipant(1, p, 7400);
+    try testing.expectEqual(@as(u32, 1), h.heard.participants);
+    const other: Guid = .{ .prefix = .{ .bytes = @splat(0x78) }, .entity_id = Harness.participant.entity_id };
+    const data = [_]Locator{Locator.udp4(.{ 127, 0, 0, 1 }, 7404)};
+    const q = try spdp.encodeSpdpParticipant(testing.allocator, &.{
+        .guid = other,
+        .domain_id = 0,
+        .name = "",
+        .metatraffic_unicast_locators = &.{},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &data,
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+    });
+    defer testing.allocator.free(q);
+    h.gate.broker(&.{ .kind = .participant, .guid = bytesOf(other), .change = .{ .upsert = .{ .version = Harness.version(1), .vendor_id = VENDOR_ID, .payload = q } } });
+    try testing.expectEqual(@as(usize, 1), h.gate.waiting.count());
+    h.up.on_participant_lost(h.up.ctx, Harness.participant);
+    try testing.expectEqual(@as(u32, 2), h.heard.participants);
+    try testing.expect(h.gate.table.entries.contains(bytesOf(other)));
+    try testing.expectEqual(@as(usize, 0), h.gate.waiting.count());
+}
+
+/// Two participants for the admission races: the first installed at a cap
+/// of one, the second refused, waiting.
+const AdmissionRace = struct {
+    const other: Guid = .{ .prefix = .{ .bytes = @splat(0x79) }, .entity_id = Harness.participant.entity_id };
+
+    fn record(port: u16) ![]u8 {
+        const data = [_]Locator{Locator.udp4(.{ 127, 0, 0, 1 }, port)};
+        return spdp.encodeSpdpParticipant(testing.allocator, &.{
+            .guid = other,
+            .domain_id = 0,
+            .name = "",
+            .metatraffic_unicast_locators = &.{},
+            .metatraffic_multicast_locators = &.{},
+            .default_unicast_locators = &data,
+            .default_multicast_locators = &.{},
+            .lease_duration_ms = 10_000,
+            .builtin_endpoint_set = 0,
+        });
+    }
+
+    fn upsert(gate: *Gate, revision: u64, payload: []const u8) void {
+        gate.broker(&.{ .kind = .participant, .guid = bytesOf(other), .change = .{ .upsert = .{ .version = Harness.version(revision), .vendor_id = VENDOR_ID, .payload = payload } } });
+    }
+
+    fn setUp(h: *Harness, first: []const u8, waiting: []const u8) !void {
+        h.gate.setRemoteParticipantLimit(1);
+        h.brokerParticipant(1, first);
+        upsert(&h.gate, 1, waiting);
+        try testing.expectEqual(@as(usize, 1), h.gate.waiting.count());
+    }
+
+    /// The broker withdraws the waiting one while it is decoded.
+    fn withdraw(gate: *Gate) void {
+        gate.broker(&.{ .kind = .participant, .guid = bytesOf(other), .change = .withdraw });
+    }
+
+    var newer: []const u8 = &.{};
+    /// A newer record of the waiting one is kept, as if refused elsewhere
+    /// before this admission took the lock.
+    fn replace(gate: *Gate) void {
+        gate.mu.lock();
+        defer gate.mu.unlock();
+        gate.wait(other, newer, VENDOR_ID, Harness.version(2));
+    }
+};
+
+test "a broker participant withdrawn while admitted does not install" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const p = try Harness.participantRecord(7400);
+    defer testing.allocator.free(p);
+    const q = try AdmissionRace.record(7406);
+    defer testing.allocator.free(q);
+    try AdmissionRace.setUp(&h, p, q);
+    h.gate.test_hooks.while_admitting = AdmissionRace.withdraw;
+    h.brokerGone(.participant, Harness.participant, null);
+    try testing.expect(h.gate.test_hooks.while_admitting == null);
+    try testing.expectEqual(@as(u32, 1), h.heard.participants);
+    try testing.expect(!h.gate.table.entries.contains(bytesOf(AdmissionRace.other)));
+    try testing.expectEqual(@as(usize, 0), h.gate.waiting.count());
+}
+
+test "a broker participant replaced while admitted installs as replaced" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const p = try Harness.participantRecord(7400);
+    defer testing.allocator.free(p);
+    const q1 = try AdmissionRace.record(7406);
+    defer testing.allocator.free(q1);
+    const q2 = try AdmissionRace.record(7408);
+    defer testing.allocator.free(q2);
+    try AdmissionRace.setUp(&h, p, q1);
+    AdmissionRace.newer = q2;
+    h.gate.test_hooks.while_admitting = AdmissionRace.replace;
+    h.brokerGone(.participant, Harness.participant, null);
+    try testing.expect(h.gate.test_hooks.while_admitting == null);
+    // Installed once, at the newer revision, and nothing left waiting.
+    try testing.expectEqual(@as(u32, 2), h.heard.participants);
+    const e = h.gate.table.entries.get(bytesOf(AdmissionRace.other)).?;
+    try testing.expectEqual(@as(u64, 2), e.installed.?.version.?.revision);
+    try testing.expectEqual(@as(usize, 0), h.gate.waiting.count());
 }
 
 test "max_remote_endpoints bounds direct and broker retention without growing table or kept" {

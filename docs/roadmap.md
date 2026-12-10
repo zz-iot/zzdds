@@ -40,11 +40,10 @@ Forward-looking only: known gaps, planned features, and open design questions.
   this roadmap task owns the production audit, fixes and integration tests. It need
   not block finishing that spec or the broker design, but affected implementation
   guarantees require these fixes and tests before being claimed.
-- **Static and broker discovery plugins** — `src/discovery/interface.zig` and the config
-  schema reserve `static` and `broker` discovery kinds, but only SPDP/SEDP and direct
-  in-process discovery are implemented; a participant configured for either is not
-  created. Either implement static-config loading + broker client support, or remove
-  the advertised config surface, before v1. The broker
+- **Static discovery plugin** — `src/discovery/interface.zig` and the config schema
+  reserve the `static` discovery kind, but it is not implemented; a participant
+  configured for it is not created. Either implement static-config loading, or remove
+  the advertised config surface, before v1. Broker-only discovery runs (below). The broker
   client/service is specified in [the broker contracts](design/concurrency-broker-status.md);
   its implementation sequence and acceptance criteria are listed there. Implemented so
   far: domain tags, the broker wire's Frame handling and borrowed body decoding
@@ -66,7 +65,11 @@ Forward-looking only: known gaps, planned features, and open design questions.
   (`src/broker/server_admission.zig`, `src/broker/bootstrap_driver.zig`), and the
   aggregate freshness marker, which gates broker evidence and READY
   (`src/broker/freshness.zig`), and reconnect, a lost session re-admitted afresh
-  (`src/broker/client_admission.zig`). Next: outage matching. Gap: a later, shorter SPDP
+  (`src/broker/client_admission.zig`), and broker-only discovery, whose own endpoints
+  match with the broker out (`src/discovery/spdp.zig`). Next: candidate filtering.
+  Gaps: WLP does not reach participants known only through the broker, so their
+  MANUAL_BY_PARTICIPANT (and idle best-effort AUTOMATIC) writers' liveliness is not
+  asserted to readers here, nor ours to theirs; a later, shorter SPDP
   participant lease does not shorten an existing registration's origin lease.
 - **MTU-aware fragment sizing** — `rtps.fragment_size` is a static config value. Add an
   interface-MTU / path-MTU aware default (accounting for IP / UDP / RTPS / future security
