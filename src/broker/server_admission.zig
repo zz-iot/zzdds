@@ -15,7 +15,11 @@
 //! * introductions: the offer and, once REGISTER consumed it, the retained
 //!   outcome, replayed to an identical retry until the result deadline;
 //! * registrations: one per participant GUID, unconfirmed until the owner
-//!   sees its first established control message.
+//!   sees its first established control message. A confirmed one holds an
+//!   origin lease (protocol.md "Origin lease renewal"): at confirmation and
+//!   then each renewal period the owner sends the nonce `nextChallenge`
+//!   issues, and a timely proof of it sets the deadline to its send time
+//!   plus the lease. Past the deadline the registration expires.
 //!
 //! Lookup never creates state: an unknown cookie or introduction ID gets
 //! silence. Duplicates never extend a deadline.
@@ -53,7 +57,9 @@ pub const Config = struct {
     view_modes: []const u16 = &.{ schema.VIEW_ALL, schema.VIEW_TOPIC_CANDIDATES, schema.VIEW_TOPIC_PARTITION_CANDIDATES },
     /// What this broker receives on established endpoints, sent in ACCEPT.
     receive_limits: schema.ReceiveLimits,
-    /// Requested leases are clamped into this range; renewal is a third.
+    /// Requested leases are clamped into this range, then capped by the
+    /// participant lease the client's SPDP advertises (one below
+    /// `min_lease_ns` is refused UNSUPPORTED); renewal is a third.
     min_lease_ns: u64,
     max_lease_ns: u64,
     establishment_timeout_ns: u64,
@@ -94,6 +100,9 @@ pub const Registration = struct {
     confirmed: bool,
     /// Unconfirmed registrations retire here.
     establishment_deadline: u64,
+    /// Confirmed ones, here: set at confirmation, then by each timely
+    /// proof of a lease challenge.
+    origin_deadline: u64 = 0,
     version: intro.Version,
     features: schema.FeatureIds,
     view_mode: u16,
@@ -119,6 +128,12 @@ pub const Reply = union(enum) {
     admitted: struct { frame: []const u8, token: Token },
 };
 
+/// A LEASE_CHALLENGE the owner sends on the registration's CONTROL stream.
+pub const Challenge = struct {
+    token: Token,
+    nonce: schema.Id128,
+};
+
 pub const InitError = error{ InvalidServerSample, InvalidConfig, AcceptTooLarge, OutOfMemory };
 
 const cookie_len = 32;
@@ -131,6 +146,8 @@ pub const max_offer_parameter_bytes = scratch_capacity;
 const Introduced = struct {
     guid: [16]u8,
     incarnation_id: ?schema.Id128,
+    /// The participant lease its SPDP advertises; null for infinite.
+    lease_ns: ?u64,
     sample_digest: intro.Digest,
     descriptor: schema.ServiceDescriptor,
 };
@@ -171,6 +188,10 @@ const Introduction = struct {
 const Slot = struct {
     used: bool = false,
     registration: Registration = undefined,
+    /// Confirmed: when the next challenge is due, and the one outstanding,
+    /// which a new one supersedes.
+    next_challenge: u64 = 0,
+    challenge: ?struct { nonce: schema.Id128, sent_at: u64 } = null,
 };
 
 pub const Server = struct {
@@ -257,11 +278,49 @@ pub const Server = struct {
     }
 
     /// The owner saw the registration's first valid established control
-    /// message: it no longer retires at its establishment deadline.
+    /// message: it no longer retires at its establishment deadline, but
+    /// holds a lease's grace from now, which only a proof extends. Its first
+    /// challenge is due at once, so the client's first renewal does not wait
+    /// out a period its own lease clock is already counting.
     pub fn confirm(self: *Server, now: u64, token: Token) bool {
         self.expire(now);
         const s = self.slotFor(token) orelse return false;
+        if (s.registration.confirmed) return true;
         s.registration.confirmed = true;
+        s.registration.origin_deadline = now +| s.registration.origin_lease_ns;
+        s.next_challenge = now;
+        s.challenge = null;
+        return true;
+    }
+
+    /// The next lease challenge due by `now`, if any, which the owner sends
+    /// on the registration's CONTROL stream; call until null. Its nonce
+    /// supersedes any outstanding one.
+    pub fn nextChallenge(self: *Server, now: u64) ?Challenge {
+        self.expire(now);
+        for (self.slots) |*s| {
+            if (!s.used or !s.registration.confirmed or now < s.next_challenge) continue;
+            var nonce: schema.Id128 = undefined;
+            fillNonzero(self.random, &nonce);
+            s.challenge = .{ .nonce = nonce, .sent_at = now };
+            s.next_challenge = now +| s.registration.renewal_period_ns;
+            return .{ .token = s.registration.token, .nonce = nonce };
+        }
+        return null;
+    }
+
+    /// A LEASE_PROOF on the registration's CONTROL stream. Only the
+    /// outstanding nonce counts, once: the origin deadline moves to its
+    /// challenge's send time plus the lease, and never back. Returns
+    /// whether it counted.
+    pub fn onLeaseProof(self: *Server, now: u64, token: Token, nonce: *const schema.Id128) bool {
+        self.expire(now);
+        const s = self.slotFor(token) orelse return false;
+        const c = s.challenge orelse return false;
+        if (!std.mem.eql(u8, &c.nonce, nonce)) return false;
+        s.challenge = null;
+        const reg = &s.registration;
+        reg.origin_deadline = @max(reg.origin_deadline, c.sent_at +| reg.origin_lease_ns);
         return true;
     }
 
@@ -291,7 +350,8 @@ pub const Server = struct {
         self.expire(now);
     }
 
-    /// When `poll` next has work.
+    /// When `poll` or `nextChallenge` next has work; an owner calls both
+    /// then, since only `nextChallenge` moves a challenge that is due.
     pub fn nextDeadline(self: *const Server) ?u64 {
         var next: ?u64 = null;
         for (self.pending) |*p| if (p.state != .free) earliest(&next, p.expiry);
@@ -300,7 +360,14 @@ pub const Server = struct {
             .offered => earliest(&next, i.expiry),
             .consumed => earliest(&next, i.result_deadline),
         };
-        for (self.slots) |*s| if (s.used and !s.registration.confirmed) earliest(&next, s.registration.establishment_deadline);
+        for (self.slots) |*s| if (s.used) {
+            if (!s.registration.confirmed) {
+                earliest(&next, s.registration.establishment_deadline);
+            } else {
+                earliest(&next, s.registration.origin_deadline);
+                earliest(&next, s.next_challenge);
+            }
+        };
         return next;
     }
 
@@ -500,11 +567,18 @@ pub const Server = struct {
         }
         intro.checkSelection(features.slice(), self.features.slice(), intro.viewModeFeatures(view.requested_view_mode)) catch
             return error.Unsupported;
+        // Never past the participant lease its SPDP advertises: one shorter
+        // than this broker's shortest it cannot serve.
+        var lease = std.math.clamp(view.requested_lease_ns, c.min_lease_ns, c.max_lease_ns);
+        if (i.client.lease_ns) |advertised| {
+            if (advertised < c.min_lease_ns) return error.Unsupported;
+            lease = @min(lease, advertised);
+        }
         return .{
             .version = version,
             .features = features,
             .view_mode = view.requested_view_mode,
-            .lease = std.math.clamp(view.requested_lease_ns, c.min_lease_ns, c.max_lease_ns),
+            .lease = lease,
             .endpoints = undefined,
         };
     }
@@ -594,6 +668,7 @@ pub const Server = struct {
         return .{
             .guid = client.guid,
             .incarnation_id = client.incarnation_id,
+            .lease_ns = client.lease_ns,
             .sample_digest = intro.clientSampleDigest(sample),
             .descriptor = client.service().*,
         };
@@ -675,8 +750,9 @@ pub const Server = struct {
                 i.state = .free;
             },
         };
-        for (self.slots) |*s| if (s.used and !s.registration.confirmed and now >= s.registration.establishment_deadline) {
-            s.used = false;
+        for (self.slots) |*s| if (s.used) {
+            const r = &s.registration;
+            if (now >= (if (r.confirmed) r.origin_deadline else r.establishment_deadline)) s.used = false;
         };
     }
 };
@@ -940,8 +1016,11 @@ test "UDP and TCP admission: both sides agree on the session" {
         try testing.expectEqual(if (path.transport == .udp) 1 * sec else 2 * sec, server.nextDeadline().?);
         try testing.expect(server.confirm(0, token));
         try testing.expect(server.registration(token).?.confirmed);
-        server.poll(60 * sec);
+        // Confirmed, it holds its origin lease, unrenewed here.
+        server.poll(10 * sec - 1);
         try testing.expect(server.registration(token) != null);
+        server.poll(10 * sec);
+        try testing.expectEqual(null, server.registration(token));
     }
 }
 
@@ -1628,5 +1707,131 @@ test "versions and features must also be in the client's introduction" {
         var other: [1024]u8 = undefined;
         const changed = try editRegister(register.bytes, &other, edit);
         try testing.expectEqual(schema.ERROR_UNSUPPORTED, try rejectReason(f.server.onFrame(0, tcp(1), try wire.preflight(changed, changed.len))));
+    }
+}
+
+test "a confirmed registration holds its origin lease only through timely proofs of the outstanding challenge" {
+    var f: Fixture = .{};
+    try f.init(serverConfig());
+    defer f.server.deinit();
+    const server = &f.server;
+    var client = f.client(.tcp, &golden_client);
+    const token = try admit(server, &client, 0, tcp(1));
+    const reg = server.registration(token).?;
+    const lease = reg.origin_lease_ns;
+    const period = reg.renewal_period_ns;
+    try testing.expectEqual(10 * sec, lease);
+    try testing.expectEqual(lease / 3, period);
+    // Unconfirmed, its introduction's replay window over: no challenge, only
+    // the establishment deadline.
+    try testing.expectEqual(null, server.nextChallenge(4 * sec));
+    try testing.expectEqual(@as(?u64, 5 * sec), server.nextDeadline());
+
+    // Confirmed, it holds a lease's grace, and its first challenge is due
+    // at once.
+    const confirmed = 4 * sec;
+    try testing.expect(server.confirm(confirmed, token));
+    try testing.expectEqual(confirmed + lease, reg.origin_deadline);
+    try testing.expectEqual(@as(?u64, confirmed), server.nextDeadline());
+    const t1 = confirmed;
+    const c1 = server.nextChallenge(t1).?;
+    try testing.expectEqual(@as(?u64, t1 + period), server.nextDeadline());
+    // A repeated confirmation moves nothing, nor re-challenges.
+    try testing.expect(server.confirm(confirmed + 1, token));
+    try testing.expectEqual(confirmed + lease, reg.origin_deadline);
+    try testing.expectEqual(null, server.nextChallenge(confirmed + 1));
+    try testing.expect(c1.token.eql(token));
+
+    var wrong = c1.nonce;
+    wrong[0] ^= 1;
+    try testing.expect(!server.onLeaseProof(t1 + 1, token, &wrong));
+    try testing.expectEqual(confirmed + lease, reg.origin_deadline);
+    // A stale token's proof counts for nothing.
+    var stale = token;
+    stale.owner_generation += 1;
+    try testing.expect(!server.onLeaseProof(t1 + 1, stale, &c1.nonce));
+    // The deadline is the challenge's send time plus the lease, however
+    // late the proof; a duplicate extends nothing.
+    try testing.expect(server.onLeaseProof(t1 + 2 * sec, token, &c1.nonce));
+    try testing.expectEqual(t1 + lease, reg.origin_deadline);
+    try testing.expect(!server.onLeaseProof(t1 + 2 * sec + 1, token, &c1.nonce));
+    try testing.expectEqual(t1 + lease, reg.origin_deadline);
+
+    // An unanswered challenge is superseded: its late proof counts for
+    // nothing, the newer one's does.
+    const t2 = t1 + period;
+    const c2 = server.nextChallenge(t2).?;
+    const t3 = t2 + period;
+    const c3 = server.nextChallenge(t3).?;
+    try testing.expect(!std.mem.eql(u8, &c2.nonce, &c3.nonce));
+    try testing.expect(!server.onLeaseProof(t3, token, &c2.nonce));
+    try testing.expectEqual(t1 + lease, reg.origin_deadline);
+    try testing.expect(server.onLeaseProof(t3, token, &c3.nonce));
+    try testing.expectEqual(t3 + lease, reg.origin_deadline);
+
+    // Unproved from here, the registration expires at its deadline.
+    var t = t3;
+    var last: ?Challenge = null;
+    while (t + period < t3 + lease) {
+        t += period;
+        last = server.nextChallenge(t).?;
+    }
+    server.poll(t3 + lease - 1);
+    try testing.expect(server.registration(token) != null);
+    try testing.expectEqual(@as(?u64, t3 + lease), server.nextDeadline());
+    // A proof of the outstanding challenge at the deadline is too late.
+    try testing.expect(!server.onLeaseProof(t3 + lease, token, &last.?.nonce));
+    try testing.expectEqual(null, server.registration(token));
+    server.poll(t3 + lease);
+    try testing.expectEqual(null, server.registration(token));
+    try testing.expectEqual(null, server.nextChallenge(t3 + lease + period));
+    try testing.expectEqual(null, server.nextDeadline());
+}
+
+/// The golden client sample advertising participant lease `param`, last
+/// before its sentinel.
+fn withLease(comptime param: []const u8) [golden_client.len + param.len]u8 {
+    const end = golden_client.len - 4;
+    var s: [golden_client.len + param.len]u8 = undefined;
+    @memcpy(s[0..end], golden_client[0..end]);
+    @memcpy(s[end..][0..param.len], param);
+    @memcpy(s[end + param.len ..], golden_client[end..]);
+    return s;
+}
+
+test "the origin lease never exceeds the participant lease the client's SPDP advertises" {
+    const Case = struct { sample: []const u8, want: ?u64 };
+    const five_s = withLease(&hex("020008000500000000000000"));
+    const half_s = withLease(&hex("020008000000000000000080"));
+    const one_s = withLease(&hex("020008000100000000000000"));
+    const infinite = withLease(&hex("02000800ffffff7fffffffff"));
+    const cases = [_]Case{
+        // Shorter than requested: capped.
+        .{ .sample = &five_s, .want = 5 * sec },
+        // Infinite, or the default 100 s when absent: the request stands.
+        .{ .sample = &infinite, .want = 10 * sec },
+        .{ .sample = &golden_client, .want = 10 * sec },
+        // The broker's shortest is enough; shorter is refused.
+        .{ .sample = &one_s, .want = 1 * sec },
+        .{ .sample = &half_s, .want = null },
+    };
+    for (cases) |c| {
+        var f: Fixture = .{};
+        try f.init(serverConfig());
+        defer f.server.deinit();
+        var client = f.client(.tcp, c.sample);
+        var w: Wire = .{};
+        var buf: [1024]u8 = undefined;
+        const register = try toRegister(&f.server, &client, &w, 0, tcp(1), client.start(0), &buf);
+        const r = f.server.onFrame(0, tcp(1), try wire.preflight(register, register.len));
+        const want = c.want orelse {
+            try testing.expectEqual(schema.ERROR_UNSUPPORTED, try rejectReason(r));
+            continue;
+        };
+        try testing.expect(r == .admitted);
+        try testing.expectEqual(want, f.server.registration(r.admitted.token).?.origin_lease_ns);
+        try testing.expectEqual(Action.established, client.onFrame(0, try frameOf(r)));
+        try testing.expectEqual(want, client.session().origin_lease_ns);
+        try testing.expectEqual(want / 3, client.session().renewal_period_ns);
     }
 }

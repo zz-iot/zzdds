@@ -313,6 +313,13 @@ pub const Client = struct {
         }
         if (view.origin_lease_ns == 0 or view.renewal_period_ns == 0 or view.renewal_period_ns >= view.origin_lease_ns or
             view.establishment_timeout_ns == 0 or view.admission_retry_window_ns > view.establishment_timeout_ns) return error.Invalid;
+        // Nor a lease longer than the participant lease this client's SPDP
+        // advertises, which the broker must not exceed: the client would
+        // hold its session past it. A nanosecond is allowed for a broker
+        // that converts Duration_t's quarter-nanoseconds the other way. A
+        // sample the broker admitted parses here too.
+        const own = intro.parseParticipant(c.client_sample, c.domain_id, c.domain_tag, schema.ROLE_CLIENT) catch return error.Invalid;
+        if (own.lease_ns) |cap| if (view.origin_lease_ns > cap +| 1) return error.Invalid;
         // v1 sessions start from fresh inventory and a full snapshot; no
         // resume was requested and no continuity credential exists.
         if (!view.origin_inventory_required or view.downstream_outcome != schema.DOWNSTREAM_SNAPSHOT_REQUIRED or
@@ -883,6 +890,13 @@ test "a correlated ACCEPT that breaks the protocol fails the attempt" {
         struct {
             fn f(a: *schema.AcceptReply) void {
                 a.renewal_period_ns = a.origin_lease_ns;
+            }
+        }.f,
+        struct {
+            // Longer than the participant lease the client's SPDP implies,
+            // beyond a nanosecond's conversion.
+            fn f(a: *schema.AcceptReply) void {
+                a.origin_lease_ns = intro.default_participant_lease_ns + 2;
             }
         }.f,
         struct {

@@ -147,9 +147,20 @@ reconciles with what SPDP and SEDP find
 `src/discovery/source_gate.zig`). `wait_discovery_ready`, `get_discovery_status` and the discovery status listener are
 implemented as specified below (`src/broker/discovery_status.zig`,
 `src/dcps/participant.zig`), except that READY does not yet require the aggregate
-freshness marker, and a session whose path closes reports FAILED with TRANSPORT_FAILURE,
-since nothing reconnects it yet. That client needs one address, `udp://` or `tcp://`,
-IPv4 or IPv6, and the whole view; either startup policy (`src/dcps/factory.zig` runs
+freshness marker, and a lost session reports FAILED, since nothing reconnects it yet:
+with TRANSPORT_FAILURE when its path closes, with TIMEOUT when the broker stops
+challenging its lease. Each confirmed registration holds an
+[origin lease](protocol.md#origin-lease-renewal): the broker challenges it every third of
+the lease on CONTROL, the first at confirmation, and the client proves each at once from
+its driver's context. A registration is withdrawn, with its records, a lease after its
+last challenge proved in time was sent (or, unproved, a lease after confirmation). The
+client counts its first lease from the broker's establishment timeout after ACCEPT, since
+the broker cannot challenge before it confirms. The lease is capped by the participant
+lease the client's SPDP sample advertises (the client refuses an ACCEPT exceeding it),
+and a participant whose SPDP lease is below the broker's shortest is refused as
+UNSUPPORTED; a later, shorter SPDP lease does not yet cap an existing registration's
+deadline. That client needs one address, `udp://` or `tcp://`, IPv4 or IPv6, and the
+whole view; either startup policy (`src/dcps/factory.zig` runs
 REQUIRE_READY's startup wait). It announces its service capabilities
 in SPDP. Over UDP it sends the directed request from the metatraffic unicast port, on the
 address's family, where SPDP already ignores service introductions; over TCP it

@@ -547,6 +547,46 @@ test "BROKER_REQUIRE_READY creation returns a participant only once it is READY"
     try testing.expect(fx.factory.toDDSFactory().lookup_participant(test_domain.get()).ptr == dp.ptr);
 }
 
+test "a READY participant whose broker stops renewing its registration reports the session FAILED with TIMEOUT" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: StartupFixture = undefined;
+    try fx.init(.{});
+    var c = fx.config(.require_ready, 10_000);
+    // A short lease, with a period to spare for a slow lane.
+    c.participant.lease_duration_ms = 2_000;
+    c.participant.announcement_period_ms = 300;
+    const dp = fx.create(c);
+    defer fx.deinit(dp);
+    try testing.expect(dp.ptr != nil.NIL_PTR);
+    const p: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
+    try testing.expect(p.discoveryStatus().ready);
+
+    // A lease and a half on, its proofs keep its registration at the
+    // broker, and it stays READY.
+    const held_until = fx.mp.runtime.clock.nowNs() + 3 * sec;
+    while (fx.mp.runtime.clock.nowNs() < held_until) try fx.mp.drive(100 * std.time.ns_per_ms);
+    try testing.expect(p.discoveryStatus().ready);
+    var held: usize = 0;
+    for (fx.server.?.sessions) |sn| held += @intFromBool(sn.streams != null);
+    try testing.expectEqual(@as(usize, 1), held);
+
+    // The broker goes silent: no more challenges.
+    const server = fx.server.?;
+    server.stop();
+    server.destroy();
+    fx.server = null;
+    const started = fx.mp.runtime.clock.nowNs();
+    var s = p.discoveryStatus();
+    while (s.phase != .failed) {
+        if (fx.mp.runtime.clock.nowNs() - started > 6 * sec) return error.SessionKept;
+        try fx.mp.drive(100 * std.time.ns_per_ms);
+        s = p.discoveryStatus();
+    }
+    try testing.expectEqual(zzdds.broker.discovery_status.Failure.timeout, s.failure);
+    try testing.expect(!s.ready and !s.has_session);
+    try testing.expectEqual(DDS.RETCODE_ERROR, p.waitDiscoveryReady(zero_wait));
+}
+
 test "BROKER_REQUIRE_READY creation with no broker answering fails at the startup deadline and leaves nothing behind" {
     if (!ManualPoll.supported) return error.SkipZigTest;
     var fx: StartupFixture = undefined;

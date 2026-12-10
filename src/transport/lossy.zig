@@ -100,6 +100,8 @@ pub const LossyTransport = struct {
     sent: WideValue(u64),
     /// Total packets dropped.
     dropped: WideValue(u64),
+    /// Channels closed through the shim.
+    channels_closed: WideValue(u64),
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -113,6 +115,7 @@ pub const LossyTransport = struct {
             .send_seq = WideValue(u64).init(0),
             .sent = WideValue(u64).init(0),
             .dropped = WideValue(u64).init(0),
+            .channels_closed = WideValue(u64).init(0),
         };
         return self;
     }
@@ -186,6 +189,7 @@ pub const LossyTransport = struct {
 
     fn vtCloseChannel(ctx: *anyopaque, channel: iface.Channel) void {
         const self: *LossyTransport = @ptrCast(@alignCast(ctx));
+        _ = self.channels_closed.fetchAdd(1, .monotonic);
         self.inner.closeChannel(channel);
     }
 

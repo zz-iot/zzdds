@@ -9,8 +9,14 @@
 //! (`established.zig`) on the admission's channel. The client confirms
 //! ACCEPT with a VIEW_REQUEST on CONTROL; the broker confirms the
 //! registration when that arrives, and only then starts its own output
-//! (protocol.md "Establishment ordering"). Nothing acts on established
-//! frames beyond that yet.
+//! (protocol.md "Establishment ordering").
+//!
+//! Each confirmed registration holds an origin lease: the broker challenges
+//! it every renewal period on CONTROL, the client proves each challenge,
+//! and the broker withdraws a registration left unproved past its deadline
+//! (protocol.md "Origin lease renewal"). A client that hears no challenge
+//! for a whole lease (the first counted from ACCEPT plus the broker's
+//! establishment timeout) takes its session as lost.
 
 const std = @import("std");
 const wire = @import("wire.zig");
@@ -30,6 +36,7 @@ const CloseLatch = @import("../runtime/close_latch.zig").CloseLatch;
 const guid_gen = @import("../util/guid_gen.zig");
 const GuidPrefix = @import("../rtps/guid.zig").GuidPrefix;
 const Mutex = @import("../util/mutex.zig").Mutex;
+const log_mod = @import("../log.zig");
 
 const Transport = tr.Transport;
 const Locator = tr.Locator;
@@ -44,6 +51,8 @@ pub const Seed = [std.Random.DefaultCsprng.secret_seed_length]u8;
 const pending_limit: u32 = 64;
 const request_parameter_capacity = 64;
 const view_request_capacity = 256;
+/// Fits a LEASE_CHALLENGE or LEASE_PROOF Frame.
+const lease_frame_capacity = 128;
 /// The view generation that a session's confirming VIEW_REQUEST asks for.
 pub const first_view_generation = 1;
 /// Fits a COMMIT or REJECT Frame.
@@ -185,7 +194,8 @@ pub const ClientDriver = struct {
         /// Called in the driver's context once ACCEPT is validated and the
         /// session's streams are installed.
         on_established: ?Callback = null,
-        /// Each established frame the broker sends, in the driver's context.
+        /// Each established frame the broker sends, in the driver's context,
+        /// except CONTROL LEASE_CHALLENGEs, which the driver proves itself.
         on_frame: ?established.FrameHandler = null,
         /// Called in the driver's context at the end of each timer turn;
         /// `wake` brings one forward.
@@ -256,6 +266,13 @@ pub const ClientDriver = struct {
     /// The request ID of the VIEW_REQUEST that confirmed the session's
     /// ACCEPT, for generation `first_view_generation`.
     first_view_request: wire.schema.Id128 = @splat(0),
+    /// While `streams` is up: a lease past the last challenge heard or,
+    /// before the first, past ACCEPT and the broker's establishment timeout.
+    /// Unchallenged by then, the broker has withdrawn the registration, or
+    /// cannot reach the client.
+    lease_deadline: ?u64 = null,
+    /// The session was lost to its lease lapsing, not its path closing.
+    lease_lapsed: bool = false,
 
     pub const CreateError = bootstrap.WriteError || error{ UnsupportedEndian, MessageTooLarge, OutOfMemory };
 
@@ -344,12 +361,28 @@ pub const ClientDriver = struct {
             if (!self.openPath()) action = self.client.pathClosed(now);
         }
         self.act(action);
+        if (self.lease_deadline) |at| if (now >= at) self.leaseLapsed();
         // A wake from here on is not covered by this turn's `on_turn`: the
         // arm below keeps it.
         self.pump.takeWake();
         const wanted = if (self.config.on_turn) |h| h.run(h.ctx) else null;
-        self.pump.arm(earlier(self.client.nextDeadline(), wanted));
+        self.pump.arm(earlier(self.nextDeadline(), wanted));
         self.settled();
+    }
+
+    /// When the driver's own state next needs its timer.
+    fn nextDeadline(self: *const ClientDriver) ?u64 {
+        return earlier(self.client.nextDeadline(), self.lease_deadline);
+    }
+
+    /// No challenge came for a whole lease: the session is lost, and its
+    /// channel is closed (over TCP, the broker sees its connection go).
+    /// Nothing reconnects it yet.
+    fn leaseLapsed(self: *ClientDriver) void {
+        log_mod.dcps.warn("participant: heard no broker lease challenge for a lease; the session is lost", .{});
+        self.lease_lapsed = true;
+        self.dropChannel();
+        self.dropStreams();
     }
 
     fn settled(self: *ClientDriver) void {
@@ -403,7 +436,7 @@ pub const ClientDriver = struct {
             return;
         }
         self.pathLost();
-        self.pump.bringForward(self.client.nextDeadline());
+        self.pump.bringForward(self.nextDeadline());
     }
 
     fn onReceive(ctx: *anyopaque, data: []const u8, from: Locator, channel: Channel) void {
@@ -429,7 +462,7 @@ pub const ClientDriver = struct {
             }
         }
         if (self.streams) |s| s.onMessage(data);
-        self.pump.bringForward(self.client.nextDeadline());
+        self.pump.bringForward(self.nextDeadline());
         self.settled();
     }
 
@@ -478,6 +511,10 @@ pub const ClientDriver = struct {
             .on_frame = .{ .ctx = self, .run = onFrame },
         }) catch return;
         self.streams = streams;
+        // The broker challenges only once this VIEW_REQUEST confirms the
+        // registration, which it may, repaired, until its establishment
+        // deadline: the first lease runs from there.
+        self.lease_deadline = self.pump.now() +| session.establishment_timeout_ns +| session.origin_lease_ns;
         var request_id: wire.schema.Id128 = undefined;
         self.prng.random().bytes(&request_id);
         self.first_view_request = request_id;
@@ -488,14 +525,36 @@ pub const ClientDriver = struct {
         streams.send(.control, frame) catch {};
     }
 
+    /// The broker's established frames: lease challenges are proved here,
+    /// the rest go to `on_frame`.
     fn onFrame(ctx: *anyopaque, class: established.Class, frame: wire.Frame) void {
         const self: *ClientDriver = @ptrCast(@alignCast(ctx));
+        if (class == .control and frame.operation == .lease_challenge) return self.onLeaseChallenge(frame);
         if (self.config.on_frame) |h| h.run(h.ctx, class, frame);
+    }
+
+    /// Proves a challenge at once, from the driver's context. The lease
+    /// runs on from hearing it; a lost proof is covered by the next
+    /// challenge.
+    fn onLeaseChallenge(self: *ClientDriver, frame: wire.Frame) void {
+        const streams = self.streams orelse return;
+        const env = wire.decodeEnvelope(frame) catch return;
+        // A challenge that beats the lapse's timer turn renews the lease, late
+        // or not: the broker is evidently still there.
+        var challenge: wire.schema.LeaseChallenge.View = .{};
+        env.decodeBody(wire.schema.LeaseChallenge, &challenge, std.mem.Allocator.failing) catch return;
+        self.lease_deadline = self.pump.now() +| self.client.session().origin_lease_ns;
+        var request_id: wire.schema.Id128 = undefined;
+        self.prng.random().bytes(&request_id);
+        var buf: [lease_frame_capacity]u8 = undefined;
+        const proof = wire.writeEnvelope(&buf, .lease_proof, request_id, &.{}, wire.schema.LeaseProof{ .challenge_nonce = challenge.challenge_nonce }) catch unreachable;
+        streams.send(.control, proof) catch {};
     }
 
     fn dropStreams(self: *ClientDriver) void {
         if (self.streams) |s| s.destroy();
         self.streams = null;
+        self.lease_deadline = null;
     }
 
     /// A lost send is a lost datagram: the attempt's own resends cover it.
@@ -645,9 +704,29 @@ pub const ServerDriver = struct {
     fn onTimer(t: *Timer, turn: *runtime_mod.Turn) void {
         const pump: *Pump = @fieldParentPtr("timer", t);
         const self: *ServerDriver = @fieldParentPtr("pump", pump);
-        self.server.poll(@intCast(@max(turn.now_ns, 0)));
+        const now: u64 = @intCast(@max(turn.now_ns, 0));
+        self.server.poll(now);
         self.retireSessions();
+        self.challenge(now);
         self.pump.arm(self.server.nextDeadline());
+    }
+
+    /// Sends each lease challenge due on its registration's CONTROL stream.
+    /// One that stream refuses loses the session.
+    fn challenge(self: *ServerDriver, now: u64) void {
+        while (self.server.nextChallenge(now)) |c| {
+            const session = for (self.sessions) |*s| {
+                if (s.streams != null and s.token.eql(c.token)) break s;
+            } else continue;
+            var request_id: wire.schema.Id128 = undefined;
+            self.prng.random().bytes(&request_id);
+            var buf: [lease_frame_capacity]u8 = undefined;
+            const frame = wire.writeEnvelope(&buf, .lease_challenge, request_id, &.{}, wire.schema.LeaseChallenge{ .challenge_nonce = c.nonce }) catch unreachable;
+            session.streams.?.send(.control, frame) catch {
+                _ = self.server.close(c.token);
+            };
+        }
+        self.retireSessions();
     }
 
     /// One path per remote tuple on one local socket or connection.
@@ -693,6 +772,10 @@ pub const ServerDriver = struct {
                 },
             }
         }
+        // A registration past its deadline is gone before its traffic
+        // counts, though the timer turn that would retire it is still queued.
+        self.server.poll(self.pump.now());
+        self.retireSessions();
         if (self.sessionOn(&path, data)) |session| session.streams.?.onMessage(data);
         self.retireSessions();
         self.pump.bringForward(self.server.nextDeadline());
@@ -857,7 +940,10 @@ pub const ServerDriver = struct {
             else => return,
         };
         const reg = self.server.registration(session.token) orelse return;
-        if (reg.confirmed) return self.onView(session, frame);
+        if (reg.confirmed) {
+            if (frame.operation == .lease_proof) return self.onLeaseProof(session, frame);
+            return self.onView(session, frame);
+        }
         if (frame.operation != .view_request) return;
         const env = wire.decodeEnvelope(frame) catch return;
         var request: wire.schema.ViewRequest.View = .{};
@@ -884,6 +970,15 @@ pub const ServerDriver = struct {
         if (self.config.on_confirmed) |cb| cb.run(cb.ctx, session.token);
         // The confirming request is the first view's.
         self.onView(session, frame);
+    }
+
+    /// A LEASE_PROOF: the registration's origin deadline moves, if it
+    /// proves the outstanding challenge.
+    fn onLeaseProof(self: *ServerDriver, session: *Session, frame: wire.Frame) void {
+        const env = wire.decodeEnvelope(frame) catch return;
+        var proof: wire.schema.LeaseProof.View = .{};
+        env.decodeBody(wire.schema.LeaseProof, &proof, std.mem.Allocator.failing) catch return;
+        _ = self.server.onLeaseProof(self.pump.now(), session.token, &proof.challenge_nonce);
     }
 
     /// An origin operation from `session`'s client: its result, if it has
@@ -979,7 +1074,7 @@ pub const ServerDriver = struct {
     }
 
     /// Drops the streams of each registration the server no longer holds:
-    /// expired unconfirmed, closed, or gone with its path.
+    /// expired, closed, or gone with its path.
     fn retireSessions(self: *ServerDriver) void {
         for (self.sessions) |*session| {
             if (session.streams != null and self.server.registration(session.token) == null) dropSession(session);
@@ -1094,19 +1189,28 @@ const Outcome = struct {
     /// Established frames each side received.
     to_server: usize = 0,
     to_client: usize = 0,
+    /// Lease challenges the client driver passed on.
+    challenges_to_client: usize = 0,
+    /// Lease proofs the server driver saw.
+    proofs_to_server: usize = 0,
 
     fn confirm(ctx: *anyopaque, t: server_admission.Token) void {
         const self: *Outcome = @ptrCast(@alignCast(ctx));
         self.confirmed = t;
         self.confirmations += 1;
     }
-    fn serverFrame(ctx: *anyopaque, _: server_admission.Token, _: established.Class, _: wire.Frame) void {
+    /// Lease proofs, which answer the broker's challenges whenever they
+    /// fall, are counted apart.
+    fn serverFrame(ctx: *anyopaque, _: server_admission.Token, _: established.Class, frame: wire.Frame) void {
         const self: *Outcome = @ptrCast(@alignCast(ctx));
-        self.to_server += 1;
+        if (frame.operation == .lease_proof) {
+            self.proofs_to_server += 1;
+        } else self.to_server += 1;
     }
-    fn clientFrame(ctx: *anyopaque, _: established.Class, _: wire.Frame) void {
+    fn clientFrame(ctx: *anyopaque, _: established.Class, frame: wire.Frame) void {
         const self: *Outcome = @ptrCast(@alignCast(ctx));
         self.to_client += 1;
+        self.challenges_to_client += @intFromBool(frame.operation == .lease_challenge);
     }
     fn accepted(ctx: *anyopaque, s: *const client_admission.Session) void {
         const self: *Outcome = @ptrCast(@alignCast(ctx));
@@ -1279,7 +1383,7 @@ test "a due timer fires while received messages keep its context busy" {
     rt.deinit();
 }
 
-test "a registration whose client never confirms ACCEPT retires at its deadline, its streams with it" {
+test "a registration whose client never confirms ACCEPT retires at its deadline, its streams with it, and the unchallenged client lapses a lease after it" {
     const alloc = testing.allocator;
     var mp: rt_testing.ManualPoll = undefined;
     try mp.init(alloc);
@@ -1315,8 +1419,10 @@ test "a registration whose client never confirms ACCEPT retires at its deadline,
         .seed = @splat(5),
     });
     defer server.destroy();
+    var admission = clientAdmission(.udp);
+    admission.requested_lease_ns = 1 * sec;
     const client = try ClientDriver.create(alloc, lossy.transport(), &mp.runtime, .{
-        .admission = clientAdmission(.udp),
+        .admission = admission,
         .local = Locator.udp4(.{ 0, 0, 0, 0 }, client_port),
         .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
         .on_established = .{ .ctx = &outcome, .run = Outcome.accepted },
@@ -1329,17 +1435,171 @@ test "a registration whose client never confirms ACCEPT retires at its deadline,
     try client.start();
     defer client.stop();
 
+    var before: u64 = 0;
     for (0..100) |_| {
         if (outcome.session != null) break;
+        before = client.nowNs();
         try mp.drive(100 * ms);
     }
     const token = outcome.token orelse return error.NotEstablished;
     try testing.expect(outcome.session != null);
+    // The client's first lease runs from ACCEPT and the broker's
+    // establishment timeout, since it cannot be challenged before then.
+    const first = 300 * ms + 1 * sec;
+    const deadline = client.lease_deadline orelse return error.NoLeaseDeadline;
+    try testing.expect(deadline >= before + first and deadline <= client.nowNs() + first);
     try testing.expectEqual(@as(usize, 1), sessionCount(server));
     try driveUntilGone(&mp, server, token, 3 * sec);
     try testing.expect(lossy.dropped.load(.monotonic) > 0);
     try testing.expectEqual(@as(usize, 0), sessionCount(server));
     try testing.expect(outcome.confirmed == null);
+    // Never challenged, it lapses at that deadline, not before: each check
+    // follows the turns that could have lapsed it, whose clocks were no
+    // later.
+    while (true) {
+        if (client.lease_lapsed) {
+            try testing.expect(client.nowNs() >= deadline);
+            break;
+        }
+        if (client.nowNs() >= deadline + 1 * sec) return error.SessionKept;
+        try mp.drive(50 * ms);
+    }
+    try testing.expect(client.streams == null);
+}
+
+test "a confirmed session holds its origin lease through the client's proofs; unproved, the broker withdraws it and its records, and the client takes it as lost" {
+    const alloc = testing.allocator;
+    const inventory = @import("inventory.zig");
+    const origin_upload = @import("origin_upload.zig");
+    var mp: rt_testing.ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const udp = try UdpTransport.init(alloc, .{ .participant_id = 193, .ipv6_enabled = false }, 0, null);
+    defer udp.deinit();
+    try udp.transport().attachBackend(mp.backend());
+    // Established, the client's sends are lost for longer than a lease, so
+    // the broker confirms, and first challenges, late. Once cut, nothing it
+    // sends arrives: its proofs neither.
+    const Cut = struct {
+        mp: *rt_testing.ManualPoll,
+        client: ?*ClientDriver = null,
+        held_from: ?i64 = null,
+        cut: bool = false,
+        fn drop(ctx: *anyopaque, _: *const Locator, _: []const u8, _: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.cut) return true;
+            const c = self.client orelse return false;
+            if (c.client.phase != .established) return false;
+            const now = self.mp.runtime.clock.nowNs();
+            const from = self.held_from orelse blk: {
+                self.held_from = now;
+                break :blk now;
+            };
+            return now - from < 2500 * ms;
+        }
+    };
+    var cut: Cut = .{ .mp = &mp };
+    const lossy = try LossyTransport.init(alloc, udp.transport(), .{ .ctx = &cut, .should_drop = Cut.drop });
+    defer lossy.deinit(alloc);
+
+    const server_port: u16 = 7400 + 2 * 193 + 10;
+    const client_port: u16 = 7400 + 2 * 194 + 10;
+    var outcome: Outcome = .{};
+    var server_config = serverAdmission();
+    const establishment = 4 * sec;
+    server_config.establishment_timeout_ns = establishment;
+    // Room for the participant record it uploads.
+    server_config.receive_limits = .{ .maximum_frame_bytes = 8192, .maximum_records = 4, .maximum_record_bytes = 1024, .maximum_inventory_bytes = 4096 };
+    const server = try ServerDriver.create(alloc, udp.transport(), &mp.runtime, .{
+        .admission = server_config,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, server_port),
+        .transport_kind = .udp,
+        .on_admitted = .{ .ctx = &outcome, .run = Outcome.admitted },
+        .on_confirmed = .{ .ctx = &outcome, .run = Outcome.confirm },
+        .on_frame = .{ .ctx = &outcome, .run = Outcome.serverFrame },
+        .seed = @splat(7),
+    });
+    defer server.destroy();
+    var admission = clientAdmission(.udp);
+    // Short, but with a period to spare for a slow lane.
+    admission.requested_lease_ns = 2 * sec;
+    const client = try ClientDriver.create(alloc, lossy.transport(), &mp.runtime, .{
+        .admission = admission,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, client_port),
+        .broker = Locator.udp4(.{ 127, 0, 0, 1 }, server_port),
+        .on_established = .{ .ctx = &outcome, .run = Outcome.accepted },
+        .on_frame = .{ .ctx = &outcome, .run = Outcome.clientFrame },
+        .seed = @splat(8),
+    });
+    defer client.destroy();
+    cut.client = client;
+    try server.start();
+    defer server.stop();
+    try client.start();
+    defer client.stop();
+
+    try waitConfirmed(&mp, &outcome);
+    const token = outcome.token.?;
+    const confirmed_at: u64 = @intCast(mp.runtime.clock.nowNs());
+    try testing.expectEqual(2 * sec, server.server.registration(token).?.origin_lease_ns);
+    // Confirmed more than a lease after it established, the client still
+    // holds its session.
+    try testing.expect(confirmed_at - @as(u64, @intCast(cut.held_from.?)) >= 2 * sec);
+    try testing.expect(client.streams != null);
+
+    // Past the client's first deadline, a lease after ACCEPT and the
+    // establishment timeout, it is still held at both ends: the broker's
+    // renewed by the client's proofs, the client's by the broker's
+    // challenges.
+    const held_until = cut.held_from.? + establishment + 2 * sec + 500 * ms;
+    while (mp.runtime.clock.nowNs() < held_until) try mp.drive(100 * ms);
+    const reg = server.server.registration(token) orelse return error.LeaseLapsed;
+    try testing.expect(reg.origin_deadline > confirmed_at + 2 * sec);
+    try testing.expect(outcome.proofs_to_server > 0);
+    try testing.expect(client.streams != null);
+    try testing.expect(!client.lease_lapsed);
+    // The challenges were the driver's, not passed on.
+    try testing.expectEqual(@as(usize, 0), outcome.challenges_to_client);
+
+    // Its participant record, committed at the broker.
+    const identity: origin_store.Identity = .{ .participant_guid = reg.participant_guid, .incarnation = reg.incarnation_id };
+    const p_bytes = try TestSample.make(identity, .participant, identity.participant_guid, 1);
+    const items = try alloc.alloc(inventory.Item, 1);
+    items[0] = .{ .key = (try TestSample.record.decode(p_bytes)).key, .revision = 1, .bytes = p_bytes };
+    const inventory_cut: inventory.Cut = .{ .items = items, .total_bytes = p_bytes.len };
+    defer inventory_cut.deinit(alloc);
+    var upload = origin_upload.Upload.init(alloc, @splat(0x3c), 4, 4);
+    defer upload.deinit();
+    var frames: origin_upload.Frames = .empty;
+    defer origin_upload.freeFrames(alloc, &frames);
+    try upload.begin(&inventory_cut, &frames);
+    for (frames.items) |f| try client.streams.?.send(.state, f);
+    const committed_by = mp.runtime.clock.nowNs() + 1 * sec;
+    while (server.store.countOf(identity) == 0) {
+        if (mp.runtime.clock.nowNs() >= committed_by) return error.NotCommitted;
+        try mp.drive(100 * ms);
+    }
+
+    // Unproved, the broker withdraws it, and its streams; the exact deadline
+    // is server_admission's to pin, this bound only that it happens.
+    const closed_before = lossy.channels_closed.load(.monotonic);
+    cut.cut = true;
+    try driveUntilGone(&mp, server, token, 4 * sec);
+    try testing.expectEqual(@as(usize, 0), sessionCount(server));
+    try testing.expectEqual(@as(usize, 0), server.store.countOf(identity));
+    // Unchallenged for a lease, the client takes its session as lost: a
+    // lease after the last challenge, sent at most a period before the
+    // broker withdrew it.
+    const until = mp.runtime.clock.nowNs() + 2 * sec + 600 * ms;
+    while (client.streams != null) {
+        if (mp.runtime.clock.nowNs() >= until) return error.SessionKept;
+        try mp.drive(100 * ms);
+    }
+    try testing.expect(client.lease_lapsed);
+    try testing.expectEqual(null, client.lease_deadline);
+    // And closes its channel, which over TCP is its connection.
+    try testing.expect(client.channel.isNone());
+    try testing.expectEqual(closed_before + 1, lossy.channels_closed.load(.monotonic));
 }
 
 test "an admitted client's inventory commits at the broker, the reply held until ACCEPT is confirmed, and its records go with its session, lost when its replies cannot be kept" {
@@ -1347,7 +1607,6 @@ test "an admitted client's inventory commits at the broker, the reply held until
     const record = @import("origin_record.zig");
     const inventory = @import("inventory.zig");
     const origin_upload = @import("origin_upload.zig");
-    const origin = @import("../discovery/origin.zig");
     var mp: rt_testing.ManualPoll = undefined;
     try mp.init(alloc);
     defer mp.deinit();
@@ -1457,8 +1716,8 @@ test "an admitted client's inventory commits at the broker, the reply held until
     }
     _ = outcome.session orelse return error.NotEstablished;
 
-    // Established, the client has no deadline of its own: a wake from
-    // inside a turn still brings another.
+    // Established, the client has no deadline due soon: a wake from inside
+    // a turn still brings another.
     for (0..5) |_| try mp.drive(10 * ms);
     const before = turns.count;
     turns.wake_inside = true;
@@ -1470,30 +1729,7 @@ test "an admitted client's inventory commits at the broker, the reply held until
     try testing.expectEqual(before + 2, turns.count);
 
     // A participant record, and later a writer's.
-    const Sample = struct {
-        fn make(owner: origin_store.Identity, kind: record.RecordKind, entity: [16]u8, revision: u64) ![]u8 {
-            var buf: [80]u8 = undefined;
-            buf[0..4].* = .{ 0, 0x03, 0, 0 };
-            std.mem.writeInt(u16, buf[4..6], if (kind == .participant) 0x0050 else 0x005a, .little);
-            std.mem.writeInt(u16, buf[6..8], 16, .little);
-            buf[8..24].* = entity;
-            buf[24..52].* = (origin.Version{ .incarnation = owner.incarnation, .revision = revision }).encode(.little);
-            // The admitted domain: 7, "prod".
-            buf[52..60].* = .{ 0x0f, 0, 4, 0, 7, 0, 0, 0 };
-            buf[60..76].* = .{ 0x14, 0x40, 12, 0, 5, 0, 0, 0, 'p', 'r', 'o', 'd', 0, 0, 0, 0 };
-            buf[76..80].* = .{ 1, 0, 0, 0 };
-            return record.encode(testing.allocator, .{
-                .key = .{ .participant_guid = owner.participant_guid, .incarnation = owner.incarnation, .kind = kind, .entity_guid = entity },
-                .revision = revision,
-                .change = .upsert,
-                .encoding = .pl_cdr_le,
-                .protocol_version = .{ 2, 5 },
-                .vendor_id = .{ 1, 0x1b },
-                .metadata = &record.metadata_full_data,
-                .payload = &buf,
-            });
-        }
-    };
+    const Sample = TestSample;
     const p_bytes = try Sample.make(identity, .participant, identity.participant_guid, 1);
     const p_key = (try record.decode(p_bytes)).key;
     const items = try alloc.alloc(inventory.Item, 1);
@@ -1566,6 +1802,36 @@ test "an admitted client's inventory commits at the broker, the reply held until
     server.retireSessions();
     try testing.expectEqual(@as(usize, 0), server.store.countOf(identity));
 }
+
+/// A participant or writer origin record of `owner`'s, in the admitted
+/// domain, for uploads.
+const TestSample = struct {
+    const record = @import("origin_record.zig");
+    const origin = @import("../discovery/origin.zig");
+
+    fn make(owner: origin_store.Identity, kind: record.RecordKind, entity: [16]u8, revision: u64) ![]u8 {
+        var buf: [80]u8 = undefined;
+        buf[0..4].* = .{ 0, 0x03, 0, 0 };
+        std.mem.writeInt(u16, buf[4..6], if (kind == .participant) 0x0050 else 0x005a, .little);
+        std.mem.writeInt(u16, buf[6..8], 16, .little);
+        buf[8..24].* = entity;
+        buf[24..52].* = (origin.Version{ .incarnation = owner.incarnation, .revision = revision }).encode(.little);
+        // The admitted domain: 7, "prod".
+        buf[52..60].* = .{ 0x0f, 0, 4, 0, 7, 0, 0, 0 };
+        buf[60..76].* = .{ 0x14, 0x40, 12, 0, 5, 0, 0, 0, 'p', 'r', 'o', 'd', 0, 0, 0, 0 };
+        buf[76..80].* = .{ 1, 0, 0, 0 };
+        return record.encode(testing.allocator, .{
+            .key = .{ .participant_guid = owner.participant_guid, .incarnation = owner.incarnation, .kind = kind, .entity_guid = entity },
+            .revision = revision,
+            .change = .upsert,
+            .encoding = .pl_cdr_le,
+            .protocol_version = .{ 2, 5 },
+            .vendor_id = .{ 1, 0x1b },
+            .metadata = &record.metadata_full_data,
+            .payload = &buf,
+        });
+    }
+};
 
 fn freeFramesInPlace(alloc: std.mem.Allocator, frames: *@import("origin_upload.zig").Frames) void {
     for (frames.items) |f| alloc.free(f);

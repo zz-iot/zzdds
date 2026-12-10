@@ -10,6 +10,15 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-09
 
+- Broker origin lease: the broker challenges each confirmed registration at confirmation
+  and then every third of its lease, the client answers, and a registration is withdrawn
+  with its records a lease after its last challenge proved in time was sent (or, unproved,
+  a lease after confirmation). A client that hears no challenge for a lease (its first
+  counted from ACCEPT plus the broker's establishment timeout) reports its session FAILED
+  with TIMEOUT and closes its channel (over TCP, its connection). The lease never exceeds
+  the participant lease the client's SPDP advertises at admission, and the client refuses
+  an ACCEPT whose lease does; a participant whose SPDP lease is below the broker's
+  shortest is now refused as UNSUPPORTED (before, it was admitted at the shortest).
 - `BROKER_REQUIRE_READY`: creating a participant whose broker uses it waits, up to the
   broker's `startup_timeout_ms` (default 10 s), for the participant to be READY, by the
   readiness wait's own rule, before returning it. If it isn't READY by then, or the broker
