@@ -530,8 +530,14 @@ const StartupFixture = struct {
         errdefer self.factory.deinit();
         const address_text = try std.fmt.bufPrint(&self.address_buf, "udp://127.0.0.1:{d}", .{brokerPort()});
         self.addresses = .{try config_mod.BrokerAddress.parse(address_text)};
-        if (!options.server) return;
+        if (options.server) try self.serve(options);
+    }
 
+    /// Starts a broker, with none serving.
+    fn serve(self: *StartupFixture, options: Options) !void {
+        const alloc = testing.allocator;
+        const domain = test_domain.get();
+        std.debug.assert(self.server == null and self.server_udp == null);
         const server_udp = try UdpTransport.init(alloc, .{ .participant_id = 62, .ipv6_enabled = false }, domain, null);
         errdefer server_udp.deinit();
         try server_udp.transport().attachBackend(self.mp.runtime.backend);
@@ -551,6 +557,18 @@ const StartupFixture = struct {
         self.server_udp = server_udp;
         self.sample = sample;
         self.server = server;
+    }
+
+    /// Stops the broker serving: it goes silent.
+    fn unserve(self: *StartupFixture) void {
+        const server = self.server.?;
+        server.stop();
+        server.destroy();
+        self.server_udp.?.deinit();
+        testing.allocator.free(self.sample);
+        self.server = null;
+        self.server_udp = null;
+        self.sample = &.{};
     }
 
     fn brokerPort() u16 {
@@ -608,7 +626,7 @@ test "BROKER_REQUIRE_READY creation returns a participant only once it is READY"
     try testing.expect(fx.factory.toDDSFactory().lookup_participant(test_domain.get()).ptr == dp.ptr);
 }
 
-test "a READY participant whose broker stops renewing its registration reports the session FAILED with TIMEOUT" {
+test "a READY participant whose broker stops renewing its registration backs off with TIMEOUT, and is READY again once a broker admits it afresh" {
     if (!ManualPoll.supported) return error.SkipZigTest;
     var fx: StartupFixture = undefined;
     try fx.init(.{});
@@ -621,6 +639,7 @@ test "a READY participant whose broker stops renewing its registration reports t
     try testing.expect(dp.ptr != nil.NIL_PTR);
     const p: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
     try testing.expect(p.discoveryStatus().ready);
+    const first = p.discoveryStatus();
 
     // A lease and a half on, its proofs keep its registration at the
     // broker, and it stays READY.
@@ -638,28 +657,58 @@ test "a READY participant whose broker stops renewing its registration reports t
     const discovered: Discovered = .{ .p = p, .remote = &remote };
     try driveUntil(&fx.mp, discovered, Discovered.participant);
 
-    // The broker goes silent: no more challenges.
-    const server = fx.server.?;
-    server.stop();
-    server.destroy();
-    fx.server = null;
+    // The broker goes silent: no more challenges. A lease on, the session
+    // is lost, and admission backs off and tries afresh, which no broker
+    // answers: never FAILED.
+    fx.unserve();
+    // A change made meanwhile goes as a MUTATE no broker answers: lost
+    // with the session, it is not awaited by the next.
+    const client = p.broker_client.?;
+    var user_data = [_]u8{ 4, 5, 6 };
+    var qos: DDS.DomainParticipantQos = .{};
+    qos.user_data.value = .{ ._buffer = &user_data, ._length = 3, ._maximum = 3, ._release = false };
+    try testing.expectEqual(DDS.RETCODE_OK, dp.vtable.set_qos(dp.ptr, &qos));
+    try driveUntil(&fx.mp, client, mutating);
     const started = fx.mp.runtime.clock.nowNs();
     var s = p.discoveryStatus();
-    while (s.phase != .failed) {
+    while (s.has_session) {
         if (fx.mp.runtime.clock.nowNs() - started > 6 * sec) return error.SessionKept;
+        try testing.expect(s.phase != .failed);
         try fx.mp.drive(100 * std.time.ns_per_ms);
         s = p.discoveryStatus();
     }
+    try testing.expect(s.phase == .backoff or s.phase == .introducing);
     try testing.expectEqual(zzdds.broker.discovery_status.Failure.timeout, s.failure);
-    try testing.expect(!s.ready and !s.has_session);
-    try testing.expectEqual(DDS.RETCODE_ERROR, p.waitDiscoveryReady(zero_wait));
+    try testing.expect(!s.ready);
+    // Its records are at no broker: all pending.
+    try testing.expect(s.pending_local_records > 0);
+    try testing.expectEqual(DDS.RETCODE_TIMEOUT, p.waitDiscoveryReady(zero_wait));
     // With the session gone, no query is due or outstanding, so the
     // client's turns do not come back at once; its grants still lapse.
     try driveUntil(&fx.mp, discovered, Discovered.gone);
-    const client = p.broker_client.?;
+    try testing.expectEqual(@as(u32, 0), client.upload.outstanding.count());
     try testing.expectEqual(null, client.query);
     try testing.expectEqual(null, client.query_due);
     if (client.nextWake()) |at| try testing.expect(at > fx.mp.runtime.clock.nowNs());
+    s = p.discoveryStatus();
+    try testing.expect(s.phase != .failed and !s.has_session);
+
+    // A broker serves again: the participant is admitted afresh, uploads a
+    // fresh inventory, installs the new broker's view with a marker, and a
+    // readiness wait begun without a session returns once it is READY.
+    try fx.serve(.{});
+    try testing.expectEqual(DDS.RETCODE_OK, p.waitDiscoveryReady(ten_seconds));
+    s = p.discoveryStatus();
+    try testing.expect(s.ready and s.has_session);
+    try testing.expectEqual(zzdds.broker.discovery_status.Failure.no_failure, s.failure);
+    try testing.expect(!std.mem.eql(u8, &first.broker_epoch, &s.broker_epoch));
+    try testing.expect(!std.mem.eql(u8, &first.session_id, &s.session_id));
+    const identity: zzdds.broker.origin_store.Identity = .{ .participant_guid = client.participant_guid, .incarnation = client.incarnation };
+    try testing.expect(fx.server.?.store.countOf(identity) > 0);
+    // The remote's records went with the old broker: the new view, which
+    // replaced the old, lacks them.
+    var it = client.view.installed.keyIterator();
+    while (it.next()) |k| try testing.expect(!std.mem.eql(u8, k.participant_guid[0..12], &remote.prefix));
 }
 
 test "BROKER_REQUIRE_READY creation with no broker answering fails at the startup deadline and leaves nothing behind" {
@@ -1434,6 +1483,11 @@ test "a participant joining while a freshness query waits wants another, which w
     try driveUntil(&fx.mp, Discovered{ .p = fx.p, .remote = &remote }, Discovered.participant);
 }
 
+/// A MUTATE awaits its result.
+fn mutating(client: *broker.participant_client.Client) bool {
+    return client.upload.outstanding.count() != 0;
+}
+
 /// A query is outstanding and another wanted.
 fn wantsQuery(client: *broker.participant_client.Client) bool {
     return client.query != null and client.query_due != null;
@@ -1536,39 +1590,20 @@ fn admitOver(path: Path, participant_id: u16) !void {
     const client = p.broker_client orelse return error.NoBrokerClient;
     const rt = p.runtime.?;
 
-    const loopback6: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
     var server_udp: ?*UdpTransport = null;
     defer if (server_udp) |t| t.deinit();
     var server_tcp: ?*TcpTransport = null;
     defer if (server_tcp) |t| t.deinit();
-    const server_transport = switch (path) {
-        .udp6 => blk: {
-            server_udp = try UdpTransport.init(alloc, .{ .participant_id = participant_id + 60, .ipv6_enabled = true, .bind_wildcard = true }, domain, null);
-            break :blk server_udp.?.transport();
-        },
-        .tcp4, .tcp6 => blk: {
-            server_tcp = try TcpTransport.init(alloc, .{ .bind_address = if (path == .tcp4) "127.0.0.1" else "::1" });
-            break :blk server_tcp.?.transport();
-        },
-    };
-    try server_transport.attachBackend(rt.backend);
     const sample = try serverSample(alloc, domain);
     defer alloc.free(sample);
     var admitted: Admitted = .{};
-    const server = try ServerDriver.create(alloc, server_transport, rt, .{
-        .admission = serverAdmission(domain, sample),
-        .local = switch (path) {
-            .tcp4 => Locator.tcp4(.{ 127, 0, 0, 1 }, broker_port),
-            .udp6 => Locator.udp6(@splat(0), broker_port),
-            .tcp6 => Locator.tcp6(loopback6, broker_port),
-        },
-        .transport_kind = if (path == .udp6) .udp else .tcp,
-        .on_admitted = .{ .ctx = &admitted, .run = Admitted.run },
-        .on_confirmed = .{ .ctx = &admitted, .run = Admitted.confirm },
-    });
-    defer server.destroy();
-    try server.start();
-    defer server.stop();
+    var server: ?*ServerDriver = null;
+    defer if (server) |sv| {
+        sv.stop();
+        sv.destroy();
+    };
+    const serving: Serving = .{ .path = path, .participant_id = participant_id, .port = broker_port, .rt = rt, .sample = sample, .admitted = &admitted };
+    server = try serving.start(&server_udp, &server_tcp);
 
     try driveUntil(&mp, client, established);
     try testing.expectEqual(@as(u32, 1), admitted.count.load(.acquire));
@@ -1576,7 +1611,76 @@ fn admitOver(path: Path, participant_id: u16) !void {
     try driveUntil(&mp, &admitted, Admitted.wasConfirmed);
     // A TCP client has a transport of its own, apart from user data.
     try testing.expectEqual(path != .udp6, client.tcp != null);
+    if (path != .tcp4) return;
+
+    // The broker goes, and its end of the connection with it: the
+    // participant backs off with TRANSPORT_FAILURE, never FAILED, and a
+    // broker serving again admits it afresh, over another connection.
+    server.?.stop();
+    server.?.destroy();
+    server = null;
+    server_tcp.?.deinit();
+    server_tcp = null;
+    const LostPath = struct {
+        fn done(q: *DomainParticipantImpl) bool {
+            const st = q.discoveryStatus();
+            return !st.has_session and st.failure == .transport_failure;
+        }
+    };
+    try driveUntil(&mp, p, LostPath.done);
+    try testing.expect(p.discoveryStatus().phase != .failed);
+    try testing.expectEqual(.path_closed, client.driver.client.failure);
+    admitted = .{};
+    server = try serving.start(&server_udp, &server_tcp);
+    try driveUntil(&mp, &admitted, Admitted.wasConfirmed);
+    try driveUntil(&mp, p, Ready.done);
 }
+
+/// A broker for `admitOver`, on its path.
+const Serving = struct {
+    path: Path,
+    participant_id: u16,
+    port: u16,
+    rt: *zzdds.runtime.Runtime,
+    sample: []const u8,
+    admitted: *Admitted,
+
+    fn start(self: Serving, udp: *?*UdpTransport, tcp: *?*TcpTransport) !*ServerDriver {
+        const alloc = testing.allocator;
+        const loopback6: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        const transport = switch (self.path) {
+            .udp6 => blk: {
+                udp.* = try UdpTransport.init(alloc, .{ .participant_id = self.participant_id + 60, .ipv6_enabled = true, .bind_wildcard = true }, test_domain.get(), null);
+                break :blk udp.*.?.transport();
+            },
+            .tcp4, .tcp6 => blk: {
+                tcp.* = try TcpTransport.init(alloc, .{ .bind_address = if (self.path == .tcp4) "127.0.0.1" else "::1" });
+                break :blk tcp.*.?.transport();
+            },
+        };
+        try transport.attachBackend(self.rt.backend);
+        const server = try ServerDriver.create(alloc, transport, self.rt, .{
+            .admission = serverAdmission(test_domain.get(), self.sample),
+            .local = switch (self.path) {
+                .tcp4 => Locator.tcp4(.{ 127, 0, 0, 1 }, self.port),
+                .udp6 => Locator.udp6(@splat(0), self.port),
+                .tcp6 => Locator.tcp6(loopback6, self.port),
+            },
+            .transport_kind = if (self.path == .udp6) .udp else .tcp,
+            .on_admitted = .{ .ctx = self.admitted, .run = Admitted.run },
+            .on_confirmed = .{ .ctx = self.admitted, .run = Admitted.confirm },
+        });
+        errdefer server.destroy();
+        try server.start();
+        return server;
+    }
+};
+
+const Ready = struct {
+    fn done(p: *DomainParticipantImpl) bool {
+        return p.discoveryStatus().ready;
+    }
+};
 
 test "a participant with the broker at a TCP address is admitted and confirms it over a connection of its own" {
     try admitOver(.tcp4, 3);

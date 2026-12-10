@@ -146,10 +146,12 @@ reconciles with what SPDP and SEDP find
 (`src/broker/participant_client.zig`, `src/broker/established.zig`,
 `src/discovery/source_gate.zig`). `wait_discovery_ready`, `get_discovery_status` and the discovery status listener are
 implemented as specified below (`src/broker/discovery_status.zig`,
-`src/dcps/participant.zig`), except that a lost session reports FAILED, since nothing
-reconnects it yet:
-with TRANSPORT_FAILURE when its path closes, with TIMEOUT when the broker stops
-challenging its lease. Each confirmed registration holds an
+`src/dcps/participant.zig`). A lost session is not FAILED: when its path closes
+(TRANSPORT_FAILURE) or the broker stops challenging its lease (TIMEOUT), admission
+backs off and starts afresh, with new attempt and endpoint identities, and a new
+session uploads a fresh inventory and installs the broker's view anew; the installed
+view's participants stay in discovery meanwhile only while their freshness grants last,
+and a readiness wait follows the recovery to its deadline. Each confirmed registration holds an
 [origin lease](protocol.md#origin-lease-renewal): the broker challenges it every third of
 the lease on CONTROL, the first at confirmation, and the client proves each at once from
 its driver's context. A registration is withdrawn, with its records, a lease after its

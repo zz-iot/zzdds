@@ -13,7 +13,9 @@
 //! Every attempt is fresh: a new attempt ID, nonce and endpoint identities.
 //! Bootstrap messages are best effort, so the current one is resent each
 //! `retransmit_ns` until the attempt's absolute deadline. A late or
-//! uncorrelated reply is dropped without effect.
+//! uncorrelated reply is dropped without effect. A session lost once
+//! established is followed, after backoff, by a fresh attempt, as a failed
+//! one is: reconnecting is admission afresh.
 
 const std = @import("std");
 const wire = @import("wire.zig");
@@ -75,8 +77,11 @@ pub const Failure = enum {
     protocol_failure,
     /// A bootstrap message would not fit its buffer.
     message_too_large,
-    /// Fresh endpoint identities ran out.
+    /// Fresh endpoint identities ran out, or an established session's
+    /// resources could not be had.
     local_resource_failure,
+    /// The established session's lease lapsed unrenewed.
+    lease_lapsed,
 };
 
 /// The admitted session, from a validated ACCEPT.
@@ -129,6 +134,8 @@ pub const Client = struct {
     attempt_deadline: u64 = 0,
     next_send: u64 = 0,
     retry_at: u64 = 0,
+    /// Attempts failed, and sessions lost before they proved themselves,
+    /// in a row: the backoff grows with them.
     failures_in_row: u32 = 0,
     next_entity_key: u32 = intro.first_entity_key,
     endpoints: [2]schema.ControlEndpointPair = undefined,
@@ -180,12 +187,26 @@ pub const Client = struct {
     }
 
     /// The socket or connection the current attempt used closed: the
-    /// attempt ends, and the next follows backoff.
+    /// attempt ends, and the next follows backoff. An established
+    /// session's path closing is `sessionLost`.
     pub fn pathClosed(self: *Client, now: u64) Action {
         return switch (self.phase) {
             .introducing, .registering => self.backOff(now, .path_closed, 0),
             .idle, .backoff, .established, .failed => .none,
         };
+    }
+
+    /// The established session is lost for `failure`: a fresh attempt
+    /// follows backoff, which grows unless the session proved itself.
+    pub fn sessionLost(self: *Client, now: u64, failure: Failure) Action {
+        if (self.phase != .established) return .none;
+        return self.backOff(now, failure, 0);
+    }
+
+    /// The established session has lasted (the broker went on renewing
+    /// it): the backoff after its loss starts over.
+    pub fn sessionProved(self: *Client) void {
+        if (self.phase == .established) self.failures_in_row = 0;
     }
 
     /// The current attempt has reached its deadline: no reply may complete
@@ -296,7 +317,6 @@ pub const Client = struct {
         };
         self.phase = .established;
         self.failure = .none;
-        self.failures_in_row = 0;
         return .established;
     }
 
@@ -740,6 +760,54 @@ test "a closed path ends the attempt in progress, and the next follows backoff" 
     try testing.expectEqual(Action.none, client.pathClosed(3));
     try testing.expectEqual(retry_at, client.nextDeadline().?);
     try testing.expect(client.poll(retry_at) == .send_request);
+}
+
+test "a lost session is followed, after backoff, by a fresh attempt with fresh identities" {
+    var buf: [1024]u8 = undefined;
+    var again: [1024]u8 = undefined;
+    inline for (.{ Failure.lease_lapsed, Failure.path_closed }) |why| {
+        var prng = std.Random.DefaultPrng.init(10);
+        var client = Client.init(testConfig(.tcp), prng.random());
+        var broker: FakeBroker = .{};
+        const reg = try toRegister(&client, &broker, &buf);
+        try testing.expectEqual(Action.established, client.onFrame(3, try broker.accept(reg, null)));
+        client.sessionProved();
+        const first = client.request;
+        const endpoints = client.endpoints;
+        // Its path closing is the driver's to report as the session's loss.
+        try testing.expectEqual(Action.none, client.pathClosed(4));
+        try testing.expectEqual(Phase.established, client.phase);
+        try testing.expectEqual(Action.none, client.sessionLost(4, why));
+        try testing.expectEqual(Phase.backoff, client.phase);
+        try testing.expectEqual(why, client.failure);
+        // Proved: the shortest backoff.
+        const retry_at = client.nextDeadline().?;
+        try testing.expect(retry_at >= 4 + 50 * ms and retry_at <= 4 + 100 * ms);
+        // Only an established session is lost.
+        try testing.expectEqual(Action.none, client.sessionLost(5, why));
+        try testing.expectEqual(retry_at, client.nextDeadline().?);
+        try testing.expectEqual(Action.none, client.poll(retry_at - 1));
+        const next = client.poll(retry_at);
+        try testing.expect(next == .send_request);
+        try testing.expectEqual(Phase.introducing, client.phase);
+        try testing.expect(!std.mem.eql(u8, &first.admission_attempt, &next.send_request.admission_attempt));
+        try testing.expect(!std.mem.eql(u8, &first.client_nonce, &next.send_request.client_nonce));
+        try testing.expect(intro.entityKey(&client.endpoints[0].writer_guid) > intro.entityKey(&endpoints[1].writer_guid));
+        // Registering afresh, an ACCEPT for the lost session completes
+        // nothing.
+        var broker2: FakeBroker = .{};
+        try broker2.takeRequest(next);
+        const sent = client.onOffer(retry_at, &golden_server, try broker2.offer());
+        @memcpy(again[0..sent.send_frame.len], sent.send_frame);
+        try testing.expectEqual(Phase.registering, client.phase);
+        try testing.expectEqual(Action.none, client.onFrame(retry_at, try broker.accept(reg, null)));
+        try testing.expectEqual(Phase.registering, client.phase);
+        // Lost again before it proved itself, the backoff grows.
+        try testing.expectEqual(Action.established, client.onFrame(retry_at, try broker2.accept(again[0..sent.send_frame.len], null)));
+        try testing.expectEqual(Action.none, client.sessionLost(retry_at, why));
+        const later = client.nextDeadline().?;
+        try testing.expect(later >= retry_at + 100 * ms and later <= retry_at + 200 * ms);
+    }
 }
 
 test "uncorrelated replies are dropped without effect" {

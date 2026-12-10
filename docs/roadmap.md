@@ -65,7 +65,8 @@ Forward-looking only: known gaps, planned features, and open design questions.
   `BROKER_REQUIRE_READY` startup (`src/dcps/factory.zig`), and the origin lease
   (`src/broker/server_admission.zig`, `src/broker/bootstrap_driver.zig`), and the
   aggregate freshness marker, which gates broker evidence and READY
-  (`src/broker/freshness.zig`). Next: reconnect. Gap: a later, shorter SPDP
+  (`src/broker/freshness.zig`), and reconnect, a lost session re-admitted afresh
+  (`src/broker/client_admission.zig`). Next: outage matching. Gap: a later, shorter SPDP
   participant lease does not shorten an existing registration's origin lease.
 - **MTU-aware fragment sizing** — `rtps.fragment_size` is a static config value. Add an
   interface-MTU / path-MTU aware default (accounting for IP / UDP / RTPS / future security
