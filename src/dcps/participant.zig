@@ -1821,6 +1821,7 @@ pub const DomainParticipantImpl = struct {
             .default_multicast_locators = &.{},
             .lease_duration_ms = part_cfg.lease_duration_ms,
             .builtin_endpoint_set = BUILTIN_ENDPOINTS,
+            .peer_discovery = disc_plan.peer_discovery,
             .initial_peers = seeds,
             .service_parameters = service_parameters,
             .data_reachable = data_reachable,

@@ -10,6 +10,12 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-10
 
+- Broker-only discovery: a participant configured with `DISCOVERY_BROKER` (or peer
+  discovery off with the broker enabled) is now created. SPDP announces to no one and
+  ignores what peers announce, so remote participants come only from the broker's
+  view, at most `discovery.max_remote_participants` of them; the participant's own
+  writers and readers still match through its own SEDP, whether the broker was never
+  reachable or is out. Not yet: WLP with participants known only through the broker.
 - Broker reconnect: a participant whose broker session is lost (its path closes, or
   the broker stops challenging its lease) no longer reports FAILED. It reports BACKOFF
   with TRANSPORT_FAILURE or TIMEOUT, retries admission afresh with backoff, and once

@@ -128,6 +128,11 @@ pub const ParticipantAnnouncement = struct {
     /// Lease duration in milliseconds. Remote peer removes this participant
     /// from its view if no announcement is received within this window.
     lease_duration_ms: u32,
+    /// Whether this participant discovers peers by SPDP. Off, its remote
+    /// participants come only from another source (the broker's view): SPDP
+    /// announces to no one, and ignores what peers announce, while the
+    /// participant's own endpoints still match through its own SEDP.
+    peer_discovery: bool = true,
     /// Additional unicast peers to contact at startup (IP:port strings).
     /// Forwarded from the UDP config; used by SPDP to seed unicast locators
     /// on networks without multicast.

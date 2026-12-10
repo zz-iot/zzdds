@@ -252,6 +252,11 @@ pub const SpdpEndpoints = struct {
     multicast_listening: bool = false,
     // Optional cap on distinct remote participants retained in `known` (0 = unlimited).
     max_remote_participants: u32 = 0,
+    /// Off, peers' announcements are ignored (`ParticipantAnnouncement`),
+    /// and nothing is announced periodically.
+    peer_discovery: bool = true,
+    /// Peers' announcements ignored without peer discovery.
+    ignored_announcements: std.atomic.Value(u64) = .init(0),
     // Remote SPDP announcements dropped because `max_remote_participants` was reached.
     remote_participant_drops: std.atomic.Value(u32) = .init(0),
 
@@ -542,6 +547,7 @@ pub const SpdpEndpoints = struct {
         self.writer = new_writer;
         self.callbacks = callbacks;
         self.max_remote_participants = local.max_remote_participants;
+        self.peer_discovery = local.peer_discovery;
         self.alloc.free(self.domain_tag);
         self.domain_tag = domain_tag;
         self.mu.unlock();
@@ -570,12 +576,13 @@ pub const SpdpEndpoints = struct {
         // transmitting the same SN.
         new_writer.sendAll();
 
-        if (self.runtime) |rt| {
+        // Without peer discovery there is no one to announce to.
+        if (self.runtime) |rt| if (local.peer_discovery) {
             self.mu.lock();
             defer self.mu.unlock();
             self.last_announce_ns = rt.clock.nowNs();
             if (!self.timers_stopping) _ = rt.armTimer(&self.announce_timer, self.nextAnnounceNs(self.last_announce_ns));
-        }
+        };
     }
 
     /// A copy of the SPDP payload this participant announces now, exactly
@@ -656,7 +663,8 @@ pub const SpdpEndpoints = struct {
         if (self.runtime) |rt| {
             self.mu.lock();
             defer self.mu.unlock();
-            if (!self.timers_stopping) _ = rt.armTimerNoLater(&self.announce_timer, self.nextAnnounceNs(self.last_announce_ns));
+            // Without peer discovery there is no one to announce to.
+            if (!self.timers_stopping and self.peer_discovery) _ = rt.armTimerNoLater(&self.announce_timer, self.nextAnnounceNs(self.last_announce_ns));
         }
     }
 
@@ -787,8 +795,15 @@ pub const SpdpEndpoints = struct {
         self.mu.lock();
         const own_writer_guid_prefix = if (self.writer) |w| w.guid.prefix else null;
         const started = self.callbacks != null;
+        const peer_discovery = self.peer_discovery;
         self.mu.unlock();
         if (!started) return;
+        // Without peer discovery no peer is learned this way: the broker's
+        // view is the only source.
+        if (!peer_discovery) {
+            _ = self.ignored_announcements.fetchAdd(1, .monotonic);
+            return;
+        }
         if (own_writer_guid_prefix) |p| {
             if (p.eql(guid_prefix)) return;
         }

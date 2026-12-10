@@ -24,6 +24,7 @@ const Locator = zzdds.transport.Locator;
 const ManualPoll = zzdds.runtime.testing.ManualPoll;
 const noop_security = zzdds.noop_security.noop_security_plugins;
 const nil = zzdds.dcps;
+const TopicImpl = zzdds.dcps.TopicImpl;
 
 const sec = std.time.ns_per_s;
 
@@ -246,6 +247,8 @@ const OriginFixture = struct {
     lossy: ?*zzdds.lossy_transport.LossyTransport = null,
     /// Between the participant and its socket, when its sends are gated.
     client_lossy: ?*zzdds.lossy_transport.LossyTransport,
+    /// `silence` stopped the broker.
+    server_stopped: bool,
 
     const Options = struct {
         /// What the broker sends passes this gate.
@@ -258,6 +261,12 @@ const OriginFixture = struct {
         server_view_modes: ?[]const u16 = null,
         /// Whether the participant uses the broker.
         broker: bool = true,
+        /// Whether the broker is its only discovery: no SPDP peers, by the
+        /// preset or by turning peer discovery off.
+        broker_only: bool = false,
+        peer_discovery: bool = true,
+        /// The participant's lease, if not the default.
+        lease_duration_ms: ?u32 = null,
     };
 
     /// In place: the runtime must not move. Writers made before `admit` go
@@ -295,6 +304,12 @@ const OriginFixture = struct {
         self.addresses = .{try config_mod.BrokerAddress.parse(address_text)};
         var config = config_mod.Config{};
         config.discovery.broker.enabled = options.broker;
+        if (options.broker_only) config.discovery.kind = .broker;
+        if (!options.peer_discovery) {
+            config.discovery.peer_discovery_enabled = false;
+            config.discovery.multicast_enabled = false;
+        }
+        if (options.lease_duration_ms) |ms| config.participant.lease_duration_ms = ms;
         config.discovery.broker.addresses = &self.addresses;
         config.discovery.broker.bootstrap.attempt_timeout_ms = 1_000;
         config.discovery.broker.bootstrap.retry_min_delay_ms = 50;
@@ -341,6 +356,7 @@ const OriginFixture = struct {
         });
         errdefer self.server.destroy();
         try self.server.start();
+        self.server_stopped = false;
         var guid: [16]u8 = undefined;
         guid[0..12].* = self.p.guid.prefix.bytes;
         guid[12..16].* = .{ 0, 0, 1, 0xc1 };
@@ -359,9 +375,15 @@ const OriginFixture = struct {
         self.mp.deinit();
     }
 
+    /// After a successful `admit`: the broker stops answering anything.
+    fn silence(self: *OriginFixture) void {
+        self.server.stop();
+        self.server_stopped = true;
+    }
+
     /// After a successful `admit`.
     fn deinit(self: *OriginFixture) void {
-        self.server.stop();
+        if (!self.server_stopped) self.server.stop();
         self.server.destroy();
         if (self.lossy) |l| l.deinit(testing.allocator);
         testing.allocator.free(self.sample);
@@ -1681,6 +1703,122 @@ const Ready = struct {
         return p.discoveryStatus().ready;
     }
 };
+
+/// A writer and a reader of one topic on one participant.
+const LocalPair = struct {
+    subscriber: DDS.Subscriber,
+    dw: DDS.DataWriter,
+    dr: DDS.DataReader,
+
+    fn create(fx: *OriginFixture) !LocalPair {
+        const subscriber = fx.dp.create_subscriber(.{}, null, 0);
+        if (subscriber.ptr == nil.NIL_PTR) return error.NoSubscriber;
+        const dw = fx.publisher.create_datawriter(fx.topic, .{}, null, 0);
+        if (dw.ptr == nil.NIL_PTR) return error.NoWriter;
+        const dr = subscriber.create_datareader((@as(*TopicImpl, @ptrCast(@alignCast(fx.topic.ptr)))).toTopicDescription(), .{}, null, 0);
+        if (dr.ptr == nil.NIL_PTR) return error.NoReader;
+        return .{ .subscriber = subscriber, .dw = dw, .dr = dr };
+    }
+
+    fn matched(self: LocalPair) bool {
+        var ps = DDS.PublicationMatchedStatus{};
+        var ss = DDS.SubscriptionMatchedStatus{};
+        if (self.dw.vtable.get_publication_matched_status(self.dw.ptr, &ps) != DDS.RETCODE_OK) return false;
+        if (self.dr.vtable.get_subscription_matched_status(self.dr.ptr, &ss) != DDS.RETCODE_OK) return false;
+        return ps.current_count == 1 and ss.current_count == 1;
+    }
+};
+
+test "a broker-only participant whose broker never answers matches its own writer and reader" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    // Broker-only by turning peer discovery off beside the broker.
+    try fx.init(.{ .peer_discovery = false });
+    defer fx.deinitUnadmitted(false);
+    const pair = try LocalPair.create(&fx);
+    try driveUntil(&fx.mp, pair, LocalPair.matched);
+    const s = fx.p.discoveryStatus();
+    try testing.expect(!s.ready and !s.has_session and s.phase != .failed);
+}
+
+test "a broker-only participant discovers peers only through the broker's view, ignoring what they announce by SPDP" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const domain = test_domain.get();
+    var fx: OriginFixture = undefined;
+    try fx.init(.{ .broker_only = true });
+    const held = try fx.admit(16);
+    defer fx.deinit();
+    try driveUntil(&fx.mp, Status{ .client = fx.p.broker_client.? }, Status.ready);
+
+    // An SPDP peer that announces itself straight to the participant's
+    // metatraffic port, unicast.
+    const peer_udp = try UdpTransport.init(alloc, .{ .participant_id = 9, .ipv6_enabled = false }, domain, null);
+    defer peer_udp.deinit();
+    const peer_disc = try SpdpSedpDiscovery.init(alloc, peer_udp.transport(), domain, 1_000);
+    defer peer_disc.deinit();
+    const peer_factory = try DomainParticipantFactoryImpl.init(alloc, peer_udp.transport(), peer_disc.toDiscovery(), noop_security, .spec_random, .{});
+    defer peer_factory.deinit();
+    var seed_buf: [32]u8 = undefined;
+    const seeds = [_][]const u8{try std.fmt.bufPrint(&seed_buf, "127.0.0.1:{d}", .{7400 + 250 * domain + 10 + 2 * 2})};
+    var peer_config = config_mod.Config{};
+    peer_config.discovery.multicast_enabled = false;
+    peer_config.discovery.initial_peers = &seeds;
+    const peer_dp = peer_factory.createParticipantWithConfig(domain, &.{}, null, 0, peer_config);
+    try testing.expect(peer_dp.ptr != nil.NIL_PTR);
+    defer _ = peer_factory.toDDSFactory().delete_participant(peer_dp);
+    const peer_p: *DomainParticipantImpl = @ptrCast(@alignCast(peer_dp.ptr));
+    const peer: Peer = .{ .p = fx.p, .prefix = peer_p.guid.prefix };
+
+    // A remote participant in the broker's view is discovered.
+    var remote: Remote = undefined;
+    remote.init(domain);
+    defer remote.deinit();
+    try remote.inventory(&held.server.store, &.{try remote.participantRecord()});
+    try driveUntil(&fx.mp, Discovered{ .p = fx.p, .remote = &remote }, Discovered.participant);
+    // The SPDP peer, announcing all along, is not; nor does it discover the
+    // participant, which announces to no one.
+    const until = fx.mp.runtime.clock.nowNs() + 2 * sec;
+    while (fx.mp.runtime.clock.nowNs() < until) try fx.mp.drive(100 * std.time.ns_per_ms);
+    try testing.expect(!peer.discovered());
+    try testing.expect(!(Peer{ .p = peer_p, .prefix = fx.p.guid.prefix }).discovered());
+    // Though its announcements arrived.
+    try testing.expect(fx.disc.spdp.ignored_announcements.load(.monotonic) > 0);
+}
+
+test "a broker-only participant's writer and reader made while its broker is out match all the same" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    // A short lease, so the session is lost soon.
+    try fx.init(.{ .broker_only = true, .lease_duration_ms = 2_000 });
+    _ = try fx.admit(16);
+    defer fx.deinit();
+    const client = fx.p.broker_client.?;
+    try driveUntil(&fx.mp, Status{ .client = client }, Status.ready);
+    // The broker goes silent; its session is lost a lease on.
+    fx.silence();
+    const Lost = struct {
+        fn done(p: *DomainParticipantImpl) bool {
+            return !p.discoveryStatus().has_session;
+        }
+    };
+    try driveUntil(&fx.mp, fx.p, Lost.done);
+    var pair = try LocalPair.create(&fx);
+    try driveUntil(&fx.mp, pair, LocalPair.matched);
+    // A reader deleted meanwhile unmatches, and another matches.
+    try testing.expectEqual(DDS.RETCODE_OK, pair.subscriber.delete_datareader(pair.dr));
+    const Unmatched = struct {
+        fn done(dw: DDS.DataWriter) bool {
+            var ps = DDS.PublicationMatchedStatus{};
+            return dw.vtable.get_publication_matched_status(dw.ptr, &ps) == DDS.RETCODE_OK and ps.current_count == 0;
+        }
+    };
+    try driveUntil(&fx.mp, pair.dw, Unmatched.done);
+    pair.dr = pair.subscriber.create_datareader((@as(*TopicImpl, @ptrCast(@alignCast(fx.topic.ptr)))).toTopicDescription(), .{}, null, 0);
+    try testing.expect(pair.dr.ptr != nil.NIL_PTR);
+    try driveUntil(&fx.mp, pair, LocalPair.matched);
+    try testing.expect(fx.p.discoveryStatus().phase != .failed);
+}
 
 test "a participant with the broker at a TCP address is admitted and confirms it over a connection of its own" {
     try admitOver(.tcp4, 3);
