@@ -256,7 +256,7 @@ pub const SpdpEndpoints = struct {
     /// and nothing is announced periodically.
     peer_discovery: bool = true,
     /// Peers' announcements ignored without peer discovery.
-    ignored_announcements: std.atomic.Value(u64) = .init(0),
+    ignored_announcements: std.atomic.Value(u32) = .init(0),
     // Remote SPDP announcements dropped because `max_remote_participants` was reached.
     remote_participant_drops: std.atomic.Value(u32) = .init(0),
 
