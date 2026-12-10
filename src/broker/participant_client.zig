@@ -4,7 +4,9 @@
 //! stream (protocol.md "SPDP-based broker service establishment" and
 //! "Establishment ordering"), then uploads the participant's origin
 //! inventory and follows it with each local change (`origin_upload.zig`).
-//! No view or readiness runs yet.
+//! It installs the broker's view and keeps each remote participant's
+//! freshness from the broker's markers (`freshness.zig`): only a participant
+//! holding a grant reaches discovery, and one whose grant lapses leaves it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -28,6 +30,7 @@ const inventory = @import("inventory.zig");
 const origin_upload = @import("origin_upload.zig");
 const origin = @import("../discovery/origin.zig");
 const view_stage = @import("view_stage.zig");
+const freshness = @import("freshness.zig");
 const discovery_status = @import("discovery_status.zig");
 
 const schema = wire.schema;
@@ -71,6 +74,13 @@ const max_retry_delay_ns = 5 * std.time.ns_per_s;
 /// The largest view the client takes: past it, the broker refuses it.
 pub const max_view_records = 4096;
 pub const max_view_bytes = 16 * 1024 * 1024;
+/// The least time between freshness queries.
+pub const min_query_interval_ns = 250 * std.time.ns_per_ms;
+/// A query unanswered for this long is abandoned for a new one.
+pub const query_timeout_ns = 5 * std.time.ns_per_s;
+/// How soon a view whose members the last marker gave nothing is queried
+/// again.
+pub const idle_query_interval_ns = std.time.ns_per_s;
 
 pub const Client = struct {
     alloc: std.mem.Allocator,
@@ -110,6 +120,31 @@ pub const Client = struct {
     /// In the driver's context: why the upload last failed, until an
     /// inventory commits.
     upload_failure: discovery_status.Failure = .no_failure,
+    /// Told of the view's records whose participants hold a grant: the
+    /// participant's discovery. Set before `start`.
+    observer: ?view_stage.Observer = null,
+    /// In the driver's context: each remote participant's freshness.
+    grants: freshness.Grants,
+    /// The outstanding FRESHNESS_QUERY, if any.
+    query: ?Query = null,
+    /// When the next query goes, if one is wanted.
+    query_due: ?u64 = null,
+    /// When the last query went.
+    last_query_at: ?u64 = null,
+    /// The view generation the last marker applied was for: READY needs the
+    /// current one.
+    marker_generation: u64 = 0,
+    /// The view generation the broker refused to answer queries for, for
+    /// good: no more are sent for it.
+    refused_generation: u64 = 0,
+
+    const Query = struct {
+        request: schema.Id128,
+        nonce: schema.Id128,
+        /// When it was sent: grants run from here.
+        t0: u64,
+        generation: u64,
+    };
 
     /// Where the client takes its inventory cuts from: the participant's
     /// committed state.
@@ -187,7 +222,9 @@ pub const Client = struct {
             .view = .init(alloc, .{ .max_records = max_view_records, .max_view_bytes = max_view_bytes, .max_record_bytes = max_frame }),
             .status = params.status,
             .view_policy = broker.view,
+            .grants = .init(alloc),
         };
+        self.view.observer = .{ .ctx = self, .changed = onViewChange };
         errdefer self.upload.deinit();
         const transport: tr.Transport = switch (address.transport) {
             .udp => params.udp,
@@ -223,6 +260,8 @@ pub const Client = struct {
                     .maximum_record_bytes = max_frame,
                     .maximum_records = max_view_records,
                     .maximum_view_bytes = max_view_bytes,
+                    .maximum_freshness_exceptions = freshness.max_exceptions,
+                    .maximum_freshness_marker_bytes = @intCast(freshness.markerBodyLen(freshness.max_exceptions)),
                 },
                 .requested_lease_ns = @as(u64, params.lease_duration_ms) * ms,
                 // Resent four times within an attempt.
@@ -272,6 +311,7 @@ pub const Client = struct {
         self.driver.destroy();
         self.upload.deinit();
         self.view.deinit();
+        self.grants.deinit();
         for (self.queue.items) |c| self.alloc.free(c.bytes);
         self.queue.deinit(self.alloc);
         self.mu.deinit();
@@ -343,10 +383,18 @@ pub const Client = struct {
         std.debug.assert(generation == driver_mod.first_view_generation);
         self.view_request = self.driver.first_view_request;
         self.view_retry_at = null;
+        // A new session's queries start over, and no marker of an earlier
+        // one counts for its views.
+        self.query = null;
+        self.query_due = null;
+        self.marker_generation = 0;
+        self.refused_generation = 0;
     }
 
     /// In the driver's context: the queued changes go to the upload, and a
-    /// failed one is retried once due. Returns when it is next due.
+    /// failed one is retried once due; lapsed grants take their participants
+    /// out of discovery, and a freshness query goes when due. Returns when
+    /// it is next due.
     fn onTurn(ctx: *anyopaque) ?u64 {
         const self: *Client = @ptrCast(@alignCast(ctx));
         if (self.broker_limits == null) return null;
@@ -361,9 +409,23 @@ pub const Client = struct {
             self.view_retry_at = null;
             self.requestView();
         };
-        const view_at = self.view_retry_at orelse return self.retry_at;
-        const upload_at = self.retry_at orelse return view_at;
-        return @min(view_at, upload_at);
+        self.expire(now);
+        self.maybeQuery(now);
+        return self.nextWake();
+    }
+
+    /// When the client's turn work is next due. A query due while another
+    /// is outstanding waits for its marker or its timeout.
+    pub fn nextWake(self: *const Client) ?u64 {
+        var next = earlier(self.retry_at, self.view_retry_at);
+        next = earlier(next, if (self.query) |q| q.t0 +| query_timeout_ns else self.query_due);
+        return earlier(next, self.grants.nextExpiry());
+    }
+
+    fn earlier(a: ?u64, b: ?u64) ?u64 {
+        const x = a orelse return b;
+        const y = b orelse return x;
+        return @min(x, y);
     }
 
     /// Moves the queued changes to the upload, which sends or holds them;
@@ -465,6 +527,8 @@ pub const Client = struct {
     fn requestView(self: *Client) void {
         const streams = self.driver.streams orelse return;
         const generation = self.view.request();
+        // A marker for the old generation applies to nothing.
+        self.query = null;
         self.driver.prng.random().bytes(&self.view_request);
         var buf: [256]u8 = undefined;
         const frame = wire.writeEnvelope(&buf, .view_request, self.view_request, &.{}, schema.ViewRequest{
@@ -496,8 +560,12 @@ pub const Client = struct {
         switch (action) {
             .none => {},
             .applied => |seq| {
-                // An installed snapshot ends a row of losses.
-                if (seq == 0) self.view_delay_ns = 0;
+                // An installed snapshot ends a row of losses, and is
+                // queried for its members' freshness.
+                if (seq == 0) {
+                    self.view_delay_ns = 0;
+                    self.wantQuery();
+                }
                 const frame = wire.writeEnvelope(&buf, .applied, request_id, &.{}, schema.Applied{
                     .view_generation = self.view.generation,
                     .snapshot_cut = self.view.cut,
@@ -552,13 +620,155 @@ pub const Client = struct {
                     .removal_reason = v.removal_reason,
                 });
             },
+            .freshness_marker => blk: {
+                var v: schema.FreshnessMarker.View = .{};
+                env.decodeBody(schema.FreshnessMarker, &v, std.mem.Allocator.failing) catch break :blk self.view.fail(schema.ERROR_MALFORMED);
+                break :blk self.onMarker(&v);
+            },
             else => return,
         };
         self.viewAction(action);
     }
 
+    /// A query is wanted soon: as soon as the last one allows.
+    fn wantQuery(self: *Client) void {
+        const now = self.driver.nowNs();
+        const allowed = if (self.last_query_at) |at| @max(now, at +| min_query_interval_ns) else now;
+        self.query_due = if (self.query_due) |d| @min(d, allowed) else allowed;
+        // From a receive, not a turn: one sends it.
+        self.driver.wake();
+    }
+
+    /// Sends a FRESHNESS_QUERY for the live view when one is due and none
+    /// is outstanding; abandons one unanswered too long.
+    fn maybeQuery(self: *Client, now: u64) void {
+        if (self.query) |q| {
+            if (now < q.t0 +| query_timeout_ns and self.driver.streams != null) return;
+            // Unanswered, or its session lost.
+            self.query = null;
+            self.query_due = now;
+        }
+        const due = self.query_due orelse return;
+        if (now < due) return;
+        // Going live, or a new session's view doing so, wants one again.
+        const streams = self.driver.streams orelse {
+            self.query_due = null;
+            return;
+        };
+        if (!self.view.live or self.refused_generation == self.view.generation) {
+            self.query_due = null;
+            return;
+        }
+        var q: Query = .{ .request = undefined, .nonce = undefined, .t0 = now, .generation = self.view.generation };
+        self.driver.prng.random().bytes(&q.request);
+        // Never zero: the broker refuses that.
+        self.driver.prng.random().bytes(&q.nonce);
+        q.nonce[0] |= 1;
+        var buf: [256]u8 = undefined;
+        const frame = wire.writeEnvelope(&buf, .freshness_query, q.request, &.{}, schema.FreshnessQuery{
+            .view_generation = q.generation,
+            .challenge_nonce = q.nonce,
+        }) catch unreachable;
+        self.last_query_at = now;
+        streams.send(.control, frame) catch {
+            self.query_due = now +| min_query_interval_ns;
+            return;
+        };
+        self.query = q;
+        self.query_due = null;
+    }
+
+    /// FRESHNESS_MARKER: for the outstanding query, on the view it covers,
+    /// each installed participant is granted its exception's remaining lease
+    /// or the common horizon, from the query's send time; one that holds a
+    /// grant by it reaches discovery. A marker for another query or view
+    /// changes nothing; one past what the view applied breaks it.
+    fn onMarker(self: *Client, m: *const schema.FreshnessMarker.View) view_stage.Action {
+        const q = self.query orelse return .none;
+        if (!std.mem.eql(u8, &m.challenge_nonce, &q.nonce) or m.view_generation != q.generation) return .none;
+        // The nonce is spent, whatever comes of it.
+        self.query = null;
+        if (!self.view.live or self.view.generation != q.generation) return .none;
+        if (m.view_delivery_seq != self.view.applied) return self.view.fail(schema.ERROR_MALFORMED);
+        // Each exception names a distinct incarnation.
+        const exceptions = m.exceptions.slice();
+        for (exceptions, 0..) |a, i| for (exceptions[i + 1 ..]) |b| {
+            if (std.mem.eql(u8, &a.participant_guid, &b.participant_guid) and std.mem.eql(u8, &a.incarnation_id, &b.incarnation_id)) return self.view.fail(schema.ERROR_MALFORMED);
+        };
+        const now = self.driver.nowNs();
+        var members: usize = 0;
+        var least: ?u64 = null;
+        var it = self.view.installed.keyIterator();
+        while (it.next()) |k| {
+            if (k.kind != .participant) continue;
+            members += 1;
+            const member: freshness.Origin = .{ .participant_guid = k.participant_guid, .incarnation = k.incarnation };
+            var remaining = m.common_remaining_lease_ns;
+            for (exceptions) |e| {
+                if (std.mem.eql(u8, &e.participant_guid, &member.participant_guid) and std.mem.eql(u8, &e.incarnation_id, &member.incarnation)) remaining = e.remaining_lease_ns;
+            }
+            const d = freshness.conservative(remaining);
+            if (d != 0) least = if (least) |l| @min(l, d) else d;
+            // Without memory for its grant, it waits for the next marker.
+            const activated = self.grants.grant(member, q.t0, remaining, now) catch false;
+            if (activated) self.show(member, .upsert);
+        }
+        self.marker_generation = q.generation;
+        // Queried again halfway to the soonest deadline granted; a view
+        // whose members got nothing, sooner; an empty one, when it changes.
+        if (members != 0) {
+            const after = if (least) |l| l / 2 else idle_query_interval_ns;
+            self.query_due = q.t0 +| @max(after, min_query_interval_ns);
+        }
+        // From a receive: a turn arms the timer for the new deadlines.
+        self.driver.wake();
+        return .none;
+    }
+
+    /// Tells the observer of each installed record of `member`: as upserts,
+    /// participant first, once it holds a grant; as withdrawals, participant
+    /// last, once that lapsed. Two passes, so nothing to allocate.
+    fn show(self: *Client, member: freshness.Origin, kind: view_stage.Change.Kind) void {
+        const o = self.observer orelse return;
+        const passes: [2]bool = if (kind == .upsert) .{ true, false } else .{ false, true };
+        for (passes) |participants| {
+            var it = self.view.installed.iterator();
+            while (it.next()) |e| {
+                const k = e.key_ptr.*;
+                if ((k.kind == .participant) != participants) continue;
+                if (!std.mem.eql(u8, &k.participant_guid, &member.participant_guid) or !std.mem.eql(u8, &k.incarnation, &member.incarnation)) continue;
+                if (kind == .upsert) o.changed(o.ctx, .{ .key = k, .kind = .upsert, .bytes = e.value_ptr.bytes }) else o.changed(o.ctx, .{ .key = k, .kind = .withdraw });
+            }
+        }
+    }
+
+    /// Each participant whose grant lapsed by `now` leaves discovery.
+    fn expire(self: *Client, now: u64) void {
+        while (self.grants.takeExpired(now)) |member| self.show(member, .withdraw);
+    }
+
+    /// A change to the installed view: told on to the observer while its
+    /// participant holds a grant. A removal always goes: it only defeats
+    /// older revisions. A new participant without one is queried for; a
+    /// participant leaving the view takes its grant with it.
+    fn onViewChange(ctx: *anyopaque, change: view_stage.Change) void {
+        const self: *Client = @ptrCast(@alignCast(ctx));
+        const k = change.key;
+        const member: freshness.Origin = .{ .participant_guid = k.participant_guid, .incarnation = k.incarnation };
+        const held = self.grants.holds(member);
+        if (held or change.kind == .remove) if (self.observer) |o| o.changed(o.ctx, change);
+        if (k.kind != .participant) return;
+        switch (change.kind) {
+            .upsert => if (!held) self.wantQuery(),
+            // The store refuses a participant's removal, which goes by
+            // CLOSE, as a withdrawal; either way the grant goes.
+            .withdraw, .remove => self.grants.drop(member),
+        }
+    }
+
     /// The broker's COMMIT and REJECT replies, on CONTROL, its view's
-    /// invalidations, and its ERRORs for a view request; on STATE, its view.
+    /// invalidations, and its ERRORs for a view request or freshness query;
+    /// on STATE, its view.
     fn onFrame(ctx: *anyopaque, class: established.Class, frame: wire.Frame) void {
         const self: *Client = @ptrCast(@alignCast(ctx));
         if (class == .state) return self.onViewFrame(frame);
@@ -576,6 +786,22 @@ pub const Client = struct {
             .@"error" => {
                 var v: schema.ErrorBody.View = .{};
                 env.decodeBody(schema.ErrorBody, &v, std.mem.Allocator.failing) catch return;
+                if (self.query) |q| if (std.mem.eql(u8, &v.related_request, &q.request)) {
+                    self.query = null;
+                    // Refused for good: no marker fits this client's
+                    // bounds, so this view is never READY, and is not
+                    // queried again; a newer one is. Otherwise tried
+                    // again, under a new nonce.
+                    if (v.recovery_action == schema.RECOVERY_TERMINAL) {
+                        log_mod.dcps.warn("participant: the broker cannot answer its freshness query (error {d})", .{v.error_code});
+                        self.refused_generation = q.generation;
+                        self.query_due = null;
+                        return;
+                    }
+                    self.query_due = self.driver.nowNs() +| idle_query_interval_ns;
+                    self.driver.wake();
+                    return;
+                };
                 if (!std.mem.eql(u8, &v.related_request, &self.view_request)) return;
                 self.viewLost(0, "the broker refused its view (error {d})", .{v.error_code});
                 return;
@@ -623,7 +849,8 @@ pub const Client = struct {
 
     /// The participant's discovery status as the client has it (api.md
     /// "What ready means"): READY once admitted, with the inventory
-    /// committed and the view installed whole and followed.
+    /// committed, the view installed whole and followed, and a freshness
+    /// marker applied to it.
     pub fn currentStatus(self: *const Client) discovery_status.Status {
         const admission = &self.driver.client;
         var s: discovery_status.Status = .{
@@ -655,7 +882,8 @@ pub const Client = struct {
                 s.view_generation = if (self.view.live) self.view.generation else 0;
                 // A refusal first, while refused records remain.
                 s.failure = if (self.upload.rejectedRecords() != 0) .registration_rejected else self.upload_failure;
-                s.ready = s.view_complete and self.upload.state == .committed;
+                // With the view's members accounted for by a marker.
+                s.ready = s.view_complete and self.upload.state == .committed and self.marker_generation == self.view.generation;
                 s.phase = if (s.ready) .ready else .synchronizing;
                 // A failed upload always starts over, once the results it
                 // awaits are in.

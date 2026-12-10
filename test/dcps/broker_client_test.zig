@@ -195,6 +195,34 @@ const Held = struct {
     }
 };
 
+/// Drops what its transport sends that carries a broker Frame of
+/// `operation`, while blocked.
+const MarkerGate = struct {
+    operation: broker.wire.Operation = .freshness_marker,
+    blocked: std.atomic.Value(bool) = .init(false),
+    dropped: std.atomic.Value(u32) = .init(0),
+
+    fn drop(ctx: *anyopaque, _: *const Locator, data: []const u8, _: u64) bool {
+        const self: *MarkerGate = @ptrCast(@alignCast(ctx));
+        if (!self.blocked.load(.acquire) or !self.carries(data)) return false;
+        _ = self.dropped.fetchAdd(1, .monotonic);
+        return true;
+    }
+
+    /// A broker Frame's operation follows its magic, after the version.
+    fn carries(self: *const MarkerGate, data: []const u8) bool {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, data, from, broker.wire.magic)) |at| : (from = at + 1) {
+            if (at + 14 <= data.len and std.mem.readInt(u16, data[at + 12 ..][0..2], .little) == @backingInt(self.operation)) return true;
+        }
+        return false;
+    }
+
+    fn hasDropped(self: *MarkerGate) bool {
+        return self.dropped.load(.monotonic) != 0;
+    }
+};
+
 /// A participant with the broker enabled, on a ManualPoll runtime, and,
 /// once `admit` starts it, the broker.
 const OriginFixture = struct {
@@ -213,8 +241,17 @@ const OriginFixture = struct {
     admitted: Admitted,
     server: *ServerDriver,
     server_view_modes: ?[]const u16,
+    /// Between the broker and its socket, when markers are gated.
+    gate: ?*MarkerGate,
+    lossy: ?*zzdds.lossy_transport.LossyTransport = null,
+    /// Between the participant and its socket, when its sends are gated.
+    client_lossy: ?*zzdds.lossy_transport.LossyTransport,
 
     const Options = struct {
+        /// What the broker sends passes this gate.
+        gate: ?*MarkerGate = null,
+        /// What the participant sends passes this gate.
+        client_gate: ?*MarkerGate = null,
         /// Whether the factory enables the participant it creates.
         autoenable: bool = true,
         /// The view modes the broker serves; null for its default, all.
@@ -234,11 +271,21 @@ const OriginFixture = struct {
         errdefer zzdds.runtime.default_registry.global.clear();
         self.udp = try UdpTransport.init(alloc, .{ .participant_id = 2, .ipv6_enabled = false }, domain, null);
         errdefer self.udp.deinit();
-        self.disc = try SpdpSedpDiscovery.init(alloc, self.udp.transport(), domain, 1_000);
+        self.client_lossy = null;
+        var transport = self.udp.transport();
+        if (options.client_gate) |g| {
+            const lossy = try zzdds.lossy_transport.LossyTransport.init(alloc, transport, .{ .ctx = g, .should_drop = MarkerGate.drop });
+            self.client_lossy = lossy;
+            transport = lossy.transport();
+        }
+        errdefer if (self.client_lossy) |l| l.deinit(alloc);
+        self.disc = try SpdpSedpDiscovery.init(alloc, transport, domain, 1_000);
         errdefer self.disc.deinit();
-        self.factory = try DomainParticipantFactoryImpl.init(alloc, self.udp.transport(), self.disc.toDiscovery(), noop_security, .spec_random, .{});
+        self.factory = try DomainParticipantFactoryImpl.init(alloc, transport, self.disc.toDiscovery(), noop_security, .spec_random, .{});
         errdefer self.factory.deinit();
         self.server_view_modes = options.server_view_modes;
+        self.gate = options.gate;
+        self.lossy = null;
         if (!options.autoenable) {
             var factory_qos = DDS.DomainParticipantFactoryQos{};
             factory_qos.entity_factory.autoenable_created_entities = false;
@@ -277,11 +324,20 @@ const OriginFixture = struct {
         var admission = serverAdmission(domain, self.sample);
         admission.receive_limits.maximum_records = max_records;
         if (self.server_view_modes) |modes| admission.view_modes = modes;
-        self.server = try ServerDriver.create(alloc, self.server_udp.transport(), self.p.runtime.?, .{
+        var transport = self.server_udp.transport();
+        if (self.gate) |g| {
+            const lossy = try zzdds.lossy_transport.LossyTransport.init(alloc, transport, .{ .ctx = g, .should_drop = MarkerGate.drop });
+            self.lossy = lossy;
+            transport = lossy.transport();
+        }
+        errdefer if (self.lossy) |l| l.deinit(alloc);
+        self.server = try ServerDriver.create(alloc, transport, self.p.runtime.?, .{
             .admission = admission,
             .local = Locator.udp4(.{ 0, 0, 0, 0 }, brokerPort()),
             .transport_kind = .udp,
             .on_confirmed = .{ .ctx = &self.admitted, .run = Admitted.confirm },
+            // Tests commit remote origins to the store directly.
+            .unregistered_lease_ns = 30 * sec,
         });
         errdefer self.server.destroy();
         try self.server.start();
@@ -297,6 +353,7 @@ const OriginFixture = struct {
         if (!participant_deleted) _ = self.factory.toDDSFactory().delete_participant(self.dp);
         self.factory.deinit();
         self.disc.deinit();
+        if (self.client_lossy) |l| l.deinit(testing.allocator);
         self.udp.deinit();
         zzdds.runtime.default_registry.global.clear();
         self.mp.deinit();
@@ -306,11 +363,13 @@ const OriginFixture = struct {
     fn deinit(self: *OriginFixture) void {
         self.server.stop();
         self.server.destroy();
+        if (self.lossy) |l| l.deinit(testing.allocator);
         testing.allocator.free(self.sample);
         self.server_udp.deinit();
         _ = self.factory.toDDSFactory().delete_participant(self.dp);
         self.factory.deinit();
         self.disc.deinit();
+        if (self.client_lossy) |l| l.deinit(testing.allocator);
         self.udp.deinit();
         zzdds.runtime.default_registry.global.clear();
         self.mp.deinit();
@@ -484,6 +543,8 @@ const StartupFixture = struct {
             .admission = admission,
             .local = Locator.udp4(.{ 0, 0, 0, 0 }, brokerPort()),
             .transport_kind = .udp,
+            // Tests commit remote origins to the store directly.
+            .unregistered_lease_ns = 2 * sec,
         });
         errdefer server.destroy();
         try server.start();
@@ -569,6 +630,13 @@ test "a READY participant whose broker stops renewing its registration reports t
     var held: usize = 0;
     for (fx.server.?.sessions) |sn| held += @intFromBool(sn.streams != null);
     try testing.expectEqual(@as(usize, 1), held);
+    // A remote participant in its view, so markers keep a refresh due.
+    var remote: Remote = undefined;
+    remote.init(test_domain.get());
+    defer remote.deinit();
+    try remote.inventory(&fx.server.?.store, &.{try remote.participantRecord()});
+    const discovered: Discovered = .{ .p = p, .remote = &remote };
+    try driveUntil(&fx.mp, discovered, Discovered.participant);
 
     // The broker goes silent: no more challenges.
     const server = fx.server.?;
@@ -585,6 +653,13 @@ test "a READY participant whose broker stops renewing its registration reports t
     try testing.expectEqual(zzdds.broker.discovery_status.Failure.timeout, s.failure);
     try testing.expect(!s.ready and !s.has_session);
     try testing.expectEqual(DDS.RETCODE_ERROR, p.waitDiscoveryReady(zero_wait));
+    // With the session gone, no query is due or outstanding, so the
+    // client's turns do not come back at once; its grants still lapse.
+    try driveUntil(&fx.mp, discovered, Discovered.gone);
+    const client = p.broker_client.?;
+    try testing.expectEqual(null, client.query);
+    try testing.expectEqual(null, client.query_due);
+    if (client.nextWake()) |at| try testing.expect(at > fx.mp.runtime.clock.nowNs());
 }
 
 test "BROKER_REQUIRE_READY creation with no broker answering fails at the startup deadline and leaves nothing behind" {
@@ -1295,6 +1370,103 @@ test "a participant discovers through the broker's view what it cannot discover 
     // The origin's session ends: its participant goes with the view.
     held.server.store.withdraw(remote.session.identity);
     try driveUntil(&fx.mp, discovered, Discovered.gone);
+}
+
+/// The participant's broker client status.
+const Status = struct {
+    client: *broker.participant_client.Client,
+
+    fn synchronized(self: Status) bool {
+        const s = self.client.currentStatus();
+        return s.view_complete and s.pending_local_records == 0 and s.phase == .synchronizing;
+    }
+    fn ready(self: Status) bool {
+        return self.client.currentStatus().ready;
+    }
+};
+
+test "READY waits for a freshness marker on the installed view" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var gate: MarkerGate = .{};
+    gate.blocked.store(true, .release);
+    var fx: OriginFixture = undefined;
+    try fx.init(.{ .gate = &gate });
+    const held = try fx.admit(16);
+    defer fx.deinit();
+    const status: Status = .{ .client = fx.p.broker_client.? };
+    // The view installed and the inventory committed, but its marker lost.
+    try driveUntil(&fx.mp, held, Held.hasParticipant);
+    try driveUntil(&fx.mp, status, Status.synchronized);
+    try driveUntil(&fx.mp, &gate, MarkerGate.hasDropped);
+    try testing.expect(!status.ready());
+    // Once markers pass, it is.
+    gate.blocked.store(false, .release);
+    try driveUntil(&fx.mp, status, Status.ready);
+}
+
+test "a participant joining while a freshness query waits wants another, which waits for the first" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var gate: MarkerGate = .{ .operation = .freshness_query };
+    gate.blocked.store(true, .release);
+    var fx: OriginFixture = undefined;
+    try fx.init(.{ .client_gate = &gate });
+    const held = try fx.admit(16);
+    defer fx.deinit();
+    const client = fx.p.broker_client.?;
+    // The view's first query is lost on its way to the broker.
+    try driveUntil(&fx.mp, held, Held.hasParticipant);
+    try driveUntil(&fx.mp, &gate, MarkerGate.hasDropped);
+    // A participant joins the view meanwhile: another query is wanted, and
+    // waits for the first's marker or timeout, so the client's turns do not
+    // come at once.
+    var remote: Remote = undefined;
+    remote.init(test_domain.get());
+    defer remote.deinit();
+    try remote.inventory(&held.server.store, &.{try remote.participantRecord()});
+    try driveUntil(&fx.mp, client, wantsQuery);
+    const waited_until = fx.mp.runtime.clock.nowNs() + 400 * std.time.ns_per_ms;
+    while (fx.mp.runtime.clock.nowNs() < waited_until) try fx.mp.drive(50 * std.time.ns_per_ms);
+    try testing.expect(client.query != null and client.query_due != null);
+    try testing.expect(client.nextWake().? > fx.mp.runtime.clock.nowNs());
+    // Once queries pass, it is READY, and the participant discovered.
+    gate.blocked.store(false, .release);
+    try driveUntil(&fx.mp, Status{ .client = client }, Status.ready);
+    try driveUntil(&fx.mp, Discovered{ .p = fx.p, .remote = &remote }, Discovered.participant);
+}
+
+/// A query is outstanding and another wanted.
+fn wantsQuery(client: *broker.participant_client.Client) bool {
+    return client.query != null and client.query_due != null;
+}
+
+test "a remote participant leaves discovery when its freshness lapses, though the view holds it, and returns with a later grant" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init(.{});
+    const held = try fx.admit(16);
+    defer fx.deinit();
+    var remote: Remote = undefined;
+    remote.init(test_domain.get());
+    defer remote.deinit();
+    const discovered: Discovered = .{ .p = fx.p, .remote = &remote };
+    const client = fx.p.broker_client.?;
+    try driveUntil(&fx.mp, held, Held.hasParticipant);
+    fx.server.config.unregistered_lease_ns = 2 * sec;
+    try remote.inventory(&held.server.store, &.{ try remote.participantRecord(), try remote.writerRecord() });
+    try driveUntil(&fx.mp, discovered, Discovered.both);
+
+    // Markers grant it nothing more: it lapses within its last grant, and
+    // the view still holds its records.
+    fx.server.config.unregistered_lease_ns = 0;
+    const lapsed_by = fx.mp.runtime.clock.nowNs() + 2 * sec + 500 * std.time.ns_per_ms;
+    try driveUntil(&fx.mp, discovered, Discovered.gone);
+    try testing.expect(fx.mp.runtime.clock.nowNs() < lapsed_by);
+    try testing.expect(client.view.installed.contains(remote.key(.participant, remote.participantGuid())));
+    try testing.expect(client.view.installed.contains(remote.key(.writer, remote.writerGuid())));
+
+    // A later marker grants it again: participant and writer return.
+    fx.server.config.unregistered_lease_ns = 2 * sec;
+    try driveUntil(&fx.mp, discovered, Discovered.both);
 }
 
 fn serverAdmission(domain: u32, sample: []const u8) @FieldType(ServerDriver.Config, "admission") {

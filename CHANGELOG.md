@@ -8,6 +8,17 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-10
+
+- Broker freshness: a participant's broker client asks for a freshness marker once
+  the broker's view installs, when a participant joins it, and again halfway to the
+  soonest deadline the last marker granted. The broker answers with how long each
+  participant in the view stays valid: what remains of its registration's lease, as a
+  common horizon plus exceptions. A remote participant known only through the broker
+  now reaches discovery only while its grant holds, and leaves it when the grant
+  lapses (for example, when its broker registration stops renewing), coming back with
+  a later grant. READY now also needs a marker applied to the installed view.
+
 ## 2026-12-09
 
 - Broker origin lease: the broker challenges each confirmed registration at confirmation
