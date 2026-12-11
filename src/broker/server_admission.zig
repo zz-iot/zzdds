@@ -54,7 +54,7 @@ pub const Config = struct {
     /// broker offers. Borrowed for the broker's lifetime.
     server_sample: []const u8,
     /// View modes this broker serves.
-    view_modes: []const u16 = &.{ schema.VIEW_ALL, schema.VIEW_TOPIC_CANDIDATES },
+    view_modes: []const u16 = &.{ schema.VIEW_ALL, schema.VIEW_TOPIC_CANDIDATES, schema.VIEW_TOPIC_PARTITION_CANDIDATES },
     /// What this broker receives on established endpoints, sent in ACCEPT.
     receive_limits: schema.ReceiveLimits,
     /// Requested leases are clamped into this range, then capped by the

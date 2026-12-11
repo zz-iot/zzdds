@@ -663,11 +663,8 @@ pub const ServerDriver = struct {
     pub const CreateError = server_admission.InitError || bootstrap.WriteError;
 
     /// Fails when the sample, with the largest offer, or the largest reply
-    /// Frame does not fit one DATA message, or admission would offer a view
-    /// mode the feed does not deliver.
+    /// Frame does not fit one DATA message.
     pub fn create(alloc: std.mem.Allocator, transport: Transport, rt: *Runtime, config: Config) CreateError!*ServerDriver {
-        // Admission offers only views the feed delivers.
-        for (config.admission.view_modes) |m| if (!view_feed.Feed.servable(m)) return error.InvalidConfig;
         const self = try alloc.create(ServerDriver);
         errdefer alloc.destroy(self);
         const sample = try alloc.dupe(u8, config.admission.server_sample);

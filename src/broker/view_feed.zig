@@ -8,10 +8,13 @@
 //! origin; or VIEW_TOPIC_CANDIDATES (security-and-filtering.md "Disclosure
 //! and candidate filtering"): the other origins' endpoints on a topic where
 //! the session's own origin has an endpoint of the opposite direction, and
-//! the participant of each shown. The session's own origin is left out; its
+//! the participant of each shown; or VIEW_TOPIC_PARTITION_CANDIDATES: of
+//! those, the ones whose partitions match such an endpoint's, by the DDS
+//! partition rules. The session's own origin is left out; its
 //! participant knows its own state (api.md "Broker-independent local
-//! discovery"). As its endpoints come and go, candidates are sent, or
-//! withdrawn for the view's interest. The snapshot goes in one turn, so no
+//! discovery"). As its endpoints come, go or change, and as the other
+//! origins' change, candidates are sent, or withdrawn for the view's
+//! interest. The snapshot goes in one turn, so no
 //! change falls between its cut and its END: the ready-through target is the
 //! baseline itself, delivery sequence zero.
 //!
@@ -28,6 +31,7 @@ const record = @import("origin_record.zig");
 const origin_store = @import("origin_store.zig");
 const freshness = @import("freshness.zig");
 const introduction = @import("introduction.zig");
+const qos_match = @import("../dcps/qos_match.zig");
 
 const schema = wire.schema;
 const Key = record.Key;
@@ -156,19 +160,21 @@ pub const Feed = struct {
         self.last_body = req;
         // The newer request retires the current view, whatever comes of it.
         self.drop();
-        if (req.view_mode != self.view_mode or !servable(req.view_mode) or req.request_resume or !std.meta.eql(req.cursor, schema.ResumeCursor.View{}))
+        if (req.view_mode != self.view_mode or req.request_resume or !std.meta.eql(req.cursor, schema.ResumeCursor.View{}))
             return self.fail(request_id, schema.ERROR_UNSUPPORTED, schema.RECOVERY_TERMINAL, out);
         try self.snapshot(store, request_id, req.view_generation, out);
     }
 
-    /// The view modes a feed delivers.
-    pub fn servable(view_mode: u16) bool {
-        return view_mode == schema.VIEW_ALL or view_mode == schema.VIEW_TOPIC_CANDIDATES;
-    }
-
     fn snapshot(self: *Feed, store: *const origin_store.Store, request_id: schema.Id128, gen: u64, out: Out) error{OutOfMemory}!void {
-        if (self.view_mode == schema.VIEW_TOPIC_CANDIDATES) {
-            self.candidates = .{};
+        const by_partition: ?bool = switch (self.view_mode) {
+            schema.VIEW_ALL => null,
+            schema.VIEW_TOPIC_CANDIDATES => false,
+            schema.VIEW_TOPIC_PARTITION_CANDIDATES => true,
+            // Admission offers no other.
+            else => unreachable,
+        };
+        if (by_partition) |b| {
+            self.candidates = .{ .by_partition = b };
             errdefer self.drop();
             try self.candidates.?.build(self.alloc, store, self.owner);
         }
@@ -260,19 +266,32 @@ pub const Feed = struct {
             // The session's own endpoints are the view's interest.
             if (key.kind == .participant) return;
             if (change.kind == .upsert) {
-                if (c.own.contains(key)) return;
                 try c.own.ensureUnusedCapacity(self.alloc, 1);
-                const ep = try Endpoint.of(self.alloc, key, change.bytes);
+                const ep = try Endpoint.of(self.alloc, key, change.bytes, c.by_partition);
+                const held = c.own.getPtr(key);
+                if (held != null and held.?.eql(ep)) return ep.deinit(self.alloc);
                 const gained = c.want(self.alloc, ep, true) catch |e| {
                     ep.deinit(self.alloc);
                     return e;
                 };
                 // Held from here: the view's drop frees it.
+                if (held) |old| {
+                    // Changed: what it showed is weighed again, what it now
+                    // shows first, so a participant keeping a candidate stays.
+                    _ = c.want(self.alloc, old.*, false) catch unreachable;
+                    old.deinit(self.alloc);
+                    old.* = ep;
+                    try self.expand(store, out);
+                    if (self.candidates != null) try self.contract(store, out);
+                    return;
+                }
                 c.own.putAssumeCapacity(key, ep);
-                if (gained) try self.expand(store, out);
+                // By partition, any endpoint may bring candidates.
+                if (gained or c.by_partition) try self.expand(store, out);
             } else if (c.own.fetchRemove(key)) |kv| {
                 defer kv.value.deinit(self.alloc);
-                if (c.want(self.alloc, kv.value, false) catch unreachable) try self.contract(store, out);
+                const lost = c.want(self.alloc, kv.value, false) catch unreachable;
+                if (lost or c.by_partition) try self.contract(store, out);
             }
             return;
         }
@@ -290,18 +309,26 @@ pub const Feed = struct {
             return;
         }
         if (change.kind == .upsert) {
-            const gop = try c.remote.getOrPut(self.alloc, key);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = Endpoint.of(self.alloc, key, change.bytes) catch |e| {
-                    c.remote.removeByPtr(gop.key_ptr);
-                    return e;
-                };
+            try c.remote.ensureUnusedCapacity(self.alloc, 1);
+            const ep = try Endpoint.of(self.alloc, key, change.bytes, c.by_partition);
+            const gop = c.remote.getOrPutAssumeCapacity(key);
+            if (gop.found_existing) gop.value_ptr.deinit(self.alloc);
+            gop.value_ptr.* = ep;
+            const candidate = c.visible(ep);
+            if (c.shown.contains(key)) {
+                if (candidate) {
+                    _ = try self.emitChange(change, out);
+                    return;
+                }
+                // Changed so it no longer matches.
+                _ = c.shown.remove(key);
+                if (!try self.emit(schema.DELTA_VIEW_WITHDRAW, schema.REASON_VIEW_INTEREST, key, change.revision, &.{}, out)) return;
+                try self.dropChild(store, key, true, out);
+                return;
             }
-            if (!c.visible(gop.value_ptr.*)) return;
-            if (!c.shown.contains(key)) {
-                try self.show(key);
-                if (!try self.showParent(store, key, out)) return;
-            }
+            if (!candidate) return;
+            try self.show(key);
+            if (!try self.showParent(store, key, out)) return;
             _ = try self.emitChange(change, out);
             return;
         }
@@ -546,20 +573,98 @@ const Endpoint = struct {
     /// Its topic name, owned; null if its record has none to read, so it
     /// is a candidate whatever the interest: filtering keeps what may match.
     topic: ?[]u8,
+    /// Its partition names, sliced from `partition_bytes`, empty for the
+    /// default partition; null if its record's are unreadable, so it may
+    /// match any. Read only for a view by partition.
+    partitions: ?[]const []const u8 = &.{},
+    partition_bytes: []u8 = &.{},
 
-    fn of(alloc: std.mem.Allocator, key: Key, bytes: []const u8) error{OutOfMemory}!Endpoint {
-        const name = topicOf(bytes) orelse return .{ .writer = key.kind == .writer, .topic = null };
-        return .{ .writer = key.kind == .writer, .topic = try alloc.dupe(u8, name) };
+    fn of(alloc: std.mem.Allocator, key: Key, bytes: []const u8, by_partition: bool) error{OutOfMemory}!Endpoint {
+        var ep: Endpoint = .{ .writer = key.kind == .writer, .topic = null };
+        const r = record.decode(bytes) catch return .{ .writer = ep.writer, .topic = null, .partitions = null };
+        if (topicOf(r.payload)) |name| ep.topic = try alloc.dupe(u8, name);
+        errdefer ep.deinit(alloc);
+        if (by_partition) try ep.readPartitions(alloc, r.payload);
+        return ep;
+    }
+
+    /// The PARTITION names of `payload`: the legacy PID's when present, as
+    /// SEDP reads them, otherwise the standard PID's. (RTPS 2.5 gives
+    /// 0x0035 to CONTENT_FILTER_PROPERTY; read as SEDP reads it, a view
+    /// keeps what local matching would.) A name with a NUL inside is
+    /// unreadable.
+    fn readPartitions(self: *Endpoint, alloc: std.mem.Allocator, payload: []const u8) error{OutOfMemory}!void {
+        self.partitions = null;
+        const p = blk: {
+            const legacy = introduction.findPayloadParameter(payload, pid_partition_legacy) catch return;
+            if (legacy) |l| break :blk l;
+            break :blk (introduction.findPayloadParameter(payload, pid_partition) catch return) orelse {
+                self.partitions = &.{};
+                return;
+            };
+        };
+        const v = p.value;
+        if (v.len < 4) return;
+        const count = std.mem.readInt(u32, v[0..4], p.endian);
+        // Each name takes at least its length and NUL.
+        if (count > (v.len - 4) / 5) return;
+        const copy = try alloc.dupe(u8, v);
+        errdefer alloc.free(copy);
+        const names = try alloc.alloc([]const u8, count);
+        var off: usize = 4;
+        for (names) |*name| {
+            const n = if (off + 4 <= copy.len) std.mem.readInt(u32, copy[off..][0..4], p.endian) else 0;
+            off += 4;
+            if (n == 0 or n > copy.len - @min(off, copy.len) or std.mem.indexOfScalar(u8, copy[off..][0..n], 0) != n - 1) {
+                alloc.free(names);
+                alloc.free(copy);
+                return;
+            }
+            name.* = copy[off .. off + n - 1];
+            off = std.mem.alignForward(usize, off + n, 4);
+        }
+        self.partitions = names;
+        self.partition_bytes = copy;
     }
 
     fn deinit(self: Endpoint, alloc: std.mem.Allocator) void {
         if (self.topic) |t| alloc.free(t);
+        if (self.partition_bytes.len != 0) {
+            alloc.free(self.partition_bytes);
+            alloc.free(self.partitions.?);
+        }
+    }
+
+    /// The same topic and partitions, as far as they were read.
+    fn eql(self: Endpoint, other: Endpoint) bool {
+        if ((self.topic == null) != (other.topic == null)) return false;
+        if (self.topic) |t| if (!std.mem.eql(u8, t, other.topic.?)) return false;
+        if ((self.partitions == null) != (other.partitions == null)) return false;
+        const a = self.partitions orelse return true;
+        const b = other.partitions.?;
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+        return true;
+    }
+
+    /// Whether the session's `own` endpoint may match another origin's
+    /// `other` by topic and partition: of the opposite direction, on its
+    /// topic, with partitions matching. What was not read matches.
+    fn matches(own: Endpoint, other: Endpoint) bool {
+        if (own.writer == other.writer) return false;
+        if (own.topic) |a| if (other.topic) |b| if (!std.mem.eql(u8, a, b)) return false;
+        const mine = own.partitions orelse return true;
+        const theirs = other.partitions orelse return true;
+        const offered, const requested = if (own.writer) .{ mine, theirs } else .{ theirs, mine };
+        return qos_match.checkPartition(offered, requested).isCompatible();
     }
 };
 
 /// A candidate view's state: the interest of the session's own endpoints,
 /// the other origins' endpoints, and what is shown of them.
 const Candidates = struct {
+    /// Whether candidates match by partition as well as by topic.
+    by_partition: bool,
     /// The session's own live endpoints.
     own: std.AutoHashMapUnmanaged(Key, Endpoint) = .empty,
     /// By topic (owned keys), the session's own readers and writers on it.
@@ -599,7 +704,7 @@ const Candidates = struct {
             const own = std.mem.eql(u8, &key.participant_guid, &owner);
             const map = if (own) &self.own else &self.remote;
             try map.ensureUnusedCapacity(alloc, 1);
-            const ep = try Endpoint.of(alloc, key, e.value_ptr.bytes);
+            const ep = try Endpoint.of(alloc, key, e.value_ptr.bytes, self.by_partition);
             if (own) _ = self.want(alloc, ep, true) catch |err| {
                 ep.deinit(alloc);
                 return err;
@@ -657,13 +762,18 @@ const Candidates = struct {
 
     /// Whether another origin's `ep` is a candidate: one of the session's
     /// own endpoints is of the opposite direction on its topic, or without
-    /// a readable one. Filtering keeps what may match.
+    /// a readable one, and by partition, matches its partitions. Filtering
+    /// keeps what may match.
     fn visible(self: *const Candidates, ep: Endpoint) bool {
-        const topic = ep.topic orelse return true;
         const side: usize = @intFromBool(!ep.writer);
-        if (self.unknown[side] != 0) return true;
-        const counts = self.wants.get(topic) orelse return false;
-        return counts[side] != 0;
+        if (ep.topic) |topic| {
+            const n = if (self.wants.get(topic)) |counts| counts[side] else 0;
+            if (n == 0 and self.unknown[side] == 0) return false;
+        }
+        if (!self.by_partition) return true;
+        var it = self.own.valueIterator();
+        while (it.next()) |own| if (own.matches(ep)) return true;
+        return false;
     }
 };
 
@@ -680,10 +790,9 @@ fn sortKeys(keys: []Key) void {
     }.lt);
 }
 
-/// The topic name of an endpoint record, if its payload carries one.
-fn topicOf(bytes: []const u8) ?[]const u8 {
-    const r = record.decode(bytes) catch return null;
-    const p = (introduction.findPayloadParameter(r.payload, pid_topic_name) catch return null) orelse return null;
+/// The topic name of an endpoint record's payload, if it carries one.
+fn topicOf(payload: []const u8) ?[]const u8 {
+    const p = (introduction.findPayloadParameter(payload, pid_topic_name) catch return null) orelse return null;
     if (p.value.len < 5) return null;
     const n = std.mem.readInt(u32, p.value[0..4], p.endian);
     if (n == 0 or n > p.value.len - 4 or p.value[4 + n - 1] != 0) return null;
@@ -691,6 +800,8 @@ fn topicOf(bytes: []const u8) ?[]const u8 {
 }
 
 const pid_topic_name: u16 = 0x0005;
+const pid_partition: u16 = 0x0029;
+const pid_partition_legacy: u16 = 0x0035;
 
 /// The established Frame a SNAPSHOT_RECORD of `n` record bytes takes.
 fn recordFrameLen(n: usize) u64 {
@@ -781,27 +892,60 @@ const Origin = struct {
 
     /// An endpoint record on `topic`; `tag` changes its content.
     fn endpoint(self: *Origin, kind: record.RecordKind, guid: [16]u8, revision: u64, topic: []const u8, tag: u8) ![]u8 {
+        return self.endpointWith(kind, guid, revision, topic, &.{}, tag);
+    }
+
+    /// An endpoint record in `names`' partitions.
+    fn partitioned(self: *Origin, kind: record.RecordKind, guid: [16]u8, revision: u64, topic: []const u8, names: []const []const u8, tag: u8) ![]u8 {
+        const param = try partitionParam(0x0029, names);
+        defer testing.allocator.free(param);
+        return self.endpointWith(kind, guid, revision, topic, param, tag);
+    }
+
+    /// An endpoint record, with `extra` parameters after its topic name.
+    fn endpointWith(self: *Origin, kind: record.RecordKind, guid: [16]u8, revision: u64, topic: []const u8, extra: []const u8, tag: u8) ![]u8 {
+        return self.endpointIn(.little, kind, guid, revision, topic, extra, tag);
+    }
+
+    /// An endpoint record whose payload is in `endian` order, `extra`
+    /// already in it.
+    fn endpointIn(self: *Origin, endian: std.builtin.Endian, kind: record.RecordKind, guid: [16]u8, revision: u64, topic: []const u8, extra: []const u8, tag: u8) ![]u8 {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(testing.allocator);
         const a = testing.allocator;
-        try buf.appendSlice(a, &.{ 0, 0x03, 0, 0, 0x5a, 0, 16, 0 });
+        const W = struct {
+            fn int(b: *std.ArrayList(u8), comptime T: type, v: T, e: std.builtin.Endian) !void {
+                var x: [@sizeOf(T)]u8 = undefined;
+                std.mem.writeInt(T, &x, v, e);
+                try b.appendSlice(testing.allocator, &x);
+            }
+        };
+        try buf.appendSlice(a, &.{ 0, if (endian == .little) 0x03 else 0x02, 0, 0 });
+        try W.int(&buf, u16, 0x5a, endian);
+        try W.int(&buf, u16, 16, endian);
         try buf.appendSlice(a, &guid);
-        try buf.appendSlice(a, &(origin.Version{ .incarnation = incarnation, .revision = revision }).encode(.little));
-        try buf.appendSlice(a, &.{ 0x20, 0x80, 4, 0, tag, 0, 0, 0 });
-        try buf.appendSlice(a, &.{ 0x0f, 0, 4, 0, 0, 0, 0, 0 });
+        try buf.appendSlice(a, &(origin.Version{ .incarnation = incarnation, .revision = revision }).encode(endian));
+        try W.int(&buf, u16, 0x8020, endian);
+        try W.int(&buf, u16, 4, endian);
+        try W.int(&buf, u32, tag, endian);
+        try W.int(&buf, u16, 0x0f, endian);
+        try W.int(&buf, u16, 4, endian);
+        try W.int(&buf, u32, 0, endian);
         const n: u32 = @intCast(topic.len + 1);
         const padded = std.mem.alignForward(usize, 4 + n, 4);
-        try buf.appendSlice(a, &.{ 0x05, 0 });
-        try buf.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, @intCast(padded))));
-        try buf.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, n)));
+        try W.int(&buf, u16, 0x05, endian);
+        try W.int(&buf, u16, @intCast(padded), endian);
+        try W.int(&buf, u32, n, endian);
         try buf.appendSlice(a, topic);
         try buf.appendNTimes(a, 0, padded - 4 - topic.len);
-        try buf.appendSlice(a, &.{ 1, 0, 0, 0 });
+        try buf.appendSlice(a, extra);
+        try W.int(&buf, u16, 1, endian);
+        try W.int(&buf, u16, 0, endian);
         const bytes = try record.encode(a, .{
             .key = .{ .participant_guid = self.owner, .incarnation = incarnation, .kind = kind, .entity_guid = guid },
             .revision = revision,
             .change = .upsert,
-            .encoding = .pl_cdr_le,
+            .encoding = if (endian == .little) .pl_cdr_le else .pl_cdr_be,
             .protocol_version = .{ 2, 5 },
             .vendor_id = .{ 1, 0x1b },
             .metadata = &record.metadata_full_data,
@@ -990,6 +1134,66 @@ test "a view is the snapshot of other origins' live records at a cut, then a DEL
 fn topicView(generation: u64) Request {
     return .{ .view_mode = schema.VIEW_TOPIC_CANDIDATES, .request_resume = false, .view_generation = generation };
 }
+
+fn partitionView(generation: u64) Request {
+    return .{ .view_mode = schema.VIEW_TOPIC_PARTITION_CANDIDATES, .request_resume = false, .view_generation = generation };
+}
+
+/// A little-endian PARTITION parameter `pid` of `names`, owned.
+fn partitionParam(pid: u16, names: []const []const u8) ![]u8 {
+    var v: std.ArrayList(u8) = .empty;
+    defer v.deinit(testing.allocator);
+    const a = testing.allocator;
+    try v.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(names.len))));
+    for (names) |n| {
+        try v.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(n.len + 1))));
+        try v.appendSlice(a, n);
+        try v.append(a, 0);
+        try v.appendNTimes(a, 0, std.mem.alignForward(usize, v.items.len, 4) - v.items.len);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, pid)));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, @intCast(v.items.len))));
+    try out.appendSlice(a, v.items);
+    return out.toOwnedSlice(a);
+}
+
+/// A feed of `owner`'s session in `mode`, its view installed, each store
+/// change relayed to it.
+const Watched = struct {
+    feed: Feed,
+    sent: Sent = .{},
+    relay: Relay = undefined,
+
+    fn start(self: *Watched, store: *origin_store.Store, owner: [16]u8, mode: u16) !void {
+        var limits = roomy;
+        limits.max_pending_deltas = 32;
+        self.* = .{ .feed = Feed.init(testing.allocator, owner, limits, @splat(9)) };
+        self.feed.view_mode = mode;
+        self.relay = .{ .feed = &self.feed, .sent = &self.sent, .store = store };
+        store.observer = .{ .ctx = &self.relay, .changed = Relay.changed };
+        try self.feed.onRequest(store, @splat(1), .{ .view_mode = mode, .request_resume = false, .view_generation = 1 }, self.sent.out());
+        self.sent.clear();
+    }
+
+    fn deinit(self: *Watched, store: *origin_store.Store) void {
+        store.observer = null;
+        self.sent.deinit();
+        self.feed.deinit();
+    }
+
+    fn shows(self: *const Watched, owner: [16]u8, kind: record.RecordKind, guid: [16]u8) bool {
+        return self.feed.shows(.{ .participant_guid = owner, .incarnation = incarnation, .kind = kind, .entity_guid = guid });
+    }
+
+    /// The deltas sent since the last call match `expected`.
+    fn expect(self: *Watched, expected: []const Seen) !void {
+        try testing.expectEqual(@as(usize, 0), self.sent.control.items.len);
+        try expectSeen(self.sent.state.items, expected);
+        self.sent.clear();
+    }
+};
 
 /// A delta's kind, removal reason, and entity, as sent.
 const Seen = struct { kind: u16, reason: u16, entity: [16]u8 };
@@ -1315,18 +1519,190 @@ test "a view invalidated while its interest grows sends no more, and its candida
     try testing.expectEqual(@as(usize, 0), sent.state.items.len + sent.control.items.len);
 }
 
+test "a topic/partition candidate view shows opposite endpoints on the session's topics whose partitions match, by the DDS rules" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    var ob = Origin.init(b);
+    defer ob.deinit();
+    // A's writers on T: in "a", in "b*", in the default partition, in "x".
+    try oa.inventory(&store, 1, &.{
+        try oa.make(.participant, a, 1, .upsert, 0),
+        try oa.partitioned(.writer, endpointOf(a, 1), 2, "T", &.{"a"}, 0),
+        try oa.partitioned(.writer, endpointOf(a, 3), 3, "T", &.{"b*"}, 0),
+        try oa.endpoint(.writer, endpointOf(a, 4), 4, "T", 0),
+        try oa.partitioned(.writer, endpointOf(a, 5), 5, "T", &.{"x"}, 0),
+    });
+    // B reads T in "a".
+    try ob.inventory(&store, 1, &.{ try ob.make(.participant, b, 1, .upsert, 0), try ob.partitioned(.reader, endpointOf(b, 1), 2, "T", &.{"a"}, 0) });
+    var w: Watched = undefined;
+    try w.start(&store, b, schema.VIEW_TOPIC_PARTITION_CANDIDATES);
+    defer w.deinit(&store);
+    try testing.expect(w.shows(a, .participant, a) and w.shows(a, .writer, endpointOf(a, 1)));
+    for ([_]u8{ 3, 4, 5 }) |n| try testing.expect(!w.shows(a, .writer, endpointOf(a, n)));
+
+    // A reader in "bx" matches "b*"; one in the default partition, the default.
+    try ob.mutate(&store, try ob.partitioned(.reader, endpointOf(b, 2), 3, "T", &.{"bx"}, 0));
+    try w.expect(&.{upserted(endpointOf(a, 3))});
+    try ob.mutate(&store, try ob.endpoint(.reader, endpointOf(b, 3), 4, "T", 0));
+    try w.expect(&.{upserted(endpointOf(a, 4))});
+    // Announced again unchanged, nothing changes.
+    try ob.mutate(&store, try ob.partitioned(.reader, endpointOf(b, 1), 5, "T", &.{"a"}, 1));
+    try w.expect(&.{});
+    // Moved to "c", the reader in "a" no longer holds A's writer in "a".
+    try ob.mutate(&store, try ob.partitioned(.reader, endpointOf(b, 1), 6, "T", &.{"c"}, 0));
+    try w.expect(&.{lostInterest(endpointOf(a, 1))});
+    try ob.mutate(&store, try ob.make(.reader, endpointOf(b, 2), 7, .remove, 0));
+    try w.expect(&.{lostInterest(endpointOf(a, 3))});
+    // B's reader in the default partition moves to "x": A's writer in "x"
+    // comes before its writer in the default partition goes.
+    try ob.mutate(&store, try ob.partitioned(.reader, endpointOf(b, 3), 8, "T", &.{"x"}, 0));
+    try w.expect(&.{ upserted(endpointOf(a, 5)), lostInterest(endpointOf(a, 4)) });
+    // In "*" as well as the default partition, it matches every writer.
+    try ob.mutate(&store, try ob.partitioned(.reader, endpointOf(b, 3), 9, "T", &.{ "", "*" }, 0));
+    try w.expect(&.{ upserted(endpointOf(a, 1)), upserted(endpointOf(a, 3)), upserted(endpointOf(a, 4)) });
+}
+
+test "another origin's endpoint whose partitions change comes into or leaves a topic/partition candidate view, its participant with it" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    var ob = Origin.init(b);
+    defer ob.deinit();
+    try oa.inventory(&store, 1, &.{ try oa.make(.participant, a, 1, .upsert, 0), try oa.partitioned(.writer, endpointOf(a, 1), 2, "T", &.{"a"}, 0) });
+    try ob.inventory(&store, 1, &.{ try ob.make(.participant, b, 1, .upsert, 0), try ob.partitioned(.reader, endpointOf(b, 1), 2, "T", &.{"a"}, 0) });
+    var w: Watched = undefined;
+    try w.start(&store, b, schema.VIEW_TOPIC_PARTITION_CANDIDATES);
+    defer w.deinit(&store);
+    try testing.expect(w.shows(a, .writer, endpointOf(a, 1)));
+
+    try oa.mutate(&store, try oa.partitioned(.writer, endpointOf(a, 1), 3, "T", &.{"b"}, 0));
+    try w.expect(&.{ lostInterest(endpointOf(a, 1)), lostInterest(a) });
+    try oa.mutate(&store, try oa.partitioned(.writer, endpointOf(a, 1), 4, "T", &.{"a"}, 0));
+    try w.expect(&.{ upserted(a), upserted(endpointOf(a, 1)) });
+    // Still matching, its change is sent as such.
+    try oa.mutate(&store, try oa.partitioned(.writer, endpointOf(a, 1), 5, "T", &.{ "z", "a" }, 0));
+    try w.expect(&.{upserted(endpointOf(a, 1))});
+}
+
+test "unreadable partitions may match any; the legacy PARTITION parameter is read before the standard one, as SEDP reads it" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    var ob = Origin.init(b);
+    defer ob.deinit();
+    const legacy = try partitionParam(0x0035, &.{"a"});
+    defer testing.allocator.free(legacy);
+    const standard = try partitionParam(0x0029, &.{"zzz"});
+    defer testing.allocator.free(standard);
+    const both = try std.mem.concat(testing.allocator, u8, &.{ standard, legacy });
+    defer testing.allocator.free(both);
+    // Nine names claimed, room for none; a name without its NUL.
+    const short = [_]u8{ 0x29, 0, 4, 0, 9, 0, 0, 0 };
+    const unterminated = [_]u8{ 0x29, 0, 12, 0, 1, 0, 0, 0, 2, 0, 0, 0, 'a', 'b', 0, 0 };
+    try oa.inventory(&store, 1, &.{
+        try oa.make(.participant, a, 1, .upsert, 0),
+        try oa.endpointWith(.writer, endpointOf(a, 1), 2, "T", both, 0),
+        try oa.endpointWith(.writer, endpointOf(a, 3), 3, "T", &short, 0),
+        try oa.endpointWith(.writer, endpointOf(a, 4), 4, "T", &unterminated, 0),
+        try oa.partitioned(.writer, endpointOf(a, 5), 5, "T", &.{"q"}, 0),
+        try oa.endpointWith(.writer, endpointOf(a, 6), 6, "T", standard, 0),
+    });
+    try ob.inventory(&store, 1, &.{ try ob.make(.participant, b, 1, .upsert, 0), try ob.partitioned(.reader, endpointOf(b, 1), 2, "T", &.{"a"}, 0) });
+    var w: Watched = undefined;
+    try w.start(&store, b, schema.VIEW_TOPIC_PARTITION_CANDIDATES);
+    defer w.deinit(&store);
+    for ([_]u8{ 1, 3, 4 }) |n| try testing.expect(w.shows(a, .writer, endpointOf(a, n)));
+    for ([_]u8{ 5, 6 }) |n| try testing.expect(!w.shows(a, .writer, endpointOf(a, n)));
+    // A session's own endpoint with unreadable partitions holds every
+    // opposite one on its topic.
+    try ob.mutate(&store, try ob.endpointWith(.reader, endpointOf(b, 2), 3, "T", &short, 0));
+    try w.expect(&.{ upserted(endpointOf(a, 5)), upserted(endpointOf(a, 6)) });
+}
+
+test "a topic candidate whose record changes is weighed again, the session's own endpoints as well as the others'" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    var ob = Origin.init(b);
+    defer ob.deinit();
+    // A's writer without a topic is shown, and its writer on T; its
+    // writer on U is not.
+    try oa.inventory(&store, 1, &.{
+        try oa.make(.participant, a, 1, .upsert, 0),
+        try oa.make(.writer, endpointOf(a, 1), 2, .upsert, 0),
+        try oa.endpoint(.writer, endpointOf(a, 3), 3, "U", 0),
+        try oa.endpoint(.writer, endpointOf(a, 5), 5, "T", 0),
+    });
+    try ob.inventory(&store, 1, &.{ try ob.make(.participant, b, 1, .upsert, 0), try ob.endpoint(.reader, endpointOf(b, 1), 2, "T", 0) });
+    var w: Watched = undefined;
+    try w.start(&store, b, schema.VIEW_TOPIC_CANDIDATES);
+    defer w.deinit(&store);
+    try testing.expect(w.shows(a, .writer, endpointOf(a, 1)));
+    // Its record now names U: no longer a candidate.
+    try oa.mutate(&store, try oa.endpoint(.writer, endpointOf(a, 1), 4, "U", 0));
+    try w.expect(&.{lostInterest(endpointOf(a, 1))});
+    // B's reader moves to U: A's writers on U come, then its writer on T
+    // goes, A staying throughout.
+    try ob.mutate(&store, try ob.endpoint(.reader, endpointOf(b, 1), 3, "U", 0));
+    try w.expect(&.{ upserted(endpointOf(a, 1)), upserted(endpointOf(a, 3)), lostInterest(endpointOf(a, 5)) });
+    try testing.expect(w.shows(a, .participant, a));
+}
+
+test "partitions are read in the byte order of their record's payload; a name with a NUL inside is unreadable" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    var ob = Origin.init(b);
+    defer ob.deinit();
+    // Big-endian: partitions "q" and "a".
+    const be_partitions = [_]u8{ 0, 0x29, 0, 20, 0, 0, 0, 2, 0, 0, 0, 2, 'q', 0, 0, 0, 0, 0, 0, 2, 'a', 0, 0, 0 };
+    const be = try oa.endpointIn(.big, .writer, endpointOf(a, 1), 2, "T", &be_partitions, 0);
+    // One name, "b\0a": unreadable, so it may match.
+    const inner_nul = [_]u8{ 0x29, 0, 12, 0, 1, 0, 0, 0, 4, 0, 0, 0, 'b', 0, 'a', 0 };
+    try oa.inventory(&store, 1, &.{
+        try oa.make(.participant, a, 1, .upsert, 0),
+        be,
+        try oa.endpointWith(.writer, endpointOf(a, 3), 3, "T", &inner_nul, 0),
+    });
+    try ob.inventory(&store, 1, &.{ try ob.make(.participant, b, 1, .upsert, 0), try ob.partitioned(.reader, endpointOf(b, 1), 2, "T", &.{"zz"}, 0) });
+    var w: Watched = undefined;
+    try w.start(&store, b, schema.VIEW_TOPIC_PARTITION_CANDIDATES);
+    defer w.deinit(&store);
+    try testing.expect(!w.shows(a, .writer, endpointOf(a, 1)));
+    try testing.expect(w.shows(a, .writer, endpointOf(a, 3)));
+    // A reader in "a" holds the big-endian writer.
+    try ob.mutate(&store, try ob.partitioned(.reader, endpointOf(b, 2), 3, "T", &.{"a"}, 0));
+    try w.expect(&.{upserted(endpointOf(a, 1))});
+}
+
 /// A candidate view's snapshot and changes on `alloc`, each failure leaving
 /// the view to be invalidated, as the server does.
-fn candidateChanges(alloc: std.mem.Allocator, store: *const origin_store.Store, owner: [16]u8, changes: []const origin_store.Change) !void {
+fn candidateChanges(alloc: std.mem.Allocator, store: *const origin_store.Store, owner: [16]u8, mode: u16, changes: []const origin_store.Change) !void {
     var feed = Feed.init(alloc, owner, roomy, @splat(9));
     defer feed.deinit();
-    feed.view_mode = schema.VIEW_TOPIC_CANDIDATES;
+    feed.view_mode = mode;
     var state: Frames = .empty;
     var control: Frames = .empty;
     defer freeFrames(alloc, &state);
     defer freeFrames(alloc, &control);
     const out: Out = .{ .state = &state, .control = &control };
-    try feed.onRequest(store, @splat(1), topicView(1), out);
+    try feed.onRequest(store, @splat(1), .{ .view_mode = mode, .request_resume = false, .view_generation = 1 }, out);
     for (changes) |c| try feed.onChange(store, c, out);
 }
 
@@ -1356,7 +1732,42 @@ test "a candidate view out of memory at any allocation leaks nothing and frees n
         .{ .key = (try record.decode(b_u)).key, .kind = .remove, .revision = 5 },
         .{ .key = .{ .participant_guid = b, .incarnation = incarnation, .kind = .reader, .entity_guid = endpointOf(b, 1) }, .kind = .withdrawn, .revision = 2 },
     };
-    try std.testing.checkAllAllocationFailures(testing.allocator, candidateChanges, .{ &store, b, &changes });
+    try std.testing.checkAllAllocationFailures(testing.allocator, candidateChanges, .{ &store, b, schema.VIEW_TOPIC_CANDIDATES, &changes });
+}
+
+test "a topic/partition candidate view out of memory at any allocation leaks nothing and frees nothing twice" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    var ob = Origin.init(b);
+    defer ob.deinit();
+    try oa.inventory(&store, 1, &.{
+        try oa.make(.participant, a, 1, .upsert, 0),
+        try oa.partitioned(.writer, endpointOf(a, 1), 2, "T", &.{"a"}, 0),
+        try oa.partitioned(.writer, endpointOf(a, 3), 3, "T", &.{ "b", "c" }, 0),
+    });
+    try ob.inventory(&store, 1, &.{ try ob.make(.participant, b, 1, .upsert, 0), try ob.partitioned(.reader, endpointOf(b, 1), 2, "T", &.{"a"}, 0) });
+    // Fed to the view, not the store, so each is a change: B's reader
+    // moves to "b"; A's first writer follows it, A's second leaves "b", then
+    // the first leaves too, taking A; B's reader moves to a new topic, then
+    // is removed.
+    const b_moved = try ob.partitioned(.reader, endpointOf(b, 1), 3, "T", &.{"b"}, 0);
+    const a1_in = try oa.partitioned(.writer, endpointOf(a, 1), 4, "T", &.{"b*"}, 0);
+    const a3_out = try oa.partitioned(.writer, endpointOf(a, 3), 5, "T", &.{"z"}, 0);
+    const a1_out = try oa.partitioned(.writer, endpointOf(a, 1), 6, "T", &.{"q"}, 0);
+    const b_new_topic = try ob.partitioned(.reader, endpointOf(b, 1), 7, "U", &.{"b"}, 0);
+    const changes = [_]origin_store.Change{
+        .{ .key = (try record.decode(b_moved)).key, .kind = .upsert, .revision = 3, .bytes = b_moved },
+        .{ .key = (try record.decode(a1_in)).key, .kind = .upsert, .revision = 4, .bytes = a1_in },
+        .{ .key = (try record.decode(a3_out)).key, .kind = .upsert, .revision = 5, .bytes = a3_out },
+        .{ .key = (try record.decode(a1_out)).key, .kind = .upsert, .revision = 6, .bytes = a1_out },
+        .{ .key = (try record.decode(b_new_topic)).key, .kind = .upsert, .revision = 7, .bytes = b_new_topic },
+        .{ .key = (try record.decode(b_moved)).key, .kind = .remove, .revision = 8 },
+    };
+    try std.testing.checkAllAllocationFailures(testing.allocator, candidateChanges, .{ &store, b, schema.VIEW_TOPIC_PARTITION_CANDIDATES, &changes });
 }
 
 test "VIEW_REQUEST generations increase; a retransmission repeats nothing, a conflict or an unsupported view is an ERROR" {

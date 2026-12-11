@@ -40,6 +40,7 @@ fn serverSample(alloc: std.mem.Allocator, domain: u32) ![]u8 {
     service.versions.appendAssumeCapacity(.{ .major_version = broker.wire.major_version, .minimum_minor = 0, .maximum_minor = broker.wire.baseline_minor });
     service.encodings.appendAssumeCapacity(broker.wire.body_encoding);
     service.supported_features.appendAssumeCapacity(schema.FEATURE_TOPIC_CANDIDATES);
+    service.supported_features.appendAssumeCapacity(schema.FEATURE_TOPIC_PARTITION_CANDIDATES);
     caps.services.appendAssumeCapacity(service);
     var param_buf: [128]u8 = undefined;
     const param = try intro.writeParameter(&param_buf, .little, intro.pid_capabilities, caps);
@@ -1363,6 +1364,11 @@ const Remote = struct {
     }
 
     fn writerRecord(self: *Remote) ![]u8 {
+        return self.writerRecordIn(&.{});
+    }
+
+    /// Its writer, in `partitions`.
+    fn writerRecordIn(self: *Remote, partitions: []const []const u8) ![]u8 {
         const v = self.clock.next();
         const sample = try zzdds.sedp_discovery.encodeWriterData(testing.allocator, &.{
             .guid = std.mem.bytesToValue(zzdds.discovery.Guid, &self.writerGuid()),
@@ -1370,6 +1376,7 @@ const Remote = struct {
             .topic_name = "BrokerOrigin",
             .type_name = "OriginType",
             .qos = .{},
+            .partition_names = partitions,
             .type_object = &.{},
             .type_info_cdr = &.{},
             .origin = v,
@@ -1868,24 +1875,59 @@ test "a participant requesting topic candidates from a broker that serves only t
     try testing.expectEqual(zzdds.broker.discovery_status.Failure.incompatible, s.failure);
 }
 
-test "a broker offering a view mode its feed does not deliver is not created" {
+fn partitionPolicy(names: []const [*:0]const u8) DDS.PartitionQosPolicy {
+    const len: u32 = @intCast(names.len);
+    return .{ .name = .{ ._buffer = @constCast(names.ptr), ._length = len, ._maximum = len, ._release = false } };
+}
+
+test "a participant requesting topic/partition candidates discovers a remote writer only while its reader's partitions match the writer's" {
     if (!ManualPoll.supported) return error.SkipZigTest;
-    const alloc = testing.allocator;
-    const domain = test_domain.get();
-    var mp: ManualPoll = undefined;
-    try mp.init(alloc);
-    defer mp.deinit();
-    const server_udp = try UdpTransport.init(alloc, .{ .participant_id = 60, .ipv6_enabled = false }, domain, null);
-    defer server_udp.deinit();
-    const sample = try serverSample(alloc, domain);
-    defer alloc.free(sample);
-    var admission = serverAdmission(domain, sample);
-    admission.view_modes = &.{ schema.VIEW_ALL, schema.VIEW_TOPIC_PARTITION_CANDIDATES };
-    try testing.expectError(error.InvalidConfig, ServerDriver.create(alloc, server_udp.transport(), &mp.runtime, .{
-        .admission = admission,
-        .local = Locator.udp4(.{ 0, 0, 0, 0 }, OriginFixture.brokerPort()),
-        .transport_kind = .udp,
-    }));
+    var fx: OriginFixture = undefined;
+    try fx.init(.{ .broker_only = true, .view = .topic_partition_candidates });
+    const held = try fx.admit(16);
+    defer fx.deinit();
+    try driveUntil(&fx.mp, Status{ .client = fx.p.broker_client.? }, Status.ready);
+    var remote: Remote = undefined;
+    remote.init(test_domain.get());
+    defer remote.deinit();
+    const discovered: Discovered = .{ .p = fx.p, .remote = &remote };
+
+    // A reader on the topic in partition "b"; the remote writer is in "a".
+    const in_b = [_][*:0]const u8{"b"};
+    var sub_qos = DDS.SubscriberQos{};
+    sub_qos.partition = partitionPolicy(&in_b);
+    const subscriber = fx.dp.create_subscriber(sub_qos, null, 0);
+    try testing.expect(subscriber.ptr != nil.NIL_PTR);
+    defer _ = fx.dp.delete_subscriber(subscriber);
+    const dr = subscriber.create_datareader((@as(*TopicImpl, @ptrCast(@alignCast(fx.topic.ptr)))).toTopicDescription(), .{}, null, 0);
+    try testing.expect(dr.ptr != nil.NIL_PTR);
+    defer _ = subscriber.delete_datareader(dr);
+    try remote.inventory(&held.server.store, &.{ try remote.participantRecord(), try remote.writerRecordIn(&.{"a"}) });
+    const until = fx.mp.runtime.clock.nowNs() + sec;
+    while (fx.mp.runtime.clock.nowNs() < until) try fx.mp.drive(100 * std.time.ns_per_ms);
+    try testing.expect(!discovered.participant());
+
+    // The subscriber moves to "a*": the writer and its participant come.
+    const in_a = [_][*:0]const u8{"a*"};
+    sub_qos.partition = partitionPolicy(&in_a);
+    try testing.expectEqual(DDS.RETCODE_OK, subscriber.vtable.set_qos(subscriber.ptr, &sub_qos));
+    try driveUntil(&fx.mp, discovered, Discovered.both);
+
+    // The writer moves to "c": both leave the view.
+    try remote.mutate(&held.server.store, try remote.writerRecordIn(&.{"c"}));
+    try driveUntil(&fx.mp, discovered, Discovered.gone);
+}
+
+test "a participant requesting topic/partition candidates from a broker that serves only topic candidates is refused, without falling back" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init(.{ .view = .topic_partition_candidates, .server_view_modes = &.{ schema.VIEW_ALL, schema.VIEW_TOPIC_CANDIDATES } });
+    _ = try fx.admit(16);
+    defer fx.deinit();
+    try testing.expectEqual(DDS.RETCODE_ERROR, fx.p.waitDiscoveryReady(ten_seconds));
+    const s = fx.p.discoveryStatus();
+    try testing.expectEqual(zzdds.broker.discovery_status.Phase.failed, s.phase);
+    try testing.expectEqual(zzdds.broker.discovery_status.Failure.incompatible, s.failure);
 }
 
 test "a participant with the broker at a TCP address is admitted and confirms it over a connection of its own" {
