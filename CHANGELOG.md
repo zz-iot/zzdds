@@ -8,6 +8,19 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-11
+
+- Broker topic/partition candidates: `discovery.broker.view =
+  BROKER_VIEW_TOPIC_PARTITION_CANDIDATES` is now supported. The broker narrows the
+  participant's topic-candidate view to endpoints whose partitions match one of the
+  participant's own opposite endpoints on the topic, by the DDS partition rules
+  (default partition, `*` and `?` wildcards on either side). Changing a Publisher's or
+  Subscriber's partitions, or another participant's, brings matching records or
+  withdraws those no longer matching. The client advertises the topic/partition feature
+  as well, and a broker not serving the view refuses it, with no fallback.
+- Broker candidate views also re-read an endpoint whose record changes, rather than
+  keeping its first topic.
+
 ## 2026-12-10
 
 - Broker topic candidates: `discovery.broker.view = BROKER_VIEW_TOPIC_CANDIDATES` is now

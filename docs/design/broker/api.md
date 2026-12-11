@@ -180,21 +180,26 @@ with LIMIT, and the client retries. The client grants each participant the remai
 time, shortened for a 0.1% clock-rate tolerance. A remote participant reaches discovery
 only while it holds a grant, and leaves it when the grant lapses, though the view keeps
 its records; a later grant brings it back. That client needs one address, `udp://` or `tcp://`, IPv4 or IPv6, and the
-whole view or its topic candidates (`BROKER_VIEW_TOPIC_CANDIDATES`, feature 1, which it
-advertises and then requires, with no fallback to the whole view: a broker not offering
-the feature fails admission as incompatible, and one offering it without the view mode
-refuses the registration). In a topic-candidate view (`src/broker/view_feed.zig`) the broker shows
+whole view, its topic candidates (`BROKER_VIEW_TOPIC_CANDIDATES`, feature 1) or its
+topic/partition candidates (`BROKER_VIEW_TOPIC_PARTITION_CANDIDATES`, feature 6 with 1).
+It advertises both features and requires those of the view it requests, with no fallback
+to a wider view: a broker not offering them fails admission as incompatible, and one
+offering them without the view mode refuses the registration. In a topic-candidate view (`src/broker/view_feed.zig`) the broker shows
 another origin's endpoint only while the client's own inventory has an endpoint of the
 opposite direction on its topic, and an origin's participant only while one of its
 endpoints is shown. Filtering keeps what may match: another origin's endpoint record
-without a readable topic name is always shown, and one of the client's own without one
-makes every opposite-direction endpoint a candidate. As the client's endpoints come and
-go, the broker sends the newly matching records and withdraws, with
-`REASON_VIEW_INTEREST`, those no longer matching; freshness markers cover the
-participants shown. An interest change bringing more records than the broker holds
-unacknowledged (`max_pending_deltas`) invalidates the view, and the client requests it
-anew. Topic/partition candidates are not yet served: the broker refuses to be
-configured to offer them, and the client to request them. Either startup policy runs
+without a readable topic name is shown whatever the client's topics, and one of the
+client's own without one makes every opposite-direction endpoint a candidate. A topic/partition-candidate view
+further requires that endpoint's partitions to match the other's, by zzdds's DDS
+partition matching (`src/dcps/qos_match.zig`: the default partition, and `*`/`?`
+wildcards on either side); partitions the record carries unreadably match any, and the
+legacy PARTITION parameter is read before the standard one, as SEDP reads them. As the
+client's endpoints come, go or change, and as other origins' endpoints change (a
+partition change re-announces an endpoint), the broker sends the newly matching records
+and withdraws, with `REASON_VIEW_INTEREST`, those no longer matching; freshness markers
+cover the participants shown. An interest change bringing more records than the broker
+holds unacknowledged (`max_pending_deltas`) invalidates the view, and the client
+requests it anew. Either startup policy runs
 (`src/dcps/factory.zig` runs REQUIRE_READY's startup wait). It announces its service capabilities
 in SPDP. Over UDP it sends the directed request from the metatraffic unicast port, on the
 address's family, where SPDP already ignores service introductions; over TCP it
