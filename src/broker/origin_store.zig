@@ -153,12 +153,16 @@ pub const Store = struct {
     }
 
     /// Drops every record of `identity`'s origin: its session is gone.
+    /// Views are told of its endpoints first, then of its participant.
     pub fn withdraw(self: *Store, identity: Identity) void {
         if (self.observer) |o| {
-            var it = self.entries.iterator();
-            while (it.next()) |e| {
-                if (!identity.owns(e.key_ptr.*) or e.value_ptr.change != .upsert) continue;
-                o.changed(o.ctx, .{ .key = e.key_ptr.*, .kind = .withdrawn, .revision = e.value_ptr.revision });
+            for ([_]bool{ true, false }) |endpoints| {
+                var it = self.entries.iterator();
+                while (it.next()) |e| {
+                    if (!identity.owns(e.key_ptr.*) or e.value_ptr.change != .upsert) continue;
+                    if ((e.key_ptr.kind != .participant) != endpoints) continue;
+                    o.changed(o.ctx, .{ .key = e.key_ptr.*, .kind = .withdrawn, .revision = e.value_ptr.revision });
+                }
             }
         }
         if (self.drop(identity)) self.cut += 1;
@@ -394,12 +398,15 @@ pub const Session = struct {
         }
         store.cut += 1;
         if (store.observer != null) {
-            for (omitted.items) |o| store.tell(.{ .key = o[0], .kind = .omitted, .revision = o[1] });
+            // What the inventory holds before what it left out: a view
+            // keeps a participant whose endpoints are replaced. A client's
+            // view at its very limits may briefly pass them, and resync.
             for (copies, unchanged) |c, same| {
                 if (same) continue;
                 const r = record.decode(c) catch unreachable;
                 store.tell(.{ .key = r.key, .kind = .upsert, .revision = r.revision, .bytes = c });
             }
+            for (omitted.items) |o| store.tell(.{ .key = o[0], .kind = .omitted, .revision = o[1] });
         }
         self.committed_generation = gen;
         self.held_records = st.items.len;

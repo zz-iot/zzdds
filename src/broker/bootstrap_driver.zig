@@ -663,8 +663,11 @@ pub const ServerDriver = struct {
     pub const CreateError = server_admission.InitError || bootstrap.WriteError;
 
     /// Fails when the sample, with the largest offer, or the largest reply
-    /// Frame does not fit one DATA message.
+    /// Frame does not fit one DATA message, or admission would offer a view
+    /// mode the feed does not deliver.
     pub fn create(alloc: std.mem.Allocator, transport: Transport, rt: *Runtime, config: Config) CreateError!*ServerDriver {
+        // Admission offers only views the feed delivers.
+        for (config.admission.view_modes) |m| if (!view_feed.Feed.servable(m)) return error.InvalidConfig;
         const self = try alloc.create(ServerDriver);
         errdefer alloc.destroy(self);
         const sample = try alloc.dupe(u8, config.admission.server_sample);
@@ -870,6 +873,7 @@ pub const ServerDriver = struct {
             .max_pending_deltas = self.config.max_pending_deltas,
             .max_pending_bytes = theirs.maximum_view_bytes,
         }, request_prefix);
+        session.feed.?.view_mode = reg.view_mode;
         return true;
     }
 
@@ -882,7 +886,7 @@ pub const ServerDriver = struct {
             const feed = &(session.feed orelse continue);
             var state: view_feed.Frames = .empty;
             var control: view_feed.Frames = .empty;
-            feed.onChange(change, .{ .state = &state, .control = &control }) catch {
+            feed.onChange(&self.store, change, .{ .state = &state, .control = &control }) catch {
                 // The delta cannot be made: the view cannot go on, and
                 // without its RESYNC_REQUIRED, neither can the session.
                 feed.invalidate(wire.schema.ERROR_BACKEND_FAILURE, view_feed.resync_retry_ns, .{ .state = &state, .control = &control }) catch {

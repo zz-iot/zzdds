@@ -39,6 +39,7 @@ fn serverSample(alloc: std.mem.Allocator, domain: u32) ![]u8 {
     };
     service.versions.appendAssumeCapacity(.{ .major_version = broker.wire.major_version, .minimum_minor = 0, .maximum_minor = broker.wire.baseline_minor });
     service.encodings.appendAssumeCapacity(broker.wire.body_encoding);
+    service.supported_features.appendAssumeCapacity(schema.FEATURE_TOPIC_CANDIDATES);
     caps.services.appendAssumeCapacity(service);
     var param_buf: [128]u8 = undefined;
     const param = try intro.writeParameter(&param_buf, .little, intro.pid_capabilities, caps);
@@ -267,6 +268,8 @@ const OriginFixture = struct {
         peer_discovery: bool = true,
         /// The participant's lease, if not the default.
         lease_duration_ms: ?u32 = null,
+        /// The broker view the participant requests.
+        view: config_mod.BrokerViewPolicy = .all,
     };
 
     /// In place: the runtime must not move. Writers made before `admit` go
@@ -310,6 +313,7 @@ const OriginFixture = struct {
             config.discovery.multicast_enabled = false;
         }
         if (options.lease_duration_ms) |ms| config.participant.lease_duration_ms = ms;
+        config.discovery.broker.view = options.view;
         config.discovery.broker.addresses = &self.addresses;
         config.discovery.broker.bootstrap.attempt_timeout_ms = 1_000;
         config.discovery.broker.bootstrap.retry_min_delay_ms = 50;
@@ -1818,6 +1822,70 @@ test "a broker-only participant's writer and reader made while its broker is out
     try testing.expect(pair.dr.ptr != nil.NIL_PTR);
     try driveUntil(&fx.mp, pair, LocalPair.matched);
     try testing.expect(fx.p.discoveryStatus().phase != .failed);
+}
+
+test "a participant requesting topic candidates discovers a remote writer only while it reads the writer's topic" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init(.{ .broker_only = true, .view = .topic_candidates });
+    const held = try fx.admit(16);
+    defer fx.deinit();
+    try driveUntil(&fx.mp, Status{ .client = fx.p.broker_client.? }, Status.ready);
+    var remote: Remote = undefined;
+    remote.init(test_domain.get());
+    defer remote.deinit();
+    const discovered: Discovered = .{ .p = fx.p, .remote = &remote };
+
+    // A remote writer on the participant's topic, which it does not read:
+    // neither the writer nor its participant is in the view.
+    try remote.inventory(&held.server.store, &.{ try remote.participantRecord(), try remote.writerRecord() });
+    const until = fx.mp.runtime.clock.nowNs() + sec;
+    while (fx.mp.runtime.clock.nowNs() < until) try fx.mp.drive(100 * std.time.ns_per_ms);
+    try testing.expect(!discovered.participant());
+
+    // A reader on the topic brings both.
+    const subscriber = fx.dp.create_subscriber(.{}, null, 0);
+    try testing.expect(subscriber.ptr != nil.NIL_PTR);
+    const dr = subscriber.create_datareader((@as(*TopicImpl, @ptrCast(@alignCast(fx.topic.ptr)))).toTopicDescription(), .{}, null, 0);
+    try testing.expect(dr.ptr != nil.NIL_PTR);
+    try driveUntil(&fx.mp, discovered, Discovered.both);
+
+    // Without it, both leave the view again.
+    try testing.expectEqual(DDS.RETCODE_OK, subscriber.delete_datareader(dr));
+    try driveUntil(&fx.mp, discovered, Discovered.gone);
+    try testing.expectEqual(DDS.RETCODE_OK, fx.dp.delete_subscriber(subscriber));
+}
+
+test "a participant requesting topic candidates from a broker that serves only the whole view is refused, without falling back" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    var fx: OriginFixture = undefined;
+    try fx.init(.{ .view = .topic_candidates, .server_view_modes = &.{schema.VIEW_ALL} });
+    _ = try fx.admit(16);
+    defer fx.deinit();
+    try testing.expectEqual(DDS.RETCODE_ERROR, fx.p.waitDiscoveryReady(ten_seconds));
+    const s = fx.p.discoveryStatus();
+    try testing.expectEqual(zzdds.broker.discovery_status.Phase.failed, s.phase);
+    try testing.expectEqual(zzdds.broker.discovery_status.Failure.incompatible, s.failure);
+}
+
+test "a broker offering a view mode its feed does not deliver is not created" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const domain = test_domain.get();
+    var mp: ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const server_udp = try UdpTransport.init(alloc, .{ .participant_id = 60, .ipv6_enabled = false }, domain, null);
+    defer server_udp.deinit();
+    const sample = try serverSample(alloc, domain);
+    defer alloc.free(sample);
+    var admission = serverAdmission(domain, sample);
+    admission.view_modes = &.{ schema.VIEW_ALL, schema.VIEW_TOPIC_PARTITION_CANDIDATES };
+    try testing.expectError(error.InvalidConfig, ServerDriver.create(alloc, server_udp.transport(), &mp.runtime, .{
+        .admission = admission,
+        .local = Locator.udp4(.{ 0, 0, 0, 0 }, OriginFixture.brokerPort()),
+        .transport_kind = .udp,
+    }));
 }
 
 test "a participant with the broker at a TCP address is admitted and confirms it over a connection of its own" {

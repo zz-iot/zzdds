@@ -4,11 +4,16 @@
 //! snapshot of the store at a cut, then a DELTA for each later change, in
 //! contiguous delivery sequence, until APPLIED acknowledges them.
 //!
-//! The view is VIEW_ALL without resume: every live record of every other
-//! origin. The session's own origin is left out; its participant knows its
-//! own state (api.md "Broker-independent local discovery"). The snapshot
-//! goes in one turn, so no change falls between its cut and its END: the
-//! ready-through target is the baseline itself, delivery sequence zero.
+//! The view, without resume, is VIEW_ALL: every live record of every other
+//! origin; or VIEW_TOPIC_CANDIDATES (security-and-filtering.md "Disclosure
+//! and candidate filtering"): the other origins' endpoints on a topic where
+//! the session's own origin has an endpoint of the opposite direction, and
+//! the participant of each shown. The session's own origin is left out; its
+//! participant knows its own state (api.md "Broker-independent local
+//! discovery"). As its endpoints come and go, candidates are sent, or
+//! withdrawn for the view's interest. The snapshot goes in one turn, so no
+//! change falls between its cut and its END: the ready-through target is the
+//! baseline itself, delivery sequence zero.
 //!
 //! Deltas not yet APPLIED are bounded in count and bytes; past either, the
 //! view is invalidated with RESYNC_REQUIRED and the client requests a
@@ -22,6 +27,7 @@ const wire = @import("wire.zig");
 const record = @import("origin_record.zig");
 const origin_store = @import("origin_store.zig");
 const freshness = @import("freshness.zig");
+const introduction = @import("introduction.zig");
 
 const schema = wire.schema;
 const Key = record.Key;
@@ -86,6 +92,11 @@ pub const Feed = struct {
     /// When the view last admitted a freshness query to capture, marker or
     /// not.
     last_query_at: ?u64 = null,
+    /// The view mode the session was admitted for: requests for another are
+    /// refused.
+    view_mode: u16 = schema.VIEW_ALL,
+    /// A candidate view's state, while it is delivered.
+    candidates: ?Candidates = null,
 
     const View = struct {
         generation: u64,
@@ -110,6 +121,8 @@ pub const Feed = struct {
     fn drop(self: *Feed) void {
         if (self.view) |*v| v.pending.deinit(self.alloc);
         self.view = null;
+        if (self.candidates) |*c| c.deinit(self.alloc);
+        self.candidates = null;
     }
 
     fn request(self: *Feed) schema.Id128 {
@@ -143,12 +156,24 @@ pub const Feed = struct {
         self.last_body = req;
         // The newer request retires the current view, whatever comes of it.
         self.drop();
-        if (req.view_mode != schema.VIEW_ALL or req.request_resume or !std.meta.eql(req.cursor, schema.ResumeCursor.View{}))
+        if (req.view_mode != self.view_mode or !servable(req.view_mode) or req.request_resume or !std.meta.eql(req.cursor, schema.ResumeCursor.View{}))
             return self.fail(request_id, schema.ERROR_UNSUPPORTED, schema.RECOVERY_TERMINAL, out);
         try self.snapshot(store, request_id, req.view_generation, out);
     }
 
+    /// The view modes a feed delivers.
+    pub fn servable(view_mode: u16) bool {
+        return view_mode == schema.VIEW_ALL or view_mode == schema.VIEW_TOPIC_CANDIDATES;
+    }
+
     fn snapshot(self: *Feed, store: *const origin_store.Store, request_id: schema.Id128, gen: u64, out: Out) error{OutOfMemory}!void {
+        if (self.view_mode == schema.VIEW_TOPIC_CANDIDATES) {
+            self.candidates = .{};
+            errdefer self.drop();
+            try self.candidates.?.build(self.alloc, store, self.owner);
+        }
+        // Without a view, the candidates go with an early return.
+        errdefer self.drop();
         var keys: std.ArrayList(Key) = .empty;
         defer keys.deinit(self.alloc);
         var total: u64 = 0;
@@ -157,11 +182,15 @@ pub const Feed = struct {
             if (!self.shows(e.key_ptr.*) or e.value_ptr.change != .upsert) continue;
             try keys.append(self.alloc, e.key_ptr.*);
             total += e.value_ptr.bytes.len;
-            if (e.value_ptr.bytes.len > self.limits.max_record_bytes or recordFrameLen(e.value_ptr.bytes.len) > self.limits.max_frame_bytes)
+            if (e.value_ptr.bytes.len > self.limits.max_record_bytes or recordFrameLen(e.value_ptr.bytes.len) > self.limits.max_frame_bytes) {
+                self.drop();
                 return self.fail(request_id, schema.ERROR_LIMIT, schema.RECOVERY_NEW_VIEW, out);
+            }
         }
-        if (keys.items.len > self.limits.max_records or total > self.limits.max_view_bytes)
+        if (keys.items.len > self.limits.max_records or total > self.limits.max_view_bytes) {
+            self.drop();
             return self.fail(request_id, schema.ERROR_LIMIT, schema.RECOVERY_NEW_VIEW, out);
+        }
         // Inventory order: each participant before its endpoints.
         std.mem.sort(Key, keys.items, {}, struct {
             fn lt(_: void, a: Key, b: Key) bool {
@@ -204,42 +233,206 @@ pub const Feed = struct {
         self.last_query_at = null;
     }
 
-    /// Whether the view shows `key`: every origin but the session's own.
+    /// Whether the view shows `key`: every origin but the session's own, or
+    /// in a candidate view, the candidates sent.
     pub fn shows(self: *const Feed, key: Key) bool {
-        return !std.mem.eql(u8, &key.participant_guid, &self.owner);
+        if (std.mem.eql(u8, &key.participant_guid, &self.owner)) return false;
+        if (self.view_mode == schema.VIEW_ALL) return true;
+        const c = self.candidates orelse return false;
+        return c.shown.contains(key);
     }
 
-    /// A committed store change: the next DELTA, if the view shows it. Past
-    /// the bounds of deltas not yet APPLIED, the view is invalidated instead.
-    pub fn onChange(self: *Feed, change: origin_store.Change, out: Out) error{OutOfMemory}!void {
-        const v = &(self.view orelse return);
-        if (!self.shows(change.key)) return;
+    /// A committed store change, `store` already holding it: the next DELTA,
+    /// if the view shows it; in a candidate view, also what it shows or no
+    /// longer shows for it. Past the bounds of deltas not yet APPLIED, the
+    /// view is invalidated instead. Out of memory, the caller invalidates
+    /// the view.
+    pub fn onChange(self: *Feed, store: *const origin_store.Store, change: origin_store.Change, out: Out) error{OutOfMemory}!void {
+        if (self.view == null) return;
+        if (self.candidates == null) {
+            if (!self.shows(change.key)) return;
+            _ = try self.emitChange(change, out);
+            return;
+        }
+        const c = &self.candidates.?;
+        const key = change.key;
+        if (std.mem.eql(u8, &key.participant_guid, &self.owner)) {
+            // The session's own endpoints are the view's interest.
+            if (key.kind == .participant) return;
+            if (change.kind == .upsert) {
+                if (c.own.contains(key)) return;
+                try c.own.ensureUnusedCapacity(self.alloc, 1);
+                const ep = try Endpoint.of(self.alloc, key, change.bytes);
+                const gained = c.want(self.alloc, ep, true) catch |e| {
+                    ep.deinit(self.alloc);
+                    return e;
+                };
+                // Held from here: the view's drop frees it.
+                c.own.putAssumeCapacity(key, ep);
+                if (gained) try self.expand(store, out);
+            } else if (c.own.fetchRemove(key)) |kv| {
+                defer kv.value.deinit(self.alloc);
+                if (c.want(self.alloc, kv.value, false) catch unreachable) try self.contract(store, out);
+            }
+            return;
+        }
+        if (key.kind == .participant) {
+            if (change.kind == .upsert) {
+                // Shown, or with candidates shown and not yet itself.
+                if (!c.shown.contains(key)) {
+                    if (c.children.get(key) == null) return;
+                    try c.shown.put(self.alloc, key, {});
+                }
+                _ = try self.emitChange(change, out);
+            } else if (c.shown.remove(key)) {
+                _ = try self.emitChange(change, out);
+            }
+            return;
+        }
+        if (change.kind == .upsert) {
+            const gop = try c.remote.getOrPut(self.alloc, key);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = Endpoint.of(self.alloc, key, change.bytes) catch |e| {
+                    c.remote.removeByPtr(gop.key_ptr);
+                    return e;
+                };
+            }
+            if (!c.visible(gop.value_ptr.*)) return;
+            if (!c.shown.contains(key)) {
+                try self.show(key);
+                if (!try self.showParent(store, key, out)) return;
+            }
+            _ = try self.emitChange(change, out);
+            return;
+        }
+        if (c.remote.fetchRemove(key)) |kv| kv.value.deinit(self.alloc);
+        if (!c.shown.remove(key)) return;
+        if (!try self.emitChange(change, out)) return;
+        // Withdrawn with its origin, the participant follows as closed.
+        try self.dropChild(store, key, change.kind != .withdrawn, out);
+    }
+
+    /// Marks `key`, an endpoint, shown, counting it for its participant.
+    fn show(self: *Feed, key: Key) error{OutOfMemory}!void {
+        const c = &self.candidates.?;
+        try c.shown.ensureUnusedCapacity(self.alloc, 1);
+        const gop = try c.children.getOrPut(self.alloc, parentOf(key));
+        if (!gop.found_existing) gop.value_ptr.* = 0;
+        gop.value_ptr.* += 1;
+        c.shown.putAssumeCapacity(key, {});
+    }
+
+    /// Sends the participant of `key`, a newly shown endpoint, if it is not
+    /// shown yet and the store holds it live. False once the view is gone.
+    fn showParent(self: *Feed, store: *const origin_store.Store, key: Key, out: Out) error{OutOfMemory}!bool {
+        const c = &self.candidates.?;
+        const parent = parentOf(key);
+        if (c.shown.contains(parent)) return true;
+        const e = store.entries.get(parent) orelse return true;
+        if (e.change != .upsert) return true;
+        try c.shown.put(self.alloc, parent, {});
+        return self.emit(schema.DELTA_UPSERT, 0, parent, e.revision, e.bytes, out);
+    }
+
+    /// An endpoint of the participant of `key` is no longer shown: without
+    /// another shown, it is withdrawn for the view's interest, if
+    /// `withdraw_parent`.
+    fn dropChild(self: *Feed, store: *const origin_store.Store, key: Key, withdraw_parent: bool, out: Out) error{OutOfMemory}!void {
+        const c = &(self.candidates orelse return);
+        const parent = parentOf(key);
+        const n = c.children.getPtr(parent) orelse return;
+        n.* -= 1;
+        if (n.* != 0) return;
+        _ = c.children.remove(parent);
+        if (!withdraw_parent or !c.shown.remove(parent)) return;
+        const revision = if (store.entries.get(parent)) |e| e.revision else 0;
+        _ = try self.emit(schema.DELTA_VIEW_WITHDRAW, schema.REASON_VIEW_INTEREST, parent, revision, &.{}, out);
+    }
+
+    /// The view's interest grew: the other origins' endpoints now
+    /// candidates are sent, each participant before its endpoints.
+    fn expand(self: *Feed, store: *const origin_store.Store, out: Out) error{OutOfMemory}!void {
+        var keys: std.ArrayList(Key) = .empty;
+        defer keys.deinit(self.alloc);
+        {
+            const c = &self.candidates.?;
+            var it = c.remote.iterator();
+            while (it.next()) |e| {
+                if (c.shown.contains(e.key_ptr.*) or !c.visible(e.value_ptr.*)) continue;
+                try keys.append(self.alloc, e.key_ptr.*);
+            }
+        }
+        sortKeys(keys.items);
+        for (keys.items) |k| {
+            if (self.view == null) return;
+            const e = store.entries.get(k) orelse continue;
+            if (e.change != .upsert) continue;
+            try self.show(k);
+            if (!try self.showParent(store, k, out)) return;
+            if (!try self.emit(schema.DELTA_UPSERT, 0, k, e.revision, e.bytes, out)) return;
+        }
+    }
+
+    /// The view's interest shrank: the endpoints shown that are no longer
+    /// candidates are withdrawn, and the participants left without any.
+    fn contract(self: *Feed, store: *const origin_store.Store, out: Out) error{OutOfMemory}!void {
+        var keys: std.ArrayList(Key) = .empty;
+        defer keys.deinit(self.alloc);
+        {
+            const c = &self.candidates.?;
+            var it = c.remote.iterator();
+            while (it.next()) |e| {
+                if (!c.shown.contains(e.key_ptr.*) or c.visible(e.value_ptr.*)) continue;
+                try keys.append(self.alloc, e.key_ptr.*);
+            }
+        }
+        sortKeys(keys.items);
+        for (keys.items) |k| {
+            const c = &(self.candidates orelse return);
+            _ = c.shown.remove(k);
+            const revision = if (store.entries.get(k)) |e| e.revision else 0;
+            if (!try self.emit(schema.DELTA_VIEW_WITHDRAW, schema.REASON_VIEW_INTEREST, k, revision, &.{}, out)) return;
+            try self.dropChild(store, k, true, out);
+        }
+    }
+
+    fn emitChange(self: *Feed, change: origin_store.Change, out: Out) error{OutOfMemory}!bool {
         const kind: u16, const reason: u16 = switch (change.kind) {
             .upsert => .{ schema.DELTA_UPSERT, 0 },
             .remove => .{ schema.DELTA_REMOVE, schema.REASON_ORIGIN_REMOVE },
             .omitted => .{ schema.DELTA_VIEW_WITHDRAW, schema.REASON_ORIGIN_REMOVE },
             .withdrawn => .{ schema.DELTA_VIEW_WITHDRAW, schema.REASON_PARTICIPANT_CLOSE },
         };
-        const len = deltaFrameLen(change.bytes.len);
-        if (change.bytes.len > self.limits.max_record_bytes or len > self.limits.max_frame_bytes or v.pending.items.len >= self.limits.max_pending_deltas or
+        return self.emit(kind, reason, change.key, change.revision, change.bytes, out);
+    }
+
+    /// The next DELTA; false once the view is gone, invalidated past its
+    /// bounds.
+    fn emit(self: *Feed, kind: u16, reason: u16, key: Key, revision: u64, bytes: []const u8, out: Out) error{OutOfMemory}!bool {
+        const v = &(self.view orelse return false);
+        const len = deltaFrameLen(bytes.len);
+        if (bytes.len > self.limits.max_record_bytes or len > self.limits.max_frame_bytes or v.pending.items.len >= self.limits.max_pending_deltas or
             v.pending_bytes + len > self.limits.max_pending_bytes)
-            return self.invalidate(schema.ERROR_LIMIT, resync_retry_ns, out);
+        {
+            try self.invalidate(schema.ERROR_LIMIT, resync_retry_ns, out);
+            return false;
+        }
 
         var head: [88]u8 = undefined;
         std.mem.writeInt(u64, head[0..8], v.generation, .little);
         std.mem.writeInt(u64, head[8..16], v.next_seq, .little);
         std.mem.writeInt(u16, head[16..18], kind, .little);
-        head[18..68].* = entityKey(change.key);
-        std.mem.writeInt(u64, head[68..76], change.revision, .little);
+        head[18..68].* = entityKey(key);
+        std.mem.writeInt(u64, head[68..76], revision, .little);
         std.mem.writeInt(u64, head[76..84], 0, .little); // freshness generation
-        std.mem.writeInt(u32, head[84..88], @intCast(change.bytes.len), .little);
+        std.mem.writeInt(u32, head[84..88], @intCast(bytes.len), .little);
         // The removal reason, aligned to two after the record bytes.
         var tail: [3]u8 = .{ 0, 0, 0 };
-        const pad: usize = change.bytes.len & 1;
+        const pad: usize = bytes.len & 1;
         std.mem.writeInt(u16, tail[pad..][0..2], reason, .little);
         try out.state.ensureUnusedCapacity(self.alloc, 1);
         try v.pending.ensureUnusedCapacity(self.alloc, 1);
-        const frame = wire.allocEnvelope(self.alloc, .delta, self.request(), &.{ &head, change.bytes, tail[0 .. pad + 2] }) catch |e| switch (e) {
+        const frame = wire.allocEnvelope(self.alloc, .delta, self.request(), &.{ &head, bytes, tail[0 .. pad + 2] }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FrameTooLarge => unreachable, // Within the client's frame limit.
         };
@@ -247,6 +440,7 @@ pub const Feed = struct {
         v.pending.appendAssumeCapacity(len);
         v.pending_bytes += len;
         v.next_seq += 1;
+        return true;
     }
 
     /// The view can no longer be delivered (the stream refused it, or its
@@ -346,6 +540,158 @@ pub const Feed = struct {
     }
 };
 
+/// An endpoint, as candidate filtering sees it.
+const Endpoint = struct {
+    writer: bool,
+    /// Its topic name, owned; null if its record has none to read, so it
+    /// is a candidate whatever the interest: filtering keeps what may match.
+    topic: ?[]u8,
+
+    fn of(alloc: std.mem.Allocator, key: Key, bytes: []const u8) error{OutOfMemory}!Endpoint {
+        const name = topicOf(bytes) orelse return .{ .writer = key.kind == .writer, .topic = null };
+        return .{ .writer = key.kind == .writer, .topic = try alloc.dupe(u8, name) };
+    }
+
+    fn deinit(self: Endpoint, alloc: std.mem.Allocator) void {
+        if (self.topic) |t| alloc.free(t);
+    }
+};
+
+/// A candidate view's state: the interest of the session's own endpoints,
+/// the other origins' endpoints, and what is shown of them.
+const Candidates = struct {
+    /// The session's own live endpoints.
+    own: std.AutoHashMapUnmanaged(Key, Endpoint) = .empty,
+    /// By topic (owned keys), the session's own readers and writers on it.
+    wants: std.StringHashMapUnmanaged([2]u32) = .empty,
+    /// The session's own readers and writers without a readable topic:
+    /// each makes every other origin's endpoint of the opposite direction
+    /// a candidate.
+    unknown: [2]u32 = .{ 0, 0 },
+    /// The other origins' live endpoints.
+    remote: std.AutoHashMapUnmanaged(Key, Endpoint) = .empty,
+    /// What the view shows: endpoints and their participants.
+    shown: std.AutoHashMapUnmanaged(Key, void) = .empty,
+    /// By participant, its endpoints shown.
+    children: std.AutoHashMapUnmanaged(Key, u32) = .empty,
+
+    fn deinit(self: *Candidates, alloc: std.mem.Allocator) void {
+        var it = self.own.valueIterator();
+        while (it.next()) |e| e.deinit(alloc);
+        self.own.deinit(alloc);
+        var r = self.remote.valueIterator();
+        while (r.next()) |e| e.deinit(alloc);
+        self.remote.deinit(alloc);
+        var w = self.wants.keyIterator();
+        while (w.next()) |k| alloc.free(k.*);
+        self.wants.deinit(alloc);
+        self.shown.deinit(alloc);
+        self.children.deinit(alloc);
+    }
+
+    /// From what `store` holds: the interest, the endpoints, and the
+    /// candidates with their participants.
+    fn build(self: *Candidates, alloc: std.mem.Allocator, store: *const origin_store.Store, owner: [16]u8) error{OutOfMemory}!void {
+        var it = store.entries.iterator();
+        while (it.next()) |e| {
+            const key = e.key_ptr.*;
+            if (key.kind == .participant or e.value_ptr.change != .upsert) continue;
+            const own = std.mem.eql(u8, &key.participant_guid, &owner);
+            const map = if (own) &self.own else &self.remote;
+            try map.ensureUnusedCapacity(alloc, 1);
+            const ep = try Endpoint.of(alloc, key, e.value_ptr.bytes);
+            if (own) _ = self.want(alloc, ep, true) catch |err| {
+                ep.deinit(alloc);
+                return err;
+            };
+            map.putAssumeCapacity(key, ep);
+        }
+        var r = self.remote.iterator();
+        while (r.next()) |e| {
+            if (!self.visible(e.value_ptr.*)) continue;
+            try self.shown.put(alloc, e.key_ptr.*, {});
+            const gop = try self.children.getOrPut(alloc, parentOf(e.key_ptr.*));
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* += 1;
+        }
+        var c = self.children.keyIterator();
+        while (c.next()) |p| {
+            const e = store.entries.get(p.*) orelse continue;
+            if (e.change == .upsert) try self.shown.put(alloc, p.*, {});
+        }
+    }
+
+    /// Counts `own` in or out of the interest: whether its topic and
+    /// direction were just gained or lost.
+    fn want(self: *Candidates, alloc: std.mem.Allocator, own: Endpoint, gained: bool) error{OutOfMemory}!bool {
+        const side: usize = @intFromBool(own.writer);
+        const topic = own.topic orelse {
+            if (gained) {
+                self.unknown[side] += 1;
+                return self.unknown[side] == 1;
+            }
+            self.unknown[side] -= 1;
+            return self.unknown[side] == 0;
+        };
+        if (gained) {
+            const gop = try self.wants.getOrPut(alloc, topic);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = alloc.dupe(u8, topic) catch |e| {
+                    self.wants.removeByPtr(gop.key_ptr);
+                    return e;
+                };
+                gop.value_ptr.* = .{ 0, 0 };
+            }
+            gop.value_ptr[side] += 1;
+            return gop.value_ptr[side] == 1;
+        }
+        const counts = self.wants.getPtr(topic) orelse return false;
+        counts[side] -= 1;
+        if (counts[side] != 0) return false;
+        if (counts[1 - side] == 0) {
+            const kv = self.wants.fetchRemove(topic).?;
+            alloc.free(kv.key);
+        }
+        return true;
+    }
+
+    /// Whether another origin's `ep` is a candidate: one of the session's
+    /// own endpoints is of the opposite direction on its topic, or without
+    /// a readable one. Filtering keeps what may match.
+    fn visible(self: *const Candidates, ep: Endpoint) bool {
+        const topic = ep.topic orelse return true;
+        const side: usize = @intFromBool(!ep.writer);
+        if (self.unknown[side] != 0) return true;
+        const counts = self.wants.get(topic) orelse return false;
+        return counts[side] != 0;
+    }
+};
+
+/// The participant record of `key`'s origin.
+fn parentOf(key: Key) Key {
+    return .{ .participant_guid = key.participant_guid, .incarnation = key.incarnation, .kind = .participant, .entity_guid = key.participant_guid };
+}
+
+fn sortKeys(keys: []Key) void {
+    std.mem.sort(Key, keys, {}, struct {
+        fn lt(_: void, a: Key, b: Key) bool {
+            return a.lessThan(b);
+        }
+    }.lt);
+}
+
+/// The topic name of an endpoint record, if its payload carries one.
+fn topicOf(bytes: []const u8) ?[]const u8 {
+    const r = record.decode(bytes) catch return null;
+    const p = (introduction.findPayloadParameter(r.payload, pid_topic_name) catch return null) orelse return null;
+    if (p.value.len < 5) return null;
+    const n = std.mem.readInt(u32, p.value[0..4], p.endian);
+    if (n == 0 or n > p.value.len - 4 or p.value[4 + n - 1] != 0) return null;
+    return p.value[4 .. 4 + n - 1];
+}
+
+const pid_topic_name: u16 = 0x0005;
+
 /// The established Frame a SNAPSHOT_RECORD of `n` record bytes takes.
 fn recordFrameLen(n: usize) u64 {
     return wire.frameLen(24 + 28 + n) catch std.math.maxInt(u64);
@@ -433,6 +779,38 @@ const Origin = struct {
         return bytes;
     }
 
+    /// An endpoint record on `topic`; `tag` changes its content.
+    fn endpoint(self: *Origin, kind: record.RecordKind, guid: [16]u8, revision: u64, topic: []const u8, tag: u8) ![]u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        const a = testing.allocator;
+        try buf.appendSlice(a, &.{ 0, 0x03, 0, 0, 0x5a, 0, 16, 0 });
+        try buf.appendSlice(a, &guid);
+        try buf.appendSlice(a, &(origin.Version{ .incarnation = incarnation, .revision = revision }).encode(.little));
+        try buf.appendSlice(a, &.{ 0x20, 0x80, 4, 0, tag, 0, 0, 0 });
+        try buf.appendSlice(a, &.{ 0x0f, 0, 4, 0, 0, 0, 0, 0 });
+        const n: u32 = @intCast(topic.len + 1);
+        const padded = std.mem.alignForward(usize, 4 + n, 4);
+        try buf.appendSlice(a, &.{ 0x05, 0 });
+        try buf.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, @intCast(padded))));
+        try buf.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, n)));
+        try buf.appendSlice(a, topic);
+        try buf.appendNTimes(a, 0, padded - 4 - topic.len);
+        try buf.appendSlice(a, &.{ 1, 0, 0, 0 });
+        const bytes = try record.encode(a, .{
+            .key = .{ .participant_guid = self.owner, .incarnation = incarnation, .kind = kind, .entity_guid = guid },
+            .revision = revision,
+            .change = .upsert,
+            .encoding = .pl_cdr_le,
+            .protocol_version = .{ 2, 5 },
+            .vendor_id = .{ 1, 0x1b },
+            .metadata = &record.metadata_full_data,
+            .payload = buf.items,
+        });
+        try self.made.append(a, bytes);
+        return bytes;
+    }
+
     fn inventory(self: *Origin, store: *origin_store.Store, generation: u64, items: []const []const u8) !void {
         var total: u64 = 0;
         for (items) |it| total += it.len;
@@ -480,9 +858,10 @@ const Sent = struct {
 const Relay = struct {
     feed: *Feed,
     sent: *Sent,
+    store: *const origin_store.Store,
     fn changed(ctx: *anyopaque, change: origin_store.Change) void {
         const self: *Relay = @ptrCast(@alignCast(ctx));
-        self.feed.onChange(change, self.sent.out()) catch unreachable;
+        self.feed.onChange(self.store, change, self.sent.out()) catch unreachable;
     }
 };
 
@@ -497,13 +876,16 @@ test "a store change reports only what views see change: no lost and found for i
     defer store.deinit();
     const Log = struct {
         kinds: std.ArrayList(origin_store.Change.Kind) = .empty,
+        records: std.ArrayList(record.RecordKind) = .empty,
         fn changed(ctx: *anyopaque, change: origin_store.Change) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.kinds.append(testing.allocator, change.kind) catch unreachable;
+            self.records.append(testing.allocator, change.key.kind) catch unreachable;
         }
     };
     var log: Log = .{};
     defer log.kinds.deinit(testing.allocator);
+    defer log.records.deinit(testing.allocator);
     store.observer = .{ .ctx = &log, .changed = Log.changed };
     const a = participantOf(1);
     var o = Origin.init(a);
@@ -516,7 +898,7 @@ test "a store change reports only what views see change: no lost and found for i
     log.kinds.clearRetainingCapacity();
     // The participant unchanged, the writer left out, the reader newer.
     try o.inventory(&store, 2, &.{ p, try o.make(.reader, endpointOf(a, 2), 4, .upsert, 1) });
-    try testing.expectEqualSlices(origin_store.Change.Kind, &.{ .omitted, .upsert }, log.kinds.items);
+    try testing.expectEqualSlices(origin_store.Change.Kind, &.{ .upsert, .omitted }, log.kinds.items);
     log.kinds.clearRetainingCapacity();
     try o.mutate(&store, try o.make(.writer, endpointOf(a, 3), 5, .upsert, 0));
     try o.mutate(&store, try o.make(.writer, endpointOf(a, 3), 6, .remove, 0));
@@ -524,9 +906,12 @@ test "a store change reports only what views see change: no lost and found for i
     try o.mutate(&store, try o.make(.writer, endpointOf(a, 4), 7, .remove, 0));
     try testing.expectEqualSlices(origin_store.Change.Kind, &.{ .upsert, .remove }, log.kinds.items);
     log.kinds.clearRetainingCapacity();
-    // Withdrawn, its live records go; its removals were never live.
+    log.records.clearRetainingCapacity();
+    // Withdrawn, its live records go, endpoints before the participant;
+    // its removals were never live.
     store.withdraw(o.session.identity);
     try testing.expectEqualSlices(origin_store.Change.Kind, &.{ .withdrawn, .withdrawn }, log.kinds.items);
+    try testing.expectEqualSlices(record.RecordKind, &.{ .reader, .participant }, log.records.items);
 }
 
 test "a view is the snapshot of other origins' live records at a cut, then a DELTA per change, in sequence" {
@@ -546,7 +931,7 @@ test "a view is the snapshot of other origins' live records at a cut, then a DEL
     defer feed.deinit();
     var sent: Sent = .{};
     defer sent.deinit();
-    var relay: Relay = .{ .feed = &feed, .sent = &sent };
+    var relay: Relay = .{ .feed = &feed, .sent = &sent, .store = &store };
     store.observer = .{ .ctx = &relay, .changed = Relay.changed };
     try feed.onRequest(&store, @splat(1), viewAll(1), sent.out());
     try testing.expectEqual(@as(usize, 0), sent.control.items.len);
@@ -602,6 +987,378 @@ test "a view is the snapshot of other origins' live records at a cut, then a DEL
     store.observer = null;
 }
 
+fn topicView(generation: u64) Request {
+    return .{ .view_mode = schema.VIEW_TOPIC_CANDIDATES, .request_resume = false, .view_generation = generation };
+}
+
+/// A delta's kind, removal reason, and entity, as sent.
+const Seen = struct { kind: u16, reason: u16, entity: [16]u8 };
+
+fn seen(frames: []const []u8) ![]Seen {
+    const out = try testing.allocator.alloc(Seen, frames.len);
+    errdefer testing.allocator.free(out);
+    for (frames, out) |f, *o| {
+        var d: schema.Delta.View = .{};
+        try Sent.decode(schema.Delta, f, &d);
+        defer d.deinit(testing.allocator);
+        o.* = .{ .kind = d.delta_kind, .reason = d.removal_reason, .entity = d.entity.entity_guid };
+    }
+    return out;
+}
+
+fn expectSeen(frames: []const []u8, expected: []const Seen) !void {
+    const got = try seen(frames);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(Seen, expected, got);
+}
+
+fn upserted(entity: [16]u8) Seen {
+    return .{ .kind = schema.DELTA_UPSERT, .reason = 0, .entity = entity };
+}
+
+fn lostInterest(entity: [16]u8) Seen {
+    return .{ .kind = schema.DELTA_VIEW_WITHDRAW, .reason = schema.REASON_VIEW_INTEREST, .entity = entity };
+}
+
+test "a topic candidate view shows other origins' opposite endpoints on the session's topics, with their participants" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    const c = participantOf(3);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    var ob = Origin.init(b);
+    defer ob.deinit();
+    var oc = Origin.init(c);
+    defer oc.deinit();
+    try oa.inventory(&store, 1, &.{
+        try oa.make(.participant, a, 1, .upsert, 0),
+        try oa.endpoint(.writer, endpointOf(a, 1), 2, "T", 0),
+        try oa.endpoint(.writer, endpointOf(a, 3), 4, "U", 0),
+        try oa.endpoint(.reader, endpointOf(a, 2), 3, "T", 0),
+    });
+    try oc.inventory(&store, 1, &.{ try oc.make(.participant, c, 1, .upsert, 0), try oc.endpoint(.writer, endpointOf(c, 1), 2, "V", 0) });
+    // B reads T: A's writer on T is its one candidate.
+    try ob.inventory(&store, 1, &.{ try ob.make(.participant, b, 1, .upsert, 0), try ob.endpoint(.reader, endpointOf(b, 1), 2, "T", 0) });
+
+    var feed = Feed.init(testing.allocator, b, roomy, @splat(9));
+    defer feed.deinit();
+    feed.view_mode = schema.VIEW_TOPIC_CANDIDATES;
+    var sent: Sent = .{};
+    defer sent.deinit();
+    // Another mode than admitted is refused.
+    try feed.onRequest(&store, @splat(1), viewAll(1), sent.out());
+    try testing.expectEqual(@as(usize, 1), sent.control.items.len);
+    try testing.expectEqual(@as(?u64, null), feed.generation());
+    sent.clear();
+
+    try feed.onRequest(&store, @splat(2), topicView(2), sent.out());
+    try testing.expectEqual(@as(usize, 0), sent.control.items.len);
+    try testing.expectEqual(@as(usize, 4), sent.state.items.len);
+    var begin: schema.ViewBegin.View = .{};
+    try Sent.decode(schema.ViewBegin, sent.state.items[0], &begin);
+    try testing.expectEqual(@as(u64, 2), begin.record_count);
+    for (sent.state.items[1..3], [_][16]u8{ a, endpointOf(a, 1) }) |f, guid| {
+        var rec: schema.ViewRecord.View = .{};
+        try Sent.decode(schema.ViewRecord, f, &rec);
+        defer rec.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, &guid, &(try record.decode(rec.item.record_bytes.bytes)).key.entity_guid);
+    }
+    // Freshness members follow what is shown.
+    const key_of = struct {
+        fn f(guid: [16]u8) Key {
+            return .{ .participant_guid = guid, .incarnation = incarnation, .kind = .participant, .entity_guid = guid };
+        }
+    }.f;
+    try testing.expect(feed.shows(key_of(a)));
+    try testing.expect(!feed.shows(key_of(c)));
+    try testing.expect(!feed.shows(key_of(b)));
+}
+
+test "the view's interest growing sends candidates; shrinking withdraws them, and participants left without any" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    const c = participantOf(3);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    var ob = Origin.init(b);
+    defer ob.deinit();
+    var oc = Origin.init(c);
+    defer oc.deinit();
+    try oa.inventory(&store, 1, &.{
+        try oa.make(.participant, a, 1, .upsert, 0),
+        try oa.endpoint(.writer, endpointOf(a, 1), 2, "T", 0),
+        try oa.endpoint(.writer, endpointOf(a, 3), 4, "U", 0),
+    });
+    try oc.inventory(&store, 1, &.{ try oc.make(.participant, c, 1, .upsert, 0), try oc.endpoint(.writer, endpointOf(c, 1), 2, "V", 0) });
+    try ob.inventory(&store, 1, &.{ try ob.make(.participant, b, 1, .upsert, 0), try ob.endpoint(.reader, endpointOf(b, 1), 2, "T", 0) });
+
+    var feed = Feed.init(testing.allocator, b, roomy, @splat(9));
+    defer feed.deinit();
+    feed.view_mode = schema.VIEW_TOPIC_CANDIDATES;
+    var sent: Sent = .{};
+    defer sent.deinit();
+    var relay: Relay = .{ .feed = &feed, .sent = &sent, .store = &store };
+    store.observer = .{ .ctx = &relay, .changed = Relay.changed };
+    defer store.observer = null;
+    try feed.onRequest(&store, @splat(1), topicView(1), sent.out());
+    sent.clear();
+
+    // A writer on U interests B in no writer; a reader on U, in A's.
+    try ob.mutate(&store, try ob.endpoint(.writer, endpointOf(b, 2), 3, "U", 0));
+    try testing.expectEqual(@as(usize, 0), sent.state.items.len);
+    try ob.mutate(&store, try ob.endpoint(.reader, endpointOf(b, 3), 4, "U", 0));
+    try expectSeen(sent.state.items, &.{upserted(endpointOf(a, 3))});
+    sent.clear();
+    // A reader on V brings C, its participant first.
+    try ob.mutate(&store, try ob.endpoint(.reader, endpointOf(b, 4), 5, "V", 0));
+    try expectSeen(sent.state.items, &.{ upserted(c), upserted(endpointOf(c, 1)) });
+    sent.clear();
+    // A second reader on V changes nothing; removing it, nothing either.
+    try ob.mutate(&store, try ob.endpoint(.reader, endpointOf(b, 5), 6, "V", 0));
+    try ob.mutate(&store, try ob.make(.reader, endpointOf(b, 5), 7, .remove, 0));
+    try testing.expectEqual(@as(usize, 0), sent.state.items.len);
+    // The last reader on V gone, C's writer and C go, for the interest.
+    try ob.mutate(&store, try ob.make(.reader, endpointOf(b, 4), 8, .remove, 0));
+    try expectSeen(sent.state.items, &.{ lostInterest(endpointOf(c, 1)), lostInterest(c) });
+    sent.clear();
+    // B's reader on T gone, A's writer on T goes; A stays for U.
+    try ob.mutate(&store, try ob.make(.reader, endpointOf(b, 1), 9, .remove, 0));
+    try expectSeen(sent.state.items, &.{lostInterest(endpointOf(a, 1))});
+    try testing.expect(feed.shows(.{ .participant_guid = a, .incarnation = incarnation, .kind = .participant, .entity_guid = a }));
+    sent.clear();
+    // A new view of the same interest: A and its writer on U.
+    try feed.onRequest(&store, @splat(2), topicView(2), sent.out());
+    var begin: schema.ViewBegin.View = .{};
+    try Sent.decode(schema.ViewBegin, sent.state.items[0], &begin);
+    try testing.expectEqual(@as(u64, 2), begin.record_count);
+}
+
+test "other origins' endpoints come and go from a candidate view as they match its interest" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    var ob = Origin.init(b);
+    defer ob.deinit();
+    try ob.inventory(&store, 1, &.{ try ob.make(.participant, b, 1, .upsert, 0), try ob.endpoint(.writer, endpointOf(b, 1), 2, "T", 0) });
+
+    var limits = roomy;
+    limits.max_pending_deltas = 32;
+    var feed = Feed.init(testing.allocator, b, limits, @splat(9));
+    defer feed.deinit();
+    feed.view_mode = schema.VIEW_TOPIC_CANDIDATES;
+    var sent: Sent = .{};
+    defer sent.deinit();
+    var relay: Relay = .{ .feed = &feed, .sent = &sent, .store = &store };
+    store.observer = .{ .ctx = &relay, .changed = Relay.changed };
+    defer store.observer = null;
+    try feed.onRequest(&store, @splat(1), topicView(1), sent.out());
+    sent.clear();
+
+    // A, without a candidate, is not shown; nor its writer on T.
+    try oa.inventory(&store, 1, &.{ try oa.make(.participant, a, 1, .upsert, 0), try oa.endpoint(.writer, endpointOf(a, 1), 2, "T", 0) });
+    try oa.mutate(&store, try oa.make(.participant, a, 3, .upsert, 1));
+    try testing.expectEqual(@as(usize, 0), sent.state.items.len);
+    // Its reader on T is a candidate, sent after A; then refreshed.
+    try oa.mutate(&store, try oa.endpoint(.reader, endpointOf(a, 2), 4, "T", 0));
+    try oa.mutate(&store, try oa.endpoint(.reader, endpointOf(a, 2), 5, "T", 1));
+    try oa.mutate(&store, try oa.make(.participant, a, 6, .upsert, 2));
+    try expectSeen(sent.state.items, &.{ upserted(a), upserted(endpointOf(a, 2)), upserted(endpointOf(a, 2)), upserted(a) });
+    sent.clear();
+    // Removed, it goes as removed, and A, left without one, for the interest.
+    try oa.mutate(&store, try oa.make(.reader, endpointOf(a, 2), 7, .remove, 0));
+    try expectSeen(sent.state.items, &.{
+        .{ .kind = schema.DELTA_REMOVE, .reason = schema.REASON_ORIGIN_REMOVE, .entity = endpointOf(a, 2) },
+        lostInterest(a),
+    });
+    sent.clear();
+    // Another candidate brings A back; A's close withdraws both.
+    try oa.mutate(&store, try oa.endpoint(.reader, endpointOf(a, 3), 8, "T", 0));
+    try expectSeen(sent.state.items, &.{ upserted(a), upserted(endpointOf(a, 3)) });
+    sent.clear();
+    // A's close withdraws its endpoint, then A, as closed.
+    store.withdraw(oa.session.identity);
+    const closed: Seen = .{ .kind = schema.DELTA_VIEW_WITHDRAW, .reason = schema.REASON_PARTICIPANT_CLOSE, .entity = undefined };
+    var endpoint_closed = closed;
+    endpoint_closed.entity = endpointOf(a, 3);
+    var participant_closed = closed;
+    participant_closed.entity = a;
+    try expectSeen(sent.state.items, &.{ endpoint_closed, participant_closed });
+    try testing.expect(!feed.shows(.{ .participant_guid = a, .incarnation = incarnation, .kind = .participant, .entity_guid = a }));
+}
+
+test "an endpoint without a readable topic is a candidate whatever the interest, and as the session's own, makes every opposite one a candidate" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    var ob = Origin.init(b);
+    defer ob.deinit();
+    // A's writer and reader have no topic; its writer on T does.
+    try oa.inventory(&store, 1, &.{
+        try oa.make(.participant, a, 1, .upsert, 0),
+        try oa.make(.writer, endpointOf(a, 1), 2, .upsert, 0),
+        try oa.endpoint(.writer, endpointOf(a, 3), 3, "T", 0),
+        try oa.make(.reader, endpointOf(a, 2), 4, .upsert, 0),
+    });
+    try ob.inventory(&store, 1, &.{try ob.make(.participant, b, 1, .upsert, 0)});
+
+    var feed = Feed.init(testing.allocator, b, roomy, @splat(9));
+    defer feed.deinit();
+    feed.view_mode = schema.VIEW_TOPIC_CANDIDATES;
+    var sent: Sent = .{};
+    defer sent.deinit();
+    var relay: Relay = .{ .feed = &feed, .sent = &sent, .store = &store };
+    store.observer = .{ .ctx = &relay, .changed = Relay.changed };
+    defer store.observer = null;
+    // B has no interest; A's endpoints without a topic are shown all the same.
+    try feed.onRequest(&store, @splat(1), topicView(1), sent.out());
+    var begin: schema.ViewBegin.View = .{};
+    try Sent.decode(schema.ViewBegin, sent.state.items[0], &begin);
+    try testing.expectEqual(@as(u64, 3), begin.record_count);
+    sent.clear();
+    // A reader of B's without a topic makes A's writer on T a candidate too.
+    try ob.mutate(&store, try ob.make(.reader, endpointOf(b, 1), 2, .upsert, 0));
+    try expectSeen(sent.state.items, &.{upserted(endpointOf(a, 3))});
+    sent.clear();
+    // Gone, so is the writer on T.
+    try ob.mutate(&store, try ob.make(.reader, endpointOf(b, 1), 3, .remove, 0));
+    try expectSeen(sent.state.items, &.{lostInterest(endpointOf(a, 3))});
+}
+
+test "a replacement inventory keeps what its replaced endpoints showed: no participant or candidate flaps" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    var ob = Origin.init(b);
+    defer ob.deinit();
+    const pa = try oa.make(.participant, a, 1, .upsert, 0);
+    try oa.inventory(&store, 1, &.{ pa, try oa.endpoint(.writer, endpointOf(a, 1), 2, "T", 0) });
+    const pb = try ob.make(.participant, b, 1, .upsert, 0);
+    try ob.inventory(&store, 1, &.{ pb, try ob.endpoint(.reader, endpointOf(b, 1), 2, "T", 0) });
+
+    var feed = Feed.init(testing.allocator, b, roomy, @splat(9));
+    defer feed.deinit();
+    feed.view_mode = schema.VIEW_TOPIC_CANDIDATES;
+    var sent: Sent = .{};
+    defer sent.deinit();
+    var relay: Relay = .{ .feed = &feed, .sent = &sent, .store = &store };
+    store.observer = .{ .ctx = &relay, .changed = Relay.changed };
+    defer store.observer = null;
+    try feed.onRequest(&store, @splat(1), topicView(1), sent.out());
+    sent.clear();
+
+    // A replaces its writer on T with another: the new one comes, the old
+    // goes, and A stays.
+    try oa.inventory(&store, 2, &.{ pa, try oa.endpoint(.writer, endpointOf(a, 4), 3, "T", 0) });
+    try expectSeen(sent.state.items, &.{
+        upserted(endpointOf(a, 4)),
+        .{ .kind = schema.DELTA_VIEW_WITHDRAW, .reason = schema.REASON_ORIGIN_REMOVE, .entity = endpointOf(a, 1) },
+    });
+    sent.clear();
+    // B replaces its reader on T with another: its interest holds throughout.
+    try ob.inventory(&store, 2, &.{ pb, try ob.endpoint(.reader, endpointOf(b, 2), 3, "T", 0) });
+    try testing.expectEqual(@as(usize, 0), sent.state.items.len + sent.control.items.len);
+    try testing.expect(feed.shows(.{ .participant_guid = a, .incarnation = incarnation, .kind = .participant, .entity_guid = a }));
+}
+
+test "a view invalidated while its interest grows sends no more, and its candidates go with it" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    var ob = Origin.init(b);
+    defer ob.deinit();
+    try oa.inventory(&store, 1, &.{
+        try oa.make(.participant, a, 1, .upsert, 0),
+        try oa.endpoint(.writer, endpointOf(a, 1), 2, "T", 0),
+        try oa.endpoint(.writer, endpointOf(a, 3), 3, "T", 0),
+        try oa.endpoint(.writer, endpointOf(a, 4), 4, "T", 0),
+    });
+    try ob.inventory(&store, 1, &.{try ob.make(.participant, b, 1, .upsert, 0)});
+
+    var limits = roomy;
+    limits.max_pending_deltas = 2;
+    var feed = Feed.init(testing.allocator, b, limits, @splat(9));
+    defer feed.deinit();
+    feed.view_mode = schema.VIEW_TOPIC_CANDIDATES;
+    var sent: Sent = .{};
+    defer sent.deinit();
+    var relay: Relay = .{ .feed = &feed, .sent = &sent, .store = &store };
+    store.observer = .{ .ctx = &relay, .changed = Relay.changed };
+    defer store.observer = null;
+    try feed.onRequest(&store, @splat(1), topicView(1), sent.out());
+    sent.clear();
+    // Four candidates, room for two: the view is invalidated after them.
+    try ob.mutate(&store, try ob.endpoint(.reader, endpointOf(b, 1), 2, "T", 0));
+    try testing.expectEqual(@as(usize, 2), sent.state.items.len);
+    try testing.expectEqual(wire.Operation.resync_required, try Sent.op(sent.control.items[0]));
+    try testing.expectEqual(@as(?u64, null), feed.generation());
+    try testing.expect(feed.candidates == null);
+    sent.clear();
+    // Later changes find no view.
+    try ob.mutate(&store, try ob.make(.reader, endpointOf(b, 1), 3, .remove, 0));
+    try oa.mutate(&store, try oa.endpoint(.writer, endpointOf(a, 5), 5, "T", 0));
+    try testing.expectEqual(@as(usize, 0), sent.state.items.len + sent.control.items.len);
+}
+
+/// A candidate view's snapshot and changes on `alloc`, each failure leaving
+/// the view to be invalidated, as the server does.
+fn candidateChanges(alloc: std.mem.Allocator, store: *const origin_store.Store, owner: [16]u8, changes: []const origin_store.Change) !void {
+    var feed = Feed.init(alloc, owner, roomy, @splat(9));
+    defer feed.deinit();
+    feed.view_mode = schema.VIEW_TOPIC_CANDIDATES;
+    var state: Frames = .empty;
+    var control: Frames = .empty;
+    defer freeFrames(alloc, &state);
+    defer freeFrames(alloc, &control);
+    const out: Out = .{ .state = &state, .control = &control };
+    try feed.onRequest(store, @splat(1), topicView(1), out);
+    for (changes) |c| try feed.onChange(store, c, out);
+}
+
+test "a candidate view out of memory at any allocation leaks nothing and frees nothing twice" {
+    var store = origin_store.Store.init(testing.allocator);
+    defer store.deinit();
+    const a = participantOf(1);
+    const b = participantOf(2);
+    var oa = Origin.init(a);
+    defer oa.deinit();
+    var ob = Origin.init(b);
+    defer ob.deinit();
+    try oa.inventory(&store, 1, &.{
+        try oa.make(.participant, a, 1, .upsert, 0),
+        try oa.endpoint(.writer, endpointOf(a, 1), 2, "T", 0),
+        try oa.endpoint(.writer, endpointOf(a, 3), 3, "U", 0),
+    });
+    try ob.inventory(&store, 1, &.{ try ob.make(.participant, b, 1, .upsert, 0), try ob.endpoint(.reader, endpointOf(b, 1), 2, "T", 0) });
+    // B gains an interest in U, A a new candidate on T, then B loses T.
+    const b_u = try ob.endpoint(.reader, endpointOf(b, 2), 3, "U", 0);
+    try ob.mutate(&store, b_u);
+    const a_t = try oa.endpoint(.writer, endpointOf(a, 4), 4, "T", 0);
+    try oa.mutate(&store, a_t);
+    const changes = [_]origin_store.Change{
+        .{ .key = (try record.decode(b_u)).key, .kind = .upsert, .revision = 3, .bytes = b_u },
+        .{ .key = (try record.decode(a_t)).key, .kind = .upsert, .revision = 4, .bytes = a_t },
+        .{ .key = (try record.decode(b_u)).key, .kind = .remove, .revision = 5 },
+        .{ .key = .{ .participant_guid = b, .incarnation = incarnation, .kind = .reader, .entity_guid = endpointOf(b, 1) }, .kind = .withdrawn, .revision = 2 },
+    };
+    try std.testing.checkAllAllocationFailures(testing.allocator, candidateChanges, .{ &store, b, &changes });
+}
+
 test "VIEW_REQUEST generations increase; a retransmission repeats nothing, a conflict or an unsupported view is an ERROR" {
     var store = origin_store.Store.init(testing.allocator);
     defer store.deinit();
@@ -652,7 +1409,7 @@ test "APPLIED releases deltas; past the bounds of those not applied, the view is
     defer feed.deinit();
     var sent: Sent = .{};
     defer sent.deinit();
-    var relay: Relay = .{ .feed = &feed, .sent = &sent };
+    var relay: Relay = .{ .feed = &feed, .sent = &sent, .store = &store };
     store.observer = .{ .ctx = &relay, .changed = Relay.changed };
     defer store.observer = null;
     try feed.onRequest(&store, @splat(1), viewAll(1), sent.out());
@@ -736,7 +1493,7 @@ test "a DELTA reads as the generated Delta whatever its record's length" {
     const key: Key = .{ .participant_guid = participantOf(1), .incarnation = incarnation, .kind = .reader, .entity_guid = endpointOf(participantOf(1), 7) };
     for ([_][]const u8{ "a", "ab", "abc", "abcd", "abcde" }, 0..) |bytes, i| {
         sent.clear();
-        try feed.onChange(.{ .key = key, .kind = .upsert, .revision = 40 + i, .bytes = bytes }, sent.out());
+        try feed.onChange(&store, .{ .key = key, .kind = .upsert, .revision = 40 + i, .bytes = bytes }, sent.out());
         var d: schema.Delta.View = .{};
         try Sent.decode(schema.Delta, sent.state.items[0], &d);
         defer d.deinit(testing.allocator);
@@ -775,7 +1532,7 @@ test "a record past the client's record limit refuses the view, or resyncs it; a
     try feed.onRequest(&store, @splat(2), viewAll(2), sent.out());
     try testing.expectEqual(@as(?u64, 2), feed.generation());
     sent.clear();
-    try feed.onChange(.{ .key = (try record.decode(p)).key, .kind = .upsert, .revision = 2, .bytes = &@as([4096]u8, @splat(0)) }, sent.out());
+    try feed.onChange(&store, .{ .key = (try record.decode(p)).key, .kind = .upsert, .revision = 2, .bytes = &@as([4096]u8, @splat(0)) }, sent.out());
     try testing.expectEqual(@as(usize, 0), sent.state.items.len);
     try testing.expectEqual(wire.Operation.resync_required, try Sent.op(sent.control.items[0]));
     try testing.expectEqual(@as(?u64, null), feed.generation());
@@ -811,12 +1568,12 @@ test "a delta that cannot be made, nor its RESYNC_REQUIRED, leaves no view to co
     // Out of memory for the delta, then for the view's RESYNC_REQUIRED.
     var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     feed.alloc = failing.allocator();
-    try testing.expectError(error.OutOfMemory, feed.onChange(.{ .key = key, .kind = .upsert, .revision = 2, .bytes = p }, sent.out()));
+    try testing.expectError(error.OutOfMemory, feed.onChange(&store, .{ .key = key, .kind = .upsert, .revision = 2, .bytes = p }, sent.out()));
     try testing.expectError(error.OutOfMemory, feed.invalidate(schema.ERROR_BACKEND_FAILURE, resync_retry_ns, sent.out()));
     feed.alloc = testing.allocator;
     // The view is gone: a later change sends nothing in its sequence.
     try testing.expectEqual(@as(?u64, null), feed.generation());
-    try feed.onChange(.{ .key = key, .kind = .upsert, .revision = 3, .bytes = p }, sent.out());
+    try feed.onChange(&store, .{ .key = key, .kind = .upsert, .revision = 3, .bytes = p }, sent.out());
     try testing.expectEqual(@as(usize, 0), sent.state.items.len + sent.control.items.len);
 }
 
@@ -832,7 +1589,7 @@ test "a freshness marker follows the deltas sent, with the horizon and exception
     defer feed.deinit();
     var sent: Sent = .{};
     defer sent.deinit();
-    var relay: Relay = .{ .feed = &feed, .sent = &sent };
+    var relay: Relay = .{ .feed = &feed, .sent = &sent, .store = &store };
     store.observer = .{ .ctx = &relay, .changed = Relay.changed };
     defer store.observer = null;
     const bounds: freshness.Bounds = .{ .max_exceptions = 4, .max_marker_bytes = 4096, .max_frame_bytes = 8192, .target_ns = 10 };

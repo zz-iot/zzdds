@@ -38,12 +38,23 @@ const Locator = tr.Locator;
 const ClientDriver = driver_mod.ClientDriver;
 
 /// Why a broker configuration cannot run yet, or null when it can: one
-/// address, UDP or TCP, IPv4 or IPv6, and the whole view. Either startup
-/// policy runs; the factory waits for BROKER_REQUIRE_READY.
+/// address, UDP or TCP, IPv4 or IPv6, and the whole view or its topic
+/// candidates. Either startup policy runs; the factory waits for
+/// BROKER_REQUIRE_READY.
 pub fn unsupported(broker: *const config_mod.BrokerConfig) ?[]const u8 {
     if (broker.addresses.len != 1) return "only one broker address is implemented";
-    if (broker.view != .all) return "only the whole broker view is implemented";
+    if (broker.view == .topic_partition_candidates) return "topic/partition candidate views are not implemented";
     return null;
+}
+
+/// The view mode requested for `policy`: a broker that cannot serve it
+/// refuses admission, with no fallback to a wider view.
+fn viewMode(policy: config_mod.BrokerViewPolicy) u16 {
+    return switch (policy) {
+        .all => schema.VIEW_ALL,
+        .topic_candidates => schema.VIEW_TOPIC_CANDIDATES,
+        .topic_partition_candidates => schema.VIEW_TOPIC_PARTITION_CANDIDATES,
+    };
 }
 
 pub const capability_parameter_capacity = 128;
@@ -60,6 +71,8 @@ pub fn capabilityParameter(buf: *[capability_parameter_capacity]u8) []const u8 {
     };
     service.versions.appendAssumeCapacity(.{ .major_version = wire.major_version, .minimum_minor = 0, .maximum_minor = wire.baseline_minor });
     service.encodings.appendAssumeCapacity(wire.body_encoding);
+    // The candidate views it can request.
+    service.supported_features.appendAssumeCapacity(intro.feature_topic_candidates);
     caps.services.appendAssumeCapacity(service);
     return intro.writeParameter(buf, .little, intro.pid_capabilities, caps) catch unreachable;
 }
@@ -254,7 +267,7 @@ pub const Client = struct {
                 .guid_prefix = params.guid_prefix,
                 .incarnation_id = params.incarnation,
                 .client_sample = params.sample,
-                .view_mode = schema.VIEW_ALL,
+                .view_mode = viewMode(broker.view),
                 .receive_limits = .{
                     .maximum_frame_bytes = max_frame,
                     .maximum_record_bytes = max_frame,
@@ -554,7 +567,7 @@ pub const Client = struct {
         self.driver.prng.random().bytes(&self.view_request);
         var buf: [256]u8 = undefined;
         const frame = wire.writeEnvelope(&buf, .view_request, self.view_request, &.{}, schema.ViewRequest{
-            .view_mode = schema.VIEW_ALL,
+            .view_mode = viewMode(self.view_policy),
             .view_generation = generation,
         }) catch unreachable;
         streams.send(.control, frame) catch |err| self.viewLost(0, "cannot request its broker view ({s})", .{@errorName(err)});
@@ -958,7 +971,7 @@ fn metatrafficLocal(metatraffic: []const Locator, address: config_mod.BrokerAddr
 
 const testing = std.testing;
 
-test "one address of either transport and family, the whole view and no startup wait run yet" {
+test "one address of either transport and family, the whole view or its topic candidates, run" {
     const udp = try config_mod.BrokerAddress.parse("udp://192.0.2.1:7400");
     const tcp = try config_mod.BrokerAddress.parse("tcp://192.0.2.1:7400");
     const v6 = try config_mod.BrokerAddress.parse("udp://[2001:db8::1]:7400");
@@ -967,12 +980,13 @@ test "one address of either transport and family, the whole view and no startup 
         try testing.expectEqual(null, unsupported(&broker));
         const ready: config_mod.BrokerConfig = .{ .enabled = true, .addresses = &.{a}, .startup = .require_ready };
         try testing.expectEqual(null, unsupported(&ready));
+        const topics: config_mod.BrokerConfig = .{ .enabled = true, .addresses = &.{a}, .view = .topic_candidates };
+        try testing.expectEqual(null, unsupported(&topics));
     }
 
     const cases = [_]config_mod.BrokerConfig{
         .{ .enabled = true },
         .{ .enabled = true, .addresses = &.{ udp, tcp } },
-        .{ .enabled = true, .addresses = &.{udp}, .view = .topic_candidates },
         .{ .enabled = true, .addresses = &.{udp}, .view = .topic_partition_candidates },
     };
     for (&cases) |*c| try testing.expect(unsupported(c) != null);
@@ -1013,4 +1027,5 @@ test "the capability parameter announces a broker discovery client the broker ca
     const service = intro.findService(&caps, intro.broker_discovery) orelse return error.NotFound;
     try testing.expectEqual(schema.ROLE_CLIENT, service.roles);
     try testing.expectEqualSlices(u16, &.{wire.body_encoding}, service.encodings.slice());
+    try testing.expectEqualSlices(u32, &.{intro.feature_topic_candidates}, service.supported_features.slice());
 }

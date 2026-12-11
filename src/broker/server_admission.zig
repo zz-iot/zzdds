@@ -54,7 +54,7 @@ pub const Config = struct {
     /// broker offers. Borrowed for the broker's lifetime.
     server_sample: []const u8,
     /// View modes this broker serves.
-    view_modes: []const u16 = &.{ schema.VIEW_ALL, schema.VIEW_TOPIC_CANDIDATES, schema.VIEW_TOPIC_PARTITION_CANDIDATES },
+    view_modes: []const u16 = &.{ schema.VIEW_ALL, schema.VIEW_TOPIC_CANDIDATES },
     /// What this broker receives on established endpoints, sent in ACCEPT.
     receive_limits: schema.ReceiveLimits,
     /// Requested leases are clamped into this range, then capped by the
@@ -1030,6 +1030,7 @@ test "the selected features and view mode reach both sides" {
     const server_sample = patched(&golden_server, &hex("0700000009000000"), &hex("0100000006000000"));
     var config = serverConfig();
     config.server_sample = &server_sample;
+    config.view_modes = &.{ schema.VIEW_ALL, schema.VIEW_TOPIC_CANDIDATES, schema.VIEW_TOPIC_PARTITION_CANDIDATES };
     var prng: std.Random.DefaultPrng = .init(1);
     var server: Server = try .init(testing.allocator, config, prng.random());
     defer server.deinit();
