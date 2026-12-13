@@ -300,3 +300,76 @@ test "representation defaults profiles overrides and invalid values" {
     defer testing.allocator.free(invalid);
     try testing.expectError(error.InvalidEnum, A.parse(testing.allocator, "invalid.toml", invalid, &diag));
 }
+
+test "durability and history_kind inherit through profiles, override at endpoints, and apply to DDS entities" {
+    const input =
+        \\schema_version = 1
+        \\name = 'DurabilityHistory'
+        \\[profiles.Base.writer_qos]
+        \\reliability = 'RELIABLE_RELIABILITY_QOS'
+        \\durability = 'TRANSIENT_LOCAL_DURABILITY_QOS'
+        \\history_kind = 'KEEP_ALL_HISTORY_QOS'
+        \\history_depth = 64
+        \\max_samples = 16
+        \\max_samples_per_instance = 16
+        \\[profiles.Base.reader_qos]
+        \\reliability = 'RELIABLE_RELIABILITY_QOS'
+        \\durability = 'TRANSIENT_LOCAL_DURABILITY_QOS'
+        \\history_kind = 'KEEP_LAST_HISTORY_QOS'
+        \\history_depth = 4
+        \\[profiles.VolatileDerived]
+        \\base = 'Base'
+        \\[profiles.VolatileDerived.writer_qos]
+        \\durability = 'VOLATILE_DURABILITY_QOS'
+        \\[participants.main]
+        \\domain_id = 42
+        \\types = { Probe = {} }
+        \\topics = { t = { topic_name = 'Probe', type_ref = 'Probe' } }
+        \\publishers = { pub = {} }
+        \\subscribers = { sub = {} }
+        \\writers = { tl = { container_ref = 'pub', topic_ref = 't', profile_ref = 'Base' }, vol = { container_ref = 'pub', topic_ref = 't', profile_ref = 'VolatileDerived' } }
+        \\readers = { r = { container_ref = 'sub', topic_ref = 't', profile_ref = 'Base' } }
+    ;
+    var diag: A.Diagnostic = .{};
+    var parsed = try A.parse(testing.allocator, "durability.toml", input, &diag);
+    defer parsed.deinit();
+    var resolved = try parsed.resolve(testing.allocator, .{}, &diag);
+    defer resolved.deinit();
+
+    const p = resolved.plan.application.participants[0];
+    try testing.expectEqual(zzdds.DDS.DurabilityQosPolicyKind.TRANSIENT_LOCAL_DURABILITY_QOS, p.writers[0].qos.durability);
+    try testing.expectEqual(zzdds.DDS.HistoryQosPolicyKind.KEEP_ALL_HISTORY_QOS, p.writers[0].qos.history_kind);
+    try testing.expectEqual(zzdds.DDS.DurabilityQosPolicyKind.VOLATILE_DURABILITY_QOS, p.writers[1].qos.durability);
+    try testing.expectEqual(zzdds.DDS.DurabilityQosPolicyKind.TRANSIENT_LOCAL_DURABILITY_QOS, p.readers[0].qos.durability);
+    try testing.expectEqual(zzdds.DDS.HistoryQosPolicyKind.KEEP_LAST_HISTORY_QOS, p.readers[0].qos.history_kind);
+
+    // Build real DDS entities and verify durability + history_kind landed on native QoS.
+    var delivery = try zzdds.intraprocess.IntraProcessDelivery.init(testing.allocator);
+    defer delivery.deinit();
+    const side = try Side.init(&delivery);
+    defer side.deinit();
+    var inst = try R.Instance.init(testing.allocator, &resolved.plan, side.f.toDDSFactory());
+    defer inst.deinit() catch @panic("cleanup");
+    const bindings = [_]R.StaticBinding{.{ .type_name = "Probe", .register = install }};
+    try inst.build(&bindings);
+
+    var dw_qos: zzdds.DDS.DataWriterQos = .{};
+    defer dw_qos.deinit(testing.allocator);
+    try testing.expectEqual(zzdds.DDS.RETCODE_OK, (try inst.writer("main", "tl")).get_qos(&dw_qos));
+    try testing.expectEqual(zzdds.DDS.DurabilityQosPolicyKind.TRANSIENT_LOCAL_DURABILITY_QOS, dw_qos.durability.kind);
+    try testing.expectEqual(zzdds.DDS.HistoryQosPolicyKind.KEEP_ALL_HISTORY_QOS, dw_qos.history.kind);
+
+    var dr_qos: zzdds.DDS.DataReaderQos = .{};
+    defer dr_qos.deinit(testing.allocator);
+    try testing.expectEqual(zzdds.DDS.RETCODE_OK, (try inst.reader("main", "r")).get_qos(&dr_qos));
+    try testing.expectEqual(zzdds.DDS.DurabilityQosPolicyKind.TRANSIENT_LOCAL_DURABILITY_QOS, dr_qos.durability.kind);
+    try testing.expectEqual(zzdds.DDS.HistoryQosPolicyKind.KEEP_LAST_HISTORY_QOS, dr_qos.history.kind);
+    try testing.expectEqual(@as(i32, 4), dr_qos.history.depth);
+
+    // Unsupported durability / invalid profile names / duplicates fail cleanly.
+    const bad_dur = try std.mem.replaceOwned(u8, testing.allocator, input, "TRANSIENT_LOCAL_DURABILITY_QOS", "PERSISTENT_DURABILITY_QOS");
+    defer testing.allocator.free(bad_dur);
+    try testing.expectError(error.InvalidEnum, A.parse(testing.allocator, "bad-dur.toml", bad_dur, &diag));
+    try resolveError("schema_version=1\nname='dup'\nprofiles=[{name='p'},{name='p'}]", error.DuplicateName);
+    try resolveError("schema_version=1\nname='empty'\nprofiles=[{name=''}]", error.InvalidName);
+}

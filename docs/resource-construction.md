@@ -126,15 +126,20 @@ transmission under memory exhaustion on the current threaded implementation.
 
 ## QoS and scope
 
-The concrete endpoint QoS subset has a reliability choice, positive finite history
-and resource limits, VOLATILE durability, KEEP_LAST history and an explicit
+The concrete endpoint QoS subset (`zzdds.qos_profiles.EndpointQos`, re-exported
+as `zzdds.resources.EndpointQos`) has reliability, durability
+(`VOLATILE_DURABILITY_QOS` default, or `TRANSIENT_LOCAL_DURABILITY_QOS`),
+history kind (`KEEP_LAST_HISTORY_QOS` default, or `KEEP_ALL_HISTORY_QOS`),
+positive finite history depth and resource limits, and an explicit
 `data_representation` choice (`.XCDR1` by default, or `.XCDR2`). Each endpoint
 selects one representation; this does not convert serialized samples. This experimental module requires the default `-Dxtypes=true` build:
 existing core representation storage does not compile with XTypes disabled, and
 this slice does not repair that separate configuration. Default history
 depth is 1; limits are 32 samples, one instance and 32 samples per instance.
-Resolution rejects inconsistent limits/depth. Container and topic QoS use generated
-DDS defaults. No arbitrary QoS object/pointer is borrowed from authoring storage.
+Resolution rejects inconsistent limits/depth (`history_depth <=
+max_samples_per_instance` for `KEEP_LAST`). Container and topic QoS use
+generated DDS defaults. No arbitrary QoS object/pointer is borrowed from
+authoring storage.
 
 The separate experimental [authoring frontend](resource-authoring.md) now adds
 TOML records, single-base profiles and source provenance into these same plans.

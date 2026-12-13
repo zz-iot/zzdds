@@ -117,6 +117,10 @@ pub const createFactoryWithAllocator = factory.createFactoryWithAllocator;
 pub const raw_ops = @import("raw_ops.zig");
 /// Opt-in experimental loaded/static provider management and immutable registration.
 pub const typesupport = if (@import("build_options").typesupport_library) @import("typesupport.zig") else struct {};
+/// Shared OMG-aligned endpoint QoS model, single-base profile inheritance,
+/// and DDS QoS conversion (reused by resource authoring, zzest, and future
+/// OMG DDS-XML/JSON importers).
+pub const qos_profiles = @import("resources/qos_profiles.zig");
 /// Opt-in experimental owned resource plans and native entity construction.
 pub const resources = if (@import("build_options").resource_construction) @import("resources/root.zig") else struct {};
 
@@ -181,6 +185,7 @@ test {
     _ = @import("config/toml.zig");
     _ = @import("config/resolve.zig");
     _ = @import("config/process.zig");
+    _ = @import("resources/qos_profiles.zig");
     _ = @import("factory.zig");
     _ = @import("runtime/core.zig");
     _ = @import("transport/interface.zig");
