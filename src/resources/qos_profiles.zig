@@ -160,7 +160,7 @@ pub const ResolvedEndpoint = struct {
     winners: [fields.len]Winner,
 
     pub fn winner(self: *const ResolvedEndpoint, field: Field) Winner {
-        return self.winners[@intFromEnum(field)];
+        return self.winners[@backingInt(field)];
     }
 };
 
@@ -273,7 +273,7 @@ pub const Library = struct {
         if (qos.invalidFieldEnum()) |field| {
             if (detail) |d| {
                 d.field = field;
-                d.winner = winners[@intFromEnum(field)].source;
+                d.winner = winners[@backingInt(field)].source;
                 if (d.winner == .profile) d.profile_index = d.winner.profile;
             }
             return error.InvalidQos;
@@ -467,9 +467,9 @@ test "qos_profiles: rejects unsupported durability, invalid enums, bad names, cy
 
     try testing.expectError(error.UnknownProfile, lib.resolveEndpoint(.writer, "Missing", .{}, null, &detail));
 
-    const bad_rel: EndpointQos = .{ .reliability = @enumFromInt(99) };
+    const bad_rel: EndpointQos = .{ .reliability = @fromBackingInt(@intCast(99)) };
     try testing.expectEqualStrings("reliability", bad_rel.invalidField().?);
-    const bad_hist: EndpointQos = .{ .history_kind = @enumFromInt(99) };
+    const bad_hist: EndpointQos = .{ .history_kind = @fromBackingInt(@intCast(99)) };
     try testing.expectEqualStrings("history_kind", bad_hist.invalidField().?);
     const zero_depth: EndpointQos = .{ .history_depth = 0 };
     try testing.expectError(error.InvalidQos, zero_depth.validate());
