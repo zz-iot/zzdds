@@ -71,9 +71,11 @@ pub const EndpointQos = struct {
         if (q.invalidFieldEnum() != null) return error.InvalidQos;
     }
 
-    /// Applies scalar policies to a `DDS.DataWriterQos` or `DDS.DataReaderQos`.
-    /// Callers also setting `data_representation` should supply a backing
-    /// `[1]i16` buffer via `applyRepresentation`.
+    /// Applies validated scalar policies to a `DDS.DataWriterQos` or
+    /// `DDS.DataReaderQos`. Callers must validate `q` beforehand (e.g. via
+    /// `validate()` or `Library.resolveEndpoint`). Unmodeled QoS fields on
+    /// `out` (such as `reliability.max_blocking_time`) are left untouched, so
+    /// callers should seed `out` with DDS defaults when needed.
     pub fn apply(q: EndpointQos, out: anytype) void {
         out.reliability.kind = q.reliability;
         out.durability.kind = q.durability;
@@ -86,14 +88,22 @@ pub const EndpointQos = struct {
     }
 
     /// Populates `out.data_representation` using caller-owned `rep_buf`.
-    pub fn applyRepresentation(q: EndpointQos, out: anytype, rep_buf: *[1]i16) void {
-        rep_buf[0] = q.data_representation.ddsValue();
-        out.data_representation.value = .{
-            ._maximum = 1,
-            ._length = 1,
-            ._buffer = rep_buf,
-            ._release = false,
-        };
+    /// `rep_buf` must outlive use of `out`, and `out.data_representation.value`
+    /// must not hold an unfreed owned buffer (`_release == true`).
+    /// When built without XTypes (`data_representation` absent from `out`),
+    /// `XCDR1` succeeds as a no-op and `XCDR2` returns `UnsupportedRepresentation`.
+    pub fn applyRepresentation(q: EndpointQos, out: anytype, rep_buf: *[1]i16) error{UnsupportedRepresentation}!void {
+        if (comptime @hasField(@TypeOf(out.*), "data_representation")) {
+            rep_buf[0] = q.data_representation.ddsValue();
+            out.data_representation.value = .{
+                ._maximum = 1,
+                ._length = 1,
+                ._buffer = rep_buf,
+                ._release = false,
+            };
+        } else if (q.data_representation != .XCDR1) {
+            return error.UnsupportedRepresentation;
+        }
     }
 };
 
@@ -140,6 +150,8 @@ pub const Role = enum { writer, reader };
 pub const Limits = struct {
     max_profiles: usize = 1024,
     max_name_bytes: usize = 128,
+    /// Total profiles allowed in an inheritance chain (1 = standalone profile
+    /// with no `base`, 0 = no profiles permitted).
     max_chain_depth: usize = 64,
 };
 
@@ -188,7 +200,7 @@ pub const ResolveError = error{
 
 /// Validated, immutable single-base QoS profile library. Borrows `profiles`
 /// for its lifetime and pre-validates names, uniqueness, references, cycles,
-/// and inheritance depth (including unused profiles).
+/// and inheritance depth (including unused profiles) iteratively with O(1) stack.
 pub const Library = struct {
     profiles: []const Profile,
     parents: []?usize,
@@ -201,6 +213,7 @@ pub const Library = struct {
     ) InitError!Library {
         if (detail) |d| d.* = .{};
         if (profiles.len > limits.max_profiles) return error.ResourceLimit;
+        if (profiles.len > 0 and limits.max_chain_depth == 0) return error.ResourceLimit;
 
         const parents = try alloc.alloc(?usize, profiles.len);
         errdefer alloc.free(parents);
@@ -219,22 +232,61 @@ pub const Library = struct {
             }
         }
 
+        for (profiles, 0..) |p, i| {
+            if (p.base) |base| {
+                parents[i] = findInSlice(profiles, base) orelse {
+                    if (detail) |d| d.profile_index = i;
+                    return error.UnknownProfile;
+                };
+            }
+        }
+
+        // Iterative cycle + exact height check: guarantees cycles of any length
+        // (including length == max_chain_depth) report ProfileCycle, and depth
+        // overflow always attributes the offending derived profile regardless
+        // of declaration order.
         const visited = try alloc.alloc(u8, profiles.len);
         defer alloc.free(visited);
         @memset(visited, 0);
         const heights = try alloc.alloc(usize, profiles.len);
         defer alloc.free(heights);
         @memset(heights, 0);
+        const path = try alloc.alloc(usize, profiles.len);
+        defer alloc.free(path);
 
-        var checker = ChainChecker{
-            .profiles = profiles,
-            .parents = parents,
-            .visited = visited,
-            .heights = heights,
-            .max_depth = limits.max_chain_depth,
-            .detail = detail,
-        };
-        for (0..profiles.len) |i| try checker.visit(i, 0);
+        for (0..profiles.len) |start| {
+            if (visited[start] == 2) continue;
+            var path_len: usize = 0;
+            var cur: ?usize = start;
+            var base_height: usize = 0;
+            while (cur) |node| {
+                if (visited[node] == 1) {
+                    if (detail) |d| d.profile_index = node;
+                    return error.ProfileCycle;
+                }
+                if (visited[node] == 2) {
+                    base_height = heights[node];
+                    break;
+                }
+                visited[node] = 1;
+                path[path_len] = node;
+                path_len += 1;
+                cur = parents[node];
+            }
+            var h = base_height;
+            var k = path_len;
+            while (k > 0) {
+                k -= 1;
+                const node = path[k];
+                h += 1;
+                heights[node] = h;
+                visited[node] = 2;
+                if (h > limits.max_chain_depth) {
+                    if (detail) |d| d.profile_index = node;
+                    return error.ResourceLimit;
+                }
+            }
+        }
 
         return .{ .profiles = profiles, .parents = parents };
     }
@@ -245,14 +297,11 @@ pub const Library = struct {
     }
 
     pub fn find(self: *const Library, name: []const u8) ?usize {
-        for (self.profiles, 0..) |p, i| {
-            if (std.mem.eql(u8, p.name, name)) return i;
-        }
-        return null;
+        return findInSlice(self.profiles, name);
     }
 
-    /// Resolves effective endpoint QoS in strict precedence order:
-    ///   base chain -> derived profile -> `endpoint_override` -> `extra_override` -> DDS defaults.
+    /// Resolves effective endpoint QoS in precedence order (later overrides earlier):
+    ///   DDS defaults -> base chain -> derived profile -> `endpoint_override` -> `extra_override`.
     pub fn resolveEndpoint(
         self: *const Library,
         role: Role,
@@ -268,8 +317,8 @@ pub const Library = struct {
             const idx = self.find(ref) orelse return error.UnknownProfile;
             self.applyProfileChain(idx, role, &qos, &winners);
         }
-        applyOverlay(endpoint_override, .endpoint, &qos, &winners);
-        if (extra_override) |extra| applyOverlay(extra, .override, &qos, &winners);
+        applyOverlay(endpoint_override, .endpoint, &qos, &winners, false);
+        if (extra_override) |extra| applyOverlay(extra, .override, &qos, &winners, false);
         if (qos.invalidFieldEnum()) |field| {
             if (detail) |d| {
                 d.field = field;
@@ -281,20 +330,26 @@ pub const Library = struct {
         return .{ .qos = qos, .winners = winners };
     }
 
+    /// Walks derived -> base iteratively, filling only fields not yet claimed
+    /// by a more-derived profile (equivalent to base -> derived overwrites with
+    /// O(1) stack and zero allocation).
     fn applyProfileChain(
         self: *const Library,
-        idx: usize,
+        start_idx: usize,
         role: Role,
         qos: *EndpointQos,
         winners: *[fields.len]Winner,
     ) void {
-        if (self.parents[idx]) |parent| self.applyProfileChain(parent, role, qos, winners);
-        const p = self.profiles[idx];
-        const overlay = switch (role) {
-            .writer => p.writer_qos,
-            .reader => p.reader_qos,
-        };
-        applyOverlay(overlay, .{ .profile = idx }, qos, winners);
+        var cur: ?usize = start_idx;
+        while (cur) |idx| {
+            const p = self.profiles[idx];
+            const overlay = switch (role) {
+                .writer => p.writer_qos,
+                .reader => p.reader_qos,
+            };
+            applyOverlay(overlay, .{ .profile = idx }, qos, winners, true);
+            cur = self.parents[idx];
+        }
     }
 
     fn applyOverlay(
@@ -302,66 +357,34 @@ pub const Library = struct {
         source: Winner.Source,
         qos: *EndpointQos,
         winners: *[fields.len]Winner,
+        fill_unset_only: bool,
     ) void {
         inline for (fields, 0..) |field, i| {
             if (@field(overlay, field.name())) |v| {
-                @field(qos, field.name()) = v;
-                winners[i] = .{ .source = source };
+                if (!fill_unset_only or winners[i].source == .default) {
+                    @field(qos, field.name()) = v;
+                    winners[i] = .{ .source = source };
+                }
             }
         }
     }
 };
 
-const ChainChecker = struct {
-    profiles: []const Profile,
-    parents: []?usize,
-    visited: []u8,
-    heights: []usize,
-    max_depth: usize,
-    detail: ?*ErrorDetail,
-
-    fn find(self: *const ChainChecker, name: []const u8) ?usize {
-        for (self.profiles, 0..) |p, i| {
-            if (std.mem.eql(u8, p.name, name)) return i;
-        }
-        return null;
+fn findInSlice(profiles: []const Profile, name: []const u8) ?usize {
+    for (profiles, 0..) |p, i| {
+        if (std.mem.eql(u8, p.name, name)) return i;
     }
-
-    fn visit(self: *ChainChecker, i: usize, depth: usize) InitError!void {
-        if (depth >= self.max_depth) {
-            if (self.detail) |d| d.profile_index = i;
-            return error.ResourceLimit;
-        }
-        if (self.visited[i] == 1) {
-            if (self.detail) |d| d.profile_index = i;
-            return error.ProfileCycle;
-        }
-        if (self.visited[i] == 2) return;
-        self.visited[i] = 1;
-        if (self.profiles[i].base) |base| {
-            const parent = self.find(base) orelse {
-                if (self.detail) |d| d.profile_index = i;
-                return error.UnknownProfile;
-            };
-            self.parents[i] = parent;
-            try self.visit(parent, depth + 1);
-            self.heights[i] = self.heights[parent] + 1;
-        } else {
-            self.heights[i] = 1;
-        }
-        if (self.heights[i] > self.max_depth) {
-            if (self.detail) |d| d.profile_index = i;
-            return error.ResourceLimit;
-        }
-        self.visited[i] = 2;
-    }
-};
+    return null;
+}
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
 
 test "qos_profiles: single-base inheritance, endpoint and CLI overrides, provenance, and DDS apply" {
+    try testing.expectEqual(@as(u32, 1), DataRepresentation.XCDR1.capability());
+    try testing.expectEqual(@as(u32, 2), DataRepresentation.XCDR2.capability());
+
     const profiles = [_]Profile{
         .{
             .name = "Discovery::Base",
@@ -375,7 +398,8 @@ test "qos_profiles: single-base inheritance, endpoint and CLI overrides, provena
             },
             .reader_qos = .{
                 .reliability = .RELIABLE_RELIABILITY_QOS,
-                .durability = .VOLATILE_DURABILITY_QOS,
+                .durability = .TRANSIENT_LOCAL_DURABILITY_QOS,
+                .data_representation = .XCDR2,
             },
         },
         .{
@@ -384,6 +408,9 @@ test "qos_profiles: single-base inheritance, endpoint and CLI overrides, provena
             .writer_qos = .{
                 .history_depth = 4,
                 .data_representation = .XCDR2,
+            },
+            .reader_qos = .{
+                .durability = .VOLATILE_DURABILITY_QOS,
             },
         },
     };
@@ -411,20 +438,39 @@ test "qos_profiles: single-base inheritance, endpoint and CLI overrides, provena
     try testing.expectEqual(Winner.Source.default, w.winner(.max_instances).source);
 
     var dw_qos: DDS.DataWriterQos = .{};
-    var rep: [1]i16 = undefined;
+    var w_rep: [1]i16 = undefined;
     w.qos.apply(&dw_qos);
-    w.qos.applyRepresentation(&dw_qos, &rep);
+    if (comptime @hasField(DDS.DataWriterQos, "data_representation")) {
+        try w.qos.applyRepresentation(&dw_qos, &w_rep);
+        try testing.expectEqual(@as(i16, 2), w_rep[0]);
+    } else {
+        try testing.expectError(error.UnsupportedRepresentation, w.qos.applyRepresentation(&dw_qos, &w_rep));
+    }
     try testing.expectEqual(DDS.ReliabilityQosPolicyKind.RELIABLE_RELIABILITY_QOS, dw_qos.reliability.kind);
     try testing.expectEqual(DDS.DurabilityQosPolicyKind.VOLATILE_DURABILITY_QOS, dw_qos.durability.kind);
     try testing.expectEqual(DDS.HistoryQosPolicyKind.KEEP_LAST_HISTORY_QOS, dw_qos.history.kind);
     try testing.expectEqual(@as(i32, 2), dw_qos.history.depth);
     try testing.expectEqual(@as(i32, 64), dw_qos.resource_limits.max_samples);
-    try testing.expectEqual(@as(i16, 2), rep[0]);
 
     const r = try lib.resolveEndpoint(.reader, "Discovery::Derived", .{}, null, &detail);
     try testing.expectEqual(DDS.ReliabilityQosPolicyKind.RELIABLE_RELIABILITY_QOS, r.qos.reliability);
     try testing.expectEqual(DDS.DurabilityQosPolicyKind.VOLATILE_DURABILITY_QOS, r.qos.durability);
+    try testing.expectEqual(DataRepresentation.XCDR2, r.qos.data_representation);
     try testing.expectEqual(@as(i32, 1), r.qos.history_depth);
+    try testing.expectEqual(Winner.Source{ .profile = 0 }, r.winner(.reliability).source);
+    try testing.expectEqual(Winner.Source{ .profile = 1 }, r.winner(.durability).source);
+
+    var dr_qos: DDS.DataReaderQos = .{};
+    var r_rep: [1]i16 = undefined;
+    r.qos.apply(&dr_qos);
+    if (comptime @hasField(DDS.DataReaderQos, "data_representation")) {
+        try r.qos.applyRepresentation(&dr_qos, &r_rep);
+        try testing.expectEqual(@as(i16, 2), r_rep[0]);
+    }
+    try testing.expectEqual(DDS.ReliabilityQosPolicyKind.RELIABLE_RELIABILITY_QOS, dr_qos.reliability.kind);
+    try testing.expectEqual(DDS.DurabilityQosPolicyKind.VOLATILE_DURABILITY_QOS, dr_qos.durability.kind);
+    try testing.expectEqual(DDS.HistoryQosPolicyKind.KEEP_LAST_HISTORY_QOS, dr_qos.history.kind);
+    try testing.expectEqual(@as(i32, 1), dr_qos.history.depth);
 }
 
 test "qos_profiles: KEEP_ALL does not constrain history_depth against max_samples_per_instance" {
@@ -449,10 +495,18 @@ test "qos_profiles: KEEP_ALL does not constrain history_depth against max_sample
     }, null, &detail));
     try testing.expectEqual(Field.history_depth, detail.field.?);
     try testing.expectEqual(Winner.Source.endpoint, detail.winner);
+
+    // Override-caused InvalidQos and default-attributed InvalidQos.
+    try testing.expectError(error.InvalidQos, lib.resolveEndpoint(.writer, null, .{}, .{ .history_depth = 0 }, &detail));
+    try testing.expectEqual(Field.history_depth, detail.field.?);
+    try testing.expectEqual(Winner.Source.override, detail.winner);
+
+    try testing.expectError(error.InvalidQos, lib.resolveEndpoint(.writer, null, .{ .max_samples = 4 }, null, &detail));
+    try testing.expectEqual(Field.max_samples_per_instance, detail.field.?);
+    try testing.expectEqual(Winner.Source.default, detail.winner);
 }
 
 test "qos_profiles: rejects unsupported durability, invalid enums, bad names, cycles, and depth overflow" {
-    // Unsupported durability / invalid enums / non-positive limits
     var detail: ErrorDetail = .{};
     const bad_profiles = [_]Profile{
         .{ .name = "Transient", .writer_qos = .{ .durability = .TRANSIENT_DURABILITY_QOS } },
@@ -484,29 +538,51 @@ test "qos_profiles: rejects unsupported durability, invalid enums, bad names, cy
     const bad_max_spi: EndpointQos = .{ .max_samples = 4, .max_samples_per_instance = 8 };
     try testing.expectEqualStrings("max_samples_per_instance", bad_max_spi.invalidField().?);
 
-    // Invalid / duplicate / missing-base / cyclic / too-deep profiles
+    // Invalid / too-long / NUL / duplicate / missing-base names.
     try testing.expectError(error.InvalidName, Library.init(testing.allocator, &.{.{ .name = "" }}, .{}, &detail));
     try testing.expectEqual(@as(?usize, 0), detail.profile_index);
     try testing.expectError(error.InvalidName, Library.init(testing.allocator, &.{.{ .name = "a\x00b" }}, .{}, &detail));
+    try testing.expectError(error.InvalidName, Library.init(testing.allocator, &.{.{ .name = "longname" }}, .{ .max_name_bytes = 4 }, &detail));
     try testing.expectError(error.DuplicateName, Library.init(testing.allocator, &.{ .{ .name = "a" }, .{ .name = "a" } }, .{}, &detail));
     try testing.expectEqual(@as(?usize, 1), detail.profile_index);
     try testing.expectError(error.UnknownProfile, Library.init(testing.allocator, &.{.{ .name = "a", .base = "nope" }}, .{}, &detail));
+    try testing.expectEqual(@as(?usize, 0), detail.profile_index);
+
+    // Cycles of length == max_chain_depth must still classify as ProfileCycle.
+    try testing.expectError(error.ProfileCycle, Library.init(testing.allocator, &.{
+        .{ .name = "a", .base = "a" },
+    }, .{ .max_chain_depth = 1 }, &detail));
+    try testing.expectEqual(@as(?usize, 0), detail.profile_index);
     try testing.expectError(error.ProfileCycle, Library.init(testing.allocator, &.{
         .{ .name = "a", .base = "b" },
         .{ .name = "b", .base = "a" },
-    }, .{}, &detail));
-    // Cached ancestor ("b" visited before "c") still enforces max_chain_depth.
+    }, .{ .max_chain_depth = 2 }, &detail));
+    try testing.expectError(error.ProfileCycle, Library.init(testing.allocator, &.{
+        .{ .name = "a", .base = "b" },
+        .{ .name = "b", .base = "c" },
+        .{ .name = "c", .base = "a" },
+    }, .{ .max_chain_depth = 3 }, &detail));
+
+    // Depth overflow attributes the offending derived profile ("c") regardless
+    // of whether ancestors appear before or after it.
     try testing.expectError(error.ResourceLimit, Library.init(testing.allocator, &.{
         .{ .name = "a" },
         .{ .name = "b", .base = "a" },
         .{ .name = "c", .base = "b" },
     }, .{ .max_chain_depth = 2 }, &detail));
-    // Direct recursion depth hit when child is visited first.
+    try testing.expectEqual(@as(?usize, 2), detail.profile_index);
+
     try testing.expectError(error.ResourceLimit, Library.init(testing.allocator, &.{
         .{ .name = "c", .base = "b" },
         .{ .name = "b", .base = "a" },
         .{ .name = "a" },
     }, .{ .max_chain_depth = 2 }, &detail));
+    try testing.expectEqual(@as(?usize, 0), detail.profile_index);
+
+    // max_chain_depth == 0 rejects any profile with no single base blamed.
+    try testing.expectError(error.ResourceLimit, Library.init(testing.allocator, &.{.{ .name = "a" }}, .{ .max_chain_depth = 0 }, &detail));
+    try testing.expectEqual(@as(?usize, null), detail.profile_index);
+
     try testing.expectError(error.ResourceLimit, Library.init(testing.allocator, &.{
         .{ .name = "a" },
         .{ .name = "b" },

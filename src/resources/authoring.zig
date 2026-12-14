@@ -66,7 +66,8 @@ pub const Parsed = struct {
         }
         if (count > limits.max_resources) return ctx.fail(error.ResourceLimit, &.{});
 
-        const profiles = try ctx.a.alloc(QP.Profile, raw_profiles.len);
+        const profiles = try alloc.alloc(QP.Profile, raw_profiles.len);
+        defer alloc.free(profiles);
         for (raw_profiles, profiles, 0..) |p, *out, i| {
             const key = try ctx.segment(&.{"profiles"}, p.name, i);
             out.* = .{
@@ -77,20 +78,22 @@ pub const Parsed = struct {
             };
         }
         var qp_detail: QP.ErrorDetail = .{};
-        var lib = QP.Library.init(ctx.a, profiles, .{
+        var lib = QP.Library.init(alloc, profiles, .{
             .max_profiles = limits.max_resources,
             .max_name_bytes = limits.max_name_bytes,
             .max_chain_depth = 64,
         }, &qp_detail) catch |err| {
             if (err == error.OutOfMemory) return err;
             const idx = qp_detail.profile_index orelse return ctx.fail(err, &.{"profiles"});
-            const key = try ctx.segment(&.{"profiles"}, raw_profiles[idx].name, idx);
             return switch (err) {
                 error.InvalidName, error.DuplicateName => ctx.fail(err, &.{"profiles"}),
-                else => ctx.fail(err, &.{ "profiles", key, "base" }),
+                else => blk: {
+                    const key = try ctx.segment(&.{"profiles"}, raw_profiles[idx].name, idx);
+                    break :blk ctx.fail(err, &.{ "profiles", key, "base" });
+                },
             };
         };
-        defer lib.deinit(ctx.a);
+        defer lib.deinit(alloc);
         ctx.lib = &lib;
 
         const participants = try ctx.a.alloc(R.Participant, elements(doc.participants).len);
