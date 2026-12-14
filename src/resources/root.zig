@@ -10,6 +10,7 @@ comptime {
         @compileError("experimental resource construction currently requires the default -Dxtypes=true build");
 }
 
+pub const qos_profiles = @import("qos_profiles.zig");
 pub const Incremental = @import("incremental.zig").Incremental;
 
 pub const providers = if (@import("build_options").typesupport_library) @import("providers.zig") else struct {};
@@ -25,57 +26,8 @@ pub const Endpoint = struct {
     topic_ref: []const u8,
     qos: EndpointQos = .{},
 };
-/// Encoding selected for one endpoint; this does not transcode serialized samples.
-pub const DataRepresentation = enum {
-    XCDR1,
-    XCDR2,
-
-    pub fn capability(self: DataRepresentation) u32 {
-        return switch (self) {
-            .XCDR1 => 1,
-            .XCDR2 => 2,
-        };
-    }
-    pub fn ddsValue(self: DataRepresentation) i16 {
-        return switch (self) {
-            .XCDR1 => 0,
-            .XCDR2 => 2,
-        };
-    }
-};
-/// Finite, pointer-free QoS subset: volatile durability, KEEP_LAST and default partitions.
-pub const EndpointQos = struct {
-    reliability: DDS.ReliabilityQosPolicyKind = .BEST_EFFORT_RELIABILITY_QOS,
-    data_representation: DataRepresentation = .XCDR1,
-    history_depth: i32 = 1,
-    max_samples: i32 = 32,
-    max_instances: i32 = 1,
-    max_samples_per_instance: i32 = 32,
-
-    pub fn invalidField(q: EndpointQos) ?[]const u8 {
-        if (q.history_depth <= 0) return "history_depth";
-        if (q.max_samples <= 0) return "max_samples";
-        if (q.max_instances <= 0) return "max_instances";
-        if (q.max_samples_per_instance <= 0) return "max_samples_per_instance";
-        if (q.history_depth > q.max_samples_per_instance) return "history_depth";
-        if (q.max_samples_per_instance > q.max_samples) return "max_samples_per_instance";
-        if (q.max_instances > q.max_samples) return "max_instances";
-        return null;
-    }
-    pub fn validate(q: EndpointQos) !void {
-        if (q.invalidField() != null) return error.InvalidQos;
-    }
-    fn apply(q: EndpointQos, out: anytype) void {
-        out.reliability.kind = q.reliability;
-        out.durability.kind = .VOLATILE_DURABILITY_QOS;
-        out.history = .{ .kind = .KEEP_LAST_HISTORY_QOS, .depth = q.history_depth };
-        out.resource_limits = .{
-            .max_samples = q.max_samples,
-            .max_instances = q.max_instances,
-            .max_samples_per_instance = q.max_samples_per_instance,
-        };
-    }
-};
+pub const DataRepresentation = qos_profiles.DataRepresentation;
+pub const EndpointQos = qos_profiles.EndpointQos;
 pub const Participant = struct {
     name: []const u8,
     domain_id: i32,
@@ -396,10 +348,10 @@ pub const constructors = struct {
         return result;
     }
     pub fn writer(parent: DDS.Publisher, topic_: DDS.Topic, qos_: EndpointQos) !DDS.DataWriter {
-        var qos = DDS.DataWriterQos{};
+        var qos = qos_profiles.defaultDataWriterQos();
         qos_.apply(&qos);
-        var representation = [_]i16{qos_.data_representation.ddsValue()};
-        qos.data_representation.value = .{ ._maximum = 1, ._length = 1, ._buffer = &representation, ._release = false };
+        var representation: [1]i16 = undefined;
+        try qos_.applyRepresentation(&qos, &representation);
         const result = parent.create_datawriter(topic_, qos, null, 0);
         if (nil.isNil(result)) return error.WriterCreationFailed;
         return result;
@@ -407,8 +359,8 @@ pub const constructors = struct {
     pub fn reader(parent: DDS.Subscriber, dp: DDS.DomainParticipant, topic_: Topic, qos_: EndpointQos) !DDS.DataReader {
         var qos = DDS.DataReaderQos{};
         qos_.apply(&qos);
-        var representation = [_]i16{qos_.data_representation.ddsValue()};
-        qos.data_representation.value = .{ ._maximum = 1, ._length = 1, ._buffer = &representation, ._release = false };
+        var representation: [1]i16 = undefined;
+        try qos_.applyRepresentation(&qos, &representation);
         const result = parent.create_datareader(dp.lookup_topicdescription(terminated(topic_.topic_name)), qos, null, 0);
         if (nil.isNil(result)) return error.ReaderCreationFailed;
         return result;

@@ -131,13 +131,20 @@ no authored location. Explicit zero is validated as zero, never treated as absen
 Unknown profiles, duplicate names and cycles are rejected, including unused profile
 chains. Chains are limited to 64 levels even when ancestors have already been cached.
 
-Supported QoS is exactly slice 1's subset: reliability (canonical, case-sensitive IDL
-enum spelling), history depth and finite sample/instance limits. Unsupported policies,
-transport settings and entity kinds fail strict decoding. There is no generic deep
-merge or implicit collection overlay. Profile names can be qualified strings, but
-multi-file catalog composition, includes, multiple bases, topic filters, CLI overrides,
-collection inheritance and live graph/QoS mutation are separately scoped follow-ons.
-This schema is experimental and does not freeze the eventual catalog vocabulary.
+Supported QoS covers the shared `zzdds.qos_profiles.EndpointQos` subset:
+reliability, durability (`VOLATILE_DURABILITY_QOS`,
+`TRANSIENT_LOCAL_DURABILITY_QOS`), history kind (`KEEP_LAST_HISTORY_QOS`,
+`KEEP_ALL_HISTORY_QOS`), history depth, finite sample/instance limits, and
+`data_representation` (`XCDR1`, `XCDR2`), all using canonical case-sensitive
+IDL enum spellings. Profile validation, single-base inheritance, and provenance
+resolution live in `zzdds.qos_profiles` so other frontends can reuse the same
+policy rules without adopting this single-application TOML document.
+Unsupported policies, transport settings and entity kinds fail strict decoding.
+There is no generic deep merge or implicit collection overlay. Profile names
+can be qualified strings, but multi-file catalog composition, includes,
+multiple bases, topic filters, CLI overrides, collection inheritance and live
+graph/QoS mutation are separately scoped follow-ons. This schema is
+experimental and does not freeze the eventual catalog vocabulary.
 
 ## Parser/decoder subset and limits
 

@@ -300,3 +300,151 @@ test "representation defaults profiles overrides and invalid values" {
     defer testing.allocator.free(invalid);
     try testing.expectError(error.InvalidEnum, A.parse(testing.allocator, "invalid.toml", invalid, &diag));
 }
+
+test "durability and history_kind inherit through profiles, override at endpoints, and apply to DDS entities" {
+    const input =
+        \\schema_version = 1
+        \\name = 'DurabilityHistory'
+        \\[profiles.Base.writer_qos]
+        \\reliability = 'RELIABLE_RELIABILITY_QOS'
+        \\durability = 'TRANSIENT_LOCAL_DURABILITY_QOS'
+        \\history_kind = 'KEEP_ALL_HISTORY_QOS'
+        \\history_depth = 64
+        \\max_samples = 16
+        \\max_samples_per_instance = 16
+        \\[profiles.Base.reader_qos]
+        \\reliability = 'RELIABLE_RELIABILITY_QOS'
+        \\durability = 'TRANSIENT_LOCAL_DURABILITY_QOS'
+        \\history_kind = 'KEEP_LAST_HISTORY_QOS'
+        \\history_depth = 4
+        \\[profiles.VolatileDerived]
+        \\base = 'Base'
+        \\[profiles.VolatileDerived.writer_qos]
+        \\durability = 'VOLATILE_DURABILITY_QOS'
+        \\[participants.main]
+        \\domain_id = 42
+        \\types = { Probe = {} }
+        \\topics = { t = { topic_name = 'Probe', type_ref = 'Probe' } }
+        \\publishers = { pub = {} }
+        \\subscribers = { sub = {} }
+        \\writers = { tl = { container_ref = 'pub', topic_ref = 't', profile_ref = 'Base' }, vol = { container_ref = 'pub', topic_ref = 't', profile_ref = 'VolatileDerived', qos = { history_kind = 'KEEP_LAST_HISTORY_QOS', history_depth = 2 } } }
+        \\readers = { r = { container_ref = 'sub', topic_ref = 't', profile_ref = 'Base', qos = { durability = 'VOLATILE_DURABILITY_QOS' } } }
+    ;
+    var diag: A.Diagnostic = .{};
+    var parsed = try A.parse(testing.allocator, "durability.toml", input, &diag);
+    defer parsed.deinit();
+    var resolved = try parsed.resolve(testing.allocator, .{}, &diag);
+    defer resolved.deinit();
+
+    const p = resolved.plan.application.participants[0];
+    try testing.expectEqual(zzdds.DDS.DurabilityQosPolicyKind.TRANSIENT_LOCAL_DURABILITY_QOS, p.writers[0].qos.durability);
+    try testing.expectEqual(zzdds.DDS.HistoryQosPolicyKind.KEEP_ALL_HISTORY_QOS, p.writers[0].qos.history_kind);
+    try testing.expectEqual(zzdds.DDS.DurabilityQosPolicyKind.VOLATILE_DURABILITY_QOS, p.writers[1].qos.durability);
+    try testing.expectEqual(zzdds.DDS.HistoryQosPolicyKind.KEEP_LAST_HISTORY_QOS, p.writers[1].qos.history_kind);
+    try testing.expectEqual(zzdds.DDS.DurabilityQosPolicyKind.VOLATILE_DURABILITY_QOS, p.readers[0].qos.durability);
+    try testing.expectEqual(zzdds.DDS.HistoryQosPolicyKind.KEEP_LAST_HISTORY_QOS, p.readers[0].qos.history_kind);
+
+    // Check origins for durability (base profile vs derived profile vs endpoint override) and history_kind.
+    var saw_tl_dur = false;
+    var saw_vol_dur = false;
+    var saw_vol_hist = false;
+    var saw_r_dur = false;
+    for (resolved.origins) |o| {
+        if (!o.reader and std.mem.eql(u8, o.endpoint, "tl") and std.mem.eql(u8, o.field, "durability")) {
+            try testing.expectEqualStrings("Base", o.profile.?);
+            try testing.expect(o.location != null);
+            saw_tl_dur = true;
+        }
+        if (!o.reader and std.mem.eql(u8, o.endpoint, "vol") and std.mem.eql(u8, o.field, "durability")) {
+            try testing.expectEqualStrings("VolatileDerived", o.profile.?);
+            try testing.expect(o.location != null);
+            saw_vol_dur = true;
+        }
+        if (!o.reader and std.mem.eql(u8, o.endpoint, "vol") and std.mem.eql(u8, o.field, "history_kind")) {
+            try testing.expect(o.profile == null);
+            try testing.expect(o.location != null);
+            saw_vol_hist = true;
+        }
+        if (o.reader and std.mem.eql(u8, o.endpoint, "r") and std.mem.eql(u8, o.field, "durability")) {
+            try testing.expect(o.profile == null);
+            try testing.expect(o.location != null);
+            saw_r_dur = true;
+        }
+    }
+    try testing.expect(saw_tl_dur and saw_vol_dur and saw_vol_hist and saw_r_dur);
+
+    // Build real DDS entities and verify durability, history_kind, and blocking timeout.
+    var delivery = try zzdds.intraprocess.IntraProcessDelivery.init(testing.allocator);
+    defer delivery.deinit();
+    const side = try Side.init(&delivery);
+    defer side.deinit();
+    var inst = try R.Instance.init(testing.allocator, &resolved.plan, side.f.toDDSFactory());
+    defer inst.deinit() catch @panic("cleanup");
+    const bindings = [_]R.StaticBinding{.{ .type_name = "Probe", .register = install }};
+    try inst.build(&bindings);
+
+    var dw_qos: zzdds.DDS.DataWriterQos = .{};
+    defer dw_qos.deinit(testing.allocator);
+    try testing.expectEqual(zzdds.DDS.RETCODE_OK, (try inst.writer("main", "tl")).get_qos(&dw_qos));
+    try testing.expectEqual(zzdds.DDS.DurabilityQosPolicyKind.TRANSIENT_LOCAL_DURABILITY_QOS, dw_qos.durability.kind);
+    try testing.expectEqual(zzdds.DDS.HistoryQosPolicyKind.KEEP_ALL_HISTORY_QOS, dw_qos.history.kind);
+    try testing.expectEqual(@as(u32, 100 * std.time.ns_per_ms), dw_qos.reliability.max_blocking_time.nanosec);
+
+    var vol_qos: zzdds.DDS.DataWriterQos = .{};
+    defer vol_qos.deinit(testing.allocator);
+    try testing.expectEqual(zzdds.DDS.RETCODE_OK, (try inst.writer("main", "vol")).get_qos(&vol_qos));
+    try testing.expectEqual(zzdds.DDS.DurabilityQosPolicyKind.VOLATILE_DURABILITY_QOS, vol_qos.durability.kind);
+    try testing.expectEqual(zzdds.DDS.HistoryQosPolicyKind.KEEP_LAST_HISTORY_QOS, vol_qos.history.kind);
+    try testing.expectEqual(@as(i32, 2), vol_qos.history.depth);
+
+    var dr_qos: zzdds.DDS.DataReaderQos = .{};
+    defer dr_qos.deinit(testing.allocator);
+    try testing.expectEqual(zzdds.DDS.RETCODE_OK, (try inst.reader("main", "r")).get_qos(&dr_qos));
+    try testing.expectEqual(zzdds.DDS.DurabilityQosPolicyKind.VOLATILE_DURABILITY_QOS, dr_qos.durability.kind);
+    try testing.expectEqual(zzdds.DDS.HistoryQosPolicyKind.KEEP_LAST_HISTORY_QOS, dr_qos.history.kind);
+    try testing.expectEqual(@as(i32, 4), dr_qos.history.depth);
+
+    // Cross-field InvalidQos: overriding KEEP_ALL -> KEEP_LAST with inherited depth 64 > max_samples_per_instance 16.
+    // Diagnostic path names the endpoint QoS field and location points to the winning Base profile line.
+    const bad_keep_last = try std.mem.replaceOwned(
+        u8,
+        testing.allocator,
+        input,
+        "qos = { history_kind = 'KEEP_LAST_HISTORY_QOS', history_depth = 2 }",
+        "qos = { history_kind = 'KEEP_LAST_HISTORY_QOS' }",
+    );
+    defer testing.allocator.free(bad_keep_last);
+    var bad_kl_diag: A.Diagnostic = .{};
+    var bad_kl_parsed = try A.parse(testing.allocator, "bad-kl.toml", bad_keep_last, &bad_kl_diag);
+    defer bad_kl_parsed.deinit();
+    try testing.expectError(error.InvalidQos, bad_kl_parsed.resolve(testing.allocator, .{}, &bad_kl_diag));
+    try testing.expectEqualStrings("participants.main.writers.vol.qos.history_depth", bad_kl_diag.detail.fieldPath());
+    try testing.expectEqual(@as(usize, 7), bad_kl_diag.detail.location.line);
+
+    // Unsupported durability / invalid history_kind / invalid profile names / duplicates fail cleanly.
+    const bad_dur = try std.mem.replaceOwned(u8, testing.allocator, input, "TRANSIENT_LOCAL_DURABILITY_QOS", "PERSISTENT_DURABILITY_QOS");
+    defer testing.allocator.free(bad_dur);
+    try testing.expectError(error.InvalidEnum, A.parse(testing.allocator, "bad-dur.toml", bad_dur, &diag));
+    const bad_hist = try std.mem.replaceOwned(u8, testing.allocator, input, "KEEP_ALL_HISTORY_QOS", "KEEP_SOME_HISTORY_QOS");
+    defer testing.allocator.free(bad_hist);
+    try testing.expectError(error.InvalidEnum, A.parse(testing.allocator, "bad-hist.toml", bad_hist, &diag));
+    try resolveError("schema_version=1\nname='dup'\nprofiles=[{name='p'},{name='p'}]", error.DuplicateName);
+    try resolveError("schema_version=1\nname='empty'\nprofiles=[{name=''}]", error.InvalidName);
+
+    // Child-first over-deep chain attributes the derived profile's base, not the root profile.
+    var deep: std.ArrayList(u8) = .empty;
+    defer deep.deinit(testing.allocator);
+    try deep.appendSlice(testing.allocator, "schema_version=1\nname='deep-child-first'\n");
+    var i: usize = 65;
+    while (i > 0) : (i -= 1) {
+        const line = try std.fmt.allocPrint(testing.allocator, "[profiles.p{d}]\nbase='p{d}'\n", .{ i, i - 1 });
+        defer testing.allocator.free(line);
+        try deep.appendSlice(testing.allocator, line);
+    }
+    try deep.appendSlice(testing.allocator, "[profiles.p0]\n");
+    var deep_diag: A.Diagnostic = .{};
+    var deep_parsed = try A.parse(testing.allocator, "deep.toml", deep.items, &deep_diag);
+    defer deep_parsed.deinit();
+    try testing.expectError(error.ResourceLimit, deep_parsed.resolve(testing.allocator, .{}, &deep_diag));
+    try testing.expectEqualStrings("profiles.p64.base", deep_diag.detail.fieldPath());
+}
