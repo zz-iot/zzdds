@@ -344,8 +344,9 @@ test "durability and history_kind inherit through profiles, override at endpoint
     try testing.expectEqual(zzdds.DDS.DurabilityQosPolicyKind.VOLATILE_DURABILITY_QOS, p.readers[0].qos.durability);
     try testing.expectEqual(zzdds.DDS.HistoryQosPolicyKind.KEEP_LAST_HISTORY_QOS, p.readers[0].qos.history_kind);
 
-    // Check origins for durability (profile vs derived vs endpoint override) and history_kind.
+    // Check origins for durability (base profile vs derived profile vs endpoint override) and history_kind.
     var saw_tl_dur = false;
+    var saw_vol_dur = false;
     var saw_vol_hist = false;
     var saw_r_dur = false;
     for (resolved.origins) |o| {
@@ -353,6 +354,11 @@ test "durability and history_kind inherit through profiles, override at endpoint
             try testing.expectEqualStrings("Base", o.profile.?);
             try testing.expect(o.location != null);
             saw_tl_dur = true;
+        }
+        if (!o.reader and std.mem.eql(u8, o.endpoint, "vol") and std.mem.eql(u8, o.field, "durability")) {
+            try testing.expectEqualStrings("VolatileDerived", o.profile.?);
+            try testing.expect(o.location != null);
+            saw_vol_dur = true;
         }
         if (!o.reader and std.mem.eql(u8, o.endpoint, "vol") and std.mem.eql(u8, o.field, "history_kind")) {
             try testing.expect(o.profile == null);
@@ -365,7 +371,7 @@ test "durability and history_kind inherit through profiles, override at endpoint
             saw_r_dur = true;
         }
     }
-    try testing.expect(saw_tl_dur and saw_vol_hist and saw_r_dur);
+    try testing.expect(saw_tl_dur and saw_vol_dur and saw_vol_hist and saw_r_dur);
 
     // Build real DDS entities and verify durability, history_kind, and blocking timeout.
     var delivery = try zzdds.intraprocess.IntraProcessDelivery.init(testing.allocator);
@@ -399,6 +405,7 @@ test "durability and history_kind inherit through profiles, override at endpoint
     try testing.expectEqual(@as(i32, 4), dr_qos.history.depth);
 
     // Cross-field InvalidQos: overriding KEEP_ALL -> KEEP_LAST with inherited depth 64 > max_samples_per_instance 16.
+    // Diagnostic path names the endpoint QoS field and location points to the winning Base profile line.
     const bad_keep_last = try std.mem.replaceOwned(
         u8,
         testing.allocator,
@@ -407,7 +414,12 @@ test "durability and history_kind inherit through profiles, override at endpoint
         "qos = { history_kind = 'KEEP_LAST_HISTORY_QOS' }",
     );
     defer testing.allocator.free(bad_keep_last);
-    try resolveError(bad_keep_last, error.InvalidQos);
+    var bad_kl_diag: A.Diagnostic = .{};
+    var bad_kl_parsed = try A.parse(testing.allocator, "bad-kl.toml", bad_keep_last, &bad_kl_diag);
+    defer bad_kl_parsed.deinit();
+    try testing.expectError(error.InvalidQos, bad_kl_parsed.resolve(testing.allocator, .{}, &bad_kl_diag));
+    try testing.expectEqualStrings("participants.main.writers.vol.qos.history_depth", bad_kl_diag.detail.fieldPath());
+    try testing.expectEqual(@as(usize, 7), bad_kl_diag.detail.location.line);
 
     // Unsupported durability / invalid history_kind / invalid profile names / duplicates fail cleanly.
     const bad_dur = try std.mem.replaceOwned(u8, testing.allocator, input, "TRANSIENT_LOCAL_DURABILITY_QOS", "PERSISTENT_DURABILITY_QOS");

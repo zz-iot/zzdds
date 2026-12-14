@@ -348,11 +348,7 @@ pub const constructors = struct {
         return result;
     }
     pub fn writer(parent: DDS.Publisher, topic_: DDS.Topic, qos_: EndpointQos) !DDS.DataWriter {
-        var qos = DDS.DataWriterQos{
-            // Seed DDS 1.4 §2.2.3.12 default 100 ms blocking timeout so
-            // RELIABLE + KEEP_ALL writers wait for ACKs when full.
-            .reliability = .{ .max_blocking_time = .{ .sec = 0, .nanosec = 100 * std.time.ns_per_ms } },
-        };
+        var qos = qos_profiles.defaultDataWriterQos();
         qos_.apply(&qos);
         var representation: [1]i16 = undefined;
         try qos_.applyRepresentation(&qos, &representation);

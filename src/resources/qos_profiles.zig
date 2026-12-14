@@ -74,9 +74,11 @@ pub const EndpointQos = struct {
     /// Applies validated scalar policies to a `DDS.DataWriterQos` or
     /// `DDS.DataReaderQos`. Callers must validate `q` beforehand (e.g. via
     /// `validate()` or `Library.resolveEndpoint`). Unmodeled QoS fields on
-    /// `out` (such as `reliability.max_blocking_time`) are left untouched, so
-    /// callers should seed `out` with DDS defaults when needed.
+    /// `out` (such as `reliability.max_blocking_time`) are left untouched;
+    /// start from `defaultDataWriterQos()` (or `DDS.DataReaderQos{}`) to seed
+    /// DDS defaults such as the 100 ms writer blocking timeout.
     pub fn apply(q: EndpointQos, out: anytype) void {
+        std.debug.assert(q.invalidFieldEnum() == null);
         out.reliability.kind = q.reliability;
         out.durability.kind = q.durability;
         out.history = .{ .kind = q.history_kind, .depth = q.history_depth };
@@ -94,6 +96,7 @@ pub const EndpointQos = struct {
     /// `XCDR1` succeeds as a no-op and `XCDR2` returns `UnsupportedRepresentation`.
     pub fn applyRepresentation(q: EndpointQos, out: anytype, rep_buf: *[1]i16) error{UnsupportedRepresentation}!void {
         if (comptime @hasField(@TypeOf(out.*), "data_representation")) {
+            std.debug.assert(!out.data_representation.value._release or out.data_representation.value._buffer == null);
             rep_buf[0] = q.data_representation.ddsValue();
             out.data_representation.value = .{
                 ._maximum = 1,
@@ -101,11 +104,20 @@ pub const EndpointQos = struct {
                 ._buffer = rep_buf,
                 ._release = false,
             };
-        } else if (q.data_representation != .XCDR1) {
-            return error.UnsupportedRepresentation;
+        } else {
+            if (q.data_representation != .XCDR1) return error.UnsupportedRepresentation;
         }
     }
 };
+
+/// Returns a `DDS.DataWriterQos` seeded with the DDS 1.4 §2.2.3.12 default
+/// 100 ms `reliability.max_blocking_time` so `RELIABLE` + `KEEP_ALL` writers
+/// wait for reader ACKs when history limits fill.
+pub fn defaultDataWriterQos() DDS.DataWriterQos {
+    return .{
+        .reliability = .{ .max_blocking_time = .{ .sec = 0, .nanosec = 100 * std.time.ns_per_ms } },
+    };
+}
 
 /// Canonical field order preserved for stable provenance reporting.
 pub const Field = enum {
@@ -301,7 +313,7 @@ pub const Library = struct {
     }
 
     /// Resolves effective endpoint QoS in precedence order (later overrides earlier):
-    ///   DDS defaults -> base chain -> derived profile -> `endpoint_override` -> `extra_override`.
+    ///   `EndpointQos` defaults -> base chain -> derived profile -> `endpoint_override` -> `extra_override`.
     pub fn resolveEndpoint(
         self: *const Library,
         role: Role,
@@ -437,7 +449,7 @@ test "qos_profiles: single-base inheritance, endpoint and CLI overrides, provena
     try testing.expectEqual(Winner.Source.override, w.winner(.durability).source);
     try testing.expectEqual(Winner.Source.default, w.winner(.max_instances).source);
 
-    var dw_qos: DDS.DataWriterQos = .{};
+    var dw_qos = defaultDataWriterQos();
     var w_rep: [1]i16 = undefined;
     w.qos.apply(&dw_qos);
     if (comptime @hasField(DDS.DataWriterQos, "data_representation")) {
@@ -447,10 +459,26 @@ test "qos_profiles: single-base inheritance, endpoint and CLI overrides, provena
         try testing.expectError(error.UnsupportedRepresentation, w.qos.applyRepresentation(&dw_qos, &w_rep));
     }
     try testing.expectEqual(DDS.ReliabilityQosPolicyKind.RELIABLE_RELIABILITY_QOS, dw_qos.reliability.kind);
+    try testing.expectEqual(@as(u32, 100 * std.time.ns_per_ms), dw_qos.reliability.max_blocking_time.nanosec);
     try testing.expectEqual(DDS.DurabilityQosPolicyKind.VOLATILE_DURABILITY_QOS, dw_qos.durability.kind);
     try testing.expectEqual(DDS.HistoryQosPolicyKind.KEEP_LAST_HISTORY_QOS, dw_qos.history.kind);
     try testing.expectEqual(@as(i32, 2), dw_qos.history.depth);
     try testing.expectEqual(@as(i32, 64), dw_qos.resource_limits.max_samples);
+
+    // XCDR1 representation and non-XTypes struct (lacking `data_representation`) handling.
+    const xcdr1_qos: EndpointQos = .{};
+    var xcdr1_dw = defaultDataWriterQos();
+    var xcdr1_rep: [1]i16 = undefined;
+    if (comptime @hasField(DDS.DataWriterQos, "data_representation")) {
+        try xcdr1_qos.applyRepresentation(&xcdr1_dw, &xcdr1_rep);
+        try testing.expectEqual(@as(i16, 0), xcdr1_rep[0]);
+    } else {
+        try xcdr1_qos.applyRepresentation(&xcdr1_dw, &xcdr1_rep);
+    }
+    var no_xtypes: struct {} = .{};
+    var dummy_rep: [1]i16 = undefined;
+    try xcdr1_qos.applyRepresentation(&no_xtypes, &dummy_rep);
+    try testing.expectError(error.UnsupportedRepresentation, w.qos.applyRepresentation(&no_xtypes, &dummy_rep));
 
     const r = try lib.resolveEndpoint(.reader, "Discovery::Derived", .{}, null, &detail);
     try testing.expectEqual(DDS.ReliabilityQosPolicyKind.RELIABLE_RELIABILITY_QOS, r.qos.reliability);
@@ -466,6 +494,8 @@ test "qos_profiles: single-base inheritance, endpoint and CLI overrides, provena
     if (comptime @hasField(DDS.DataReaderQos, "data_representation")) {
         try r.qos.applyRepresentation(&dr_qos, &r_rep);
         try testing.expectEqual(@as(i16, 2), r_rep[0]);
+    } else {
+        try testing.expectError(error.UnsupportedRepresentation, r.qos.applyRepresentation(&dr_qos, &r_rep));
     }
     try testing.expectEqual(DDS.ReliabilityQosPolicyKind.RELIABLE_RELIABILITY_QOS, dr_qos.reliability.kind);
     try testing.expectEqual(DDS.DurabilityQosPolicyKind.VOLATILE_DURABILITY_QOS, dr_qos.durability.kind);
@@ -548,7 +578,7 @@ test "qos_profiles: rejects unsupported durability, invalid enums, bad names, cy
     try testing.expectError(error.UnknownProfile, Library.init(testing.allocator, &.{.{ .name = "a", .base = "nope" }}, .{}, &detail));
     try testing.expectEqual(@as(?usize, 0), detail.profile_index);
 
-    // Cycles of length == max_chain_depth must still classify as ProfileCycle.
+    // Cycles of length >= max_chain_depth and lasso tails must still classify as ProfileCycle.
     try testing.expectError(error.ProfileCycle, Library.init(testing.allocator, &.{
         .{ .name = "a", .base = "a" },
     }, .{ .max_chain_depth = 1 }, &detail));
@@ -561,7 +591,12 @@ test "qos_profiles: rejects unsupported durability, invalid enums, bad names, cy
         .{ .name = "a", .base = "b" },
         .{ .name = "b", .base = "c" },
         .{ .name = "c", .base = "a" },
-    }, .{ .max_chain_depth = 3 }, &detail));
+    }, .{ .max_chain_depth = 2 }, &detail));
+    try testing.expectError(error.ProfileCycle, Library.init(testing.allocator, &.{
+        .{ .name = "a", .base = "b" },
+        .{ .name = "b", .base = "c" },
+        .{ .name = "c", .base = "b" },
+    }, .{ .max_chain_depth = 2 }, &detail));
 
     // Depth overflow attributes the offending derived profile ("c") regardless
     // of whether ancestors appear before or after it.
