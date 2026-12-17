@@ -11,10 +11,12 @@ const build_opts = @import("build_options");
 
 /// A value extracted from a data sample field or a filter literal.
 pub const FilterValue = union(enum) {
+    string: []const u8,
     int: i64,
+    uint: u64,
     float32: f32,
     float: f64,
-    string: []const u8,
+    float128: f128,
 };
 
 /// Vtable for looking up named field values from a sample.
@@ -82,6 +84,14 @@ pub const ScratchPool = struct {
 /// Relational operator.
 pub const RelOp = enum { eq, ne, lt, le, gt, ge, like };
 
+/// Pre-parsed floating-point literal values at each supported precision,
+/// avoiding both per-sample re-parsing and double-rounding.
+pub const FloatLiteral = struct {
+    f32_val: f32,
+    f64_val: f64,
+    f128_val: f128,
+};
+
 /// One side of a comparison or a BETWEEN range bound.
 pub const Operand = union(enum) {
     /// Dot-separated field name; borrows from the filter expression string.
@@ -90,6 +100,8 @@ pub const Operand = union(enum) {
     param: u8,
     /// Inline literal value.
     literal: FilterValue,
+    /// Inline floating-point literal, pre-parsed at f32 / f64 / f128 precision.
+    float_literal: FloatLiteral,
 };
 
 /// A node in the parsed filter expression AST.
@@ -474,12 +486,25 @@ const Parser = struct {
                 break :blk .{ .param = idx };
             },
             .int => blk: {
-                const v = std.fmt.parseInt(i64, t.text, 10) catch return error.ParseError;
-                break :blk .{ .literal = .{ .int = v } };
+                if (std.fmt.parseInt(i64, t.text, 10)) |v| {
+                    break :blk .{ .literal = .{ .int = v } };
+                } else |err| {
+                    if (err == error.Overflow and t.text.len > 0 and t.text[0] != '-') {
+                        const u = std.fmt.parseInt(u64, t.text, 10) catch return error.ParseError;
+                        break :blk .{ .literal = .{ .uint = u } };
+                    }
+                    return error.ParseError;
+                }
             },
             .float => blk: {
-                const v = std.fmt.parseFloat(f64, t.text) catch return error.ParseError;
-                break :blk .{ .literal = .{ .float = v } };
+                const f128_val = std.fmt.parseFloat(f128, t.text) catch return error.ParseError;
+                const f64_val = std.fmt.parseFloat(f64, t.text) catch return error.ParseError;
+                const f32_val = std.fmt.parseFloat(f32, t.text) catch return error.ParseError;
+                break :blk .{ .float_literal = .{
+                    .f32_val = f32_val,
+                    .f64_val = f64_val,
+                    .f128_val = f128_val,
+                } };
             },
             // Strip the surrounding single quotes.
             .string => blk: {
@@ -507,14 +532,40 @@ fn evalNode(node: *const AstNode, acc: FieldAccessor, params: []const []const u8
     };
 }
 
-fn resolveOperand(op: Operand, acc: FieldAccessor, params: []const []const u8) EvalError!FilterValue {
+const EvalValue = union(enum) {
+    string: []const u8,
+    int: i64,
+    uint: u64,
+    float32: f32,
+    float: f64,
+    float128: f128,
+    float_literal: FloatLiteral,
+
+    fn fromFilterValue(v: FilterValue) EvalValue {
+        return switch (v) {
+            .string => |s| .{ .string = s },
+            .int => |i| .{ .int = i },
+            .uint => |u| .{ .uint = u },
+            .float32 => |f| .{ .float32 = f },
+            .float => |f| .{ .float = f },
+            .float128 => |f| .{ .float128 = f },
+        };
+    }
+
+    fn isInt(self: EvalValue) bool {
+        return self == .int or self == .uint;
+    }
+};
+
+fn resolveOperand(op: Operand, acc: FieldAccessor, params: []const []const u8) EvalError!EvalValue {
     return switch (op) {
-        .field => |name| acc.get(acc.ctx, name) orelse error.FieldNotFound,
+        .field => |name| EvalValue.fromFilterValue(acc.get(acc.ctx, name) orelse return error.FieldNotFound),
         .param => |idx| blk: {
             if (idx >= params.len) return error.ParamOutOfRange;
-            break :blk FilterValue{ .string = params[idx] };
+            break :blk .{ .string = params[idx] };
         },
-        .literal => |v| v,
+        .literal => |v| EvalValue.fromFilterValue(v),
+        .float_literal => |s| .{ .float_literal = s },
     };
 }
 
@@ -525,7 +576,7 @@ fn evalCompare(c: AstNode.Compare, acc: FieldAccessor, params: []const []const u
 }
 
 fn evalBetween(b: AstNode.Between, acc: FieldAccessor, params: []const []const u8) EvalError!bool {
-    const fv = acc.get(acc.ctx, b.field) orelse return error.FieldNotFound;
+    const fv = EvalValue.fromFilterValue(acc.get(acc.ctx, b.field) orelse return error.FieldNotFound);
     const lo = try resolveOperand(b.lo, acc, params);
     const hi = try resolveOperand(b.hi, acc, params);
     // field BETWEEN lo AND hi  ≡  field >= lo AND field <= hi
@@ -533,7 +584,60 @@ fn evalBetween(b: AstNode.Between, acc: FieldAccessor, params: []const []const u
     return if (b.negated) !in_range else in_range;
 }
 
-fn compareValues(left: FilterValue, op: RelOp, right: FilterValue) EvalError!bool {
+fn applyOrder(order: std.math.Order, op: RelOp) bool {
+    return switch (op) {
+        .eq => order == .eq,
+        .ne => order != .eq,
+        .lt => order == .lt,
+        .le => order == .lt or order == .eq,
+        .gt => order == .gt,
+        .ge => order == .gt or order == .eq,
+        .like => unreachable,
+    };
+}
+
+fn compareFloats(comptime T: type, lf: T, op: RelOp, rf: T) bool {
+    return switch (op) {
+        .eq => lf == rf,
+        .ne => lf != rf,
+        .lt => lf < rf,
+        .le => lf <= rf,
+        .gt => lf > rf,
+        .ge => lf >= rf,
+        .like => unreachable,
+    };
+}
+
+fn compareIntValues(left: EvalValue, op: RelOp, right: EvalValue) bool {
+    const order: std.math.Order = switch (left) {
+        .int => |a| switch (right) {
+            .int => |b| std.math.order(a, b),
+            .uint => |b| if (a < 0) .lt else std.math.order(@as(u64, @intCast(a)), b),
+            else => unreachable,
+        },
+        .uint => |a| switch (right) {
+            .int => |b| if (b < 0) .gt else std.math.order(a, @as(u64, @intCast(b))),
+            .uint => |b| std.math.order(a, b),
+            else => unreachable,
+        },
+        else => unreachable,
+    };
+    return applyOrder(order, op);
+}
+
+fn parseIntValue(s: []const u8) ?EvalValue {
+    if (std.fmt.parseInt(i64, s, 10)) |v| {
+        return .{ .int = v };
+    } else |err| {
+        if (err == error.Overflow and s.len > 0 and s[0] != '-') {
+            const u = std.fmt.parseInt(u64, s, 10) catch return null;
+            return .{ .uint = u };
+        }
+        return null;
+    }
+}
+
+fn compareValues(left: EvalValue, op: RelOp, right: EvalValue) EvalError!bool {
     if (op == .like) {
         const pattern = switch (right) {
             .string => |s| s,
@@ -546,96 +650,141 @@ fn compareValues(left: FilterValue, op: RelOp, right: FilterValue) EvalError!boo
         return matchLike(pattern, value);
     }
 
-    // Compare at the field's declared precision. Promoting an f32 field to
-    // f64 first makes values such as 3.14159f unequal to the decimal
-    // parameter "3.14159" even though DDS coercion should match them.
-    if (std.meta.activeTag(left) == .float32 or std.meta.activeTag(right) == .float32) {
+    // 1. Lossless binary128 comparison whenever either side is f128.
+    //    f128's 113-bit significand represents every i64, u64, f32, and f64 exactly.
+    if (left == .float128 or right == .float128) {
+        const lf = asNumeric128(left) orelse return error.TypeMismatch;
+        const rf = asNumeric128(right) orelse return error.TypeMismatch;
+        return compareFloats(f128, lf, op, rf);
+    }
+
+    // 2. Compare at f32 precision when either side is f32 (so 3.14159f matches
+    //    the decimal parameter "3.14159" or literal 3.14159).
+    if (left == .float32 or right == .float32) {
         const lf = asNumeric32(left) orelse return error.TypeMismatch;
         const rf = asNumeric32(right) orelse return error.TypeMismatch;
-        return switch (op) {
-            .eq => lf == rf,
-            .ne => lf != rf,
-            .lt => lf < rf,
-            .le => lf <= rf,
-            .gt => lf > rf,
-            .ge => lf >= rf,
-            .like => unreachable,
-        };
+        return compareFloats(f32, lf, op, rf);
     }
 
-    // Try numeric comparison first.
-    if (asNumeric(left)) |lf| {
-        if (asNumeric(right)) |rf| {
-            return switch (op) {
-                .eq => lf == rf,
-                .ne => lf != rf,
-                .lt => lf < rf,
-                .le => lf <= rf,
-                .gt => lf > rf,
-                .ge => lf >= rf,
-                .like => unreachable,
-            };
-        }
+    // 3. When comparing f64 with a 64-bit integer, promote both to f128 so
+    //    neither the f64 nor integers above 2^53 lose precision.
+    if ((left == .float and right.isInt()) or (right == .float and left.isInt())) {
+        const lf = asNumeric128(left) orelse return error.TypeMismatch;
+        const rf = asNumeric128(right) orelse return error.TypeMismatch;
+        return compareFloats(f128, lf, op, rf);
     }
 
-    // Fall back to string comparison.
+    // 4. Compare at f64 precision when either side is f64.
+    if (left == .float or right == .float) {
+        const lf = asNumeric64(left) orelse return error.TypeMismatch;
+        const rf = asNumeric64(right) orelse return error.TypeMismatch;
+        return compareFloats(f64, lf, op, rf);
+    }
+
+    // 5. Exact 64-bit signed/unsigned integer comparison.
+    if (left.isInt() and right.isInt()) {
+        return compareIntValues(left, op, right);
+    }
+    if (left.isInt() and right == .string) {
+        if (parseIntValue(right.string)) |rv| return compareIntValues(left, op, rv);
+        const lf = asNumeric128(left) orelse return error.TypeMismatch;
+        const rf = asNumeric128(right) orelse return error.TypeMismatch;
+        return compareFloats(f128, lf, op, rf);
+    }
+    if (right.isInt() and left == .string) {
+        if (parseIntValue(left.string)) |lv| return compareIntValues(lv, op, right);
+        const lf = asNumeric128(left) orelse return error.TypeMismatch;
+        const rf = asNumeric128(right) orelse return error.TypeMismatch;
+        return compareFloats(f128, lf, op, rf);
+    }
+
+    // 6. Float literal against integer, string, or another float literal.
+    if (left == .float_literal or right == .float_literal) {
+        const lf = asNumeric128(left) orelse return error.TypeMismatch;
+        const rf = asNumeric128(right) orelse return error.TypeMismatch;
+        return compareFloats(f128, lf, op, rf);
+    }
+
+    // 7. String comparison (UTF-8 byte order).
     const ls = asString(left) orelse return error.TypeMismatch;
     const rs = asString(right) orelse return error.TypeMismatch;
-    const order = std.mem.order(u8, ls, rs);
-    return switch (op) {
-        .eq => order == .eq,
-        .ne => order != .eq,
-        .lt => order == .lt,
-        .le => order == .lt or order == .eq,
-        .gt => order == .gt,
-        .ge => order == .gt or order == .eq,
-        .like => unreachable,
-    };
+    return applyOrder(std.mem.order(u8, ls, rs), op);
 }
 
-/// Coerce a FilterValue to f64 for numeric comparison.
-/// Parameters stored as strings are parsed if they look like numbers.
-fn asNumeric(v: FilterValue) ?f64 {
+fn asNumeric128(v: EvalValue) ?f128 {
     return switch (v) {
         .int => |i| @floatFromInt(i),
+        .uint => |u| @floatFromInt(u),
         .float32 => |f| @floatCast(f),
-        .float => |f| f,
-        .string => |s| std.fmt.parseFloat(f64, s) catch null,
+        .float => |f| @floatCast(f),
+        .float128 => |f| f,
+        .float_literal => |fl| fl.f128_val,
+        .string => |s| std.fmt.parseFloat(f128, s) catch null,
     };
 }
 
-fn asNumeric32(v: FilterValue) ?f32 {
+/// Coerce an EvalValue to f64 for numeric comparison (called only after
+/// f128, f32, and f64-vs-int/uint cases have already been handled).
+fn asNumeric64(v: EvalValue) ?f64 {
+    return switch (v) {
+        .float => |f| f,
+        .float_literal => |fl| fl.f64_val,
+        .string => |s| std.fmt.parseFloat(f64, s) catch null,
+        else => unreachable,
+    };
+}
+
+/// Coerce an EvalValue to f32 for numeric comparison (called only after
+/// f128 has already been handled).
+fn asNumeric32(v: EvalValue) ?f32 {
     return switch (v) {
         .int => |i| @floatFromInt(i),
+        .uint => |u| @floatFromInt(u),
         .float32 => |f| f,
         .float => |f| @floatCast(f),
+        .float_literal => |fl| fl.f32_val,
         .string => |s| std.fmt.parseFloat(f32, s) catch null,
+        .float128 => unreachable,
     };
 }
 
-fn asString(v: FilterValue) ?[]const u8 {
+fn asString(v: EvalValue) ?[]const u8 {
     return switch (v) {
         .string => |s| s,
         else => null,
     };
 }
 
+/// Byte length of the next valid UTF-8 codepoint at `s[0..]`, or 1 if `s`
+/// does not begin with a valid UTF-8 sequence.
+fn nextUtf8CharLen(s: []const u8) usize {
+    const len = std.unicode.utf8ByteSequenceLength(s[0]) catch return 1;
+    if (len > s.len) return 1;
+    _ = std.unicode.utf8Decode(s[0..len]) catch return 1;
+    return len;
+}
+
 /// SQL LIKE pattern matching.  `%` matches any sequence of characters;
-/// `_` matches exactly one character.  Case-sensitive.
+/// `_` matches exactly one UTF-8 codepoint (or one byte if invalid UTF-8).
+/// Case-sensitive.
 fn matchLike(pattern: []const u8, value: []const u8) bool {
     if (pattern.len == 0) return value.len == 0;
     if (pattern[0] == '%') {
         // `%` at end of pattern matches the rest of value.
         if (pattern.len == 1) return true;
-        // Try matching remainder of pattern against every suffix of value.
+        // Try matching remainder of pattern at every UTF-8 character boundary.
         var i: usize = 0;
-        while (i <= value.len) : (i += 1) {
+        while (true) {
             if (matchLike(pattern[1..], value[i..])) return true;
+            if (i == value.len) return false;
+            i += nextUtf8CharLen(value[i..]);
         }
-        return false;
     }
     if (value.len == 0) return false;
-    if (pattern[0] == '_' or pattern[0] == value[0]) {
+    if (pattern[0] == '_') {
+        return matchLike(pattern[1..], value[nextUtf8CharLen(value)..]);
+    }
+    if (pattern[0] == value[0]) {
         return matchLike(pattern[1..], value[1..]);
     }
     return false;

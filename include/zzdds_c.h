@@ -23,13 +23,26 @@ extern "C" {
 typedef int (*zzdds_compute_key_hash_fn)(const uint8_t *payload, size_t len, uint8_t hash_out[16]);
 
 /* Discriminated field value used by get_field_from_cdr (below) and by
- * zzdds_cft_match_sample (see its own section further down): kind 0 = int
- * (i valid), 1 = float64 (f valid), 2 = string (s_ptr/s_len valid),
- * 3 = float32 (f valid). */
+ * zzdds_cft_match_sample (see its own section further down):
+ *   0 = string  (s_ptr / s_len valid — UTF-8 bytes)
+ *   1 = i64     (i valid)
+ *   2 = u64     (u valid)
+ *   3 = f32     (f valid)
+ *   4 = f64     (f valid)
+ *   5 = f128    (f128_bytes[16] valid — big-endian IEEE 754 binary128) */
+#define ZZDDS_FILTER_KIND_STRING 0
+#define ZZDDS_FILTER_KIND_I64    1
+#define ZZDDS_FILTER_KIND_U64    2
+#define ZZDDS_FILTER_KIND_F32    3
+#define ZZDDS_FILTER_KIND_F64    4
+#define ZZDDS_FILTER_KIND_F128   5
+
 typedef struct zzdds_filter_value {
     int kind;
     int64_t i;
+    uint64_t u;
     double f;
+    uint8_t f128_bytes[16];
     const uint8_t *s_ptr;
     size_t s_len;
 } zzdds_filter_value;

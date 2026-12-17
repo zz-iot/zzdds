@@ -491,7 +491,7 @@ fn stubGetFieldFromCdr(
     const field_name = field[0..field_len];
     if (std.mem.eql(u8, field_name, "x")) {
         if (payload_len < 5) return false;
-        out.* = .{ .kind = 0, .i = payload[4] };
+        out.* = .{ .kind = 1, .i = payload[4] };
         return true;
     }
     if (std.mem.eql(u8, field_name, "name")) {
@@ -502,7 +502,7 @@ fn stubGetFieldFromCdr(
         const local_name = [_]u8{ 'R', 'E', 'D' };
         if (scratch_len < local_name.len) return false;
         @memcpy(scratch[0..local_name.len], &local_name);
-        out.* = .{ .kind = 2, .s_ptr = scratch, .s_len = local_name.len };
+        out.* = .{ .kind = 0, .s_ptr = scratch, .s_len = local_name.len };
         return true;
     }
     return false;
@@ -728,7 +728,7 @@ test "checked field getter contexts retain independent DataReader ownership" {
             return checkedSample(payload, len, key_only, hash);
         }
         fn field(_: ?*anyopaque, _: [*]const u8, _: usize, _: [*]const u8, _: usize, out: *c_abi_ts.ZzddsFilterValue, _: [*]u8, _: usize) callconv(.c) bool {
-            out.* = .{ .kind = 0, .i = 42 };
+            out.* = .{ .kind = 1, .i = 42 };
             return true;
         }
         fn destroy(ctx: ?*anyopaque) callconv(.c) void {
@@ -762,4 +762,37 @@ test "checked field getter contexts retain independent DataReader ownership" {
 test "checked C registration rejects NULL participant handles" {
     try testing.expectEqual(@as(c_int, -1), c_abi_ts.zzdds_register_type_support_checked(null, "NullChecked", checkedSample, 0, null));
     try testing.expectEqual(@as(c_int, -1), c_abi_ts.zzdds_register_type_support_checked_ctx(null, "NullCheckedCtx", CheckedContext.process, 0, null, null, null));
+}
+
+test "c_abi ZzddsFilterValue.toZig maps all six kinds" {
+    const s = "hello";
+    const s_val: c_abi_ts.ZzddsFilterValue = .{ .kind = 0, .s_ptr = s.ptr, .s_len = s.len };
+    try testing.expectEqualStrings("hello", s_val.toZig().?.string);
+
+    const empty_s: c_abi_ts.ZzddsFilterValue = .{ .kind = 0, .s_ptr = null, .s_len = 0 };
+    try testing.expectEqualStrings("", empty_s.toZig().?.string);
+
+    const null_nonempty: c_abi_ts.ZzddsFilterValue = .{ .kind = 0, .s_ptr = null, .s_len = 3 };
+    try testing.expect(null_nonempty.toZig() == null);
+
+    const i_val: c_abi_ts.ZzddsFilterValue = .{ .kind = 1, .i = -9007199254740993 };
+    try testing.expectEqual(@as(i64, -9007199254740993), i_val.toZig().?.int);
+
+    const u_val: c_abi_ts.ZzddsFilterValue = .{ .kind = 2, .u = std.math.maxInt(u64) };
+    try testing.expectEqual(std.math.maxInt(u64), u_val.toZig().?.uint);
+
+    const f32_val: c_abi_ts.ZzddsFilterValue = .{ .kind = 3, .f = 3.25 };
+    try testing.expectEqual(@as(f32, 3.25), f32_val.toZig().?.float32);
+
+    const f64_val: c_abi_ts.ZzddsFilterValue = .{ .kind = 4, .f = 1.5 };
+    try testing.expectEqual(@as(f64, 1.5), f64_val.toZig().?.float);
+
+    const expected_f128: f128 = 1.0 + 1e-25;
+    var be_bytes: [16]u8 = undefined;
+    std.mem.writeInt(u128, &be_bytes, @bitCast(expected_f128), .big);
+    const f128_val: c_abi_ts.ZzddsFilterValue = .{ .kind = 5, .f128_bytes = be_bytes };
+    try testing.expectEqual(expected_f128, f128_val.toZig().?.float128);
+
+    const bad_val: c_abi_ts.ZzddsFilterValue = .{ .kind = 99 };
+    try testing.expect(bad_val.toZig() == null);
 }

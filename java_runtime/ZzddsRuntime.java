@@ -85,8 +85,12 @@ public final class ZzddsRuntime {
 
     /** Resolves a named field (e.g. "color", "x") on whatever sample the
      * caller currently has in hand, for {@link #cftMatchSample}. Return a
-     * {@code String} or a boxed {@code Long}; {@code null} for an unknown
-     * field (matches zzdds's own FieldAccessor.get returning null). */
+     * {@code String}, {@code Long}, {@code java.math.BigInteger} (unsigned
+     * 64-bit or signed 64-bit), {@code Float}, {@code Double}, or
+     * {@code io.zidl.cdr.Float128}; return {@code null} for an unknown field
+     * (matches zzdds's own FieldAccessor.get returning null). Other boxed
+     * types (such as {@code Integer}) are not recognized and are treated like
+     * unknown fields. */
     public interface FieldAccessor {
         Object get(String field);
     }

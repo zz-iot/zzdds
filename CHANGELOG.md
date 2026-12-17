@@ -8,6 +8,30 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-17
+
+- Pin `zidl` `v0.5.5-zig.0.17.1` and expand content filtering (`ContentFilteredTopic` /
+  `QueryCondition`) to support the full scalar and string filter contract:
+  - **Breaking ABI change** for `zzdds_filter_value` (`include/zzdds_c.h`) and `FilterValue`:
+    reordered `kind` discriminants to `0 = string` (UTF-8), `1 = i64`, `2 = u64`,
+    `3 = f32`, `4 = f64`, `5 = f128`, and added `uint64_t u` and `uint8_t f128_bytes[16]`
+    fields. Requires `zidl` `v0.5.5-zig.0.17.1` or newer.
+  - Exact 64-bit signed/unsigned integer comparisons (including values above `2^53`,
+    unsigned literals above `INT64_MAX`, and mixed signed/unsigned comparisons without
+    `f64` coercion or sign wrap), lossless IEEE 754 `binary128` (`f128`) comparisons,
+    precision-preserving inline float literals, and UTF-8 codepoint-aware `LIKE` (`%`/`_`)
+    matching (supporting `wstring` fields transcoded to UTF-8).
+  - **Behavior change**: Comparing two string values (including a string field against a
+    string literal or `%n` parameter) now always compares as text rather than coercing
+    numeric-looking strings (e.g., `"10" > '9'` and `"007" = '7'` are now false).
+  - Updated the Java (JNI), Python (abi3), and Rust runtimes for `u64` (`BigInteger` /
+    Python `int` / `Uint`), `f32` (Java `Float` and Rust `Float32`; Python `float` fields
+    continue to be compared at `f64` precision), `Float128`, and standard UTF-8 string
+    conversion. Note: Java-authored filter expressions and parameters containing
+    supplementary Unicode characters above `U+FFFF` (e.g. emoji) currently still reach
+    native code as JNI Modified UTF-8 until `zidl`'s Java JNI string marshaling is
+    updated to standard UTF-8.
+
 ## 2026-12-11
 
 - Broker topic/partition candidates: `discovery.broker.view =
