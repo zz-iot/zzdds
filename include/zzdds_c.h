@@ -30,6 +30,13 @@ typedef int (*zzdds_compute_key_hash_fn)(const uint8_t *payload, size_t len, uin
  *   3 = f32     (f valid)
  *   4 = f64     (f valid)
  *   5 = f128    (f128_bytes[16] valid — big-endian IEEE 754 binary128) */
+#define ZZDDS_FILTER_KIND_STRING 0
+#define ZZDDS_FILTER_KIND_I64    1
+#define ZZDDS_FILTER_KIND_U64    2
+#define ZZDDS_FILTER_KIND_F32    3
+#define ZZDDS_FILTER_KIND_F64    4
+#define ZZDDS_FILTER_KIND_F128   5
+
 typedef struct zzdds_filter_value {
     int kind;
     int64_t i;

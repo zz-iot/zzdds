@@ -405,6 +405,54 @@ test "eval: UTF-8 string equality and LIKE underscore on multi-byte codepoints" 
     try testing.expect(filter.eval(ast_like, mock.accessor(), &.{}));
 }
 
+test "eval: cross-type numeric comparisons (u64/i64/f32/f64/f128/param/float literal)" {
+    const alloc = testing.allocator;
+    const fields = [_]FieldEntry{
+        .{ .name = "i", .value = .{ .int = 9007199254740993 } },
+        .{ .name = "neg", .value = .{ .int = -5 } },
+        .{ .name = "u", .value = .{ .uint = 42 } },
+        .{ .name = "f32v", .value = .{ .float32 = 42.0 } },
+        .{ .name = "f64v", .value = .{ .float = 9007199254740992.0 } },
+        .{ .name = "f64small", .value = .{ .float = 42.0 } },
+        .{ .name = "f128v", .value = .{ .float128 = 42.0 } },
+    };
+    const mock = MockAccessor{ .fields = &fields };
+
+    // uint on left vs int on right (both negative and positive)
+    const u_gt_neg = (try filter.parse(alloc, "u > neg")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, u_gt_neg);
+    try testing.expect(filter.eval(u_gt_neg, mock.accessor(), &.{}));
+
+    const u_lt_i = (try filter.parse(alloc, "u < i")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, u_lt_i);
+    try testing.expect(filter.eval(u_lt_i, mock.accessor(), &.{}));
+
+    // f64 vs i64 above 2^53 (exact via f128 promotion)
+    const f64_lt_i = (try filter.parse(alloc, "f64v < i")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, f64_lt_i);
+    try testing.expect(filter.eval(f64_lt_i, mock.accessor(), &.{}));
+
+    // f64 vs float literal and string param
+    const f64_eq_lit = (try filter.parse(alloc, "f64small = 42.0 AND f64small = %0")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, f64_eq_lit);
+    try testing.expect(filter.eval(f64_eq_lit, mock.accessor(), &.{"42.0"}));
+
+    // int vs decimal param, param on left vs int on right (integer & decimal), and int vs float literal
+    const int_param_mix = (try filter.parse(alloc, "u > %0 AND %1 = u AND %0 < u AND u < 42.5")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, int_param_mix);
+    try testing.expect(filter.eval(int_param_mix, mock.accessor(), &.{ "41.5", "42" }));
+
+    // f128 vs int, uint, f32, f64
+    const f128_cross = (try filter.parse(alloc, "f128v > neg AND f128v = u AND f128v = f32v AND f128v = f64small")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, f128_cross);
+    try testing.expect(filter.eval(f128_cross, mock.accessor(), &.{}));
+
+    // f32 vs int, uint, f64
+    const f32_cross = (try filter.parse(alloc, "f32v > neg AND f32v = u AND f32v = f64small")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, f32_cross);
+    try testing.expect(filter.eval(f32_cross, mock.accessor(), &.{}));
+}
+
 test "eval: LIKE wildcard matching" {
     const alloc = testing.allocator;
     const ast = (try filter.parse(alloc, "name LIKE 'foo%'")) orelse return error.NullAst;

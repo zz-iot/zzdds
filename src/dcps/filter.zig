@@ -709,27 +709,26 @@ fn asNumeric128(v: EvalValue) ?f128 {
     };
 }
 
-/// Coerce an EvalValue to f64 for numeric comparison.
-/// Parameters stored as strings are parsed if they look like numbers.
+/// Coerce an EvalValue to f64 for numeric comparison (called only after
+/// f128, f32, and f64-vs-int/uint cases have already been handled).
 fn asNumeric64(v: EvalValue) ?f64 {
     return switch (v) {
-        .int => |i| @floatFromInt(i),
-        .uint => |u| @floatFromInt(u),
-        .float32 => |f| @floatCast(f),
         .float => |f| f,
-        .float128 => |f| @floatCast(f),
         .string, .float_literal => |s| std.fmt.parseFloat(f64, s) catch null,
+        else => unreachable,
     };
 }
 
+/// Coerce an EvalValue to f32 for numeric comparison (called only after
+/// f128 has already been handled).
 fn asNumeric32(v: EvalValue) ?f32 {
     return switch (v) {
         .int => |i| @floatFromInt(i),
         .uint => |u| @floatFromInt(u),
         .float32 => |f| f,
         .float => |f| @floatCast(f),
-        .float128 => |f| @floatCast(f),
         .string, .float_literal => |s| std.fmt.parseFloat(f32, s) catch null,
+        .float128 => unreachable,
     };
 }
 
