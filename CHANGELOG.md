@@ -19,10 +19,18 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   - Exact 64-bit signed/unsigned integer comparisons (including values above `2^53`,
     unsigned literals above `INT64_MAX`, and mixed signed/unsigned comparisons without
     `f64` coercion or sign wrap), lossless IEEE 754 `binary128` (`f128`) comparisons,
-    precision-preserving inline float literals, and UTF-8 codepoint-aware `LIKE '_'`
+    precision-preserving inline float literals, and UTF-8 codepoint-aware `LIKE` (`%`/`_`)
     matching (supporting `wstring` fields transcoded to UTF-8).
+  - **Behavior change**: Comparing two string values (including a string field against a
+    string literal or `%n` parameter) now always compares as text rather than coercing
+    numeric-looking strings (e.g., `"10" > '9'` and `"007" = '7'` are now false).
   - Updated the Java (JNI), Python (abi3), and Rust runtimes for `u64` (`BigInteger` /
-    Python `int` / `Uint`), `f32`, `Float128`, and standard UTF-8 string conversion.
+    Python `int` / `Uint`), `f32` (Java `Float` and Rust `Float32`; Python `float` fields
+    continue to be compared at `f64` precision), `Float128`, and standard UTF-8 string
+    conversion. Note: Java-authored filter expressions and parameters containing
+    supplementary Unicode characters above `U+FFFF` (e.g. emoji) currently still reach
+    native code as JNI Modified UTF-8 until `zidl`'s Java JNI string marshaling is
+    updated to standard UTF-8.
 
 ## 2026-12-11
 

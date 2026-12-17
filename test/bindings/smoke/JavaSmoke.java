@@ -755,6 +755,15 @@ public class JavaSmoke {
             if ("w".equals(name)) return "caf\u00e9";
             return null;
         }), "cftMatchSample distinguishes Float128 1.0 from 1.0 + 2^-112");
+        boolean accessorThrew = false;
+        try {
+            io.zzdds.runtime.ZzddsRuntime.cftMatchSample(cft, name -> {
+                throw new IllegalStateException("boom");
+            });
+        } catch (IllegalStateException ex) {
+            accessorThrew = "boom".equals(ex.getMessage());
+        }
+        check(accessorThrew, "cftMatchSample propagates exception thrown by FieldAccessor");
         check(dpReader.delete_contentfilteredtopic(cft) == 0, "delete_contentfilteredtopic() rc == 0");
         System.out.println("  ContentFilteredTopic.set_filter_expression: OK");
 

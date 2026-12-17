@@ -84,6 +84,14 @@ pub const ScratchPool = struct {
 /// Relational operator.
 pub const RelOp = enum { eq, ne, lt, le, gt, ge, like };
 
+/// Pre-parsed floating-point literal values at each supported precision,
+/// avoiding both per-sample re-parsing and double-rounding.
+pub const FloatLiteral = struct {
+    f32_val: f32,
+    f64_val: f64,
+    f128_val: f128,
+};
+
 /// One side of a comparison or a BETWEEN range bound.
 pub const Operand = union(enum) {
     /// Dot-separated field name; borrows from the filter expression string.
@@ -92,9 +100,8 @@ pub const Operand = union(enum) {
     param: u8,
     /// Inline literal value.
     literal: FilterValue,
-    /// Inline floating-point literal text, parsed at the peer field's precision
-    /// (f32 / f64 / f128) during evaluation to avoid premature rounding.
-    float_literal: []const u8,
+    /// Inline floating-point literal, pre-parsed at f32 / f64 / f128 precision.
+    float_literal: FloatLiteral,
 };
 
 /// A node in the parsed filter expression AST.
@@ -490,8 +497,14 @@ const Parser = struct {
                 }
             },
             .float => blk: {
-                _ = std.fmt.parseFloat(f128, t.text) catch return error.ParseError;
-                break :blk .{ .float_literal = t.text };
+                const f128_val = std.fmt.parseFloat(f128, t.text) catch return error.ParseError;
+                const f64_val = std.fmt.parseFloat(f64, t.text) catch return error.ParseError;
+                const f32_val = std.fmt.parseFloat(f32, t.text) catch return error.ParseError;
+                break :blk .{ .float_literal = .{
+                    .f32_val = f32_val,
+                    .f64_val = f64_val,
+                    .f128_val = f128_val,
+                } };
             },
             // Strip the surrounding single quotes.
             .string => blk: {
@@ -526,7 +539,7 @@ const EvalValue = union(enum) {
     float32: f32,
     float: f64,
     float128: f128,
-    float_literal: []const u8,
+    float_literal: FloatLiteral,
 
     fn fromFilterValue(v: FilterValue) EvalValue {
         return switch (v) {
@@ -705,7 +718,8 @@ fn asNumeric128(v: EvalValue) ?f128 {
         .float32 => |f| @floatCast(f),
         .float => |f| @floatCast(f),
         .float128 => |f| f,
-        .string, .float_literal => |s| std.fmt.parseFloat(f128, s) catch null,
+        .float_literal => |fl| fl.f128_val,
+        .string => |s| std.fmt.parseFloat(f128, s) catch null,
     };
 }
 
@@ -714,7 +728,8 @@ fn asNumeric128(v: EvalValue) ?f128 {
 fn asNumeric64(v: EvalValue) ?f64 {
     return switch (v) {
         .float => |f| f,
-        .string, .float_literal => |s| std.fmt.parseFloat(f64, s) catch null,
+        .float_literal => |fl| fl.f64_val,
+        .string => |s| std.fmt.parseFloat(f64, s) catch null,
         else => unreachable,
     };
 }
@@ -727,7 +742,8 @@ fn asNumeric32(v: EvalValue) ?f32 {
         .uint => |u| @floatFromInt(u),
         .float32 => |f| f,
         .float => |f| @floatCast(f),
-        .string, .float_literal => |s| std.fmt.parseFloat(f32, s) catch null,
+        .float_literal => |fl| fl.f32_val,
+        .string => |s| std.fmt.parseFloat(f32, s) catch null,
         .float128 => unreachable,
     };
 }
@@ -739,6 +755,15 @@ fn asString(v: EvalValue) ?[]const u8 {
     };
 }
 
+/// Byte length of the next valid UTF-8 codepoint at `s[0..]`, or 1 if `s`
+/// does not begin with a valid UTF-8 sequence.
+fn nextUtf8CharLen(s: []const u8) usize {
+    const len = std.unicode.utf8ByteSequenceLength(s[0]) catch return 1;
+    if (len > s.len) return 1;
+    _ = std.unicode.utf8Decode(s[0..len]) catch return 1;
+    return len;
+}
+
 /// SQL LIKE pattern matching.  `%` matches any sequence of characters;
 /// `_` matches exactly one UTF-8 codepoint (or one byte if invalid UTF-8).
 /// Case-sensitive.
@@ -747,18 +772,17 @@ fn matchLike(pattern: []const u8, value: []const u8) bool {
     if (pattern[0] == '%') {
         // `%` at end of pattern matches the rest of value.
         if (pattern.len == 1) return true;
-        // Try matching remainder of pattern against every suffix of value.
+        // Try matching remainder of pattern at every UTF-8 character boundary.
         var i: usize = 0;
-        while (i <= value.len) : (i += 1) {
+        while (true) {
             if (matchLike(pattern[1..], value[i..])) return true;
+            if (i == value.len) return false;
+            i += nextUtf8CharLen(value[i..]);
         }
-        return false;
     }
     if (value.len == 0) return false;
     if (pattern[0] == '_') {
-        const cp_len: usize = std.unicode.utf8ByteSequenceLength(value[0]) catch 1;
-        const step = @min(cp_len, value.len);
-        return matchLike(pattern[1..], value[step..]);
+        return matchLike(pattern[1..], value[nextUtf8CharLen(value)..]);
     }
     if (pattern[0] == value[0]) {
         return matchLike(pattern[1..], value[1..]);

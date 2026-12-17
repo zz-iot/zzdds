@@ -392,17 +392,46 @@ test "eval: lossless float128 comparisons beyond f64 precision" {
     try testing.expect(!filter.eval(ast_param, (MockAccessor{ .fields = &f_one }).accessor(), &.{"1.0"}));
 }
 
-test "eval: UTF-8 string equality and LIKE underscore on multi-byte codepoints" {
+test "eval: UTF-8 string equality and LIKE wildcards on multi-byte and invalid UTF-8" {
     const alloc = testing.allocator;
     const ast_eq = (try filter.parse(alloc, "w = 'café😀'")) orelse return error.NullAst;
     defer filter.freeAst(alloc, ast_eq);
     const ast_like = (try filter.parse(alloc, "w LIKE 'caf__'")) orelse return error.NullAst;
     defer filter.freeAst(alloc, ast_like);
+    const ast_pct_two = (try filter.parse(alloc, "w LIKE '%__'")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_pct_two);
+    const ast_pct_three = (try filter.parse(alloc, "w LIKE '%___'")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_pct_three);
+    const ast_bad_utf8 = (try filter.parse(alloc, "w LIKE '_a'")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_bad_utf8);
 
     const fields = [_]FieldEntry{.{ .name = "w", .value = .{ .string = "café😀" } }};
     const mock = MockAccessor{ .fields = &fields };
     try testing.expect(filter.eval(ast_eq, mock.accessor(), &.{}));
     try testing.expect(filter.eval(ast_like, mock.accessor(), &.{}));
+
+    // `%` must not split multi-byte UTF-8 characters.
+    const cjk = [_]FieldEntry{.{ .name = "w", .value = .{ .string = "日" } }};
+    try testing.expect(!filter.eval(ast_pct_two, (MockAccessor{ .fields = &cjk }).accessor(), &.{}));
+    const emoji = [_]FieldEntry{.{ .name = "w", .value = .{ .string = "😀" } }};
+    try testing.expect(!filter.eval(ast_pct_three, (MockAccessor{ .fields = &emoji }).accessor(), &.{}));
+
+    // Invalid UTF-8 lead byte followed by ASCII 'a' consumes only 1 byte for `_`.
+    const invalid = [_]FieldEntry{.{ .name = "w", .value = .{ .string = "\xC3a" } }};
+    try testing.expect(filter.eval(ast_bad_utf8, (MockAccessor{ .fields = &invalid }).accessor(), &.{}));
+}
+
+test "eval: numeric-looking strings compare lexicographically as text" {
+    const alloc = testing.allocator;
+    const ast_gt = (try filter.parse(alloc, "s > '9'")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_gt);
+    const ast_eq = (try filter.parse(alloc, "s = '7'")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_eq);
+
+    const ten = [_]FieldEntry{.{ .name = "s", .value = .{ .string = "10" } }};
+    try testing.expect(!filter.eval(ast_gt, (MockAccessor{ .fields = &ten }).accessor(), &.{}));
+    const padded = [_]FieldEntry{.{ .name = "s", .value = .{ .string = "007" } }};
+    try testing.expect(!filter.eval(ast_eq, (MockAccessor{ .fields = &padded }).accessor(), &.{}));
 }
 
 test "eval: cross-type numeric comparisons (u64/i64/f32/f64/f128/param/float literal)" {

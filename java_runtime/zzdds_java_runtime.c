@@ -1110,6 +1110,8 @@ typedef struct {
 static bool zzdds_java_cft_get(void *ctx_v, const char *field, size_t field_len, zzdds_filter_value *out) {
     zzdds_java_cft_ctx *ctx = (zzdds_java_cft_ctx *)ctx_v;
     JNIEnv *env = ctx->env;
+    /* If a previous field lookup already threw, do not call back into Java. */
+    if ((*env)->ExceptionCheck(env)) return false;
 
     char field_buf[128];
     if (field_len >= sizeof(field_buf)) return false;
@@ -1119,11 +1121,13 @@ static bool zzdds_java_cft_get(void *ctx_v, const char *field, size_t field_len,
     jstring jfield = (*env)->NewStringUTF(env, field_buf);
     jobject result = (*env)->CallObjectMethod(env, ctx->accessor, ctx->get_mid, jfield);
     (*env)->DeleteLocalRef(env, jfield);
-    if (result == NULL || (*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
+    /* Leave any accessor exception pending so cftMatchSample propagates it
+     * to the Java caller after releasing kept byte arrays. */
+    if ((*env)->ExceptionCheck(env)) {
         if (result != NULL) (*env)->DeleteLocalRef(env, result);
         return false;
     }
+    if (result == NULL) return false;
 
     jbyteArray kept_arr = NULL;
     jbyte *kept_ptr = NULL;
