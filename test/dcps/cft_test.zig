@@ -311,6 +311,100 @@ test "eval: float32 field coerces decimal parameter to field precision" {
     try testing.expect(!filter.eval(ast, mock.accessor(), &.{"3.14"}));
 }
 
+test "eval: float32 field matches inline decimal literal at field precision" {
+    const alloc = testing.allocator;
+    const ast = (try filter.parse(alloc, "value = 3.14159")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast);
+    const fields = [_]FieldEntry{.{ .name = "value", .value = .{ .float32 = 3.14159 } }};
+    const mock = MockAccessor{ .fields = &fields };
+    try testing.expect(filter.eval(ast, mock.accessor(), &.{}));
+}
+
+test "eval: exact i64 comparison above 2^53" {
+    const alloc = testing.allocator;
+    const ast_lit = (try filter.parse(alloc, "big = 9007199254740993")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_lit);
+    const ast_param = (try filter.parse(alloc, "big = %0")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_param);
+
+    const exact = [_]FieldEntry{.{ .name = "big", .value = .{ .int = 9007199254740993 } }};
+    const off_by_one = [_]FieldEntry{.{ .name = "big", .value = .{ .int = 9007199254740992 } }};
+    try testing.expect(filter.eval(ast_lit, (MockAccessor{ .fields = &exact }).accessor(), &.{}));
+    try testing.expect(!filter.eval(ast_lit, (MockAccessor{ .fields = &off_by_one }).accessor(), &.{}));
+    try testing.expect(filter.eval(ast_param, (MockAccessor{ .fields = &exact }).accessor(), &.{"9007199254740993"}));
+    try testing.expect(!filter.eval(ast_param, (MockAccessor{ .fields = &off_by_one }).accessor(), &.{"9007199254740993"}));
+}
+
+test "eval: exact u64 comparison above INT64_MAX" {
+    const alloc = testing.allocator;
+    const ast_lit = (try filter.parse(alloc, "u = 18446744073709551615")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_lit);
+    const ast_param = (try filter.parse(alloc, "u = %0")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_param);
+
+    const max_u = [_]FieldEntry{.{ .name = "u", .value = .{ .uint = std.math.maxInt(u64) } }};
+    const prev_u = [_]FieldEntry{.{ .name = "u", .value = .{ .uint = std.math.maxInt(u64) - 1 } }};
+    try testing.expect(filter.eval(ast_lit, (MockAccessor{ .fields = &max_u }).accessor(), &.{}));
+    try testing.expect(!filter.eval(ast_lit, (MockAccessor{ .fields = &prev_u }).accessor(), &.{}));
+    try testing.expect(filter.eval(ast_param, (MockAccessor{ .fields = &max_u }).accessor(), &.{"18446744073709551615"}));
+    try testing.expect(!filter.eval(ast_param, (MockAccessor{ .fields = &prev_u }).accessor(), &.{"18446744073709551615"}));
+}
+
+test "eval: mixed signed i64 and unsigned u64 comparisons" {
+    const alloc = testing.allocator;
+    const ast_lt = (try filter.parse(alloc, "s < u")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_lt);
+    const ast_eq = (try filter.parse(alloc, "s = u")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_eq);
+
+    // Negative signed < large unsigned (no unsigned wrap)
+    const neg_vs_max = [_]FieldEntry{
+        .{ .name = "s", .value = .{ .int = -1 } },
+        .{ .name = "u", .value = .{ .uint = std.math.maxInt(u64) } },
+    };
+    try testing.expect(filter.eval(ast_lt, (MockAccessor{ .fields = &neg_vs_max }).accessor(), &.{}));
+    try testing.expect(!filter.eval(ast_eq, (MockAccessor{ .fields = &neg_vs_max }).accessor(), &.{}));
+
+    // Positive signed == unsigned
+    const same = [_]FieldEntry{
+        .{ .name = "s", .value = .{ .int = 42 } },
+        .{ .name = "u", .value = .{ .uint = 42 } },
+    };
+    try testing.expect(!filter.eval(ast_lt, (MockAccessor{ .fields = &same }).accessor(), &.{}));
+    try testing.expect(filter.eval(ast_eq, (MockAccessor{ .fields = &same }).accessor(), &.{}));
+}
+
+test "eval: lossless float128 comparisons beyond f64 precision" {
+    const alloc = testing.allocator;
+    const ast_lit = (try filter.parse(alloc, "ld = 1.0000000000000000000000001")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_lit);
+    const ast_param = (try filter.parse(alloc, "ld > %0")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_param);
+
+    const exact_val: f128 = try std.fmt.parseFloat(f128, "1.0000000000000000000000001");
+    const one: f128 = 1.0;
+    const f_exact = [_]FieldEntry{.{ .name = "ld", .value = .{ .float128 = exact_val } }};
+    const f_one = [_]FieldEntry{.{ .name = "ld", .value = .{ .float128 = one } }};
+
+    try testing.expect(filter.eval(ast_lit, (MockAccessor{ .fields = &f_exact }).accessor(), &.{}));
+    try testing.expect(!filter.eval(ast_lit, (MockAccessor{ .fields = &f_one }).accessor(), &.{}));
+    try testing.expect(filter.eval(ast_param, (MockAccessor{ .fields = &f_exact }).accessor(), &.{"1.0"}));
+    try testing.expect(!filter.eval(ast_param, (MockAccessor{ .fields = &f_one }).accessor(), &.{"1.0"}));
+}
+
+test "eval: UTF-8 string equality and LIKE underscore on multi-byte codepoints" {
+    const alloc = testing.allocator;
+    const ast_eq = (try filter.parse(alloc, "w = 'café😀'")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_eq);
+    const ast_like = (try filter.parse(alloc, "w LIKE 'caf__'")) orelse return error.NullAst;
+    defer filter.freeAst(alloc, ast_like);
+
+    const fields = [_]FieldEntry{.{ .name = "w", .value = .{ .string = "café😀" } }};
+    const mock = MockAccessor{ .fields = &fields };
+    try testing.expect(filter.eval(ast_eq, mock.accessor(), &.{}));
+    try testing.expect(filter.eval(ast_like, mock.accessor(), &.{}));
+}
+
 test "eval: LIKE wildcard matching" {
     const alloc = testing.allocator;
     const ast = (try filter.parse(alloc, "name LIKE 'foo%'")) orelse return error.NullAst;

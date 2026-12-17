@@ -734,6 +734,27 @@ public class JavaSmoke {
                   == Dcps.DDS.RETCODE_BAD_PARAMETER.value,
               "malformed expression rejected with BAD_PARAMETER");
         check("id < %0".equals(cft.get_filter_expression()), "rejected expression left the filter unchanged");
+        check(zCft.set_filter_expression(
+            "u = 18446744073709551615 AND f32 = 3.14159 AND ld > 1.0 AND w = 'caf\u00e9'",
+            java.util.Collections.emptyList()) == 0,
+            "set_filter_expression() with u64/f32/f128/UTF-8 rc == 0");
+        io.zidl.cdr.Float128 onePlusEps = new io.zidl.cdr.Float128(0x3fff000000000000L, 1L);
+        io.zidl.cdr.Float128 exactOne = new io.zidl.cdr.Float128(0x3fff000000000000L, 0L);
+        java.math.BigInteger u64Max = new java.math.BigInteger("18446744073709551615");
+        check(io.zzdds.runtime.ZzddsRuntime.cftMatchSample(cft, name -> {
+            if ("u".equals(name)) return u64Max;
+            if ("f32".equals(name)) return Float.valueOf(3.14159f);
+            if ("ld".equals(name)) return onePlusEps;
+            if ("w".equals(name)) return "caf\u00e9";
+            return null;
+        }), "cftMatchSample matches BigInteger u64, Float f32, lossless Float128, and UTF-8 string");
+        check(!io.zzdds.runtime.ZzddsRuntime.cftMatchSample(cft, name -> {
+            if ("u".equals(name)) return u64Max;
+            if ("f32".equals(name)) return Float.valueOf(3.14159f);
+            if ("ld".equals(name)) return exactOne;
+            if ("w".equals(name)) return "caf\u00e9";
+            return null;
+        }), "cftMatchSample distinguishes Float128 1.0 from 1.0 + 2^-112");
         check(dpReader.delete_contentfilteredtopic(cft) == 0, "delete_contentfilteredtopic() rc == 0");
         System.out.println("  ContentFilteredTopic.set_filter_expression: OK");
 

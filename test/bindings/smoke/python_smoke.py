@@ -379,6 +379,30 @@ def main() -> int:
         ),
         "cft_match_sample keeps multiple temporary strings alive (unequal)",
     )
+    from zidl_cdr import Float128
+    cft_types = dp_r.create_contentfilteredtopic(
+        "PySmokeCftTypes",
+        topic_r,
+        "u = 18446744073709551615 AND ld > 1.0 AND w = 'café😀'",
+        [],
+    )
+    check(cft_types is not None, "created extended-types CFT")
+    one_plus_eps = Float128.from_bits((0x3fff000000000000 << 64) | 1)
+    exact_one = Float128.from_bits(0x3fff000000000000 << 64)
+    check(
+        runtime.cft_match_sample(
+            cft_types,
+            lambda f: {"u": (1 << 64) - 1, "ld": one_plus_eps, "w": "café😀"}.get(f),
+        ),
+        "cft_match_sample matches u64, lossless Float128, and UTF-8 string",
+    )
+    check(
+        not runtime.cft_match_sample(
+            cft_types,
+            lambda f: {"u": (1 << 64) - 1, "ld": exact_one, "w": "café😀"}.get(f),
+        ),
+        "cft_match_sample distinguishes Float128 1.0 from 1.0 + 2^-112",
+    )
 
     # ── 6. Throwing child listener through notify_datareaders ─────────────────
     fc_w_topic = dp_w.create_topic("PySmokeFailChild", "BindingSmokeStatus", None, None, 0)

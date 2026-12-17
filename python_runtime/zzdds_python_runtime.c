@@ -237,21 +237,33 @@ static int py_ts_process_sample(void *raw, const uint8_t *payload, size_t len, i
 static bool py_fill_filter_value(PyObject *val, zzdds_filter_value *out, uint8_t *scratch, size_t scratch_len) {
     if (!val || val == Py_None) return false;
     if (PyBool_Check(val)) {
-        out->kind = 0;
+        out->kind = 1;
         out->i = (val == Py_True) ? 1 : 0;
         return true;
     }
     if (PyLong_Check(val)) {
         long long v = PyLong_AsLongLong(val);
-        if (PyErr_Occurred()) { PyErr_Clear(); return false; }
-        out->kind = 0;
-        out->i = (int64_t)v;
-        return true;
+        if (!PyErr_Occurred()) {
+            out->kind = 1;
+            out->i = (int64_t)v;
+            return true;
+        }
+        if (PyErr_ExceptionMatches(PyExc_OverflowError)) {
+            PyErr_Clear();
+            unsigned long long u = PyLong_AsUnsignedLongLong(val);
+            if (!PyErr_Occurred()) {
+                out->kind = 2;
+                out->u = (uint64_t)u;
+                return true;
+            }
+        }
+        PyErr_Clear();
+        return false;
     }
     if (PyFloat_Check(val)) {
         double d = PyFloat_AsDouble(val);
         if (PyErr_Occurred()) { PyErr_Clear(); return false; }
-        out->kind = 1;
+        out->kind = 4;
         out->f = d;
         return true;
     }
@@ -262,15 +274,37 @@ static bool py_fill_filter_value(PyObject *val, zzdds_filter_value *out, uint8_t
         if (scratch) {
             if ((size_t)slen > scratch_len) return false;
             if (slen > 0) memcpy(scratch, s, (size_t)slen);
-            out->kind = 2;
+            out->kind = 0;
             out->s_ptr = scratch;
             out->s_len = (size_t)slen;
             return true;
         }
-        out->kind = 2;
+        out->kind = 0;
         out->s_ptr = (const uint8_t *)s;
         out->s_len = (size_t)slen;
         return true;
+    }
+    if (PyBytes_Check(val) && PyBytes_Size(val) == 16) {
+        static PyObject *f128_cls = NULL;
+        if (!f128_cls) {
+            PyObject *mod = PyImport_ImportModule("zidl_cdr");
+            if (mod) {
+                f128_cls = PyObject_GetAttrString(mod, "Float128");
+                Py_DECREF(mod);
+            }
+            if (!f128_cls) PyErr_Clear();
+        }
+        if (f128_cls) {
+            int is_f128 = PyObject_IsInstance(val, f128_cls);
+            if (is_f128 == 1) {
+                const char *raw = PyBytes_AsString(val);
+                if (!raw) { PyErr_Clear(); return false; }
+                memcpy(out->f128_bytes, raw, 16);
+                out->kind = 5;
+                return true;
+            }
+            if (is_f128 < 0) PyErr_Clear();
+        }
     }
     return false;
 }

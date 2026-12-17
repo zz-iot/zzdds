@@ -26,9 +26,23 @@ pub const TIME_INVALID: DDS::Time_t = DDS::Time_t {
 struct ZzddsFilterValue {
     kind: c_int,
     i: i64,
+    u: u64,
     f: f64,
+    f128_bytes: [u8; 16],
     s_ptr: *const u8,
     s_len: usize,
+}
+
+impl ZzddsFilterValue {
+    const ZERO: Self = Self {
+        kind: 0,
+        i: 0,
+        u: 0,
+        f: 0.0,
+        f128_bytes: [0u8; 16],
+        s_ptr: ::core::ptr::null(),
+        s_len: 0,
+    };
 }
 
 type ZzddsComputeKeyHashFn =
@@ -444,46 +458,6 @@ unsafe fn write_filter_value_into_scratch(
     scratch_len: usize,
 ) -> bool {
     match fv {
-        FilterFieldValue::Bool(b) => {
-            *out = ZzddsFilterValue {
-                kind: 0,
-                i: if b { 1 } else { 0 },
-                f: 0.0,
-                s_ptr: ::core::ptr::null(),
-                s_len: 0,
-            };
-            true
-        }
-        FilterFieldValue::Int(i) => {
-            *out = ZzddsFilterValue {
-                kind: 0,
-                i,
-                f: 0.0,
-                s_ptr: ::core::ptr::null(),
-                s_len: 0,
-            };
-            true
-        }
-        FilterFieldValue::Uint(u) => {
-            *out = ZzddsFilterValue {
-                kind: 0,
-                i: u as i64,
-                f: 0.0,
-                s_ptr: ::core::ptr::null(),
-                s_len: 0,
-            };
-            true
-        }
-        FilterFieldValue::Float(f) => {
-            *out = ZzddsFilterValue {
-                kind: 1,
-                i: 0,
-                f,
-                s_ptr: ::core::ptr::null(),
-                s_len: 0,
-            };
-            true
-        }
         FilterFieldValue::String(s) => {
             let bytes = s.as_bytes();
             if bytes.len() > scratch_len || (!bytes.is_empty() && scratch.is_null()) {
@@ -493,11 +467,58 @@ unsafe fn write_filter_value_into_scratch(
                 ::core::ptr::copy_nonoverlapping(bytes.as_ptr(), scratch, bytes.len());
             }
             *out = ZzddsFilterValue {
-                kind: 2,
-                i: 0,
-                f: 0.0,
+                kind: 0,
                 s_ptr: if bytes.is_empty() { ::core::ptr::null() } else { scratch },
                 s_len: bytes.len(),
+                ..ZzddsFilterValue::ZERO
+            };
+            true
+        }
+        FilterFieldValue::Bool(b) => {
+            *out = ZzddsFilterValue {
+                kind: 1,
+                i: if b { 1 } else { 0 },
+                ..ZzddsFilterValue::ZERO
+            };
+            true
+        }
+        FilterFieldValue::Int(i) => {
+            *out = ZzddsFilterValue {
+                kind: 1,
+                i,
+                ..ZzddsFilterValue::ZERO
+            };
+            true
+        }
+        FilterFieldValue::Uint(u) => {
+            *out = ZzddsFilterValue {
+                kind: 2,
+                u,
+                ..ZzddsFilterValue::ZERO
+            };
+            true
+        }
+        FilterFieldValue::Float32(f) => {
+            *out = ZzddsFilterValue {
+                kind: 3,
+                f: f as f64,
+                ..ZzddsFilterValue::ZERO
+            };
+            true
+        }
+        FilterFieldValue::Float(f) => {
+            *out = ZzddsFilterValue {
+                kind: 4,
+                f,
+                ..ZzddsFilterValue::ZERO
+            };
+            true
+        }
+        FilterFieldValue::Float128(v) => {
+            *out = ZzddsFilterValue {
+                kind: 5,
+                f128_bytes: v.0,
+                ..ZzddsFilterValue::ZERO
             };
             true
         }
@@ -1942,32 +1963,39 @@ where
             return false;
         };
         match val {
-            FilterFieldValue::Bool(b) => {
-                *out = ZzddsFilterValue { kind: 0, i: if b { 1 } else { 0 }, f: 0.0, s_ptr: ::core::ptr::null(), s_len: 0 };
-                true
-            }
-            FilterFieldValue::Int(i) => {
-                *out = ZzddsFilterValue { kind: 0, i, f: 0.0, s_ptr: ::core::ptr::null(), s_len: 0 };
-                true
-            }
-            FilterFieldValue::Uint(u) => {
-                *out = ZzddsFilterValue { kind: 0, i: u as i64, f: 0.0, s_ptr: ::core::ptr::null(), s_len: 0 };
-                true
-            }
-            FilterFieldValue::Float(f) => {
-                *out = ZzddsFilterValue { kind: 1, i: 0, f, s_ptr: ::core::ptr::null(), s_len: 0 };
-                true
-            }
             FilterFieldValue::String(s) => {
                 ctx.kept_strings.push(s);
                 let stored = ctx.kept_strings.last().unwrap().as_bytes();
                 *out = ZzddsFilterValue {
-                    kind: 2,
-                    i: 0,
-                    f: 0.0,
+                    kind: 0,
                     s_ptr: if stored.is_empty() { ::core::ptr::null() } else { stored.as_ptr() },
                     s_len: stored.len(),
+                    ..ZzddsFilterValue::ZERO
                 };
+                true
+            }
+            FilterFieldValue::Bool(b) => {
+                *out = ZzddsFilterValue { kind: 1, i: if b { 1 } else { 0 }, ..ZzddsFilterValue::ZERO };
+                true
+            }
+            FilterFieldValue::Int(i) => {
+                *out = ZzddsFilterValue { kind: 1, i, ..ZzddsFilterValue::ZERO };
+                true
+            }
+            FilterFieldValue::Uint(u) => {
+                *out = ZzddsFilterValue { kind: 2, u, ..ZzddsFilterValue::ZERO };
+                true
+            }
+            FilterFieldValue::Float32(f) => {
+                *out = ZzddsFilterValue { kind: 3, f: f as f64, ..ZzddsFilterValue::ZERO };
+                true
+            }
+            FilterFieldValue::Float(f) => {
+                *out = ZzddsFilterValue { kind: 4, f, ..ZzddsFilterValue::ZERO };
+                true
+            }
+            FilterFieldValue::Float128(v) => {
+                *out = ZzddsFilterValue { kind: 5, f128_bytes: v.0, ..ZzddsFilterValue::ZERO };
                 true
             }
         }

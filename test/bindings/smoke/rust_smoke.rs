@@ -759,6 +759,30 @@ fn main() {
             Some(FilterFieldValue::String("right".into()))
         }
     }));
+    let cft_types = dp_r
+        .create_contentfilteredtopic(
+            "RsSmokeCftTypes",
+            &topic_r,
+            "u = 18446744073709551615 AND f32 = 3.14159 AND ld > 1.0 AND w = 'café😀'",
+            &Vec::new(),
+        )
+        .expect("cft_types");
+    let one_plus_eps = zidl_cdr::Float128::from_bits((0x3fff_0000_0000_0000u128 << 64) | 1);
+    let exact_one = zidl_cdr::Float128::from_bits(0x3fff_0000_0000_0000u128 << 64);
+    assert!(runtime::cft_match_sample(&cft_types, |f| match f {
+        "u" => Some(FilterFieldValue::Uint(u64::MAX)),
+        "f32" => Some(FilterFieldValue::Float32(3.14159f32)),
+        "ld" => Some(FilterFieldValue::Float128(one_plus_eps)),
+        "w" => Some(FilterFieldValue::String("café😀".into())),
+        _ => None,
+    }));
+    assert!(!runtime::cft_match_sample(&cft_types, |f| match f {
+        "u" => Some(FilterFieldValue::Uint(u64::MAX)),
+        "f32" => Some(FilterFieldValue::Float32(3.14159f32)),
+        "ld" => Some(FilterFieldValue::Float128(exact_one)),
+        "w" => Some(FilterFieldValue::String("café😀".into())),
+        _ => None,
+    }));
     println!("  [5] ContentFilteredTopic automatic filtering & cft_match_sample OK");
 
     // ── 6. Panicking child listener through notify_datareaders ────────────────

@@ -1571,16 +1571,30 @@ pub fn DDS_TopicDescription_as_DDS_MultiTopic(base: ?*anyopaque) callconv(.c) ?*
 // FieldAccessor, translated to a C-callable extern struct/fn pointer pair.
 
 /// Discriminated value returned by a caller-supplied `ZzddsFieldGetFn`.
-/// kind: 0 = int, 1 = float64, 2 = string, 3 = float32.
+/// kind: 0 = string (UTF-8), 1 = i64, 2 = u64, 3 = f32, 4 = f64, 5 = f128 (BE bytes).
 /// A plain extern struct with one field per variant (rather than a real
 /// tagged union) sidesteps any C-ABI union-layout ambiguity across
 /// C/C++/JNI callers.
 pub const ZzddsFilterValue = extern struct {
     kind: c_int = 0,
     i: i64 = 0,
+    u: u64 = 0,
     f: f64 = 0,
+    f128_bytes: [16]u8 = @splat(0),
     s_ptr: ?[*]const u8 = null,
     s_len: usize = 0,
+
+    pub fn toZig(self: ZzddsFilterValue) ?filter_mod.FilterValue {
+        return switch (self.kind) {
+            0 => .{ .string = if (self.s_len == 0) "" else (self.s_ptr orelse return null)[0..self.s_len] },
+            1 => .{ .int = self.i },
+            2 => .{ .uint = self.u },
+            3 => .{ .float32 = @floatCast(self.f) },
+            4 => .{ .float = self.f },
+            5 => .{ .float128 = @bitCast(std.mem.readInt(u128, &self.f128_bytes, .big)) },
+            else => null,
+        };
+    }
 };
 
 /// Resolves a named ShapeType-style field (e.g. "color", "x") to a
@@ -1617,13 +1631,7 @@ pub fn zzdds_cft_match_sample(
             const self: *@This() = @ptrCast(@alignCast(wctx));
             var out: ZzddsFilterValue = .{};
             if (!self.get(self.ctx, field.ptr, field.len, &out)) return null;
-            return switch (out.kind) {
-                0 => filter_mod.FilterValue{ .int = out.i },
-                1 => filter_mod.FilterValue{ .float = out.f },
-                2 => filter_mod.FilterValue{ .string = (out.s_ptr orelse return null)[0..out.s_len] },
-                3 => filter_mod.FilterValue{ .float32 = @floatCast(out.f) },
-                else => null,
-            };
+            return out.toZig();
         }
     };
     var wrap = Wrap{ .ctx = ctx, .get = get };
@@ -2112,7 +2120,7 @@ test "zzdds_cft_match_sample: real filter evaluation through the C ABI" {
         fn get(ctx: ?*anyopaque, field: [*]const u8, field_len: usize, out: *ZzddsFilterValue) callconv(.c) bool {
             const self: *const @This() = @ptrCast(@alignCast(ctx.?));
             if (std.mem.eql(u8, field[0..field_len], "x")) {
-                out.* = .{ .kind = 0, .i = self.x };
+                out.* = .{ .kind = 1, .i = self.x };
                 return true;
             }
             return false;

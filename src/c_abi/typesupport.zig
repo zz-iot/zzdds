@@ -36,13 +36,7 @@ const extensions = @import("extensions.zig");
 pub const ZzddsFilterValue = extensions.ZzddsFilterValue;
 
 fn zzddsFilterValueToZig(v: ZzddsFilterValue) ?filter_mod.FilterValue {
-    return switch (v.kind) {
-        0 => filter_mod.FilterValue{ .int = v.i },
-        1 => filter_mod.FilterValue{ .float = v.f },
-        2 => filter_mod.FilterValue{ .string = (v.s_ptr orelse return null)[0..v.s_len] },
-        3 => filter_mod.FilterValue{ .float32 = @floatCast(v.f) },
-        else => null,
-    };
+    return v.toZig();
 }
 
 /// C-compatible compute_key_hash function type.

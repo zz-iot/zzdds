@@ -574,6 +574,204 @@ static int zzdds_java_compute_key_hash_key_only_ctx(void *ctx_v, const uint8_t *
  * by zzdds_c.h for every ctx-carrying binding alike, so this still copies
  * into it rather than inventing a Java-only shortcut.
  */
+/* Shared Java Object -> zzdds_filter_value conversion used by both
+ * zzdds_java_get_field_from_cdr_ctx (which copies UTF-8 string bytes into
+ * `scratch`) and zzdds_java_cft_get (which pins a UTF-8 jbyteArray in
+ * `kept_arrays`/`kept_bytes` until zzdds_cft_match_sample returns).
+ *
+ * Returns true on a recognized scalar/string/Float128 value; if a string was
+ * converted and `out_kept_array` is non-NULL, `*out_kept_array` / `*out_kept_bytes`
+ * receive the pinned UTF-8 byte array to release after evaluation. */
+static bool zzdds_java_fill_filter_value(
+    JNIEnv *env,
+    jobject result,
+    zzdds_filter_value *out,
+    uint8_t *scratch, size_t scratch_len,
+    jbyteArray *out_kept_array, jbyte **out_kept_bytes)
+{
+    /* Benign race across concurrent first calls (see emitBoxHelper's own
+     * doc comment on this exact pattern): FindClass/GetMethodID are
+     * idempotent, so a redundant lookup is harmless. */
+    static jclass string_cls = NULL, long_cls = NULL, bigint_cls = NULL;
+    static jclass float_cls = NULL, double_cls = NULL, f128_cls = NULL;
+    static jmethodID get_bytes_mid = NULL, long_value_mid = NULL;
+    static jmethodID bigint_signum_mid = NULL, bigint_bitlen_mid = NULL, bigint_long_mid = NULL;
+    static jmethodID float_value_mid = NULL, double_value_mid = NULL;
+    static jfieldID f128_high_fid = NULL, f128_low_fid = NULL;
+    static jobject utf8_charset = NULL;
+
+    if (string_cls == NULL) {
+        jclass local = (*env)->FindClass(env, "java/lang/String");
+        if (local != NULL) {
+            jclass global = (jclass)(*env)->NewGlobalRef(env, local);
+            (*env)->DeleteLocalRef(env, local);
+            get_bytes_mid = (*env)->GetMethodID(env, global, "getBytes", "(Ljava/nio/charset/Charset;)[B");
+            jclass cs_cls = (*env)->FindClass(env, "java/nio/charset/StandardCharsets");
+            if (cs_cls != NULL) {
+                jfieldID utf8_fid = (*env)->GetStaticFieldID(env, cs_cls, "UTF_8", "Ljava/nio/charset/Charset;");
+                if (utf8_fid != NULL) {
+                    jobject cs_local = (*env)->GetStaticObjectField(env, cs_cls, utf8_fid);
+                    if (cs_local != NULL) {
+                        utf8_charset = (*env)->NewGlobalRef(env, cs_local);
+                        (*env)->DeleteLocalRef(env, cs_local);
+                    }
+                }
+                (*env)->DeleteLocalRef(env, cs_cls);
+            }
+            string_cls = global;
+        } else {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    if (long_cls == NULL) {
+        jclass local = (*env)->FindClass(env, "java/lang/Long");
+        if (local != NULL) {
+            jclass global = (jclass)(*env)->NewGlobalRef(env, local);
+            (*env)->DeleteLocalRef(env, local);
+            long_value_mid = (*env)->GetMethodID(env, global, "longValue", "()J");
+            long_cls = global;
+        } else {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    if (bigint_cls == NULL) {
+        jclass local = (*env)->FindClass(env, "java/math/BigInteger");
+        if (local != NULL) {
+            jclass global = (jclass)(*env)->NewGlobalRef(env, local);
+            (*env)->DeleteLocalRef(env, local);
+            bigint_signum_mid = (*env)->GetMethodID(env, global, "signum", "()I");
+            bigint_bitlen_mid = (*env)->GetMethodID(env, global, "bitLength", "()I");
+            bigint_long_mid = (*env)->GetMethodID(env, global, "longValue", "()J");
+            bigint_cls = global;
+        } else {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    if (float_cls == NULL) {
+        jclass local = (*env)->FindClass(env, "java/lang/Float");
+        if (local != NULL) {
+            jclass global = (jclass)(*env)->NewGlobalRef(env, local);
+            (*env)->DeleteLocalRef(env, local);
+            float_value_mid = (*env)->GetMethodID(env, global, "floatValue", "()F");
+            float_cls = global;
+        } else {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    if (double_cls == NULL) {
+        jclass local = (*env)->FindClass(env, "java/lang/Double");
+        if (local != NULL) {
+            jclass global = (jclass)(*env)->NewGlobalRef(env, local);
+            (*env)->DeleteLocalRef(env, local);
+            double_value_mid = (*env)->GetMethodID(env, global, "doubleValue", "()D");
+            double_cls = global;
+        } else {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    if (f128_cls == NULL) {
+        jclass local = (*env)->FindClass(env, "io/zidl/cdr/Float128");
+        if (local != NULL) {
+            jclass global = (jclass)(*env)->NewGlobalRef(env, local);
+            (*env)->DeleteLocalRef(env, local);
+            f128_high_fid = (*env)->GetFieldID(env, global, "high", "J");
+            f128_low_fid = (*env)->GetFieldID(env, global, "low", "J");
+            if (f128_high_fid != NULL && f128_low_fid != NULL) {
+                f128_cls = global;
+            } else {
+                (*env)->ExceptionClear(env);
+                (*env)->DeleteGlobalRef(env, global);
+            }
+        } else {
+            (*env)->ExceptionClear(env);
+        }
+    }
+
+    if (string_cls != NULL && (*env)->IsInstanceOf(env, result, string_cls)) {
+        if (get_bytes_mid == NULL || utf8_charset == NULL) return false;
+        jbyteArray bytes = (jbyteArray)(*env)->CallObjectMethod(env, result, get_bytes_mid, utf8_charset);
+        if ((*env)->ExceptionCheck(env) || bytes == NULL) {
+            (*env)->ExceptionClear(env);
+            return false;
+        }
+        jsize len = (*env)->GetArrayLength(env, bytes);
+        if (len < 0) {
+            (*env)->DeleteLocalRef(env, bytes);
+            return false;
+        }
+        if (scratch != NULL) {
+            if ((size_t)len > scratch_len) {
+                (*env)->DeleteLocalRef(env, bytes);
+                return false;
+            }
+            if (len > 0) (*env)->GetByteArrayRegion(env, bytes, 0, len, (jbyte *)scratch);
+            (*env)->DeleteLocalRef(env, bytes);
+            out->kind = 0;
+            out->s_ptr = scratch;
+            out->s_len = (size_t)len;
+            return true;
+        }
+        if (out_kept_array != NULL && out_kept_bytes != NULL) {
+            jbyte *ptr = (*env)->GetByteArrayElements(env, bytes, NULL);
+            if (ptr == NULL) {
+                (*env)->ExceptionClear(env);
+                (*env)->DeleteLocalRef(env, bytes);
+                return false;
+            }
+            out->kind = 0;
+            out->s_ptr = (const uint8_t *)ptr;
+            out->s_len = (size_t)len;
+            *out_kept_array = bytes;
+            *out_kept_bytes = ptr;
+            return true;
+        }
+        (*env)->DeleteLocalRef(env, bytes);
+        return false;
+    }
+    if (long_cls != NULL && (*env)->IsInstanceOf(env, result, long_cls)) {
+        out->kind = 1;
+        out->i = (int64_t)(*env)->CallLongMethod(env, result, long_value_mid);
+        return true;
+    }
+    if (bigint_cls != NULL && (*env)->IsInstanceOf(env, result, bigint_cls)) {
+        jint signum = (*env)->CallIntMethod(env, result, bigint_signum_mid);
+        jint bitlen = (*env)->CallIntMethod(env, result, bigint_bitlen_mid);
+        if (signum >= 0 && bitlen <= 64) {
+            out->kind = 2;
+            out->u = (uint64_t)(*env)->CallLongMethod(env, result, bigint_long_mid);
+            return true;
+        }
+        if (signum < 0 && bitlen <= 63) {
+            out->kind = 1;
+            out->i = (int64_t)(*env)->CallLongMethod(env, result, bigint_long_mid);
+            return true;
+        }
+        return false;
+    }
+    if (float_cls != NULL && (*env)->IsInstanceOf(env, result, float_cls)) {
+        out->kind = 3;
+        out->f = (double)(*env)->CallFloatMethod(env, result, float_value_mid);
+        return true;
+    }
+    if (double_cls != NULL && (*env)->IsInstanceOf(env, result, double_cls)) {
+        out->kind = 4;
+        out->f = (*env)->CallDoubleMethod(env, result, double_value_mid);
+        return true;
+    }
+    if (f128_cls != NULL && (*env)->IsInstanceOf(env, result, f128_cls)) {
+        uint64_t hi = (uint64_t)(*env)->GetLongField(env, result, f128_high_fid);
+        uint64_t lo = (uint64_t)(*env)->GetLongField(env, result, f128_low_fid);
+        for (int i = 0; i < 8; i++) {
+            int shift = (7 - i) * 8;
+            out->f128_bytes[i] = (uint8_t)(hi >> shift);
+            out->f128_bytes[i + 8] = (uint8_t)(lo >> shift);
+        }
+        out->kind = 5;
+        return true;
+    }
+    return false;
+}
+
 static bool zzdds_java_get_field_from_cdr_ctx(
     void *ctx_v,
     const uint8_t *payload, size_t payload_len,
@@ -587,7 +785,13 @@ static bool zzdds_java_get_field_from_cdr_ctx(
     if (env == NULL) return false;
 
     jbyteArray arr = (*env)->NewByteArray(env, (jsize)payload_len);
-    (*env)->SetByteArrayRegion(env, arr, 0, (jsize)payload_len, (const jbyte *)payload);
+    if (arr == NULL) {
+        (*env)->ExceptionClear(env);
+        return false;
+    }
+    if (payload_len > 0) {
+        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)payload_len, (const jbyte *)payload);
+    }
 
     /* `field`/`field_len` is a non-null-terminated byte range (matches every
      * other binding's get_field_from_cdr contract) -- NewStringUTF needs a
@@ -595,63 +799,27 @@ static bool zzdds_java_get_field_from_cdr_ctx(
      * expression referencing one longer than this never matches any real
      * member anyway, so treating it as "no match" here is harmless. */
     char namebuf[128];
-    if (field_len >= sizeof(namebuf)) return false;
+    if (field_len >= sizeof(namebuf)) {
+        (*env)->DeleteLocalRef(env, arr);
+        return false;
+    }
     memcpy(namebuf, field, field_len);
     namebuf[field_len] = '\0';
     jstring jfield = (*env)->NewStringUTF(env, namebuf);
 
     jobject result = (*env)->CallStaticObjectMethod(env, ctx->cls, ctx->get_field_mid, arr, jfield);
+    (*env)->DeleteLocalRef(env, arr);
+    (*env)->DeleteLocalRef(env, jfield);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
+        if (result != NULL) (*env)->DeleteLocalRef(env, result);
         return false;
     }
     if (result == NULL) return false;
 
-    /* Benign race across concurrent first calls (see emitBoxHelper's own
-     * doc comment on this exact pattern): FindClass/GetMethodID are
-     * idempotent, so a redundant lookup is harmless. */
-    static jclass long_cls = NULL, double_cls = NULL, string_cls = NULL;
-    static jmethodID long_value_mid = NULL, double_value_mid = NULL;
-    if (long_cls == NULL) {
-        jclass local = (*env)->FindClass(env, "java/lang/Long");
-        long_cls = (jclass)(*env)->NewGlobalRef(env, local);
-        long_value_mid = (*env)->GetMethodID(env, long_cls, "longValue", "()J");
-    }
-    if (double_cls == NULL) {
-        jclass local = (*env)->FindClass(env, "java/lang/Double");
-        double_cls = (jclass)(*env)->NewGlobalRef(env, local);
-        double_value_mid = (*env)->GetMethodID(env, double_cls, "doubleValue", "()D");
-    }
-    if (string_cls == NULL) {
-        jclass local = (*env)->FindClass(env, "java/lang/String");
-        string_cls = (jclass)(*env)->NewGlobalRef(env, local);
-    }
-
-    if ((*env)->IsInstanceOf(env, result, long_cls)) {
-        out->kind = 0;
-        out->i = (int64_t)(*env)->CallLongMethod(env, result, long_value_mid);
-        return true;
-    }
-    if ((*env)->IsInstanceOf(env, result, double_cls)) {
-        out->kind = 1;
-        out->f = (*env)->CallDoubleMethod(env, result, double_value_mid);
-        return true;
-    }
-    if ((*env)->IsInstanceOf(env, result, string_cls)) {
-        const char *cs = (*env)->GetStringUTFChars(env, (jstring)result, NULL);
-        size_t len = strlen(cs);
-        if (len > scratch_len) {
-            (*env)->ReleaseStringUTFChars(env, (jstring)result, cs);
-            return false;
-        }
-        memcpy(scratch, cs, len);
-        (*env)->ReleaseStringUTFChars(env, (jstring)result, cs);
-        out->kind = 2;
-        out->s_ptr = scratch;
-        out->s_len = len;
-        return true;
-    }
-    return false;
+    bool ok = zzdds_java_fill_filter_value(env, result, out, scratch, scratch_len, NULL, NULL);
+    (*env)->DeleteLocalRef(env, result);
+    return ok;
 }
 
 /* Called by zzdds core exactly once, when this registration is replaced or
@@ -934,8 +1102,8 @@ typedef struct {
     JNIEnv *env;
     jobject accessor;
     jmethodID get_mid;
-    jstring kept[ZZDDS_JAVA_CFT_MAX_STRINGS];
-    const char *kept_chars[ZZDDS_JAVA_CFT_MAX_STRINGS];
+    jbyteArray kept_arrays[ZZDDS_JAVA_CFT_MAX_STRINGS];
+    jbyte *kept_bytes[ZZDDS_JAVA_CFT_MAX_STRINGS];
     size_t kept_count;
 } zzdds_java_cft_ctx;
 
@@ -943,7 +1111,7 @@ static bool zzdds_java_cft_get(void *ctx_v, const char *field, size_t field_len,
     zzdds_java_cft_ctx *ctx = (zzdds_java_cft_ctx *)ctx_v;
     JNIEnv *env = ctx->env;
 
-    char field_buf[64];
+    char field_buf[128];
     if (field_len >= sizeof(field_buf)) return false;
     memcpy(field_buf, field, field_len);
     field_buf[field_len] = '\0';
@@ -951,33 +1119,31 @@ static bool zzdds_java_cft_get(void *ctx_v, const char *field, size_t field_len,
     jstring jfield = (*env)->NewStringUTF(env, field_buf);
     jobject result = (*env)->CallObjectMethod(env, ctx->accessor, ctx->get_mid, jfield);
     (*env)->DeleteLocalRef(env, jfield);
-    if (result == NULL || (*env)->ExceptionCheck(env)) return false;
-
-    jclass long_cls = (*env)->FindClass(env, "java/lang/Long");
-    if ((*env)->IsInstanceOf(env, result, long_cls)) {
-        jmethodID long_val_mid = (*env)->GetMethodID(env, long_cls, "longValue", "()J");
-        out->kind = 0;
-        out->i = (int64_t)(*env)->CallLongMethod(env, result, long_val_mid);
-        (*env)->DeleteLocalRef(env, result);
-        return true;
-    }
-
-    /* Anything else must be a String -- kept alive (not released) until the
-     * whole zzdds_cft_match_sample call returns, since filter.zig's eval may
-     * still be borrowing out->s_ptr from a prior call at that point. */
-    if (ctx->kept_count >= ZZDDS_JAVA_CFT_MAX_STRINGS) {
-        (*env)->DeleteLocalRef(env, result);
+    if (result == NULL || (*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        if (result != NULL) (*env)->DeleteLocalRef(env, result);
         return false;
     }
-    jstring jstr = (jstring)result;
-    const char *cstr = (*env)->GetStringUTFChars(env, jstr, NULL);
-    out->kind = 2;
-    out->s_ptr = (const uint8_t *)cstr;
-    out->s_len = strlen(cstr);
-    ctx->kept[ctx->kept_count] = jstr;
-    ctx->kept_chars[ctx->kept_count] = cstr;
-    ctx->kept_count++;
-    return true;
+
+    jbyteArray kept_arr = NULL;
+    jbyte *kept_ptr = NULL;
+    bool can_keep = ctx->kept_count < ZZDDS_JAVA_CFT_MAX_STRINGS;
+    bool ok = zzdds_java_fill_filter_value(
+        env,
+        result,
+        out,
+        NULL,
+        0,
+        can_keep ? &kept_arr : NULL,
+        can_keep ? &kept_ptr : NULL
+    );
+    (*env)->DeleteLocalRef(env, result);
+    if (ok && kept_arr != NULL) {
+        ctx->kept_arrays[ctx->kept_count] = kept_arr;
+        ctx->kept_bytes[ctx->kept_count] = kept_ptr;
+        ctx->kept_count++;
+    }
+    return ok;
 }
 
 JNIEXPORT jboolean JNICALL Java_io_zzdds_runtime_ZzddsRuntime_cftMatchSample(
@@ -998,8 +1164,8 @@ JNIEXPORT jboolean JNICALL Java_io_zzdds_runtime_ZzddsRuntime_cftMatchSample(
     bool matched = zzdds_cft_match_sample(c, &ctx, zzdds_java_cft_get);
 
     for (size_t i = 0; i < ctx.kept_count; i++) {
-        (*env)->ReleaseStringUTFChars(env, ctx.kept[i], ctx.kept_chars[i]);
-        (*env)->DeleteLocalRef(env, ctx.kept[i]);
+        (*env)->ReleaseByteArrayElements(env, ctx.kept_arrays[i], ctx.kept_bytes[i], JNI_ABORT);
+        (*env)->DeleteLocalRef(env, ctx.kept_arrays[i]);
     }
     return matched ? JNI_TRUE : JNI_FALSE;
 }
