@@ -670,12 +670,14 @@ pub fn build(b: *std.Build) void {
     });
 
     const gen_smoke_zig = b.addRunArtifact(zidl_exe);
-    gen_smoke_zig.addArgs(&.{ "-b", "zig", "--generate-zzdds-wrappers", "-o" });
+    gen_smoke_zig.addArgs(&.{ "-b", "zig", "--plugin", "zzdds", "--plugin-path" });
+    gen_smoke_zig.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+    gen_smoke_zig.addArg("-o");
     const gen_smoke_zig_dir = gen_smoke_zig.addOutputDirectoryArg("zzdds-binding-smoke-zig");
     gen_smoke_zig.addFileArg(smoke_idl);
 
     const generated_smoke_mod = b.createModule(.{
-        .root_source_file = gen_smoke_zig_dir.path(b, "binding_smoke.zig"),
+        .root_source_file = gen_smoke_zig_dir.path(b, "binding_smoke_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -2608,11 +2610,13 @@ pub fn build(b: *std.Build) void {
         // against the real stack (as c_view_smoke and cpp_view_smoke do).
         const step = b.step("test-zig-view-take", "Check the generated Zig take_view over a live reader");
         const gen = b.addRunArtifact(zidl_exe);
-        gen.addArgs(&.{ "-b", "zig", "--generate-zzdds-wrappers", "--generate-views", "-o" });
+        gen.addArgs(&.{ "-b", "zig", "--plugin", "zzdds", "--plugin-path" });
+        gen.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+        gen.addArgs(&.{ "--generate-views", "-o" });
         const dir = gen.addOutputDirectoryArg("zig-view-smoke");
         gen.addFileArg(b.path("test/bindings/smoke/view_smoke.idl"));
         const view_smoke_mod = b.createModule(.{
-            .root_source_file = dir.path(b, "view_smoke.zig"),
+            .root_source_file = dir.path(b, "view_smoke_zzdds.zig"),
             .target = target,
             .imports = &.{
                 .{ .name = "zzdds", .module = zzdds_mod },
@@ -2704,10 +2708,12 @@ pub fn build(b: *std.Build) void {
     var resource_probe_source: ?std.Build.LazyPath = null;
     if (resources_enabled) {
         const gen_probe = b.addRunArtifact(zidl_exe);
-        gen_probe.addArgs(&.{ "-b", "zig", "--generate-zzdds-wrappers", "-o" });
+        gen_probe.addArgs(&.{ "-b", "zig", "--plugin", "zzdds", "--plugin-path" });
+        gen_probe.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+        gen_probe.addArg("-o");
         const probe_dir = gen_probe.addOutputDirectoryArg("resource-probe");
         gen_probe.addFileArg(b.path("test/resources/resource_probe.idl"));
-        resource_probe_source = probe_dir.path(b, "resource_probe.zig");
+        resource_probe_source = probe_dir.path(b, "resource_probe_zzdds.zig");
         const probe_mod = b.createModule(.{
             .root_source_file = resource_probe_source.?,
             .target = target,
@@ -3326,11 +3332,9 @@ pub fn build(b: *std.Build) void {
         "Cross-link thumb-freestanding-eabihf and riscv32-freestanding smoke ELFs and verify symbol tables",
     );
     const gen_fs_smoke = b.addRunArtifact(zidl_exe);
-    gen_fs_smoke.addArgs(&.{
-        "-b",                        "zig",
-        "--generate-zzdds-wrappers", "--no-typeobject-support",
-        "--single-file",             "-o",
-    });
+    gen_fs_smoke.addArgs(&.{ "-b", "zig", "--plugin", "zzdds", "--plugin-path" });
+    gen_fs_smoke.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+    gen_fs_smoke.addArgs(&.{ "--no-typeobject-support", "--single-file", "-o" });
     const gen_fs_smoke_dir = gen_fs_smoke.addOutputDirectoryArg("zzdds-freestanding-smoke");
     gen_fs_smoke.addFileArg(b.path("test/freestanding/smoke.idl"));
 
@@ -3472,7 +3476,7 @@ pub fn build(b: *std.Build) void {
         fs_ext.addImport("zzdds_provider", fs_zzdds);
 
         const fs_smoke_types = b.createModule(.{
-            .root_source_file = gen_fs_smoke_dir.path(b, "smoke.zig"),
+            .root_source_file = gen_fs_smoke_dir.path(b, "smoke_zzdds.zig"),
             .target = fs_target,
             .optimize = .ReleaseSmall,
             .single_threaded = true,

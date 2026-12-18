@@ -4,6 +4,7 @@ const DDS = zzdds.DDS;
 const R = zzdds.resources;
 const testing = std.testing;
 const Probe = @import("resource_probe").Probe;
+const ProbeTypeSupport = @import("resource_probe").ProbeTypeSupport;
 const domain = @import("test_domain");
 
 fn definition(writer: bool) R.Participant {
@@ -21,7 +22,7 @@ fn definition(writer: bool) R.Participant {
 // Compiled-in wire adapter using zidl-generated Probe callbacks.
 // Each registration has its own participant-owned support; no shared owned ctx.
 fn register(_: ?*anyopaque, dp: DDS.DomainParticipant, name: []const u8) !void {
-    if (!zzdds.registerTypeSupport(dp, name, .{ .ctx = @constCast(&testing.allocator), .has_key = Probe.has_key, .compute_key_hash = Probe.computeKeyHashFromCdr }))
+    if (!zzdds.registerTypeSupport(dp, name, .{ .ctx = @constCast(&testing.allocator), .has_key = Probe.has_key, .compute_key_hash = ProbeTypeSupport.computeKeyHashFromCdr }))
         return error.RegistrationFailed;
 }
 const bindings = [_]R.StaticBinding{.{ .type_name = "Probe", .register = register }};
