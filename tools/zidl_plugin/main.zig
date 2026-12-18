@@ -6,6 +6,7 @@
 
 const std = @import("std");
 pub const ir = @import("ir.zig");
+pub const c = @import("c.zig");
 pub const java = @import("java.zig");
 pub const zig = @import("zig.zig");
 
@@ -14,6 +15,10 @@ pub fn dispatch(
     req: *const ir.Request,
     out_files: *std.ArrayListUnmanaged(ir.GeneratedFile),
 ) !?[]const u8 {
+    if (std.mem.eql(u8, req.language, "c")) {
+        try c.generate(alloc, req, out_files);
+        return null;
+    }
     if (std.mem.eql(u8, req.language, "java")) {
         try java.generate(alloc, req, out_files);
         return null;
@@ -77,6 +82,14 @@ test "processRequest handles java, unsupported language, and invalid requests" {
     ;
     const zig_resp = try processRequest(alloc, zig_req);
     try std.testing.expect(std.mem.indexOf(u8, zig_resp, "demo_zzdds.zig") != null);
+
+    // Valid C request.
+    const c_req =
+        \\{"protocol_version":1,"zidl_version":"0.5.6","language":"c","input_stem":"demo","input_path":"demo.idl","options":{},"plugin_options":{},"core_files":[],"spec":{"items":[{"kind":"struct","name":"Msg","qualified_name":"Msg","has_key":false,"annotations":{"extensibility":"final","is_topic":true,"is_nested":false},"members":[]}],"type_table":{}}}
+    ;
+    const c_resp = try processRequest(alloc, c_req);
+    try std.testing.expect(std.mem.indexOf(u8, c_resp, "demo_zzdds.h") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_resp, "demo_zzdds.c") != null);
 
     // Unsupported language returns error JSON.
     const bad_lang_req =

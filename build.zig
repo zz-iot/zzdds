@@ -982,7 +982,9 @@ pub fn build(b: *std.Build) void {
         zzdds_lib_install_step = install_zzdds_lib_step;
 
         const gen_smoke_c = b.addRunArtifact(zidl_exe);
-        gen_smoke_c.addArgs(&.{ "-b", "c", "--generate-zzdds-wrappers", "-o" });
+        gen_smoke_c.addArgs(&.{ "-b", "c", "--plugin", "zzdds", "--plugin-path" });
+        gen_smoke_c.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+        gen_smoke_c.addArg("-o");
         const gen_smoke_c_dir = gen_smoke_c.addOutputDirectoryArg("zzdds-binding-smoke-c");
         gen_smoke_c.addFileArg(smoke_idl);
 
@@ -998,6 +1000,10 @@ pub fn build(b: *std.Build) void {
         });
         c_smoke_mod.addCSourceFile(.{
             .file = gen_smoke_c_dir.path(b, "binding_smoke_cdr.c"),
+            .flags = &.{ "-std=c99", "-Wall" },
+        });
+        c_smoke_mod.addCSourceFile(.{
+            .file = gen_smoke_c_dir.path(b, "binding_smoke_zzdds.c"),
             .flags = &.{ "-std=c99", "-Wall" },
         });
         // zidl-cdr comes from libzzdds, as for any C consumer.
@@ -1079,7 +1085,9 @@ pub fn build(b: *std.Build) void {
         // the generated take_view in one participant, its view pointing into
         // the loan until return_view.
         const gen_view_c = b.addRunArtifact(zidl_exe);
-        gen_view_c.addArgs(&.{ "-b", "c", "--generate-zzdds-wrappers", "--generate-views", "-o" });
+        gen_view_c.addArgs(&.{ "-b", "c", "--plugin", "zzdds", "--plugin-path" });
+        gen_view_c.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+        gen_view_c.addArgs(&.{ "--generate-views", "-o" });
         const gen_view_c_dir = gen_view_c.addOutputDirectoryArg("zzdds-view-smoke-c");
         gen_view_c.addFileArg(view_smoke_idl);
         const c_view_smoke_mod = b.createModule(.{
@@ -1094,6 +1102,10 @@ pub fn build(b: *std.Build) void {
         });
         c_view_smoke_mod.addCSourceFile(.{
             .file = gen_view_c_dir.path(b, "view_smoke_cdr.c"),
+            .flags = &.{ "-std=c99", "-Wall" },
+        });
+        c_view_smoke_mod.addCSourceFile(.{
+            .file = gen_view_c_dir.path(b, "view_smoke_zzdds.c"),
             .flags = &.{ "-std=c99", "-Wall" },
         });
         c_view_smoke_mod.sanitize_thread = sanitize_thread;

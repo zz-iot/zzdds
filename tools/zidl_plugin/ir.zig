@@ -73,10 +73,25 @@ pub const BitmaskDecl = struct {
     bit_bound: ?u16 = null,
 };
 
+pub const UnionDecl = struct {
+    name: []const u8,
+    qualified_name: []const u8,
+    case_types: []const TypeRef = &.{},
+};
+
+pub const TypedefDecl = struct {
+    name: []const u8,
+    qualified_name: []const u8,
+    target: TypeRef,
+    dimensions: []const u64 = &.{},
+};
+
 pub const TypeEntry = union(enum) {
     struct_: StructDecl,
     enum_: EnumDecl,
     bitmask: BitmaskDecl,
+    union_: UnionDecl,
+    typedef: TypedefDecl,
     other: void,
 };
 
@@ -271,6 +286,174 @@ pub fn classifyFilterKind(tr: TypeRef, type_table: *const std.StringHashMapUnman
     };
 }
 
+/// Canonical C/C++ encapsulation-kind macro for a struct's extensibility.
+pub fn encapKindC(ext: Extensibility) []const u8 {
+    return switch (ext) {
+        .final => "ZIDL_EXT_FINAL",
+        .appendable => "ZIDL_EXT_APPENDABLE",
+        .mutable => "ZIDL_EXT_MUTABLE",
+    };
+}
+
+/// True if `s` (or its base or any nested struct/union/typedef member) owns
+/// heap memory in the C backend (matching `zidl`'s `structHasSequenceFields`).
+pub fn structHasHeapFields(type_table: *const std.StringHashMapUnmanaged(TypeEntry), s: *const StructDecl) bool {
+    return structHasHeapFieldsDepth(type_table, s, 0);
+}
+
+fn structHasHeapFieldsDepth(type_table: *const std.StringHashMapUnmanaged(TypeEntry), s: *const StructDecl, depth: usize) bool {
+    if (depth > 32) return false;
+    if (s.base) |base_qn| {
+        if (type_table.get(base_qn)) |entry| {
+            if (entry == .struct_ and structHasHeapFieldsDepth(type_table, &entry.struct_, depth + 1)) return true;
+        }
+    }
+    for (s.members) |m| {
+        if (typeRefHasHeapDepth(type_table, m.resolved_type, depth + 1)) return true;
+    }
+    return false;
+}
+
+fn typeRefHasHeapDepth(type_table: *const std.StringHashMapUnmanaged(TypeEntry), tr: TypeRef, depth: usize) bool {
+    if (depth > 32) return false;
+    return switch (tr) {
+        .string => |b| b == null,
+        .wstring => |b| b == null,
+        .sequence, .map => true,
+        .named => |n| {
+            if (type_table.get(n.qualified_name)) |entry| {
+                return switch (entry) {
+                    .struct_ => |*st| structHasHeapFieldsDepth(type_table, st, depth + 1),
+                    .union_ => |*u| blk: {
+                        for (u.case_types) |ct| {
+                            if (typeRefHasHeapDepth(type_table, ct, depth + 1)) break :blk true;
+                        }
+                        break :blk false;
+                    },
+                    .typedef => |*td| typeRefHasHeapDepth(type_table, td.target, depth + 1),
+                    else => false,
+                };
+            }
+            return false;
+        },
+        else => false,
+    };
+}
+
+/// True if `s`'s canonical key serialization can exceed 16 bytes (requiring MD5
+/// per XTypes 1.3 §7.4.1.1.7 / DDSI-RTPS §9.6.4.3).
+pub fn forceMd5(type_table: *const std.StringHashMapUnmanaged(TypeEntry), s: *const StructDecl) bool {
+    const max_len = maxKeyStructSize(type_table, s, 0, true, 0) orelse return true;
+    return max_len > 16;
+}
+
+fn alignUp(pos: usize, alignment: usize) usize {
+    if (alignment <= 1) return pos;
+    return (pos + alignment - 1) & ~(alignment - 1);
+}
+
+fn maxKeyStructSize(
+    type_table: *const std.StringHashMapUnmanaged(TypeEntry),
+    s: *const StructDecl,
+    start_pos: usize,
+    top_level: bool,
+    depth: usize,
+) ?usize {
+    if (depth > 32) return null;
+    var pos = start_pos;
+    if (s.base) |base_qn| {
+        if (type_table.get(base_qn)) |entry| {
+            if (entry == .struct_) {
+                pos = maxKeyStructSize(type_table, &entry.struct_, pos, top_level, depth + 1) orelse return null;
+            }
+        }
+    }
+    const only_keys = top_level or s.has_key;
+    for (s.members) |m| {
+        if (only_keys and !m.annotations.is_key) continue;
+        var count: usize = 1;
+        for (m.dimensions) |d| {
+            if (d > 256) return null;
+            count *= @intCast(d);
+            if (count > 256) return null;
+        }
+        for (0..count) |_| {
+            pos = maxKeyTypeSize(type_table, m.resolved_type, pos, depth + 1) orelse return null;
+            if (pos > 16) return null;
+        }
+    }
+    return pos;
+}
+
+fn maxKeyTypeSize(
+    type_table: *const std.StringHashMapUnmanaged(TypeEntry),
+    tr: TypeRef,
+    start_pos: usize,
+    depth: usize,
+) ?usize {
+    if (depth > 32) return null;
+    return switch (tr) {
+        .base => |b| blk: {
+            const sz: usize = if (std.mem.eql(u8, b, "boolean") or std.mem.eql(u8, b, "octet") or std.mem.eql(u8, b, "uint8") or std.mem.eql(u8, b, "int8") or std.mem.eql(u8, b, "char"))
+                1
+            else if (std.mem.eql(u8, b, "int16") or std.mem.eql(u8, b, "uint16") or std.mem.eql(u8, b, "wchar"))
+                2
+            else if (std.mem.eql(u8, b, "int32") or std.mem.eql(u8, b, "uint32") or std.mem.eql(u8, b, "float"))
+                4
+            else if (std.mem.eql(u8, b, "int64") or std.mem.eql(u8, b, "uint64") or std.mem.eql(u8, b, "double"))
+                8
+            else if (std.mem.eql(u8, b, "long_double"))
+                16
+            else
+                return null;
+            const al = @min(sz, 8);
+            break :blk alignUp(start_pos, al) + sz;
+        },
+        .string => |bound_opt| blk: {
+            const bound = bound_opt orelse return null;
+            if (bound > 16) return null;
+            break :blk alignUp(start_pos, 4) + 4 + @as(usize, @intCast(bound)) + 1;
+        },
+        .wstring => |bound_opt| blk: {
+            const bound = bound_opt orelse return null;
+            if (bound > 8) return null;
+            break :blk alignUp(start_pos, 4) + 4 + @as(usize, @intCast(bound)) * 2;
+        },
+        .sequence, .map, .fixed => null,
+        .named => |n| blk: {
+            const entry = type_table.get(n.qualified_name) orelse return null;
+            switch (entry) {
+                .enum_ => |e| {
+                    const bb = e.bit_bound orelse 32;
+                    const sz: usize = if (bb <= 8) 1 else if (bb <= 16) 2 else 4;
+                    break :blk alignUp(start_pos, sz) + sz;
+                },
+                .bitmask => |bm| {
+                    const bb = bm.bit_bound orelse 32;
+                    const sz: usize = if (bb <= 8) 1 else if (bb <= 16) 2 else if (bb <= 32) 4 else 8;
+                    break :blk alignUp(start_pos, sz) + sz;
+                },
+                .struct_ => |*st| break :blk maxKeyStructSize(type_table, st, start_pos, false, depth + 1),
+                .typedef => |*td| {
+                    var pos = start_pos;
+                    var count: usize = 1;
+                    for (td.dimensions) |d| {
+                        if (d > 256) return null;
+                        count *= @intCast(d);
+                        if (count > 256) return null;
+                    }
+                    for (0..count) |_| {
+                        pos = maxKeyTypeSize(type_table, td.target, pos, depth + 1) orelse return null;
+                        if (pos > 16) return null;
+                    }
+                    break :blk pos;
+                },
+                else => return null,
+            }
+        },
+    };
+}
+
 // ── JSON request parsing ──────────────────────────────────────────────────────
 
 pub fn parseRequest(backing_alloc: std.mem.Allocator, json_bytes: []const u8) !ParsedRequest {
@@ -426,6 +609,32 @@ fn parseTypeEntry(alloc: std.mem.Allocator, obj: std.json.ObjectMap) anyerror!Ty
             .name = optStr(obj, "name", ""),
             .qualified_name = optStr(obj, "qualified_name", ""),
             .bit_bound = bb,
+        } };
+    }
+    if (std.mem.eql(u8, kind, "union")) {
+        var cases: std.ArrayListUnmanaged(TypeRef) = .empty;
+        if (obj.get("cases")) |cv| {
+            if (cv == .array) {
+                for (cv.array.items) |cval| {
+                    if (cval != .object) continue;
+                    const tv = cval.object.get("resolved_type") orelse cval.object.get("type") orelse continue;
+                    try cases.append(alloc, try parseTypeRef(alloc, tv));
+                }
+            }
+        }
+        return .{ .union_ = .{
+            .name = optStr(obj, "name", ""),
+            .qualified_name = optStr(obj, "qualified_name", ""),
+            .case_types = try cases.toOwnedSlice(alloc),
+        } };
+    }
+    if (std.mem.eql(u8, kind, "typedef")) {
+        const tv = obj.get("resolved_target") orelse obj.get("target") orelse return .other;
+        return .{ .typedef = .{
+            .name = optStr(obj, "name", ""),
+            .qualified_name = optStr(obj, "qualified_name", ""),
+            .target = try parseTypeRef(alloc, tv),
+            .dimensions = try parseU64Array(alloc, obj.get("dimensions")),
         } };
     }
     return .other;
@@ -742,4 +951,77 @@ test "parseRequest errors, type kinds, and classifyFilterKind" {
     try std.testing.expectEqual(FilterKind.i64, classifyFilterKind(ms[9].resolved_type, tt));
     try std.testing.expectEqual(FilterKind.u64, classifyFilterKind(ms[10].resolved_type, tt));
     try std.testing.expect(!isTopicStruct(&parsed.request.items[0].struct_));
+}
+
+test "structHasHeapFields and forceMd5 cover nested structs, unions, typedefs, and key sizes" {
+    const req_json =
+        \\{
+        \\  "protocol_version": 1,
+        \\  "zidl_version": "0.5.6",
+        \\  "language": "c",
+        \\  "input_stem": "meta",
+        \\  "input_path": "meta.idl",
+        \\  "options": {},
+        \\  "plugin_options": {},
+        \\  "core_files": [],
+        \\  "spec": {
+        \\    "items": [
+        \\      {
+        \\        "kind": "struct",
+        \\        "name": "SmallKey",
+        \\        "qualified_name": "SmallKey",
+        \\        "has_key": true,
+        \\        "annotations": { "extensibility": "final", "is_topic": true, "is_nested": false },
+        \\        "members": [
+        \\          { "name": "a", "type": { "kind": "base", "name": "uint8" }, "resolved_type": { "kind": "base", "name": "uint8" }, "dimensions": [], "annotations": { "is_key": true, "is_optional": false } },
+        \\          { "name": "b", "type": { "kind": "base", "name": "uint16" }, "resolved_type": { "kind": "base", "name": "uint16" }, "dimensions": [], "annotations": { "is_key": true, "is_optional": false } },
+        \\          { "name": "c", "type": { "kind": "named", "name": "E8", "qualified_name": "E8", "decl_kind": "enum" }, "resolved_type": { "kind": "named", "name": "E8", "qualified_name": "E8", "decl_kind": "enum" }, "dimensions": [], "annotations": { "is_key": true, "is_optional": false } },
+        \\          { "name": "d", "type": { "kind": "named", "name": "BM16", "qualified_name": "BM16", "decl_kind": "bitmask" }, "resolved_type": { "kind": "named", "name": "BM16", "qualified_name": "BM16", "decl_kind": "bitmask" }, "dimensions": [], "annotations": { "is_key": true, "is_optional": false } },
+        \\          { "name": "u", "type": { "kind": "named", "name": "HeapUnion", "qualified_name": "HeapUnion", "decl_kind": "union" }, "resolved_type": { "kind": "named", "name": "HeapUnion", "qualified_name": "HeapUnion", "decl_kind": "union" }, "dimensions": [], "annotations": { "is_key": false, "is_optional": false } }
+        \\        ]
+        \\      },
+        \\      {
+        \\        "kind": "struct",
+        \\        "name": "BigKey",
+        \\        "qualified_name": "BigKey",
+        \\        "has_key": true,
+        \\        "annotations": { "extensibility": "appendable", "is_topic": true, "is_nested": false },
+        \\        "members": [
+        \\          { "name": "s", "type": { "kind": "string", "bound": 32 }, "resolved_type": { "kind": "string", "bound": 32 }, "dimensions": [], "annotations": { "is_key": true, "is_optional": false } }
+        \\        ]
+        \\      },
+        \\      {
+        \\        "kind": "struct",
+        \\        "name": "TdHeap",
+        \\        "qualified_name": "TdHeap",
+        \\        "has_key": true,
+        \\        "annotations": { "extensibility": "final", "is_topic": true, "is_nested": false },
+        \\        "members": [
+        \\          { "name": "k", "type": { "kind": "named", "name": "SmallArr", "qualified_name": "SmallArr", "decl_kind": "typedef" }, "resolved_type": { "kind": "named", "name": "SmallArr", "qualified_name": "SmallArr", "decl_kind": "typedef" }, "dimensions": [], "annotations": { "is_key": true, "is_optional": false } },
+        \\          { "name": "v", "type": { "kind": "named", "name": "StrArr", "qualified_name": "StrArr", "decl_kind": "typedef" }, "resolved_type": { "kind": "named", "name": "StrArr", "qualified_name": "StrArr", "decl_kind": "typedef" }, "dimensions": [], "annotations": { "is_key": false, "is_optional": false } }
+        \\        ]
+        \\      }
+        \\    ],
+        \\    "type_table": {
+        \\      "E8": { "kind": "enum", "name": "E8", "qualified_name": "E8", "annotations": { "bit_bound": 8 } },
+        \\      "BM16": { "kind": "bitmask", "name": "BM16", "qualified_name": "BM16", "annotations": { "bit_bound": 16 } },
+        \\      "HeapUnion": { "kind": "union", "name": "HeapUnion", "qualified_name": "HeapUnion", "cases": [{ "resolved_type": { "kind": "string", "bound": null } }] },
+        \\      "SmallArr": { "kind": "typedef", "name": "SmallArr", "qualified_name": "SmallArr", "target": { "kind": "base", "name": "int32" }, "dimensions": [2] },
+        \\      "StrArr": { "kind": "typedef", "name": "StrArr", "qualified_name": "StrArr", "target": { "kind": "string", "bound": null }, "dimensions": [2] }
+        \\    }
+        \\  }
+        \\}
+    ;
+    var parsed = try parseRequest(std.testing.allocator, req_json);
+    defer parsed.deinit();
+    const tt = &parsed.request.type_table;
+    try std.testing.expect(structHasHeapFields(tt, &parsed.request.items[0].struct_));
+    try std.testing.expect(!forceMd5(tt, &parsed.request.items[0].struct_));
+    try std.testing.expect(!structHasHeapFields(tt, &parsed.request.items[1].struct_));
+    try std.testing.expect(forceMd5(tt, &parsed.request.items[1].struct_));
+    try std.testing.expect(structHasHeapFields(tt, &parsed.request.items[2].struct_));
+    try std.testing.expect(!forceMd5(tt, &parsed.request.items[2].struct_));
+    try std.testing.expectEqualStrings("ZIDL_EXT_FINAL", encapKindC(.final));
+    try std.testing.expectEqualStrings("ZIDL_EXT_APPENDABLE", encapKindC(.appendable));
+    try std.testing.expectEqualStrings("ZIDL_EXT_MUTABLE", encapKindC(.mutable));
 }

@@ -1,4 +1,4 @@
-#include "binding_smoke.h"
+#include "binding_smoke_zzdds.h"
 #include "zidl_cdr.h"
 
 #include <assert.h>
