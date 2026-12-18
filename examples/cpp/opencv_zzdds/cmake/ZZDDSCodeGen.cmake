@@ -80,9 +80,10 @@ function(zzdds_add_idl target)
     endif()
 
     set(_base "${ARG_OUTPUT_DIR}/${_stem}")
-    if(ARG_SPLIT_FILES)
-        # Split mode names codecs after IDL declarations. Discover them in
-        # a private directory so stale or unrelated outputs cannot be linked.
+    if(ARG_SPLIT_FILES OR ARG_WRAPPERS)
+        # Split codecs depend on declaration names, and the plugin only
+        # emits companions for IDLs with topics. Probe in a private directory
+        # so stale or unrelated outputs cannot be linked.
         set(_probe "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/${target}-${_stem}-idl")
         file(REMOVE_RECURSE "${_probe}")
         file(MAKE_DIRECTORY "${_probe}")
@@ -90,15 +91,12 @@ function(zzdds_add_idl target)
         execute_process(COMMAND "${ZZDDS_ZIDL_EXECUTABLE}" ${_zidl_args} -o "${_probe}" "${_idl_abs}"
                         RESULT_VARIABLE _rc)
         if(NOT _rc STREQUAL "0")
-            message(FATAL_ERROR "Failed to determine split outputs for ${_idl_abs}")
+            message(FATAL_ERROR "Failed to determine generated outputs for ${_idl_abs}")
         endif()
         file(GLOB _gen_outputs RELATIVE "${_probe}" "${_probe}/*.${_header}" "${_probe}/*.${_source}")
         list(TRANSFORM _gen_outputs PREPEND "${ARG_OUTPUT_DIR}/")
     else()
         set(_gen_outputs "${_base}.${_header}" "${_base}_cdr.${_source}")
-        if(ARG_WRAPPERS)
-            list(APPEND _gen_outputs "${_base}_zzdds.${_header}" "${_base}_zzdds.${_source}")
-        endif()
     endif()
     list(APPEND _zidl_args -o "${ARG_OUTPUT_DIR}" "${_idl_abs}")
 
