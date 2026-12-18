@@ -384,11 +384,12 @@ fn emitTypeSupport(
             \\        if (comptime @hasDecl({[t]s}, "deserializeSelected")) {{
             \\            defer _v.deinitSelected({[t]s}.KEY_FIELD_MASK, allocator.*);
             \\            {[t]s}.deserializeSelected(&_reader, {[t]s}.KEY_FIELD_MASK, &_v, allocator.*) catch return std.mem.zeroes([16]u8);
+            \\            return {[t]s}.computeKeyHash(&_v);
             \\        }} else {{
             \\            defer if (comptime @hasDecl({[t]s}, "deinit")) _v.deinit(allocator.*);
             \\            {[t]s}.deserializeInto(&_v, &_reader, allocator.*) catch return std.mem.zeroes([16]u8);
+            \\            return {[t]s}.computeKeyHash(&_v);
             \\        }}
-            \\        return {[t]s}.computeKeyHash(&_v);
             \\    }}
             \\
             \\    pub fn computeKeyHashFromCdrKeyOnly(ctx: *anyopaque, payload: []const u8) [16]u8 {{
@@ -422,11 +423,12 @@ fn emitTypeSupport(
             \\        if (comptime @hasDecl({[t]s}, "deserializeSelected")) {{
             \\            defer _v.deinitSelected({[t]s}.KEY_FIELD_MASK, allocator);
             \\            {[t]s}.deserializeSelected(&_reader, {[t]s}.KEY_FIELD_MASK, &_v, allocator) catch return null;
+            \\            return keyCdr(&_v, _reader.isXcdr2(), allocator) catch null;
             \\        }} else {{
             \\            defer if (comptime @hasDecl({[t]s}, "deinit")) _v.deinit(allocator);
             \\            {[t]s}.deserializeInto(&_v, &_reader, allocator) catch return null;
+            \\            return keyCdr(&_v, _reader.isXcdr2(), allocator) catch null;
             \\        }}
-            \\        return keyCdr(&_v, _reader.isXcdr2(), allocator) catch null;
             \\    }}
             \\
         , .{ .t = type_name, .x2 = x2_hdr }));
