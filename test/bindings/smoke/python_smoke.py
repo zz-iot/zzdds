@@ -19,16 +19,14 @@ import zidl_cdr
 import zzdds
 from zzdds import DDS, ext, runtime
 
-from binding_smoke import (
-    BindingSmokeBigKey,
+from binding_smoke import BindingSmokeBigKey, BindingSmokeBlob, BindingSmokeStatus
+from binding_smoke_zzdds import (
     BindingSmokeBigKeyDataReader,
     BindingSmokeBigKeyDataWriter,
     BindingSmokeBigKeyTypeSupport,
-    BindingSmokeBlob,
     BindingSmokeBlobDataReader,
     BindingSmokeBlobDataWriter,
     BindingSmokeBlobTypeSupport,
-    BindingSmokeStatus,
     BindingSmokeStatusDataReader,
     BindingSmokeStatusDataWriter,
     BindingSmokeStatusTypeSupport,
@@ -185,6 +183,16 @@ def main() -> int:
     w_cdr.write_encap_header(BindingSmokeStatus.EXTENSIBILITY)
     sample2.serialize(w_cdr)
     encoded = w_cdr.to_bytes()
+    support = BindingSmokeStatusTypeSupport
+    check(support.DATA_TYPE is BindingSmokeStatus, "companion uses the original sample class")
+    check(support.get_field_from_cdr(encoded, "label") == sample2.label, "companion string filter")
+    check(support.get_field_from_cdr(encoded, "count") == sample2.count, "companion numeric filter")
+    check(support.get_field_from_cdr(encoded, "unknown") is None, "unknown filter field")
+    key_payload = support.project_key_from_cdr(encoded)
+    check(support.compute_key_hash_from_cdr_key_only(key_payload) == sample2.compute_key_hash(),
+          "companion key-only hash")
+    check(support.process_sample_from_cdr(encoded, False) == support.compute_key_hash_from_cdr(encoded),
+          "checked and ordinary companion hashes agree")
     lrc, loan = runtime.loan_raw(raw_writer, len(encoded))
     check(lrc == DDS.RETCODE_OK and loan is not None, "loan_raw succeeded")
     with loan:
@@ -246,9 +254,9 @@ def main() -> int:
           "unparsable type metadata rejected")
 
     # Conflicting ordinary TypeSupport over checked TypeSupport fails cleanly without double-free.
-    check(runtime.register_type_support_checked(dp_w, "PySmokeCheckedOnly", BindingSmokeStatus) == DDS.RETCODE_OK,
+    check(BindingSmokeStatusTypeSupport.register_checked(dp_w, "PySmokeCheckedOnly") == DDS.RETCODE_OK,
           "checked TypeSupport registration OK")
-    check(runtime.register_type_support(dp_w, "PySmokeCheckedOnly", BindingSmokeStatus) != DDS.RETCODE_OK,
+    check(BindingSmokeStatusTypeSupport.register(dp_w, "PySmokeCheckedOnly") != DDS.RETCODE_OK,
           "ordinary TypeSupport conflict rejected cleanly")
 
     check(data_ev.wait(timeout=10.0), "zero-copy loaned sample delivered within 10s")
