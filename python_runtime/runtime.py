@@ -35,6 +35,17 @@ def register_type_support_checked(
     return int(_cmod._rt_register_type_support_checked(participant, type_name, type_cls))
 
 
+def register_type_metadata(
+    participant: _dcps.DDS.DomainParticipant,
+    type_name: str,
+    type_information: bytes,
+    type_objects: bytes,
+) -> int:
+    """Copy a type's XTypes TypeInformation and TypeObjects, as zidl generates
+    them, into the participant, which announces and serves them."""
+    return int(_cmod._rt_register_type_metadata(participant, type_name, type_information, type_objects))
+
+
 def loan_raw(writer: _dcps.DDS.DataWriter, size: int) -> tuple[int, WriterLoan | None]:
     return _cmod._rt_loan_raw(writer, size)
 

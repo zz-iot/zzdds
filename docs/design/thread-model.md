@@ -49,19 +49,25 @@ Integrating with an external event loop is specified there but not implemented.
 
 ## Type Information Registration
 
-Current XTypes support is limited to optional TypeInformation advertisement:
+XTypes support covers announcing and serving a type's metadata:
 
-- `DomainParticipantImpl.registerTypeInfo(type_name, cdr)` stores a CDR-encoded
-  TypeInformation blob by type name.
-- SEDP writer announcements can include `PID_TYPE_INFORMATION` when `-Dxtypes=true` and a
-  blob has been registered for the type.
-- SEDP reader announcements deliberately omit `PID_TYPE_INFORMATION` because peers such as
-  OpenDDS may initiate TypeLookup when they see it.
-- No TypeLookup service, TypeObject exchange, or remote schema-evolution matching is
-  implemented.
+- `DomainParticipantImpl.registerTypeMetadata(type_name, type_information, type_objects)`
+  copies zidl's generated TypeInformation and TypeObjects into the participant's
+  `xtypes.Registry`, which is guarded by its own leaf lock. Entries are immutable once
+  registered and live as long as the participant; registering a name again with the same
+  bytes succeeds, and with different bytes is refused.
+- SEDP writer and reader announcements include `PID_TYPE_INFORMATION` when `-Dxtypes=true`
+  and the type's metadata is registered.
+- The TypeLookup server's request reader runs under the builtin reader's lock, so it only
+  queues each request; the reader's on_flush answers them, with no reader lock held,
+  writing to the reply writer. A request whose instance name names another participant is
+  ignored.
+- On first discovering a remote endpoint, the participant compares its minimal type
+  identifier with the local one and logs a difference at info level. Matching stays by
+  type name: there is no TypeLookup client and no assignability check.
 
 Zig-native `TypeSupport` registration is separate from TypeInformation advertisement:
 `participant.registerTypeSupport()` can provide `compute_key_hash` for keyed-instance
 handling and optional `get_field` access for ContentFilteredTopic/QueryCondition
-expressions. Remaining TypeSupport work is the C ABI/non-Zig binding bridge and eventual
-TypeLookup integration.
+expressions. Remaining TypeSupport work is a TypeLookup client and matching on type
+identity.

@@ -47,7 +47,7 @@ from it.
 | `-Dipv6` | true | Exclude IPv6 UDP transport |
 | `-Dinterface-monitor` | true | Enumerate NICs once at startup |
 | `-Dwire-trace` | false | `Tracer` is zero-size; all trace calls are dead-code eliminated. When true, each participant's `[trace]` config chooses what is traced and where (see Wire Trace) |
-| `-Dxtypes` | true | When false: suppress `PID_TYPE_INFORMATION` in SEDP announcements. Note: no TypeLookup service is implemented; XTypes type discovery from remote participants is not supported regardless of this flag. |
+| `-Dxtypes` | true | When false: suppress `PID_TYPE_INFORMATION` in SEDP announcements and leave out the TypeLookup server. There is no TypeLookup client, so remote types are never fetched regardless of this flag. |
 | `-Dcontent-subscription-profile` | true | When false: disable the ContentFilteredTopic/QueryCondition SQL parser and evaluator (DDS v1.4 Annex A). MultiTopic is not implemented. |
 
 Usage in source: `const opts = @import("build_options"); if (opts.wire_trace) { ... }`

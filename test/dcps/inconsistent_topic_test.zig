@@ -255,3 +255,36 @@ test "a Topic deleted from its own on_inconsistent_topic is freed once the callb
     const p: *zzdds.dcps.DomainParticipantImpl = @ptrCast(@alignCast(fx.dp_b.ptr));
     try testing.expectEqual(@as(usize, 0), p.topics.items.len);
 }
+
+test "endpoints whose TypeInformation names other minimal types still match by type name" {
+    var fx = try Fixture.init(testing.allocator, .{});
+    defer fx.deinit();
+    const md = zzdds.xtypes.metadata;
+    const wire = zzdds.xtypes.wire;
+    const a = try md.TestMetadata.build(testing.allocator, &.{.{ .key = md.testHash(wire.EK_MINIMAL, 1), .object = "a" }}, &.{.{ .key = md.testHash(wire.EK_COMPLETE, 1), .object = "a complete" }});
+    defer a.deinit(testing.allocator);
+    const b = try md.TestMetadata.build(testing.allocator, &.{.{ .key = md.testHash(wire.EK_MINIMAL, 2), .object = "b" }}, &.{.{ .key = md.testHash(wire.EK_COMPLETE, 2), .object = "b complete" }});
+    defer b.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeB", a.type_information, a.type_objects);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", b.type_information, b.type_objects);
+
+    const topic_b = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    const pub_b = fx.dp_b.create_publisher(.{}, null, 0);
+    const dw_b = pub_b.create_datawriter(topic_b, .{}, null, 0);
+    const sub_b = fx.dp_b.create_subscriber(.{}, null, 0);
+    const dr_b = sub_b.create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic_b.ptr))).toTopicDescription(), .{}, null, 0);
+    fx.mr.settle();
+    var pm: DDS.PublicationMatchedStatus = .{};
+    var sm: DDS.SubscriptionMatchedStatus = .{};
+    try testing.expectEqual(DDS.RETCODE_OK, dw_b.vtable.get_publication_matched_status(dw_b.ptr, &pm));
+    try testing.expectEqual(DDS.RETCODE_OK, dr_b.vtable.get_subscription_matched_status(dr_b.ptr, &sm));
+    try testing.expectEqual(@as(i32, 0), pm.current_count);
+    try testing.expectEqual(@as(i32, 0), sm.current_count);
+
+    // dp_a's writer and reader, announcing the other identifiers, match.
+    _ = fx.endpointsOfType("TypeB");
+    try testing.expectEqual(DDS.RETCODE_OK, dw_b.vtable.get_publication_matched_status(dw_b.ptr, &pm));
+    try testing.expectEqual(DDS.RETCODE_OK, dr_b.vtable.get_subscription_matched_status(dr_b.ptr, &sm));
+    try testing.expectEqual(@as(i32, 1), pm.current_count);
+    try testing.expectEqual(@as(i32, 1), sm.current_count);
+}

@@ -156,6 +156,20 @@ pub fn registerTypeSupport(
     return impl.registerTypeSupport(type_name, ts);
 }
 
+/// Register a topic type's XTypes metadata, the `type_information` and
+/// `type_objects` zidl generates for it, with a DomainParticipant; see
+/// `DomainParticipantImpl.registerTypeMetadata`. The pure-Zig equivalent of
+/// the C ABI's `zzdds_register_type_metadata`.
+pub fn registerTypeMetadata(
+    participant: DDS.DomainParticipant,
+    type_name: []const u8,
+    type_information: []const u8,
+    type_objects: []const u8,
+) @import("xtypes/metadata.zig").RegisterError!void {
+    const impl: *DomainParticipantImpl = @ptrCast(@alignCast(participant.ptr));
+    return impl.registerTypeMetadata(type_name, type_information, type_objects);
+}
+
 /// Upcast a base DDS entity handle to its zzdds-extended interface view --
 /// e.g. so a writer created via the plain `DDS.Publisher.create_datawriter`
 /// can reach `set_listener_ex` (`DataWriterListenerEx::on_reliable_reader_ready`,

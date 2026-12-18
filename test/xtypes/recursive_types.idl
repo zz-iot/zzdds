@@ -1,0 +1,9 @@
+// Types whose TypeObjects zidl generates for xtypes_metadata_test.zig: Edge
+// and Node refer to each other, a strongly connected component; Graph
+// depends on it.
+module R {
+  struct Node;
+  struct Edge { @key long id; sequence<Node> to; };
+  struct Node { @key long id; sequence<Edge> edges; string name; };
+  struct Graph { @key long id; sequence<Node> nodes; };
+};

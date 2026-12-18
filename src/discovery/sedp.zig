@@ -123,8 +123,8 @@ pub fn encodeWriterData(alloc: std.mem.Allocator, ann: *const WriterAnnouncement
 
     // PID_TYPE_INFORMATION: opaque XTypes blob, injected via unknown_params
     // (no declared member — see idl/rtps_discovery.idl). Only when XTypes is
-    // built in AND a blob is available (advertising it without a TypeLookup
-    // service stalls OpenDDS endpoint matching).
+    // built in, which also serves the TypeObjects it names (type_lookup.zig),
+    // and the type registered its metadata.
     var uparams: [2]zidl_cdr.RawParam = undefined;
     var un: usize = 0;
     if (build_opts.xtypes and ann.type_info_cdr.len > 0) {
@@ -176,15 +176,20 @@ pub fn encodeReaderData(alloc: std.mem.Allocator, ann: *const ReaderAnnouncement
         };
     }
 
-    // Readers deliberately never emit PID_TYPE_INFORMATION (OpenDDS TypeLookup
-    // round-trip stall — see the git history of this comment).
-    var uparams: [1]zidl_cdr.RawParam = undefined;
+    // PID_TYPE_INFORMATION, as for writers.
+    var uparams: [2]zidl_cdr.RawParam = undefined;
+    var un: usize = 0;
+    if (build_opts.xtypes and ann.type_info_cdr.len > 0) {
+        uparams[un] = .{ .pid = 0x0075, .bytes = @constCast(ann.type_info_cdr) };
+        un += 1;
+    }
     var version: [origin.value_len]u8 = undefined;
     if (ann.origin) |v| {
         version = v.value(.little);
-        uparams[0] = .{ .pid = origin.pid, .bytes = &version };
-        out.unknown_params = uparams[0..1];
+        uparams[un] = .{ .pid = origin.pid, .bytes = &version };
+        un += 1;
     }
+    if (un > 0) out.unknown_params = uparams[0..un];
     return emitPlCdr(Disc.DiscoveredReaderData, alloc, out);
 }
 
@@ -1242,7 +1247,7 @@ pub const SedpEndpoints = struct {
                         _ = f(self.wlp_ctx.?, sm, src_prefix);
                     }
                 },
-                .heartbeat, .gap, .acknack => {
+                .heartbeat, .gap, .acknack, .nack_frag => {
                     if (!pub_pair.tryHandle(sm, src_prefix) and !sub_pair.tryHandle(sm, src_prefix)) {
                         if (self.wlp_try_handle_fn) |f| _ = f(self.wlp_ctx.?, sm, src_prefix);
                     }
@@ -1423,6 +1428,7 @@ pub const SedpEndpoints = struct {
                 .partition_names = pnames,
                 .unicast_locators = eff.uc,
                 .multicast_locators = eff.mc,
+                .type_object = typeInfoBlob(ep.data.unknown_params),
                 .origin = version,
                 .raw_parameter_list = payload,
             };

@@ -20,6 +20,7 @@ const guid_mod = @import("../rtps/guid.zig");
 const header_mod = @import("../rtps/message/header.zig");
 const Runtime = @import("../runtime/core.zig").Runtime;
 const trace = @import("../trace.zig");
+const xtypes = @import("../xtypes/root.zig");
 pub const origin = @import("origin.zig");
 const PayloadRef = @import("../rtps/payload.zig").PayloadRef;
 const Locator = transport.Locator;
@@ -164,6 +165,9 @@ pub const ParticipantAnnouncement = struct {
     max_remote_participants: u32 = 0,
     /// Optional cap on distinct remote endpoints retained by discovery (0 = unlimited).
     max_remote_endpoints: u32 = 0,
+    /// The participant's registered type metadata, which a TypeLookup
+    /// service answers from. Null serves none. Outlives the plugin's use of it.
+    type_metadata: ?*xtypes.Registry = null,
 };
 
 /// Injected capability letting discovery (SPDP/SEDP, always UDP) ask whether a

@@ -474,6 +474,38 @@ const CKeyProjection = struct {
     }
 };
 
+/// Registers the XTypes metadata of the topic type `type_name` on
+/// `participant`: the `type_information` and `type_objects` zidl generates
+/// for it (XCDR2 little-endian, no encapsulation header), copied. Endpoints
+/// of the type created afterwards announce its TypeInformation, and the
+/// participant's TypeLookup service serves its TypeObjects. Returns
+/// DDS_RETCODE_OK, also for the same bytes again, and without XTypes
+/// support. BAD_PARAMETER for a NULL argument or metadata that doesn't
+/// parse; PRECONDITION_NOT_MET when the type name has different metadata;
+/// OUT_OF_RESOURCES.
+pub export fn zzdds_register_type_metadata(
+    participant: ?*anyopaque,
+    type_name: ?[*:0]const u8,
+    type_information: ?[*]const u8,
+    type_information_len: usize,
+    type_objects: ?[*]const u8,
+    type_objects_len: usize,
+) callconv(.c) DDS.ReturnCode_t {
+    const handle = participant orelse return DDS.RETCODE_BAD_PARAMETER;
+    const name = type_name orelse return DDS.RETCODE_BAD_PARAMETER;
+    const info = type_information orelse return DDS.RETCODE_BAD_PARAMETER;
+    const objects = type_objects orelse return DDS.RETCODE_BAD_PARAMETER;
+    const p = zidl_bindings.unboxAsView(DDS.DomainParticipant, handle);
+    if (nil.isNil(p)) return DDS.RETCODE_BAD_PARAMETER;
+    const impl: *DomainParticipantImpl = @ptrCast(@alignCast(p.ptr));
+    impl.registerTypeMetadata(std.mem.span(name), info[0..type_information_len], objects[0..type_objects_len]) catch |e| return switch (e) {
+        error.InvalidTypeInformation, error.InvalidTypeObjects => DDS.RETCODE_BAD_PARAMETER,
+        error.ConflictingTypeMetadata => DDS.RETCODE_PRECONDITION_NOT_MET,
+        error.OutOfMemory => DDS.RETCODE_OUT_OF_RESOURCES,
+    };
+    return DDS.RETCODE_OK;
+}
+
 /// Gives the type `type_name`, already registered on `participant`, a key
 /// projection: an instance then keeps the key-only CDR of its first alive
 /// sample for get_key_value, not the sample. Writers and readers created

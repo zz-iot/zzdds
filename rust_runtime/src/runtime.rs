@@ -124,6 +124,15 @@ extern "C" {
         get_field_fn: Option<ZzddsGetFieldFromCdrFn>,
     ) -> c_int;
 
+    fn zzdds_register_type_metadata(
+        participant: *mut c_void,
+        type_name: *const c_char,
+        type_information: *const u8,
+        type_information_len: usize,
+        type_objects: *const u8,
+        type_objects_len: usize,
+    ) -> DDS::ReturnCode_t;
+
     fn zzdds_set_key_projection(
         participant: *mut c_void,
         type_name: *const c_char,
@@ -599,6 +608,33 @@ pub fn register_type_support<T: TopicType>(
         };
     }
     rc
+}
+
+/// Copy a type's XTypes TypeInformation and TypeObjects, as zidl generates
+/// them, into `participant`, which announces and serves them.
+pub fn register_type_metadata(
+    participant: &impl DDS::DomainParticipantHandle,
+    type_name: &str,
+    type_information: &[u8],
+    type_objects: &[u8],
+) -> DDS::ReturnCode_t {
+    let raw_dp = participant.as_DDS_DomainParticipant_raw();
+    if raw_dp.is_null() {
+        return DDS::RETCODE_ALREADY_DELETED;
+    }
+    let Ok(c_name) = CString::new(type_name) else {
+        return DDS::RETCODE_BAD_PARAMETER;
+    };
+    unsafe {
+        zzdds_register_type_metadata(
+            raw_dp,
+            c_name.as_ptr(),
+            type_information.as_ptr(),
+            type_information.len(),
+            type_objects.as_ptr(),
+            type_objects.len(),
+        )
+    }
 }
 
 /// Register checked TypeSupport (validating complete ALIVE payloads and key-only

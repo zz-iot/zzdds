@@ -26,8 +26,8 @@
 // @pl_retain_unknown keeps any parameter the switch does not recognise in
 // `unknown_params: []zidl_cdr.RawParam`, replayed verbatim by serializePlCdr
 // before the sentinel. This is how the discovery codec stays lossless for a
-// broker relay (docs/design/discovery-broker.md) and how the SEDP writer
-// encode path re-injects PID_TYPE_INFORMATION (an opaque blob) in wire order
+// broker relay (docs/design/discovery-broker.md) and how the SEDP encode
+// paths re-inject PID_TYPE_INFORMATION (an opaque blob) in wire order
 // (see src/discovery/sedp.zig): it is the one PL_CDR parameter with no member.
 
 // ── Primitive wire types (inline; no include) ─────────────────────────────
@@ -145,8 +145,8 @@ struct DiscoveredWriterData {
 // SEDP subscriptions topic: describes a DataReader endpoint.
 // Declaration order == golden EXPECTED_R_PART emission order.
 //
-// Readers never emit PID_TYPE_INFORMATION (OpenDDS TypeLookup stall — see
-// encodeReaderData). PID_PARTITION (0x0029) IS a declared member here (it is
+// PID_TYPE_INFORMATION is appended through unknown_params, as for writers.
+// PID_PARTITION (0x0029) IS a declared member here (it is
 // the last parameter, so no wire-order conflict). PID_PARTITION_LEGACY
 // (0x0035) still lands in unknown_params and is rescued by the decode wrapper.
 

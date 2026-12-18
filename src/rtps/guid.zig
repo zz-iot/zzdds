@@ -81,6 +81,12 @@ pub const EntityIds = struct {
     // Writer Liveliness Protocol endpoints (RTPS §8.4.13, Table 9.2)
     pub const p2p_builtin_participant_message_writer: EntityId = .{ .entity_key = .{ 0x00, 0x02, 0x00 }, .entity_kind = EntityKind.builtin_writer_with_key };
     pub const p2p_builtin_participant_message_reader: EntityId = .{ .entity_key = .{ 0x00, 0x02, 0x00 }, .entity_kind = EntityKind.builtin_reader_with_key };
+
+    // TypeLookup service endpoints (DDS-XTypes 1.3 §7.6.3.3.4, Table 61)
+    pub const tl_svc_req_writer: EntityId = .{ .entity_key = .{ 0x00, 0x03, 0x00 }, .entity_kind = EntityKind.builtin_writer_no_key };
+    pub const tl_svc_req_reader: EntityId = .{ .entity_key = .{ 0x00, 0x03, 0x00 }, .entity_kind = EntityKind.builtin_reader_no_key };
+    pub const tl_svc_reply_writer: EntityId = .{ .entity_key = .{ 0x00, 0x03, 0x01 }, .entity_kind = EntityKind.builtin_writer_no_key };
+    pub const tl_svc_reply_reader: EntityId = .{ .entity_key = .{ 0x00, 0x03, 0x01 }, .entity_kind = EntityKind.builtin_reader_no_key };
 };
 
 /// Full 16-byte RTPS GUID.

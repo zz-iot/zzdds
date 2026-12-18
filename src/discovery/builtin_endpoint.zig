@@ -184,6 +184,16 @@ pub const BuiltinPair = struct {
                 }
                 return true;
             },
+            // A fragment of a large sample lost on the way (a TypeLookup
+            // reply with many TypeObjects, say).
+            .nack_frag => |nf| {
+                if (!nf.reader_entity_id.eql(self.reader_entity_id)) return false;
+                if (self.writer) |w| {
+                    const rguid = Guid{ .prefix = src_prefix, .entity_id = self.reader_entity_id };
+                    w.handleNackFrag(rguid, nf.writer_sn, nf.fragment_number_state, nf.count);
+                }
+                return true;
+            },
             else => return false,
         }
     }
