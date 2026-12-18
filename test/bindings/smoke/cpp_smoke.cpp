@@ -1,4 +1,4 @@
-#include "binding_smoke.hpp"
+#include "binding_smoke_zzdds.hpp"
 #include "zidl_cdr.h"
 
 #include <cassert>
@@ -30,6 +30,17 @@ int main() {
     assert(decoded.id == sample.id);
     assert(decoded.count == sample.count);
     assert(decoded.label == sample.label);
+
+    zzdds_filter_value field{};
+    uint8_t scratch[32];
+    assert(BindingSmokeStatus_get_field_from_cdr(buffer, writer.len, "count", 5, &field, scratch, sizeof(scratch)));
+    assert(field.kind == ZZDDS_FILTER_KIND_U64 && field.u == sample.count);
+    assert(BindingSmokeStatus_get_field_from_cdr(buffer, writer.len, "label", 5, &field, scratch, sizeof(scratch)));
+    assert(field.kind == ZZDDS_FILTER_KIND_STRING && field.s_len == sample.label.size());
+    assert(std::memcmp(field.s_ptr, sample.label.data(), field.s_len) == 0);
+    assert(!BindingSmokeStatus_get_field_from_cdr(buffer, writer.len, "label", 5, &field, scratch, 1));
+    assert(!BindingSmokeStatus_get_field_from_cdr(buffer, writer.len, "missing", 7, &field, scratch, sizeof(scratch)));
+    assert(!BindingSmokeStatus_get_field_from_cdr(buffer, 1, "id", 2, &field, scratch, sizeof(scratch)));
 
     uint8_t from_struct[16];
     uint8_t from_cdr[16];

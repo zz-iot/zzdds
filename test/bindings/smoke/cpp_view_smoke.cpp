@@ -5,7 +5,7 @@
 // and published, or cancelled. Compiled and run by
 // `zig build test-bindings -Dcpp-binding=true`.
 
-#include "view_smoke.hpp"
+#include "view_smoke_zzdds.hpp"
 #include "zzdds_c.h"
 
 #include <cassert>

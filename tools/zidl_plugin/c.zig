@@ -53,7 +53,7 @@ fn emitHeader(
     }
 
     try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
-        \\#include "{s}.h"
+        \\#include "{s}{s}.h"
         \\#include "dcps.h"
         \\#include "zzdds_c.h"
         \\
@@ -62,7 +62,7 @@ fn emitHeader(
         \\#endif
         \\
         \\
-    , .{req.input_stem}));
+    , .{ req.input_stem, if (req.options.split_files) "_all" else "" }));
 
     const em = req.options.export_macro;
     const sp: []const u8 = if (em.len > 0) " " else "";
@@ -1069,8 +1069,10 @@ test "c emitter generates companion header and source for keyed, keyless, and vi
     // pragma_once + no_typesupport paths.
     var req2 = parsed.request;
     req2.options.pragma_once = true;
+    req2.options.split_files = true;
     var files2: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
     try generate(arena.allocator(), &req2, &files2);
+    try std.testing.expect(std.mem.indexOf(u8, files2.items[0].content, "#include \"demo_all.h\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, files2.items[0].content, "#pragma once") != null);
 
     req2.options.no_typesupport = true;

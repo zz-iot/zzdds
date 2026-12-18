@@ -7,6 +7,7 @@
 const std = @import("std");
 pub const ir = @import("ir.zig");
 pub const c = @import("c.zig");
+pub const cpp = @import("cpp.zig");
 pub const java = @import("java.zig");
 pub const zig = @import("zig.zig");
 
@@ -17,6 +18,10 @@ pub fn dispatch(
 ) !?[]const u8 {
     if (std.mem.eql(u8, req.language, "c")) {
         try c.generate(alloc, req, out_files);
+        return null;
+    }
+    if (std.mem.eql(u8, req.language, "cpp")) {
+        try cpp.generate(alloc, req, out_files);
         return null;
     }
     if (std.mem.eql(u8, req.language, "java")) {
@@ -90,6 +95,11 @@ test "processRequest handles java, unsupported language, and invalid requests" {
     const c_resp = try processRequest(alloc, c_req);
     try std.testing.expect(std.mem.indexOf(u8, c_resp, "demo_zzdds.h") != null);
     try std.testing.expect(std.mem.indexOf(u8, c_resp, "demo_zzdds.c") != null);
+
+    const cpp_req = try std.mem.replaceOwned(u8, alloc, c_req, "\"c\"", "\"cpp\"");
+    const cpp_resp = try processRequest(alloc, cpp_req);
+    try std.testing.expect(std.mem.indexOf(u8, cpp_resp, "demo_zzdds.hpp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp_resp, "demo_zzdds.cpp") != null);
 
     // Unsupported language returns error JSON.
     const bad_lang_req =
