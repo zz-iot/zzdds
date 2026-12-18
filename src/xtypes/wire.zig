@@ -105,9 +105,16 @@ pub const Member = struct {
 /// Reads the EMHEADER of the next member of a mutable struct ending at
 /// `end`, or returns null at the end. The reader is left at the value.
 pub fn nextMember(r: *Reader, end: usize) Error!?Member {
+    if (end > r.buf.len) return error.Invalid;
     if (r.pos >= end) return null;
-    try r.alignTo(4);
-    if (r.pos >= end) return null;
+    // Fewer bytes than the padding to the next EMHEADER can only be padding
+    // at the end: taken as such, leaving the reader at `end`.
+    const pad = (4 - (r.pos - r.origin) % 4) % 4;
+    if (pad >= end - r.pos) {
+        r.pos = end;
+        return null;
+    }
+    r.pos += pad;
     const em = try r.u32_();
     const id = em & 0x0FFF_FFFF;
     const lc = (em >> 28) & 0x7;
@@ -409,6 +416,22 @@ test "malformed identifiers are rejected" {
     try deep.u8_(alloc, 0x04);
     r = .{ .buf = deep.buf.items };
     try testing.expectError(error.Invalid, readIdentifier(&r));
+}
+
+test "nextMember takes bytes too few for an EMHEADER as padding, and stops at the end" {
+    // DHEADER, a 1-byte member, 1 byte of padding: end is 10, unaligned.
+    const body = [_]u8{ 6, 0, 0, 0, 1, 0, 0, 0x00, 0x2A, 0 };
+    for ([_]usize{ 0, 4 }) |after| {
+        var buf: [14]u8 = @splat(0xEE);
+        @memcpy(buf[0..body.len], &body);
+        var r: Reader = .{ .buf = buf[0 .. body.len + after] };
+        const end = try r.dheader();
+        const m = (try nextMember(&r, end)).?;
+        try testing.expectEqual(@as(u32, 1), m.id);
+        try r.skipTo(m.end);
+        try testing.expect((try nextMember(&r, end)) == null);
+        try testing.expectEqual(end, r.pos);
+    }
 }
 
 test "nextMember reads each length code" {

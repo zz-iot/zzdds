@@ -2369,6 +2369,28 @@ test "drop_acked: removing the reader that had not acknowledged drops what the o
     try testing.expectEqual(@as(usize, 0), cacheLen(w));
 }
 
+test "drop_acked: a reader matched later holds back none of what was written before it" {
+    const a = makeGuid(0x69, READER_EID);
+    const b = makeGuid(0x6A, READER_EID);
+    var rec: Recording = .{};
+    const w = try makeDroppingWriter(&rec, a, b, true);
+    defer w.deinit();
+    const late = makeGuid(0x6B, READER_EID);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, late, &.{Locator.udp4(.{ 127, 0, 0, 1 }, 7102)}, &.{}, false, true));
+
+    pureAck(w, a, 3, 1);
+    pureAck(w, b, 3, 1);
+    try testing.expectEqual(@as(usize, 0), cacheLen(w));
+
+    // What is written after it matched waits for it too.
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "four");
+    pureAck(w, a, 4, 2);
+    pureAck(w, b, 4, 2);
+    try testing.expectEqual(@as(usize, 1), cacheLen(w));
+    pureAck(w, late, 4, 1);
+    try testing.expectEqual(@as(usize, 0), cacheLen(w));
+}
+
 test "drop_acked: unset, acknowledged changes stay" {
     const a = makeGuid(0x65, READER_EID);
     const b = makeGuid(0x66, READER_EID);

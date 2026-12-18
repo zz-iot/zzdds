@@ -1459,7 +1459,8 @@ pub const StatefulWriter = struct {
         if (!self.drop_acked) return;
         var floor = self.last_flushed_sn;
         for (self.reader_proxies.items) |rp| {
-            if (rp.reliable) floor = @min(floor, rp.highest_acked_sn);
+            // A VOLATILE reader was owed nothing before it matched.
+            if (rp.reliable) floor = @min(floor, @max(rp.highest_acked_sn, rp.start_sn - 1));
             if (rp.unsent_from_sn) |from| floor = @min(floor, from - 1);
             if (rp.sending_sn) |sn| floor = @min(floor, sn - 1);
         }

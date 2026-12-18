@@ -28,6 +28,8 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
     `registerTypeMetadata` replaces it.
   - SEDP's publication and subscription writers now answer NACK_FRAG, which they
     ignored before, as the TypeLookup reply writer does.
+  - A reliable reader matched to a writer that drops acknowledged changes no
+    longer holds back the changes written before it matched.
 
 ## 2026-12-17
 

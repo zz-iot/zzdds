@@ -7,8 +7,11 @@
 //! endpoints, and advertises only them (`advertised_endpoints`).
 //!
 //! Requests are answered from the participant's type metadata registry.
-//! The reply writer is reliable, volatile and keeps all replies until they
-//! are acknowledged, like the reference implementations. Each reply goes to
+//! The reply writer is reliable and volatile. It keeps a reply until every
+//! matched reply reader has acknowledged it, and at most the last
+//! `reply_depth`: a peer that never acknowledges can hold only that many,
+//! and a client whose reply was dropped first is sent a GAP for it, and asks
+//! again. Each reply goes to
 //! every matched reply reader; a client keeps those whose related request
 //! is its own (1.3 §7.6.3.3.4).
 //!
@@ -47,6 +50,9 @@ const codec = xtypes.type_lookup;
 pub const advertised_endpoints: u32 =
     BuiltinEndpointSet.BUILTIN_ENDPOINT_TYPE_LOOKUP_REQUEST_DATA_READER |
     BuiltinEndpointSet.BUILTIN_ENDPOINT_TYPE_LOOKUP_REPLY_DATA_WRITER;
+
+/// The most replies the reply writer keeps unacknowledged.
+pub const reply_depth = 64;
 
 pub const TypeLookupEndpoints = struct {
     alloc: std.mem.Allocator,
@@ -109,14 +115,13 @@ pub const TypeLookupEndpoints = struct {
             self.alloc,
             Guid{ .prefix = prefix, .entity_id = EntityIds.tl_svc_reply_writer },
             self.transport,
-            .keep_all,
-            0,
+            .keep_last,
+            reply_depth,
             EntityIds.tl_svc_reply_reader,
             writer_sm_mod.DEFAULT_FRAG_SIZE,
             false, // VOLATILE: a reply is for the requests already made
         );
-        // KEEP_ALL with no replay: a reply is dropped once acknowledged, or
-        // it would be kept as long as the participant.
+        // No replay: a reply is dropped once acknowledged.
         self.replies.writer.?.drop_acked = true;
         self.replies.writer.?.setTracer(self.tracer);
         if (self.runtime) |rt| self.replies.writer.?.attachRuntime(rt);
@@ -349,8 +354,19 @@ test "a request is answered from on_flush, not on_data, with the registered Type
 
     // An unknown operation gets no reply.
     w.buf.items[name_at + 17] = '1';
+    const op = w.buf.items[call + 4 ..][0..4].*;
     std.mem.writeInt(u32, w.buf.items[call + 4 ..][0..4], 0x1234, .little);
     _ = TypeLookupEndpoints.onRequest(self, &ch);
     TypeLookupEndpoints.onFlush(self);
     try testing.expect(writer.cache.getChange(2) == null);
+
+    // A client that never acknowledges holds only the last `reply_depth`.
+    w.buf.items[call + 4 ..][0..4].* = op;
+    for (0..reply_depth + 1) |_| {
+        _ = TypeLookupEndpoints.onRequest(self, &ch);
+        TypeLookupEndpoints.onFlush(self);
+    }
+    try testing.expectEqual(@as(usize, reply_depth), writer.cache.len());
+    try testing.expect(writer.cache.getChange(2) == null);
+    try testing.expect(writer.cache.getChange(reply_depth + 2) != null);
 }
