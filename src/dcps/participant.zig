@@ -64,6 +64,7 @@ const submsg_mod = @import("../rtps/message/submessage.zig");
 const time_mod = @import("../util/time.zig");
 const header_mod = @import("../rtps/message/header.zig");
 const build_opts = @import("build_options");
+const xtypes = @import("../xtypes/root.zig");
 const qm_mod = @import("qos_match.zig");
 const disc_adapter = @import("../discovery/qos_adapter.zig");
 const reader_mod = @import("reader.zig");
@@ -1187,9 +1188,10 @@ pub const DomainParticipantImpl = struct {
     /// DCPSSubscription DataReaders). Created in init(); null on OOM.
     builtin_sub: ?*BuiltinSubscriberState,
 
-    /// Maps type_name → CDR-encoded XTypes TypeInformation blob.
-    /// Populated by registerTypeInfo(); consulted when announcing writers/readers.
-    type_info_registry: std.StringHashMapUnmanaged([]const u8),
+    /// The XTypes metadata of topic types, by type name: announced on their
+    /// endpoints (PID_TYPE_INFORMATION) and served by the TypeLookup
+    /// service. Populated by registerTypeMetadata().
+    type_metadata: xtypes.Registry,
 
     /// Maps type_name → TypeSupport callbacks.
     /// Populated by registerTypeSupport(); consulted when a received change has no inline key_hash.
@@ -1431,7 +1433,7 @@ pub const DomainParticipantImpl = struct {
                 config.transport.ingress_byte_limit,
             ),
             .builtin_sub = null,
-            .type_info_registry = .empty,
+            .type_metadata = xtypes.Registry.init(alloc),
             .type_support_registry = .empty,
             .key_projection_owners = .empty,
             .default_pub_qos = .{ .value = .{} },
@@ -1829,6 +1831,7 @@ pub const DomainParticipantImpl = struct {
             .origin_clock = &self.origin_clock,
             .max_remote_participants = self.config.discovery.max_remote_participants,
             .max_remote_endpoints = self.config.discovery.max_remote_endpoints,
+            .type_metadata = &self.type_metadata,
         };
         try self.discovery.start(&ann, &self.disc_callbacks);
         {
@@ -2372,7 +2375,7 @@ pub const DomainParticipantImpl = struct {
         self.retired_discovery_listeners.deinit(self.alloc);
         self.discovery_listener_box.releaseHold(self.alloc);
 
-        self.type_info_registry.deinit(self.alloc);
+        self.type_metadata.deinit();
 
         // Any remaining active writers/readers (normally all removed by pub/sub deinit).
         var wit = self.active_writers.valueIterator();
@@ -2458,9 +2461,6 @@ pub const DomainParticipantImpl = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    /// Associate a CDR-encoded XTypes TypeInformation blob with a type name.
-    /// The caller owns `cdr`; it must remain valid for the lifetime of the participant.
-    /// Called before creating DataWriters/DataReaders for the type.
     /// Register TypeSupport callbacks for a type name.
     /// Call before creating DataReaders for the type. The registry owns a copy
     /// of `type_name`; this legacy API consumes the supplied support on every outcome.
@@ -2639,9 +2639,18 @@ pub const DomainParticipantImpl = struct {
         return true;
     }
 
-    pub fn registerTypeInfo(self: *Self, type_name: []const u8, cdr: []const u8) void {
+    /// Registers a topic type's XTypes metadata, which zidl generates as
+    /// `type_information` and `type_objects`: TypeInformation and a
+    /// TypeIdentifierTypeObjectPairSeq, XCDR2 little-endian without an
+    /// encapsulation header. Both are checked and copied. Endpoints of the
+    /// type created afterwards announce the TypeInformation, and the
+    /// TypeLookup service answers for its types. The same bytes again
+    /// succeed; different ones for a registered type name fail. Without
+    /// XTypes (`-Dxtypes=false`) there is nothing to register: it succeeds
+    /// and does nothing.
+    pub fn registerTypeMetadata(self: *Self, type_name: []const u8, type_information: []const u8, type_objects: []const u8) xtypes.metadata.RegisterError!void {
         if (!build_opts.xtypes) return;
-        self.type_info_registry.put(self.alloc, type_name, cdr) catch {};
+        return self.type_metadata.register(type_name, type_information, type_objects);
     }
 
     pub fn toEntity(self: *Self) DDS.Entity {
@@ -3153,6 +3162,20 @@ pub const DomainParticipantImpl = struct {
             return f(ar.key_hash_ctx, payload);
         }
         return std.mem.zeroes([16]u8);
+    }
+
+    /// Endpoints match by type name until zzdds can resolve and compare
+    /// types (DDS-XTypes 1.3 §7.6.3.4). Until then, a remote endpoint whose
+    /// minimal type identifier differs from the one registered here for its
+    /// type name is only logged: equal identifiers confirm the match, and a
+    /// difference may be an assignable change or a real mismatch.
+    fn noteRemoteTypeIdentity(self: *Self, kind: []const u8, guid: Guid, type_name: []const u8, type_information: []const u8) void {
+        if (!build_opts.xtypes or type_information.len == 0) return;
+        const local = self.type_metadata.minimalKey(type_name) orelse return;
+        const remote = xtypes.metadata.minimalKeyOf(type_information) orelse return;
+        if (local.eql(remote)) return;
+        const guid_bytes: [16]u8 = std.mem.toBytes(guid);
+        log_mod.dcps.info("remote {s} {x} of type '{s}' has minimal type identifier {f}, not {f}; matched by type name", .{ kind, &guid_bytes, type_name, remote, local });
     }
 
     /// Raises the incompatible-QoS notifications recorded on local readers or
@@ -4255,6 +4278,7 @@ pub const DomainParticipantImpl = struct {
         // reader then, at its announcement or at the reader's own.
         const prev_qos = self.discoveredWriterQosLocked(data.guid);
         const inconsistent = prev_qos == null and self.recordInconsistentLocked(data.topic_name, data.type_name);
+        if (prev_qos == null) self.noteRemoteTypeIdentity("writer", data.guid, data.type_name, data.type_object);
         // A refresh a matched reader no longer matches unmatches it, as a
         // loss does for that reader. Room is made first, as in onWriterLost;
         // without it, no match is removed.
@@ -4574,6 +4598,7 @@ pub const DomainParticipantImpl = struct {
         const gen = self.newDiscoveryGenLocked(data.guid);
         const prev_qos = self.discoveredReaderQosLocked(data.guid);
         const inconsistent = prev_qos == null and self.recordInconsistentLocked(data.topic_name, data.type_name);
+        if (prev_qos == null) self.noteRemoteTypeIdentity("reader", data.guid, data.type_name, data.type_object);
         var removed: std.ArrayListUnmanaged(RemovedReaderJob) = .empty;
         defer removed.deinit(self.alloc);
         const can_unmatch = if (removed.ensureTotalCapacityPrecise(self.alloc, self.active_writers.count())) |_| true else |_| false;
@@ -5275,7 +5300,7 @@ pub const DomainParticipantImpl = struct {
                         .group_data = group_data orelse ep.group_data,
                         .topic_data = topic_data.bytes,
                         .type_object = &.{},
-                        .type_info_cdr = self.type_info_registry.get(ep.type_name) orelse &.{},
+                        .type_info_cdr = self.type_metadata.typeInformation(ep.type_name) orelse &.{},
                         .origin = version,
                         .removal_origin = removal,
                     },
@@ -5289,7 +5314,7 @@ pub const DomainParticipantImpl = struct {
                         .partition_names = names orelse ep.partition_names,
                         .group_data = group_data orelse ep.group_data,
                         .topic_data = topic_data.bytes,
-                        .type_info_cdr = self.type_info_registry.get(ep.type_name) orelse &.{},
+                        .type_info_cdr = self.type_metadata.typeInformation(ep.type_name) orelse &.{},
                         .origin = version,
                         .removal_origin = removal,
                     },

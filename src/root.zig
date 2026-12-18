@@ -49,6 +49,9 @@ pub const spdp_discovery = @import("discovery/spdp.zig");
 pub const sedp_discovery = @import("discovery/sedp.zig");
 pub const disc_qos_adapter = @import("discovery/qos_adapter.zig");
 pub const wlp_discovery = @import("discovery/wlp.zig");
+pub const type_lookup_discovery = @import("discovery/type_lookup.zig");
+/// DDS-XTypes type metadata: registration and the TypeLookup wire format.
+pub const xtypes = @import("xtypes/root.zig");
 pub const combined_discovery = @import("discovery/combined.zig");
 pub const direct_discovery = @import("discovery/direct.zig");
 /// Broker discovery, for tests that run a broker beside a participant.
@@ -156,6 +159,7 @@ pub const readNextInstanceWithReadConditionRaw = raw_ops.readNextInstanceWithRea
 pub const getKeyValueReader = raw_ops.getKeyValueReader;
 pub const lookupInstanceReader = raw_ops.lookupInstanceReader;
 pub const registerTypeSupport = raw_ops.registerTypeSupport;
+pub const registerTypeMetadata = raw_ops.registerTypeMetadata;
 pub const asZzddsDataWriter = raw_ops.asZzddsDataWriter;
 pub const asZzddsDataReader = raw_ops.asZzddsDataReader;
 pub const asZzddsTopic = raw_ops.asZzddsTopic;
@@ -187,6 +191,8 @@ test {
     _ = @import("config/process.zig");
     _ = @import("resources/qos_profiles.zig");
     _ = @import("factory.zig");
+    _ = @import("xtypes/root.zig");
+    _ = @import("discovery/type_lookup.zig");
     _ = @import("runtime/core.zig");
     _ = @import("transport/interface.zig");
     _ = @import("transport/channel_table.zig");

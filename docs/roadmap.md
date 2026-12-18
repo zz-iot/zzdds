@@ -615,12 +615,12 @@ framing.
 
 ### DDS-XTypes v1.3 + TypeLookup
 
-TypeObject / TypeIdentifier / TypeMapping, for type-safe cross-vendor type discovery. There
-is no TypeLookup service today, so `PID_TYPE_INFORMATION` is emitted only on writer
-announcements (advertising it without a working TypeLookup stalls OpenDDS) and omitted from
-reader announcements (the GET_TYPES round-trip isn't implemented). This is also the clean
-long-term fix for the keyed-instance-NIL gap above. Remaining TypeSupport work: the C-ABI /
-non-Zig binding bridge, then TypeLookup integration. `design/thread-model.md`.
+TypeObject / TypeIdentifier / TypeMapping, for type-safe cross-vendor type discovery.
+Registered type metadata is announced in `PID_TYPE_INFORMATION` on writers and readers and
+served by a TypeLookup server (getTypes, getTypeDependencies). Left: generated wrappers
+registering their metadata (zidl), a TypeLookup client, and matching on type identity and
+assignability rather than type name. A client is also the clean long-term fix for the
+keyed-instance-NIL gap above. `design/thread-model.md`.
 
 Its Topic rules replace two of DDS 1.4's, which zzdds follows until then:
 

@@ -56,6 +56,11 @@ public final class ZzddsRuntime {
      */
     public static native int registerTypeSupport(Object participant, String typeName, Class<?> typeClass);
 
+    /** Copies a type's XTypes TypeInformation and TypeObjects, as zidl
+     * generates them, into {@code participant}, which announces and serves
+     * them (`zzdds_register_type_metadata`). Returns a DDS ReturnCode_t. */
+    public static native int registerTypeMetadata(Object participant, String typeName, byte[] typeInformation, byte[] typeObjects);
+
     /** The raw path to `register_instance`: the handle of `keyHash`'s
      * instance on `writer`, registering it if it is not, or 0 (HANDLE_NIL).
      * `keyCdr`, the instance's key-only CDR with its encapsulation header, is

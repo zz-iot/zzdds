@@ -241,6 +241,10 @@ def main() -> int:
     check(runtime.write_via_loan(raw_writer, encoded, sample2.compute_key_hash(), 0, 99) != DDS.RETCODE_OK,
           "write_via_loan rejects invalid kind without leaking loan")
 
+    # Type metadata reaches zzdds, which refuses bytes that don't parse.
+    check(runtime.register_type_metadata(dp_w, "PySmokeMetadata", b"\x01\x02\x03", b"\x04\x05\x06") == DDS.RETCODE_BAD_PARAMETER,
+          "unparsable type metadata rejected")
+
     # Conflicting ordinary TypeSupport over checked TypeSupport fails cleanly without double-free.
     check(runtime.register_type_support_checked(dp_w, "PySmokeCheckedOnly", BindingSmokeStatus) == DDS.RETCODE_OK,
           "checked TypeSupport registration OK")

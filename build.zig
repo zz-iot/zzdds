@@ -524,7 +524,7 @@ pub fn build(b: *std.Build) void {
     const interface_monitor = b.option(bool, "interface-monitor", "Include interface change monitoring; if false, interfaces are enumerated once at startup (default: true on hosted, false on freestanding)") orelse !freestanding;
     const wire_trace = b.option(bool, "wire-trace", "Include the RTPS wire trace; each participant's config chooses what is traced and where (default: false)") orelse false;
 
-    const xtypes = b.option(bool, "xtypes", "Include partial DDS-XTypes support: DataRepresentationQosPolicy and optional PID_TYPE_INFORMATION in SEDP; no TypeLookup service (default: true)") orelse true;
+    const xtypes = b.option(bool, "xtypes", "Include partial DDS-XTypes support: DataRepresentationQosPolicy, PID_TYPE_INFORMATION in SEDP and a TypeLookup server (default: true)") orelse true;
     const content_subscription_profile = b.option(bool, "content-subscription-profile", "Enable Content-Subscription profile parser/evaluator for ContentFilteredTopic and QueryCondition; MultiTopic not implemented (DDS v1.4 Annex A, default: true)") orelse true;
 
     // `build_options_lib` is `build_options` for libzzdds itself, which alone
@@ -2615,6 +2615,41 @@ pub fn build(b: *std.Build) void {
         const run = addTestRun(b, t, &dcps_test_domain);
         step.dependOn(&run.step);
         test_step.dependOn(&run.step);
+    }
+
+    {
+        // zidl's generated XTypes metadata, registered and served.
+        const step = b.step("test-xtypes-metadata", "Check generated TypeInformation and TypeObjects register and are served");
+        const gen = b.addRunArtifact(zidl_exe);
+        gen.addArgs(&.{ "-b", "zig", "-o" });
+        const dir = gen.addOutputDirectoryArg("xtypes-metadata");
+        gen.addFileArg(b.path("test/xtypes/recursive_types.idl"));
+        const types_mod = b.createModule(.{
+            .root_source_file = dir.path(b, "recursive_types.zig"),
+            .target = target,
+            .imports = &.{
+                .{ .name = "zidl_cdr", .module = runtime.codec },
+                .{ .name = "zidl_bindings", .module = runtime.bindings },
+            },
+        });
+        const t = b.addTest(.{
+            .name = "xtypes_metadata_test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/xtypes/xtypes_metadata_test.zig"),
+                .target = target,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "zzdds", .module = zzdds_mod },
+                    .{ .name = "recursive_types", .module = types_mod },
+                },
+            }),
+        });
+        const run = b.addRunArtifact(t);
+        step.dependOn(&run.step);
+        test_step.dependOn(&run.step);
+        emit_tests_step.dependOn(&b.addInstallArtifact(t, .{
+            .dest_dir = .{ .override = .{ .custom = "tests" } },
+        }).step);
     }
 
     {

@@ -764,6 +764,39 @@ test "checked C registration rejects NULL participant handles" {
     try testing.expectEqual(@as(c_int, -1), c_abi_ts.zzdds_register_type_support_checked_ctx(null, "NullCheckedCtx", CheckedContext.process, 0, null, null, null));
 }
 
+test "c_abi zzdds_register_type_metadata copies the metadata and refuses what it can't take" {
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const md = zzdds.xtypes.metadata;
+    const wire = zzdds.xtypes.wire;
+    const a = try md.TestMetadata.build(testing.allocator, &.{.{ .key = md.testHash(wire.EK_MINIMAL, 1), .object = "min" }}, &.{.{ .key = md.testHash(wire.EK_COMPLETE, 1), .object = "complete" }});
+    defer a.deinit(testing.allocator);
+    const b = try md.TestMetadata.build(testing.allocator, &.{.{ .key = md.testHash(wire.EK_MINIMAL, 2), .object = "other" }}, &.{.{ .key = md.testHash(wire.EK_COMPLETE, 2), .object = "other complete" }});
+    defer b.deinit(testing.allocator);
+    const reg = c_abi_ts.zzdds_register_type_metadata;
+
+    // The participant keeps its own copy, and announces it.
+    const ti = try testing.allocator.dupe(u8, a.type_information);
+    try testing.expectEqual(DDS.RETCODE_OK, reg(fx.dp_boxed, "T", ti.ptr, ti.len, a.type_objects.ptr, a.type_objects.len));
+    @memset(ti, 0);
+    testing.allocator.free(ti);
+    try testing.expectEqualSlices(u8, a.type_information, fx.impl().type_metadata.typeInformation("T").?);
+
+    // The same again is fine; different metadata for the name is not.
+    try testing.expectEqual(DDS.RETCODE_OK, reg(fx.dp_boxed, "T", a.type_information.ptr, a.type_information.len, a.type_objects.ptr, a.type_objects.len));
+    try testing.expectEqual(DDS.RETCODE_PRECONDITION_NOT_MET, reg(fx.dp_boxed, "T", b.type_information.ptr, b.type_information.len, b.type_objects.ptr, b.type_objects.len));
+
+    // Bytes that don't parse, and NULLs.
+    const junk = [_]u8{ 1, 2, 3 };
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, reg(fx.dp_boxed, "U", &junk, junk.len, a.type_objects.ptr, a.type_objects.len));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, reg(fx.dp_boxed, "U", a.type_information.ptr, a.type_information.len, &junk, junk.len));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, reg(null, "U", a.type_information.ptr, a.type_information.len, a.type_objects.ptr, a.type_objects.len));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, reg(fx.dp_boxed, null, a.type_information.ptr, a.type_information.len, a.type_objects.ptr, a.type_objects.len));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, reg(fx.dp_boxed, "U", null, 0, a.type_objects.ptr, a.type_objects.len));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, reg(fx.dp_boxed, "U", a.type_information.ptr, a.type_information.len, null, 0));
+    try testing.expect(fx.impl().type_metadata.typeInformation("U") == null);
+}
+
 test "c_abi ZzddsFilterValue.toZig maps all six kinds" {
     const s = "hello";
     const s_val: c_abi_ts.ZzddsFilterValue = .{ .kind = 0, .s_ptr = s.ptr, .s_len = s.len };

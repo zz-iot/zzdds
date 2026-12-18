@@ -8,6 +8,27 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-18
+
+- XTypes type metadata and a TypeLookup server:
+  - `zzdds_register_type_metadata` (`include/zzdds_c.h`) copies a type's TypeInformation
+    and TypeObjects, as zidl generates them, into a participant. It is also available as
+    `zzdds.registerTypeMetadata` (Zig), `ZzddsRuntime.registerTypeMetadata` (Java) and
+    `register_type_metadata` (Python, Rust). Registering a name again with the same bytes
+    succeeds; different bytes return `PRECONDITION_NOT_MET`. zidl's generated wrappers don't
+    call it yet.
+  - Writer and reader announcements carry the registered `PID_TYPE_INFORMATION`. Readers
+    did not announce it before.
+  - A TypeLookup server (XTypes 1.3 §7.6.3.3.4) answers getTypes and getTypeDependencies
+    from registered metadata. It advertises the request reader and reply writer, and ignores
+    requests addressed to other participants.
+  - Matching is still by type name. On first discovering a remote endpoint whose minimal type
+    identifier differs from the local one, the participant logs it at info level.
+  - Removed `DomainParticipantImpl.registerTypeInfo`, which had no callers;
+    `registerTypeMetadata` replaces it.
+  - SEDP's publication and subscription writers now answer NACK_FRAG, which they
+    ignored before, as the TypeLookup reply writer does.
+
 ## 2026-12-17
 
 - Pin `zidl` `v0.5.5-zig.0.17.1` and expand content filtering (`ContentFilteredTopic` /

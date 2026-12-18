@@ -342,6 +342,21 @@ typedef DDS_ReturnCode_t (*zzdds_project_key_fn)(void *ctx, const uint8_t *sampl
  * leave ctx with the caller. */
 DDS_ReturnCode_t zzdds_set_key_projection(DDS_DomainParticipant participant, const char *type_name, zzdds_project_key_fn func, void *ctx, void (*ctx_deinit)(void *));
 
+/* Registers the XTypes metadata of the topic type type_name on participant:
+ * the <Type>_type_information and <Type>_type_objects arrays zidl generates
+ * for it (XCDR2 little-endian, no encapsulation header), copied. Endpoints of
+ * the type created afterwards announce its TypeInformation
+ * (PID_TYPE_INFORMATION), and the participant's TypeLookup service serves its
+ * TypeObjects to peers that ask. Returns DDS_RETCODE_OK, also for the same
+ * bytes again, and when zzdds is built without XTypes support. BAD_PARAMETER
+ * for a NULL argument or metadata that doesn't parse; PRECONDITION_NOT_MET
+ * when type_name already has different metadata; OUT_OF_RESOURCES. */
+DDS_ReturnCode_t zzdds_register_type_metadata(
+    DDS_DomainParticipant participant,
+    const char *type_name,
+    const uint8_t *type_information, size_t type_information_len,
+    const uint8_t *type_objects, size_t type_objects_len);
+
 /* get_key_value's payload: the key an instance keeps, which a binding decodes
  * the key fields from. Copies it for the instance `handle` names into
  * buf[0..buf_size], sets *len_out to its size and, if key_only_out is not

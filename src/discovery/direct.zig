@@ -606,7 +606,8 @@ fn makeWriterData(
         .partition_names = ann.partition_names,
         .unicast_locators = data_locs,
         .multicast_locators = &.{},
-        .type_object = ann.type_object,
+        // TypeInformation, as SEDP delivers PID_TYPE_INFORMATION.
+        .type_object = ann.type_info_cdr,
     };
 }
 
@@ -627,6 +628,7 @@ fn makeReaderData(
         .partition_names = ann.partition_names,
         .unicast_locators = data_locs,
         .multicast_locators = &.{},
+        .type_object = ann.type_info_cdr,
     };
 }
 
@@ -965,6 +967,14 @@ const TestCallbacks = struct {
     /// The domain tag of the last participant discovered.
     last_domain_tag: [8]u8 = undefined,
     last_domain_tag_len: usize = 0,
+    /// The TypeInformation of the last writer and reader discovered.
+    last_type_info: [8]u8 = undefined,
+    last_type_info_len: usize = 0,
+
+    fn keepTypeInfo(self: *TestCallbacks, type_info: []const u8) void {
+        self.last_type_info_len = @min(type_info.len, self.last_type_info.len);
+        @memcpy(self.last_type_info[0..self.last_type_info_len], type_info[0..self.last_type_info_len]);
+    }
 
     fn init(alloc: std.mem.Allocator) TestCallbacks {
         return .{
@@ -1012,6 +1022,7 @@ const TestCallbacks = struct {
     fn onWriterDisc(ctx: *anyopaque, data: *const WriterData) void {
         const self: *TestCallbacks = @ptrCast(@alignCast(ctx));
         self.writers_discovered.append(self.alloc, data.guid) catch {};
+        self.keepTypeInfo(data.type_object);
     }
 
     fn onWriterLost(ctx: *anyopaque, guid: Guid) void {
@@ -1022,6 +1033,7 @@ const TestCallbacks = struct {
     fn onReaderDisc(ctx: *anyopaque, data: *const ReaderData) void {
         const self: *TestCallbacks = @ptrCast(@alignCast(ctx));
         self.readers_discovered.append(self.alloc, data.guid) catch {};
+        self.keepTypeInfo(data.type_object);
     }
 
     fn onReaderLost(ctx: *anyopaque, guid: Guid) void {
@@ -1205,12 +1217,26 @@ test "announce writer notifies other participant immediately" {
         .type_name = "TestType",
         .qos = .{},
         .type_object = &.{},
-        .type_info_cdr = &.{},
+        .type_info_cdr = "winfo",
     });
 
-    // cb2 should have received on_writer_discovered synchronously.
+    // cb2 should have received on_writer_discovered synchronously, with the
+    // writer's TypeInformation, as SEDP delivers it.
     try testing.expectEqual(@as(usize, 1), cb2.writers_discovered.items.len);
     try testing.expect(cb2.writers_discovered.items[0].eql(writer_guid));
+    try testing.expectEqualStrings("winfo", cb2.last_type_info[0..cb2.last_type_info_len]);
+
+    // A reader's too.
+    try announceReaderNow(disc2.toDiscovery(), &ReaderAnnouncement{
+        .guid = makeReaderGuid(2, 1),
+        .participant_guid = makeGuid(2),
+        .topic_name = "TestTopic",
+        .type_name = "TestType",
+        .qos = .{},
+        .type_info_cdr = "rinfo",
+    });
+    try testing.expectEqual(@as(usize, 1), cb1.readers_discovered.items.len);
+    try testing.expectEqualStrings("rinfo", cb1.last_type_info[0..cb1.last_type_info_len]);
     // cb1 (the announcing participant) should not see its own writer.
     try testing.expectEqual(@as(usize, 0), cb1.writers_discovered.items.len);
 }

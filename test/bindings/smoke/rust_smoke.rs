@@ -311,6 +311,11 @@ fn main() {
         assert_eq!(BindingSmokeBlobTypeSupport::register(dp), DDS::RETCODE_OK);
         assert_eq!(BindingSmokeBigKeyTypeSupport::register(dp), DDS::RETCODE_OK);
     }
+    // Type metadata reaches zzdds, which refuses bytes that don't parse.
+    assert_eq!(
+        runtime::register_type_metadata(&dp_w, "RsSmokeMetadata", &[1, 2, 3], &[4, 5, 6]),
+        DDS::RETCODE_BAD_PARAMETER
+    );
 
     // ── Discovery status & DiscoveryStatusListener (no broker) ───────────────
     {

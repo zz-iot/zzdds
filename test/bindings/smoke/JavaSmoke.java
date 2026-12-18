@@ -706,6 +706,9 @@ public class JavaSmoke {
         System.out.println("  listener shared by two readers, one deleted: OK");
 
         checkGetKeyValue(rawWriter, rawReader, writer, reader, sample, got.instanceHandle, dpWriter, publisher);
+        // Type metadata reaches zzdds, which refuses bytes that don't parse.
+        check(io.zzdds.runtime.ZzddsRuntime.registerTypeMetadata(dpWriter, "JavaSmokeMetadata", new byte[] {1, 2, 3}, new byte[] {4, 5, 6})
+                == Dcps.DDS.RETCODE_BAD_PARAMETER.value, "unparsable type metadata rejected");
         System.out.println("  get_key_value: return codes, key-only storage, key holders: OK");
 
         checkOneIdentity(zdSubscriber, topicReader, readerQos, writer, sample);

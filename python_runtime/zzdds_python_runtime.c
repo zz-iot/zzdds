@@ -465,6 +465,26 @@ static PyObject *rt_register_type_support(PyObject *mod, PyObject *args) {
     return PyLong_FromLong(rc);
 }
 
+/* Copies a type's XTypes metadata, as zidl generates it, into the
+ * participant (zzdds_register_type_metadata). */
+static PyObject *rt_register_type_metadata(PyObject *mod, PyObject *args) {
+    (void)mod;
+    PyObject *py_dp = NULL;
+    const char *type_name = NULL;
+    const char *ti = NULL, *to = NULL;
+    Py_ssize_t ti_len = 0, to_len = 0;
+    if (!PyArg_ParseTuple(args, "Osy#y#", &py_dp, &type_name, &ti, &ti_len, &to, &to_len)) return NULL;
+    int retired = 0;
+    DDS_DomainParticipant dp = (DDS_DomainParticipant)require_handle(py_dp, "participant", &retired);
+    if (retired) return PyLong_FromLong(DDS_RETCODE_ALREADY_DELETED);
+    if (!dp) return NULL;
+    DDS_ReturnCode_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = zzdds_register_type_metadata(dp, type_name, (const uint8_t *)ti, (size_t)ti_len, (const uint8_t *)to, (size_t)to_len);
+    Py_END_ALLOW_THREADS
+    return PyLong_FromLong(rc);
+}
+
 static PyObject *rt_register_type_support_checked(PyObject *mod, PyObject *args) {
     (void)mod;
     PyObject *py_dp = NULL;
@@ -1527,6 +1547,7 @@ DEFINE_NARROW_FN(rt_as_zzdds_cft, DDS_ContentFilteredTopic, zzdds_ContentFiltere
 
 static PyMethodDef g_rt_methods[] = {
     {"_rt_register_type_support", rt_register_type_support, METH_VARARGS, NULL},
+    {"_rt_register_type_metadata", rt_register_type_metadata, METH_VARARGS, NULL},
     {"_rt_register_type_support_checked", rt_register_type_support_checked, METH_VARARGS, NULL},
     {"_rt_loan_raw", rt_loan_raw, METH_VARARGS, NULL},
     {"_rt_write_via_loan", rt_write_via_loan, METH_VARARGS, NULL},

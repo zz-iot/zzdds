@@ -89,8 +89,9 @@ design decisions with rationale.
 
 | Component | Status | Notes |
 |---|---|---|
-| `PID_TYPE_INFORMATION` in SEDP writer announcements | Available when `-Dxtypes=true` and `registerTypeInfo()` has data for the type | No TypeLookup service; reader announcements omit it |
-| TypeLookup service | Not implemented | Remote XTypes type discovery not supported |
+| Type metadata registration | `zzdds_register_type_metadata` (C), `registerTypeMetadata` (Zig, Java), `register_type_metadata` (Python, Rust) | Takes zidl's generated TypeInformation and TypeObjects; generated wrappers don't call it yet |
+| `PID_TYPE_INFORMATION` in SEDP announcements | Writers and readers, when `-Dxtypes=true` and the type's metadata is registered | |
+| TypeLookup service | Server only: getTypes and getTypeDependencies, from registered metadata | No client: remote types are never fetched. Matching stays by type name; a differing remote minimal identifier is logged at info |
 
 ## Language Bindings
 

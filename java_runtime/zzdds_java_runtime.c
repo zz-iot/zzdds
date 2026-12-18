@@ -955,6 +955,38 @@ JNIEXPORT jint JNICALL Java_io_zzdds_runtime_ZzddsRuntime_registerTypeSupport(
     return rc;
 }
 
+JNIEXPORT jint JNICALL Java_io_zzdds_runtime_ZzddsRuntime_registerTypeMetadata(
+    JNIEnv *env, jclass self_cls, jobject participant, jstring typeName, jbyteArray typeInformation, jbyteArray typeObjects)
+{
+    (void)self_cls;
+    static zzdds_java_class_cache type_check_cache = {0};
+    if (!zzdds_java_require_non_null(env, participant, "participant")) return DDS_RETCODE_BAD_PARAMETER;
+    if (!zzdds_java_require_instance_of(env, participant, &type_check_cache, "io/zzdds/dcps/DomainParticipantImpl", "participant")) return DDS_RETCODE_BAD_PARAMETER;
+    if (!zzdds_java_require_non_null(env, (jobject)typeName, "typeName")) return DDS_RETCODE_BAD_PARAMETER;
+    if (!zzdds_java_require_non_null(env, (jobject)typeInformation, "typeInformation")) return DDS_RETCODE_BAD_PARAMETER;
+    if (!zzdds_java_require_non_null(env, (jobject)typeObjects, "typeObjects")) return DDS_RETCODE_BAD_PARAMETER;
+    void *p = zzdds_java_unbox(env, participant);
+
+    /* zzdds copies both, so the arrays are released as soon as it returns. */
+    jsize ti_len = (*env)->GetArrayLength(env, typeInformation);
+    jsize to_len = (*env)->GetArrayLength(env, typeObjects);
+    jbyte *ti = (*env)->GetByteArrayElements(env, typeInformation, NULL);
+    if (ti == NULL) return DDS_RETCODE_OUT_OF_RESOURCES;
+    jbyte *to = (*env)->GetByteArrayElements(env, typeObjects, NULL);
+    if (to == NULL) {
+        (*env)->ReleaseByteArrayElements(env, typeInformation, ti, JNI_ABORT);
+        return DDS_RETCODE_OUT_OF_RESOURCES;
+    }
+    const char *type_name_c = (*env)->GetStringUTFChars(env, typeName, NULL);
+    DDS_ReturnCode_t rc = type_name_c == NULL
+        ? DDS_RETCODE_OUT_OF_RESOURCES
+        : zzdds_register_type_metadata(p, type_name_c, (const uint8_t *)ti, (size_t)ti_len, (const uint8_t *)to, (size_t)to_len);
+    if (type_name_c != NULL) (*env)->ReleaseStringUTFChars(env, typeName, type_name_c);
+    (*env)->ReleaseByteArrayElements(env, typeObjects, to, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, typeInformation, ti, JNI_ABORT);
+    return rc;
+}
+
 JNIEXPORT jlong JNICALL Java_io_zzdds_runtime_ZzddsRuntime_registerInstanceRaw(
     JNIEnv *env, jclass self_cls, jobject writer, jbyteArray keyHash, jbyteArray keyCdr)
 {
