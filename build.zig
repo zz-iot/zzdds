@@ -1996,7 +1996,9 @@ pub fn build(b: *std.Build) void {
                 // ($ORIGIN/../../lib on Linux, @loader_path/../../lib on macOS,
                 // ../../bin/zzdds.dll on Windows) is exercised directly.
                 const gen_smoke_py = b.addRunArtifact(zidl_exe);
-                gen_smoke_py.addArgs(&.{ "-b", "python", "--generate-zzdds-wrappers", "-o" });
+                gen_smoke_py.addArgs(&.{ "-b", "python", "--plugin", "zzdds", "--plugin-path" });
+                gen_smoke_py.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+                gen_smoke_py.addArg("-o");
                 const gen_smoke_py_dir = gen_smoke_py.addOutputDirectoryArg("zzdds-python-binding-smoke");
                 gen_smoke_py.addFileArg(smoke_idl);
 
