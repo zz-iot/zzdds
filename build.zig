@@ -1120,7 +1120,9 @@ pub fn build(b: *std.Build) void {
 
         if (cpp_binding) {
             const gen_smoke_cpp = b.addRunArtifact(zidl_exe);
-            gen_smoke_cpp.addArgs(&.{ "-b", "cpp", "--generate-zzdds-wrappers", "-o" });
+            gen_smoke_cpp.addArgs(&.{ "-b", "cpp", "--plugin", "zzdds", "--plugin-path" });
+            gen_smoke_cpp.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+            gen_smoke_cpp.addArgs(&.{"-o"});
             const gen_smoke_cpp_dir = gen_smoke_cpp.addOutputDirectoryArg("zzdds-binding-smoke-cpp");
             gen_smoke_cpp.addFileArg(smoke_idl);
 
@@ -1137,6 +1139,10 @@ pub fn build(b: *std.Build) void {
             });
             cpp_smoke_mod.addCSourceFile(.{
                 .file = gen_smoke_cpp_dir.path(b, "binding_smoke_cdr.cpp"),
+                .flags = &.{ "-std=c++17", "-Wall" },
+            });
+            cpp_smoke_mod.addCSourceFile(.{
+                .file = gen_smoke_cpp_dir.path(b, "binding_smoke_zzdds.cpp"),
                 .flags = &.{ "-std=c++17", "-Wall" },
             });
             // zidl-cdr comes from libzzdds, as for any C++ consumer.
@@ -1238,7 +1244,9 @@ pub fn build(b: *std.Build) void {
             // generated take_view into a ViewLoan. Built like the binding smoke
             // test above, from the same merged DCPS sources.
             const gen_view_cpp = b.addRunArtifact(zidl_exe);
-            gen_view_cpp.addArgs(&.{ "-b", "cpp", "--generate-zzdds-wrappers", "--generate-views", "-o" });
+            gen_view_cpp.addArgs(&.{ "-b", "cpp", "--plugin", "zzdds", "--plugin-path" });
+            gen_view_cpp.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+            gen_view_cpp.addArgs(&.{ "--generate-views", "-o" });
             const gen_view_cpp_dir = gen_view_cpp.addOutputDirectoryArg("zzdds-view-smoke-cpp");
             gen_view_cpp.addFileArg(view_smoke_idl);
             const cpp_view_smoke_mod = b.createModule(.{
@@ -1248,7 +1256,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
                 .link_libcpp = true,
             });
-            for ([_]std.Build.LazyPath{ b.path("test/bindings/smoke/cpp_view_smoke.cpp"), gen_view_cpp_dir.path(b, "view_smoke_cdr.cpp"), alloc_smoke_dcps_impl_cpp, alloc_smoke_zzdds_impl_cpp }) |file| {
+            for ([_]std.Build.LazyPath{ b.path("test/bindings/smoke/cpp_view_smoke.cpp"), gen_view_cpp_dir.path(b, "view_smoke_cdr.cpp"), gen_view_cpp_dir.path(b, "view_smoke_zzdds.cpp"), alloc_smoke_dcps_impl_cpp, alloc_smoke_zzdds_impl_cpp }) |file| {
                 cpp_view_smoke_mod.addCSourceFile(.{ .file = file, .flags = &.{ "-std=c++17", "-Wall" } });
             }
             cpp_view_smoke_mod.sanitize_thread = sanitize_thread;
