@@ -95,6 +95,8 @@ class BuildWheelTests(unittest.TestCase):
             (root / "lib").mkdir()
             (root / "lib" / "libzzdds.so").write_bytes(b"\x7fELF_LIB")
             (root / "bin" / "zidl").write_bytes(b"\x7fELF_ZIDL")
+        plugin = "zidl-gen-zzdds.exe" if windows else "zidl-gen-zzdds"
+        (root / "bin" / plugin).write_bytes(b"ZZDDS_PLUGIN")
         return root
 
     def test_build_linux_wheel_layout_and_record(self) -> None:
@@ -124,10 +126,12 @@ class BuildWheelTests(unittest.TestCase):
                 self.assertIn("zzdds-0.3.16.dist-info/entry_points.txt", names)
                 self.assertIn("zzdds-0.3.16.dist-info/RECORD", names)
                 self.assertFalse(any("__pycache__" in n or n.endswith(".pyc") for n in names))
-                zidl_info = zf.getinfo("zzdds/bin/zidl")
-                self.assertEqual((zidl_info.external_attr >> 16) & 0o777, 0o755)
+                for tool in ("zidl", "zidl-gen-zzdds"):
+                    info = zf.getinfo(f"zzdds/bin/{tool}")
+                    self.assertEqual((info.external_attr >> 16) & 0o777, 0o755)
                 record = zf.read("zzdds-0.3.16.dist-info/RECORD").decode("utf-8")
                 self.assertIn("zzdds/libzzdds.so,sha256=", record)
+                self.assertIn("zzdds/bin/zidl-gen-zzdds,sha256=", record)
                 self.assertTrue(record.endswith("zzdds-0.3.16.dist-info/RECORD,,\n"))
 
     def test_build_windows_wheel_bundles_dll_and_exe(self) -> None:
@@ -146,8 +150,27 @@ class BuildWheelTests(unittest.TestCase):
                 self.assertIn("zzdds/_zzdds_py.pyd", names)
                 self.assertIn("zzdds/zzdds.dll", names)
                 self.assertIn("zzdds/bin/zidl.exe", names)
+                self.assertIn("zzdds/bin/zidl-gen-zzdds.exe", names)
 
-    def test_bundled_zidl_raises_minimum_os_platform_tag(self) -> None:
+    def test_codegen_tools_are_optional_as_a_pair(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = self._make_fake_prefix(root / "prefix")
+            (prefix / "bin/zidl-gen-zzdds").unlink()
+            args = dict(version="0.3.16", platform_tag="linux_x86_64")
+            with self.assertRaisesRegex(FileNotFoundError, "zidl-gen-zzdds"):
+                bpw.build_wheel(prefix, root / "dist", **args)
+            whl = bpw.build_wheel(prefix, root / "dist", include_zidl=False, **args)
+            with zipfile.ZipFile(whl) as zf:
+                self.assertFalse(any(n.startswith("zzdds/bin/") or n.endswith("/entry_points.txt")
+                                     for n in zf.namelist()))
+
+    def test_bundled_tools_raise_minimum_os_platform_tag(self) -> None:
+        for tool in ("zidl", "zidl-gen-zzdds"):
+            with self.subTest(tool=tool):
+                self._check_minimum_os_platform_tag(tool)
+
+    def _check_minimum_os_platform_tag(self, tool: str) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             prefix = self._make_fake_prefix(td_path / "prefix", windows=False)
@@ -158,13 +181,9 @@ class BuildWheelTests(unittest.TestCase):
                 seen_binaries.append(target)
                 proc = mock.MagicMock(returncode=0)
                 if "-d" in cmd:
-                    proc.stdout = (
-                        " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
-                        if target != "zidl"
-                        else " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
-                    )
+                    proc.stdout = " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
                 else:
-                    proc.stdout = "GLIBC_2.39" if target == "zidl" else "GLIBC_2.34"
+                    proc.stdout = "GLIBC_2.39" if target == tool else "GLIBC_2.34"
                 return proc
 
             with (
@@ -176,6 +195,7 @@ class BuildWheelTests(unittest.TestCase):
                 whl = bpw.build_wheel(prefix, td_path / "dist", version="0.3.16-zig.0.17.1")
 
             self.assertIn("zidl", seen_binaries)
+            self.assertIn("zidl-gen-zzdds", seen_binaries)
             self.assertEqual(whl.name, "zzdds-0.3.16-cp311-abi3-manylinux_2_39_x86_64.whl")
 
 
