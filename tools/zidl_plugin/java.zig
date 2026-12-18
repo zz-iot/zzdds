@@ -31,7 +31,7 @@ pub fn generate(
     const sample_info = try dcpsQualifiedName(alloc, req.options, "SampleInfo");
 
     for (topics.items) |s| {
-        const c_name = try ir.cNameFromQualified(alloc, s.qualified_name);
+        const c_name = try ir.prefixedCNameFromQualified(alloc, s.qualified_name, req.options.type_prefix);
         const type_java = try javaTypeName(alloc, req, s);
         const xcdr2_id: []const u8 = switch (s.annotations.extensibility) {
             .final => "0x07",
@@ -904,7 +904,9 @@ test "java emitter covers all filter types, optionals, inheritance, modules, and
     var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
     try generate(arena.allocator(), &parsed.request, &files);
     try std.testing.expectEqual(@as(usize, 3), files.items.len);
-    try std.testing.expectEqualStrings("Mod_ChildTypeSupport.java", files.items[0].path);
+    try std.testing.expectEqualStrings("PreMod_ChildTypeSupport.java", files.items[0].path);
+    try std.testing.expectEqualStrings("PreMod_ChildDataWriter.java", files.items[1].path);
+    try std.testing.expectEqualStrings("PreMod_ChildDataReader.java", files.items[2].path);
     const ts = files.items[0].content;
     try std.testing.expect(std.mem.indexOf(u8, ts, "package com.example.gen;") != null);
     try std.testing.expect(std.mem.indexOf(u8, ts, "All_types.Mod.PreChild") != null);

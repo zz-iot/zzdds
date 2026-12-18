@@ -165,7 +165,14 @@ pub const ParseError = error{
 
 /// Convert `"A::B::Foo"` to `"A_B_Foo"`, matching `zidl`'s `cNameFromQualified`.
 pub fn cNameFromQualified(alloc: std.mem.Allocator, qname: []const u8) ![]u8 {
+    return prefixedCNameFromQualified(alloc, qname, "");
+}
+
+/// Convert `"A::B::Foo"` with `type_prefix` to `"<prefix>A_B_Foo"`, matching
+/// `zidl`'s `prefixedCNameFromQualified`.
+pub fn prefixedCNameFromQualified(alloc: std.mem.Allocator, qname: []const u8, type_prefix: []const u8) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
+    try out.appendSlice(alloc, type_prefix);
     var i: usize = 0;
     while (i < qname.len) {
         if (i + 1 < qname.len and qname[i] == ':' and qname[i + 1] == ':') {
@@ -442,6 +449,7 @@ fn parseStruct(alloc: std.mem.Allocator, obj: std.json.ObjectMap) anyerror!Struc
         if (mv == .array) {
             members = try alloc.alloc(StructMember, mv.array.items.len);
             for (mv.array.items, 0..) |mval, i| {
+                if (mval != .object) return ParseError.InvalidRequestSchema;
                 const mo = mval.object;
                 var mann: MemberAnnotations = .{};
                 if (mo.get("annotations")) |mav| {
@@ -450,7 +458,9 @@ fn parseStruct(alloc: std.mem.Allocator, obj: std.json.ObjectMap) anyerror!Struc
                         mann.is_optional = optBool(mav.object, "is_optional", false);
                         mann.must_understand = optBool(mav.object, "must_understand", false);
                         if (mav.object.get("member_id")) |idv| {
-                            if (idv == .integer and idv.integer >= 0) mann.member_id = @intCast(idv.integer);
+                            if (idv == .integer and idv.integer >= 0 and idv.integer <= std.math.maxInt(u32)) {
+                                mann.member_id = @intCast(idv.integer);
+                            }
                         }
                     }
                 }
@@ -502,9 +512,12 @@ fn parseTypeRef(alloc: std.mem.Allocator, val: std.json.Value) anyerror!TypeRef 
         return .{ .sequence = .{ .element = elem, .bound = optU64(obj, "bound") } };
     }
     if (std.mem.eql(u8, kind, "fixed")) {
+        const digits = optU64(obj, "digits") orelse 0;
+        const scale = optU64(obj, "scale") orelse 0;
+        if (digits > std.math.maxInt(u8) or scale > std.math.maxInt(u8)) return ParseError.InvalidRequestSchema;
         return .{ .fixed = .{
-            .digits = @intCast(optU64(obj, "digits") orelse 0),
-            .scale = @intCast(optU64(obj, "scale") orelse 0),
+            .digits = @intCast(digits),
+            .scale = @intCast(scale),
         } };
     }
     if (std.mem.eql(u8, kind, "map")) {
@@ -656,6 +669,14 @@ test "parseRequest errors, type kinds, and classifyFilterKind" {
     try std.testing.expectError(ParseError.InvalidJson, parseRequest(std.testing.allocator, "{bad"));
     try std.testing.expectError(ParseError.InvalidRequestSchema, parseRequest(std.testing.allocator, "[]"));
     try std.testing.expectError(ParseError.UnsupportedProtocolVersion, parseRequest(std.testing.allocator, "{\"protocol_version\":99}"));
+    try std.testing.expectError(
+        ParseError.InvalidRequestSchema,
+        parseRequest(std.testing.allocator, "{\"protocol_version\":1,\"zidl_version\":\"0.5.6\",\"language\":\"java\",\"input_stem\":\"x\",\"spec\":{\"items\":[{\"kind\":\"struct\",\"name\":\"S\",\"qualified_name\":\"S\",\"members\":[1]}]}}"),
+    );
+    try std.testing.expectError(
+        ParseError.InvalidRequestSchema,
+        parseRequest(std.testing.allocator, "{\"protocol_version\":1,\"zidl_version\":\"0.5.6\",\"language\":\"java\",\"input_stem\":\"x\",\"spec\":{\"items\":[{\"kind\":\"struct\",\"name\":\"S\",\"qualified_name\":\"S\",\"members\":[{\"name\":\"f\",\"type\":{\"kind\":\"fixed\",\"digits\":300,\"scale\":0}}]}]}}"),
+    );
 
     const req_json =
         \\{
