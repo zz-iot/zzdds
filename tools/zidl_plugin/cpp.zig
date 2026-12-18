@@ -19,7 +19,7 @@ pub fn generate(
     const guard = try std.fmt.allocPrint(alloc, "{s}{s}_ZZDDS_HPP", .{ opts.header_guard_prefix, req.input_stem });
     for (guard) |*ch| ch.* = if (std.ascii.isAlphanumeric(ch.*)) std.ascii.toUpper(ch.*) else '_';
     if (opts.pragma_once) try h.write("#pragma once\n") else try h.print("#ifndef {s}\n#define {s}\n", .{ guard, guard });
-    try h.print("#include \"{s}.hpp\"\n", .{req.input_stem});
+    try h.print("#include \"{s}{s}.hpp\"\n", .{ req.input_stem, if (opts.split_files) "_all" else "" });
     try h.write("#include \"zzdds_c.h\"\n#include \"dcps.hpp\"\n#include <memory>\n#include <type_traits>\n#include <unordered_map>\n#include <utility>\n\n");
     try src.print("#include \"{s}_zzdds.hpp\"\n", .{req.input_stem});
     try src.write("#include \"dcps_impl.hpp\"\n#include <cstring>\n#define ZZDDS_KEY_VALUE_BUF_SIZE 4096\n\n");
@@ -1289,8 +1289,9 @@ test "C++ companions preserve module scope, inherited keys, filters and view hel
     try std.testing.expect(std.mem.indexOf(u8, src, "_v.array") == null);
 
     files.clearRetainingCapacity();
-    req.options = .{ .pragma_once = true, .cpp_namespace = "app" };
+    req.options = .{ .pragma_once = true, .split_files = true, .cpp_namespace = "app" };
     try generate(alloc, req, &files);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "#include \"demo_all.hpp\"") != null);
     try std.testing.expect(std.mem.startsWith(u8, files.items[0].content, "#pragma once"));
     try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "::app::A::B::Child") != null);
     try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "take_view") == null);
