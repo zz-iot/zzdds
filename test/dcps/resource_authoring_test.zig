@@ -152,7 +152,7 @@ const Side = struct {
 };
 const probe = @import("resource_probe");
 fn install(_: ?*anyopaque, dp: zzdds.DDS.DomainParticipant, name: []const u8) !void {
-    if (!zzdds.registerTypeSupport(dp, name, .{ .ctx = @constCast(&testing.allocator), .compute_key_hash = probe.Probe.computeKeyHashFromCdr, .has_key = probe.Probe.has_key })) return error.RegistrationFailed;
+    if (!zzdds.registerTypeSupport(dp, name, .{ .ctx = @constCast(&testing.allocator), .compute_key_hash = probe.ProbeTypeSupport.computeKeyHashFromCdr, .has_key = probe.Probe.has_key })) return error.RegistrationFailed;
 }
 test "TOML writer and reader construct real graphs and exchange generated samples" {
     var diag: A.Diagnostic = .{};

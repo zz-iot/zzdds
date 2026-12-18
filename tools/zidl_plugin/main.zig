@@ -7,6 +7,7 @@
 const std = @import("std");
 pub const ir = @import("ir.zig");
 pub const java = @import("java.zig");
+pub const zig = @import("zig.zig");
 
 pub fn dispatch(
     alloc: std.mem.Allocator,
@@ -15,6 +16,10 @@ pub fn dispatch(
 ) !?[]const u8 {
     if (std.mem.eql(u8, req.language, "java")) {
         try java.generate(alloc, req, out_files);
+        return null;
+    }
+    if (std.mem.eql(u8, req.language, "zig")) {
+        try zig.generate(alloc, req, out_files);
         return null;
     }
     return try std.fmt.allocPrint(alloc, "zidl-gen-zzdds does not yet support language '{s}'", .{req.language});
@@ -65,6 +70,13 @@ test "processRequest handles java, unsupported language, and invalid requests" {
     try std.testing.expect(std.mem.indexOf(u8, java_resp, "MsgTypeSupport.java") != null);
     try std.testing.expect(std.mem.indexOf(u8, java_resp, "MsgDataWriter.java") != null);
     try std.testing.expect(std.mem.indexOf(u8, java_resp, "MsgDataReader.java") != null);
+
+    // Valid Zig request.
+    const zig_req =
+        \\{"protocol_version":1,"zidl_version":"0.5.6","language":"zig","input_stem":"demo","input_path":"demo.idl","options":{},"plugin_options":{},"core_files":[],"spec":{"items":[{"kind":"struct","name":"Msg","qualified_name":"Msg","has_key":false,"annotations":{"extensibility":"final","is_topic":true,"is_nested":false},"members":[]}],"type_table":{}}}
+    ;
+    const zig_resp = try processRequest(alloc, zig_req);
+    try std.testing.expect(std.mem.indexOf(u8, zig_resp, "demo_zzdds.zig") != null);
 
     // Unsupported language returns error JSON.
     const bad_lang_req =

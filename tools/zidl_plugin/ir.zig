@@ -80,10 +80,15 @@ pub const TypeEntry = union(enum) {
     other: void,
 };
 
+pub const OtherItem = struct {
+    kind: []const u8 = "",
+    name: []const u8 = "",
+};
+
 pub const ModuleItem = union(enum) {
     module: ModuleDecl,
     struct_: StructDecl,
-    other: void,
+    other: OtherItem,
 };
 
 pub const ModuleDecl = struct {
@@ -373,7 +378,7 @@ fn parseModuleItems(alloc: std.mem.Allocator, val_opt: ?std.json.Value) anyerror
     var out = try alloc.alloc(ModuleItem, val.array.items.len);
     for (val.array.items, 0..) |entry, i| {
         if (entry != .object) {
-            out[i] = .other;
+            out[i] = .{ .other = .{} };
             continue;
         }
         const kind = optStr(entry.object, "kind", "");
@@ -387,7 +392,10 @@ fn parseModuleItems(alloc: std.mem.Allocator, val_opt: ?std.json.Value) anyerror
         } else if (std.mem.eql(u8, kind, "struct")) {
             out[i] = .{ .struct_ = try parseStruct(alloc, entry.object) };
         } else {
-            out[i] = .other;
+            out[i] = .{ .other = .{
+                .kind = kind,
+                .name = optStr(entry.object, "name", ""),
+            } };
         }
     }
     return out;
