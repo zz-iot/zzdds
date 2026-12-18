@@ -109,6 +109,7 @@ fn emitItems(
             .other => |o| {
                 if (o.name.len == 0) continue;
                 if (std.mem.eql(u8, o.kind, "forward_decl") or std.mem.eql(u8, o.kind, "native")) continue;
+                if (std.mem.eql(u8, o.kind, "interface") and !req.options.generate_interfaces) continue;
                 const exported = if (std.mem.eql(u8, o.kind, "const"))
                     o.name
                 else
@@ -380,8 +381,13 @@ fn emitTypeSupport(
             \\        const allocator: *const std.mem.Allocator = @ptrCast(@alignCast(ctx));
             \\        var _reader = zidl_cdr.CdrReader.init(payload) catch return std.mem.zeroes([16]u8);
             \\        var _v: {[t]s} = .{{}};
-            \\        defer if (comptime @hasDecl({[t]s}, "deinit")) _v.deinit(allocator.*);
-            \\        {[t]s}.deserializeInto(&_v, &_reader, allocator.*) catch return std.mem.zeroes([16]u8);
+            \\        if (comptime @hasDecl({[t]s}, "deserializeSelected")) {{
+            \\            defer _v.deinitSelected({[t]s}.KEY_FIELD_MASK, allocator.*);
+            \\            {[t]s}.deserializeSelected(&_reader, {[t]s}.KEY_FIELD_MASK, &_v, allocator.*) catch return std.mem.zeroes([16]u8);
+            \\        }} else {{
+            \\            defer if (comptime @hasDecl({[t]s}, "deinit")) _v.deinit(allocator.*);
+            \\            {[t]s}.deserializeInto(&_v, &_reader, allocator.*) catch return std.mem.zeroes([16]u8);
+            \\        }}
             \\        return {[t]s}.computeKeyHash(&_v);
             \\    }}
             \\
@@ -413,8 +419,13 @@ fn emitTypeSupport(
             \\        _ = ctx;
             \\        var _reader = zidl_cdr.CdrReader.init(sample) catch return null;
             \\        var _v: {[t]s} = .{{}};
-            \\        defer if (comptime @hasDecl({[t]s}, "deinit")) _v.deinit(allocator);
-            \\        {[t]s}.deserializeInto(&_v, &_reader, allocator) catch return null;
+            \\        if (comptime @hasDecl({[t]s}, "deserializeSelected")) {{
+            \\            defer _v.deinitSelected({[t]s}.KEY_FIELD_MASK, allocator);
+            \\            {[t]s}.deserializeSelected(&_reader, {[t]s}.KEY_FIELD_MASK, &_v, allocator) catch return null;
+            \\        }} else {{
+            \\            defer if (comptime @hasDecl({[t]s}, "deinit")) _v.deinit(allocator);
+            \\            {[t]s}.deserializeInto(&_v, &_reader, allocator) catch return null;
+            \\        }}
             \\        return keyCdr(&_v, _reader.isXcdr2(), allocator) catch null;
             \\    }}
             \\
@@ -475,17 +486,28 @@ fn emitTypeSupport(
             \\
         );
     } else {
-        if (!scan.has_scratch) {
-            try buf.appendSlice(alloc, "        _ = scratch;\n");
-        }
         try buf.appendSlice(alloc, try std.fmt.allocPrint(alloc,
             \\        const allocator: *const std.mem.Allocator = @ptrCast(@alignCast(ctx));
             \\        var _reader = zidl_cdr.CdrReader.init(payload) catch return null;
             \\        var _v: {[t]s} = .{{}};
-            \\        defer if (comptime @hasDecl({[t]s}, "deinit")) _v.deinit(allocator.*);
-            \\        {[t]s}.deserializeInto(&_v, &_reader, allocator.*) catch return null;
+            \\        if (comptime @hasDecl({[t]s}, "deserializeSelected")) {{
+            \\            const _mask: {[t]s}.FieldMask = if ({[t]s}.fieldIndex(field)) |_i| (@as({[t]s}.FieldMask, 1) << _i) else 0;
+            \\            defer _v.deinitSelected(_mask, allocator.*);
+            \\            {[t]s}.deserializeSelected(&_reader, _mask, &_v, allocator.*) catch return null;
+            \\            return extractField(&_v, field, scratch);
+            \\        }} else {{
+            \\            defer if (comptime @hasDecl({[t]s}, "deinit")) _v.deinit(allocator.*);
+            \\            {[t]s}.deserializeInto(&_v, &_reader, allocator.*) catch return null;
+            \\            return extractField(&_v, field, scratch);
+            \\        }}
+            \\    }}
+            \\
+            \\    fn extractField(_v: *const {[t]s}, field: []const u8, scratch: []u8) ?_zzdds.dcps.filter.FilterValue {{
             \\
         , .{ .t = type_name }));
+        if (!scan.has_scratch) {
+            try buf.appendSlice(alloc, "        _ = scratch;\n");
+        }
         try appendFilterChecks(alloc, req, s, "", &buf);
         try buf.appendSlice(alloc,
             \\        return null;
@@ -713,7 +735,13 @@ fn appendGetKeyValueTail(
         \\        var _r = try zidl_cdr.CdrReader.init(_kv.payload);
         \\        var _tmp: {[t]s} = .{{}};
         \\        defer if (comptime @hasDecl({[t]s}, "deinit")) _tmp.deinit(self._alloc);
-        \\        if (_kv.key_only) try {[t]s}.deserializeKeyInto(&_tmp, &_r, self._alloc) else try {[t]s}.deserializeInto(&_tmp, &_r, self._alloc);
+        \\        if (_kv.key_only) {{
+        \\            try {[t]s}.deserializeKeyInto(&_tmp, &_r, self._alloc);
+        \\        }} else if (comptime @hasDecl({[t]s}, "deserializeSelected")) {{
+        \\            try {[t]s}.deserializeSelected(&_r, {[t]s}.KEY_FIELD_MASK, &_tmp, self._alloc);
+        \\        }} else {{
+        \\            try {[t]s}.deserializeInto(&_tmp, &_r, self._alloc);
+        \\        }}
         \\
     , .{ .t = type_name }));
     if (try appendSwapKeyMembers(alloc, req, s, "", buf) == 0) {
@@ -981,6 +1009,7 @@ test "zig emitter generates companion file with TypeSupport, DataWriter, DataRea
         \\        "items": [
         \\          { "kind": "const", "name": "LIMIT" },
         \\          { "kind": "enum", "name": "Color" },
+        \\          { "kind": "interface", "name": "Calc" },
         \\          {
         \\            "kind": "struct",
         \\            "name": "Keyed",
@@ -1043,11 +1072,18 @@ test "zig emitter generates companion file with TypeSupport, DataWriter, DataRea
     try std.testing.expect(std.mem.indexOf(u8, body, "pub const Imp = _core.Imp;") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "pub const LIMIT = _core.Mod.LIMIT;") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "pub const PfxColor = _core.Mod.PfxColor;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "PfxCalc") == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "pub const PfxKeyedTypeSupport = struct {") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "pub const BuilderLoan = struct {") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "pub fn take_view(self: @This()) !?ViewSample {") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "_base.id") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "pub const PfxKeylessEmptyTypeSupport = struct {") != null);
+
+    var req_ifaces = parsed.request;
+    req_ifaces.options.generate_interfaces = true;
+    var files_ifaces: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &req_ifaces, &files_ifaces);
+    try std.testing.expect(std.mem.indexOf(u8, files_ifaces.items[0].content, "pub const PfxCalc = _core.Mod.PfxCalc;") != null);
 
     var req2 = parsed.request;
     req2.options.no_typesupport = true;
