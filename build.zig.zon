@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zidl = .{
-            .url = "https://github.com/zz-iot/zidl/archive/refs/tags/v0.5.5-zig.0.17.1.tar.gz",
-            .hash = "zidl-0.5.5-zig.0.17.1-H6NwLir-UgDZuTbLmn10Ymq9ECjnCo2FFlLHiL09Wt_V",
+            .url = "https://github.com/zz-iot/zidl/archive/d1e5465605da79de9986c836c0cbf2d962bcfd74.tar.gz",
+            .hash = "zidl-0.5.5-zig.0.17.1-dev-H6NwLh4vVAClxbhRnG-sX6KtkcX3T8E2yESqxGK4-Xm9",
         },
     },
     .paths = .{
@@ -33,5 +33,6 @@
         // Windows C-ABI builds generate DLL exports from generated C sources.
         "tools/gen_windows_def.zig",
         "tools/run_with_library_path.zig",
+        "tools/zidl_plugin",
     },
 }
