@@ -1260,7 +1260,7 @@ jobs:
           count=0
           for bin in zig-out/tests-llvm/* zig-out/provider-tests/*; do
             test -x "$bin"
-            kcov --include-path="$(pwd)/src" --strip-path="$(pwd)" \
+            kcov --include-path="$(pwd)/src,$(pwd)/tools/zidl_plugin" --strip-path="$(pwd)" \
               --exclude-line=unreachable,@panic coverage/ "$bin"
             count=$((count + 1))
           done

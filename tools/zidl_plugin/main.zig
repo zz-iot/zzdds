@@ -1,0 +1,83 @@
+//! `zidl-gen-zzdds` — subprocess plugin for `zidl` (`--plugin zzdds`).
+//!
+//! Reads a `protocol_version: 1` `PluginRequest` JSON document from stdin,
+//! dispatches to the requested language emitter, and writes `PluginResponse`
+//! JSON to stdout.
+
+const std = @import("std");
+pub const ir = @import("ir.zig");
+pub const java = @import("java.zig");
+
+pub fn dispatch(
+    alloc: std.mem.Allocator,
+    req: *const ir.Request,
+    out_files: *std.ArrayListUnmanaged(ir.GeneratedFile),
+) !?[]const u8 {
+    if (std.mem.eql(u8, req.language, "java")) {
+        try java.generate(alloc, req, out_files);
+        return null;
+    }
+    return try std.fmt.allocPrint(alloc, "zidl-gen-zzdds does not yet support language '{s}'", .{req.language});
+}
+
+pub fn processRequest(alloc: std.mem.Allocator, req_bytes: []const u8) ![]u8 {
+    var parsed = ir.parseRequest(alloc, req_bytes) catch |err| {
+        const msg = try std.fmt.allocPrint(alloc, "invalid PluginRequest: {s}", .{@errorName(err)});
+        return ir.serializeResponse(alloc, .{ .error_message = msg });
+    };
+    defer parsed.deinit();
+
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    const err_msg = try dispatch(alloc, &parsed.request, &files);
+    return ir.serializeResponse(alloc, .{
+        .error_message = err_msg,
+        .files = files.items,
+    });
+}
+
+pub fn main(init: std.process.Init) !void {
+    const alloc = init.arena.allocator();
+    const io = init.io;
+
+    var in_buf: [4096]u8 = undefined;
+    var stdin_r = std.Io.File.stdin().readerStreaming(io, &in_buf);
+    const req_bytes = try stdin_r.interface.allocRemaining(alloc, .unlimited);
+
+    var out_buf: [4096]u8 = undefined;
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    const stdout = &stdout_w.interface;
+
+    const resp = try processRequest(alloc, req_bytes);
+    try stdout.writeAll(resp);
+    try stdout.flush();
+}
+
+test "processRequest handles java, unsupported language, and invalid requests" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Valid Java request.
+    const java_req =
+        \\{"protocol_version":1,"zidl_version":"0.5.6","language":"java","input_stem":"demo","input_path":"demo.idl","options":{},"plugin_options":{},"core_files":[],"spec":{"items":[{"kind":"struct","name":"Msg","qualified_name":"Msg","has_key":false,"annotations":{"extensibility":"final","is_topic":true,"is_nested":false},"members":[]}],"type_table":{}}}
+    ;
+    const java_resp = try processRequest(alloc, java_req);
+    try std.testing.expect(std.mem.indexOf(u8, java_resp, "MsgTypeSupport.java") != null);
+    try std.testing.expect(std.mem.indexOf(u8, java_resp, "MsgDataWriter.java") != null);
+    try std.testing.expect(std.mem.indexOf(u8, java_resp, "MsgDataReader.java") != null);
+
+    // Unsupported language returns error JSON.
+    const bad_lang_req =
+        \\{"protocol_version":1,"zidl_version":"0.5.6","language":"cobol","input_stem":"demo","input_path":"demo.idl","options":{},"plugin_options":{},"core_files":[],"spec":{"items":[],"type_table":{}}}
+    ;
+    const bad_lang_resp = try processRequest(alloc, bad_lang_req);
+    try std.testing.expect(std.mem.indexOf(u8, bad_lang_resp, "does not yet support language 'cobol'") != null);
+
+    // Invalid JSON returns error JSON.
+    const bad_json_resp = try processRequest(alloc, "{not json");
+    try std.testing.expect(std.mem.indexOf(u8, bad_json_resp, "invalid PluginRequest: InvalidJson") != null);
+}
+
+test {
+    std.testing.refAllDecls(@This());
+}

@@ -291,6 +291,16 @@ pub fn build(b: *std.Build) void {
     b.modules.put(b.graph.arena, b.dupe("zidl_bindings"), runtime.bindings) catch @panic("OOM");
     b.installArtifact(zidl_exe);
 
+    const zidl_plugin_exe = b.addExecutable(.{
+        .name = "zidl-gen-zzdds",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/zidl_plugin/main.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    b.installArtifact(zidl_plugin_exe);
+
     // ── Language binding flags ────────────────────────────────────────────────
     //
     // Declared early because they affect what gets generated for dcps.idl.
@@ -1718,7 +1728,9 @@ pub fn build(b: *std.Build) void {
                     b.getInstallStep().dependOn(&install_zzdds_jar.step);
                 }
                 const gen_smoke_java = b.addRunArtifact(zidl_exe);
-                gen_smoke_java.addArgs(&.{ "-b", "java", "--generate-zzdds-wrappers", "--java-import-package", "DDS=io.zzdds.dcps", "-o" });
+                gen_smoke_java.addArgs(&.{ "-b", "java", "--plugin", "zzdds", "--plugin-path" });
+                gen_smoke_java.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+                gen_smoke_java.addArgs(&.{ "--java-import-package", "DDS=io.zzdds.dcps", "-o" });
                 const gen_smoke_java_dir = gen_smoke_java.addOutputDirectoryArg("zzdds-java-binding-smoke");
                 gen_smoke_java.addFileArg(smoke_idl);
 
@@ -2240,6 +2252,16 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tools/gen_windows_def.zig"),
         .target = b.graph.host,
     }) })).step);
+    const zidl_plugin_tests = b.addTest(.{
+        .name = "zidl_plugin_test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/zidl_plugin/main.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const zidl_plugin_test_step = b.step("test-zidl-plugin", "Run zidl-gen-zzdds plugin unit tests");
+    zidl_plugin_test_step.dependOn(&b.addRunArtifact(zidl_plugin_tests).step);
+    test_step.dependOn(zidl_plugin_test_step);
     const inspect_step = b.step("resource-inspect", "Build offline plan validation and explicit multi-library inspection example");
     var inspector: ?*std.Build.Step.Compile = null;
     if (resource_authoring and typesupport_enabled) {
@@ -2917,6 +2939,19 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true,
     });
     emit_tests_llvm_step.dependOn(&b.addInstallArtifact(zzdds_tests_llvm, .{
+        .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+    }).step);
+
+    const zidl_plugin_tests_llvm = b.addTest(.{
+        .name = "zidl_plugin_test",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/zidl_plugin/main.zig"),
+            .target = target_llvm_safe,
+            .optimize = optimize,
+        }),
+    });
+    emit_tests_llvm_step.dependOn(&b.addInstallArtifact(zidl_plugin_tests_llvm, .{
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
 
