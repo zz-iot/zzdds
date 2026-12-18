@@ -11,7 +11,7 @@
  * offline", "Publisher: asserting liveliness and resuming", "Publisher:
  * done." Any failure path prints a line starting "FAIL:" and exits nonzero.
  */
-#include "presence_sample.h"
+#include "presence_sample_zzdds.h"
 #include "zzdds_c.h"
 #include "zzdds.h"
 

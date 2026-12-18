@@ -94,9 +94,11 @@ def main() -> int:
 
     c_binding = (zig_out / "include" / "zzdds_c.h").is_file()
     cpp_binding = (zig_out / "src" / "dcps_impl.cpp").is_file()
-    java_binding = (zig_out / "java").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
-    python_binding = (zig_out / "python" / "zzdds").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
-    rust_binding = (zig_out / "rust" / "zzdds").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
+    generators = all(executable_path(zig_out / "bin" / tool).is_file()
+                     for tool in ("zidl", "zidl-gen-zzdds"))
+    java_binding = (zig_out / "java").is_dir() and generators
+    python_binding = (zig_out / "python" / "zzdds").is_dir() and generators
+    rust_binding = (zig_out / "rust" / "zzdds").is_dir() and generators
 
     print(f"ZZDDS_ZIG_OUT={zig_out}")
     print(f"Detected: c-binding={int(c_binding)} cpp-binding={int(cpp_binding)} java-binding={int(java_binding)} python-binding={int(python_binding)} rust-binding={int(rust_binding)}")
@@ -123,19 +125,19 @@ def main() -> int:
     if java_binding:
         run_section("java", lambda: run_script(SCRIPT_DIR / "java" / "coherent-sets" / "build.py", env=env))
     else:
-        skip_or_fail("java", "zzdds not built with -Djava-binding=true (missing java/ or bin/zidl)", strict)
+        skip_or_fail("java", "zzdds not built with -Djava-binding=true (missing java/ or zidl tools)", strict)
 
     # ── Python ───────────────────────────────────────────────────────────
     if python_binding:
         run_section("python", lambda: run_script(SCRIPT_DIR / "python" / "build_all.py", env=env))
     else:
-        skip_or_fail("python", "zzdds not built with -Dpython-binding=true (missing python/zzdds/ or bin/zidl)", strict)
+        skip_or_fail("python", "zzdds not built with -Dpython-binding=true (missing python/zzdds/ or zidl tools)", strict)
 
     # ── Rust ─────────────────────────────────────────────────────────────
     if rust_binding:
         run_section("rust", lambda: run_script(SCRIPT_DIR / "rust" / "build_all.py", env=env))
     else:
-        skip_or_fail("rust", "zzdds not built with -Drust-binding=true (missing rust/zzdds/ or bin/zidl)", strict)
+        skip_or_fail("rust", "zzdds not built with -Drust-binding=true (missing rust/zzdds/ or zidl tools)", strict)
 
     all_bindings = c_binding and cpp_binding and java_binding and python_binding and rust_binding
     all_bindings_reason = "needs c-binding, cpp-binding, java-binding, python-binding, and rust-binding"

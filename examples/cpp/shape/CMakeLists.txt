@@ -21,14 +21,19 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(SHAPE_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/shape.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/shape.hpp" "${GENERATED_DIR}/shape_cdr.cpp"
+    "${GENERATED_DIR}/shape_zzdds.hpp" "${GENERATED_DIR}/shape_zzdds.cpp"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/shape.hpp" "${GENERATED_DIR}/shape_cdr.cpp"
-    COMMAND "${ZZDDS_ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${SHAPE_IDL}"
-    DEPENDS "${SHAPE_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZZDDS_ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${SHAPE_IDL}"
+    DEPENDS "${ZZDDS_ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${SHAPE_IDL}"
     COMMENT "Generating ShapeType C++ TypeSupport from shape.idl"
     VERBATIM
 )
-add_custom_target(generate_shape_types DEPENDS "${GENERATED_DIR}/shape.hpp" "${GENERATED_DIR}/shape_cdr.cpp")
+add_custom_target(generate_shape_types DEPENDS ${TOPIC_FILES})
 
 # zzdds's own pre-generated DCPS entity implementation (DomainParticipant,
 # Topic, Publisher/Subscriber, DataWriter/DataReader, ...) -- compiled by
@@ -39,6 +44,7 @@ add_library(shape_dcps_impl STATIC
     "${ZZDDS_DCPS_IMPL_CPP}"
     "${ZZDDS_ZZDDS_IMPL_CPP}"
     "${GENERATED_DIR}/shape_cdr.cpp"
+    "${GENERATED_DIR}/shape_zzdds.cpp"
 )
 add_dependencies(shape_dcps_impl generate_shape_types)
 target_include_directories(shape_dcps_impl PUBLIC "${GENERATED_DIR}")

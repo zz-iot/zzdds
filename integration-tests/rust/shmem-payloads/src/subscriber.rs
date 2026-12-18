@@ -8,7 +8,9 @@ use zzdds::{ext, DDS};
 #[path = "../build/gen/payload_frame.rs"]
 #[allow(dead_code)]
 mod payload_frame;
-use payload_frame::{PayloadFrameDataReader, PayloadFrameTypeSupport};
+#[path = "../build/gen/payload_frame_zzdds.rs"]
+mod payload_frame_zzdds;
+use payload_frame_zzdds::{PayloadFrameDataReader, PayloadFrameTypeSupport};
 
 const FRAME_BYTES: usize = 256 * 1024;
 const LATE_MIN: usize = 10;

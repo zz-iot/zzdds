@@ -7,7 +7,9 @@ use zzdds::DDS;
 #[path = "../build/gen/hello_world.rs"]
 #[allow(dead_code)]
 mod hello_world;
-use hello_world::{HelloWorldDataReader, HelloWorldTypeSupport};
+#[path = "../build/gen/hello_world_zzdds.rs"]
+mod hello_world_zzdds;
+use hello_world_zzdds::{HelloWorldDataReader, HelloWorldTypeSupport};
 
 const EXPECTED_SAMPLES: i32 = 10;
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(30);

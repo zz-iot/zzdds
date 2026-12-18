@@ -11,7 +11,7 @@ outside the IDL entirely:
 - `zzdds_take_one_raw`/`zzdds_take_n_raw`/`zzdds_take_loaned_raw`/`return_loaned_raw` and
   their `_instance`/`_w_condition` siblings — the read-side equivalents. The batch copy
   family (`zzdds_take_n_raw` etc., `src/c_abi/bootstrap.zig`) already underlies most of
-  the `--generate-zzdds-wrappers` typed reader class today via `nRawImpl`.
+  the `--plugin zzdds` typed reader class today via `nRawImpl`.
 
 Two problems surfaced while adding the participant-config and discovery examples, and
 while investigating an external ROS2 RMW integration attempt built directly on
@@ -72,7 +72,7 @@ built now.
 
 ### 2. Three of four bindings' typed reader family carries an incomplete `SampleInfo`
 
-The entire `--generate-zzdds-wrappers` typed reader family (`take`, `read`, `take_n`,
+The entire `--plugin zzdds` typed reader family (`take`, `read`, `take_n`,
 `take_instance`, `take_w_condition`, `take_loaned`, etc.) in **C and C++** uses a reduced
 3-field `zzdds_sample_info` (`valid_data`, `instance_state`, `instance_handle`) instead of
 the real 12-field spec `SampleInfo` (`dcps.idl:1093`: also `sample_state`, `view_state`,
@@ -401,7 +401,7 @@ method in `java_runtime/zzdds_java_runtime.c` (following that file's existing
 `jbyteArray`-based conventions), reasoning that `zzdds_java_runtime.c` was the only place
 Java's JNI bridge lived. That assumption stopped holding once `write_raw`/`take_raw` and
 friends became real generic `dcps.idl` operations generated for every binding, including
-Java: the generated `--generate-zzdds-wrappers` typed reader/writer classes call straight
+Java: the generated `--plugin zzdds` typed reader/writer classes call straight
 through to the *generated* base-interface JNI bridge (`java.zig`'s own `emitJniBridgeOp`
 codegen) rather than through `zzdds_java_runtime.c` at all — that hand-written file is no
 longer a dependency of the raw/loan read/write path in any binding.

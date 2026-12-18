@@ -10,7 +10,7 @@
  * wrote live seq_num=", "Publisher: done." Any failure path prints a line
  * starting "FAIL:" and exits nonzero.
  */
-#include "history_event.hpp"
+#include "history_event_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 

@@ -23,12 +23,14 @@ pub fn build(b: *std.Build) void {
 
     // Generate LoanedPing Zig bindings from idl/loaned_ping.idl.
     const gen_loaned_ping = b.addRunArtifact(zidl_exe);
-    gen_loaned_ping.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_loaned_ping.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_loaned_ping.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_loaned_ping.addArg("-o");
     const loaned_ping_gen_dir = gen_loaned_ping.addOutputDirectoryArg("loaned-ping-generated");
     gen_loaned_ping.addFileArg(b.path("idl/loaned_ping.idl"));
 
     const loaned_ping_gen_mod = b.createModule(.{
-        .root_source_file = loaned_ping_gen_dir.path(b, "loaned_ping.zig"),
+        .root_source_file = loaned_ping_gen_dir.path(b, "loaned_ping_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{

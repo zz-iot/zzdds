@@ -27,16 +27,21 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(POSE_GROUP_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/pose_group.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/pose_group.h" "${GENERATED_DIR}/pose_group_cdr.c"
+    "${GENERATED_DIR}/pose_group_zzdds.h" "${GENERATED_DIR}/pose_group_zzdds.c"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/pose_group.h" "${GENERATED_DIR}/pose_group_cdr.c"
-    COMMAND "${ZIDL_EXECUTABLE}" -b c --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${POSE_GROUP_IDL}"
-    DEPENDS "${POSE_GROUP_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b c --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${POSE_GROUP_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${POSE_GROUP_IDL}"
     COMMENT "Generating Position/Velocity TypeSupport from pose_group.idl"
     VERBATIM
 )
-add_custom_target(generate_coherent_sets_types DEPENDS "${GENERATED_DIR}/pose_group.h" "${GENERATED_DIR}/pose_group_cdr.c")
+add_custom_target(generate_coherent_sets_types DEPENDS ${TOPIC_FILES})
 
-add_library(coherent_sets_types STATIC "${GENERATED_DIR}/pose_group_cdr.c")
+add_library(coherent_sets_types STATIC "${GENERATED_DIR}/pose_group_cdr.c" "${GENERATED_DIR}/pose_group_zzdds.c")
 add_dependencies(coherent_sets_types generate_coherent_sets_types)
 target_include_directories(coherent_sets_types PUBLIC "${GENERATED_DIR}")
 target_link_libraries(coherent_sets_types PUBLIC ZZDDS::zzdds)

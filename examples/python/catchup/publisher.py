@@ -10,7 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext
-from catchup_sample import HistoryEvent, HistoryEventDataWriter, HistoryEventTypeSupport
+from catchup_sample import HistoryEvent
+from catchup_sample_zzdds import HistoryEventDataWriter, HistoryEventTypeSupport
 
 HISTORICAL_COUNT = 10
 LIVE_COUNT = 5

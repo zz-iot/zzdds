@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext
-from config_event import ConfigEventDataReader, ConfigEventTypeSupport
+from config_event_zzdds import ConfigEventDataReader, ConfigEventTypeSupport
 
 SAMPLE_TARGET = 5
 PREMATURE_CHECK_WINDOW_S = 3.0

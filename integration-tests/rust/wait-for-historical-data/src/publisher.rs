@@ -9,7 +9,9 @@ use zzdds::{ext, DDS};
 #[path = "../build/gen/history_event.rs"]
 #[allow(dead_code)]
 mod history_event;
-use history_event::{HistoryEvent, HistoryEventDataWriter, HistoryEventTypeSupport};
+#[path = "../build/gen/history_event_zzdds.rs"]
+mod history_event_zzdds;
+use history_event_zzdds::{HistoryEvent, HistoryEventDataWriter, HistoryEventTypeSupport};
 
 const HISTORICAL_COUNT: i32 = 8;
 const LIVE_COUNT: i32 = 4;

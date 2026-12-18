@@ -23,16 +23,21 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(STATUS_EVENT_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/status_event.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/status_event.h" "${GENERATED_DIR}/status_event_cdr.c"
+    "${GENERATED_DIR}/status_event_zzdds.h" "${GENERATED_DIR}/status_event_zzdds.c"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/status_event.h" "${GENERATED_DIR}/status_event_cdr.c"
-    COMMAND "${ZIDL_EXECUTABLE}" -b c --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${STATUS_EVENT_IDL}"
-    DEPENDS "${STATUS_EVENT_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b c --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${STATUS_EVENT_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${STATUS_EVENT_IDL}"
     COMMENT "Generating StatusEvent TypeSupport from status_event.idl"
     VERBATIM
 )
-add_custom_target(generate_sample_rejected_lost_types DEPENDS "${GENERATED_DIR}/status_event.h" "${GENERATED_DIR}/status_event_cdr.c")
+add_custom_target(generate_sample_rejected_lost_types DEPENDS ${TOPIC_FILES})
 
-add_library(sample_rejected_lost_types STATIC "${GENERATED_DIR}/status_event_cdr.c")
+add_library(sample_rejected_lost_types STATIC "${GENERATED_DIR}/status_event_cdr.c" "${GENERATED_DIR}/status_event_zzdds.c")
 add_dependencies(sample_rejected_lost_types generate_sample_rejected_lost_types)
 target_include_directories(sample_rejected_lost_types PUBLIC "${GENERATED_DIR}")
 target_link_libraries(sample_rejected_lost_types PUBLIC ZZDDS::zzdds)

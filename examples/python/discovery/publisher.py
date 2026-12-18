@@ -10,7 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext, runtime
-from discovery_ping import DiscoveryPing, DiscoveryPingDataWriter, DiscoveryPingTypeSupport
+from discovery_ping import DiscoveryPing
+from discovery_ping_zzdds import DiscoveryPingDataWriter, DiscoveryPingTypeSupport
 
 SAMPLE_COUNT = 3
 READER_READY_TIMEOUT_S = 10.0

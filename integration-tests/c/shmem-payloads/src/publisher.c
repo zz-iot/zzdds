@@ -26,7 +26,7 @@
  * waiting to be killed."). Any failure path prints a line starting "FAIL:"
  * and exits nonzero.
  */
-#include "payload_frame.h"
+#include "payload_frame_zzdds.h"
 #include "zzdds_c.h"
 
 #include <stdio.h>

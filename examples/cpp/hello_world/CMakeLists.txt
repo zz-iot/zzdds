@@ -8,12 +8,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 find_package(ZZDDS REQUIRED)
 
-# See c/hello_world/CMakeLists.txt's matching comment: zzdds's own
-# build.zig.zon pins zidl to a tagged release URL, which can lag behind a
-# zidl checkout with unreleased fixes (keyless-struct
-# --generate-zzdds-wrappers support, needed here since HelloWorld is
-# deliberately keyless). Override with -DZIDL_EXECUTABLE=... to build
-# against a newer local zidl.
+# Override the compiler independently of the installed zzdds plugin.
 if(NOT DEFINED ZIDL_EXECUTABLE)
     set(ZIDL_EXECUTABLE "${ZZDDS_ZIDL_EXECUTABLE}")
 endif()
@@ -23,14 +18,19 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(HELLO_WORLD_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/hello_world.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/hello_world.hpp" "${GENERATED_DIR}/hello_world_cdr.cpp"
+    "${GENERATED_DIR}/hello_world_zzdds.hpp" "${GENERATED_DIR}/hello_world_zzdds.cpp"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/hello_world.hpp" "${GENERATED_DIR}/hello_world_cdr.cpp"
-    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${HELLO_WORLD_IDL}"
-    DEPENDS "${HELLO_WORLD_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${HELLO_WORLD_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${HELLO_WORLD_IDL}"
     COMMENT "Generating HelloWorld C++ TypeSupport from hello_world.idl"
     VERBATIM
 )
-add_custom_target(generate_hello_world_types DEPENDS "${GENERATED_DIR}/hello_world.hpp" "${GENERATED_DIR}/hello_world_cdr.cpp")
+add_custom_target(generate_hello_world_types DEPENDS ${TOPIC_FILES})
 
 # zzdds's own pre-generated DCPS entity implementation, compiled directly by
 # consumers -- see cpp/custom-allocator/CMakeLists.txt's matching comment
@@ -39,6 +39,7 @@ add_library(hello_world_dcps_impl STATIC
     "${ZZDDS_DCPS_IMPL_CPP}"
     "${ZZDDS_ZZDDS_IMPL_CPP}"
     "${GENERATED_DIR}/hello_world_cdr.cpp"
+    "${GENERATED_DIR}/hello_world_zzdds.cpp"
 )
 add_dependencies(hello_world_dcps_impl generate_hello_world_types)
 target_include_directories(hello_world_dcps_impl PUBLIC "${GENERATED_DIR}")

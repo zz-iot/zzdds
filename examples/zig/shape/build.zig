@@ -44,12 +44,14 @@ pub fn build(b: *std.Build) void {
     // shape.zig's ShapeTypeDataWriter/ShapeTypeDataReader call into dds_mod
     // via @import("dds").
     const gen_shape = b.addRunArtifact(zidl_exe);
-    gen_shape.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_shape.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_shape.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_shape.addArg("-o");
     const shape_gen_dir = gen_shape.addOutputDirectoryArg("shape-generated");
     gen_shape.addFileArg(b.path("idl/shape.idl"));
 
     const shape_gen_mod = b.createModule(.{
-        .root_source_file = shape_gen_dir.path(b, "shape.zig"),
+        .root_source_file = shape_gen_dir.path(b, "shape_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .sanitize_thread = sanitize_thread,

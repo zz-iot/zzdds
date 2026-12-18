@@ -26,7 +26,7 @@
  * received all 20 groups, atomic and ordered." Any failure path prints a
  * line starting "FAIL:" and exits nonzero.
  */
-#include "pose_group.h"
+#include "pose_group_zzdds.h"
 #include "zzdds_c.h"
 #include "zzdds.h"
 

@@ -8,7 +8,9 @@ use zzdds::{ext, runtime, DDS};
 #[path = "../build/gen/registry_sample.rs"]
 #[allow(dead_code)]
 mod registry_sample;
-use registry_sample::{SensorReading, SensorReadingDataWriter, SensorReadingTypeSupport};
+#[path = "../build/gen/registry_sample_zzdds.rs"]
+mod registry_sample_zzdds;
+use registry_sample_zzdds::{SensorReading, SensorReadingDataWriter, SensorReadingTypeSupport};
 
 const READER_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);

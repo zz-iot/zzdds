@@ -41,7 +41,7 @@
 
 #include "dcps_impl.hpp"
 #include "zzdds_cpp.hpp"
-#include "ovidds.hpp"
+#include "ovidds_zzdds.hpp"
 
 #include "ovidds_common.h"
 

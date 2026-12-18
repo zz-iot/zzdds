@@ -11,7 +11,7 @@
  * timestamp.", "Subscriber: done." Any failure path prints a line starting
  * "FAIL:" and exits nonzero.
  */
-#include "timestamp_event.hpp"
+#include "timestamp_event_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 

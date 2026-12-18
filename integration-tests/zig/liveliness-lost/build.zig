@@ -19,12 +19,14 @@ pub fn build(b: *std.Build) void {
     const zidl_bindings_mod = zzdds_dep.module("zidl_bindings");
 
     const gen_liveliness_event = b.addRunArtifact(zidl_exe);
-    gen_liveliness_event.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_liveliness_event.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_liveliness_event.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_liveliness_event.addArg("-o");
     const liveliness_event_gen_dir = gen_liveliness_event.addOutputDirectoryArg("liveliness-event-generated");
     gen_liveliness_event.addFileArg(b.path("idl/liveliness_event.idl"));
 
     const liveliness_event_gen_mod = b.createModule(.{
-        .root_source_file = liveliness_event_gen_dir.path(b, "liveliness_event.zig"),
+        .root_source_file = liveliness_event_gen_dir.path(b, "liveliness_event_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{

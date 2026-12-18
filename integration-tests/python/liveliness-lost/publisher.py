@@ -10,7 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext
-from liveliness_event import LivelinessEvent, LivelinessEventDataWriter, LivelinessEventTypeSupport
+from liveliness_event import LivelinessEvent
+from liveliness_event_zzdds import LivelinessEventDataWriter, LivelinessEventTypeSupport
 
 LEASE_DURATION_SEC = 2
 WRITE_PERIOD_S = 0.5

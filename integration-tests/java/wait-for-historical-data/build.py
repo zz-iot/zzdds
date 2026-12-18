@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples"))
-from _common import java_sdk_sources, javac_cmd, require_path, run_build, zzdds_zig_out
+from _common import java_sdk_sources, javac_cmd, require_path, run_build, zzdds_plugin_args, zzdds_zig_out
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BUILD_DIR = SCRIPT_DIR / "build"
@@ -49,7 +49,7 @@ def main() -> int:
         [
             str(zidl_exe),
             "-b", "java",
-            "--generate-zzdds-wrappers",
+            *zzdds_plugin_args(zig_out),
             "--java-import-package", "DDS=io.zzdds.dcps",
             "-o", str(GENERATED_DIR),
             str(SCRIPT_DIR / "idl" / "history_event.idl"),

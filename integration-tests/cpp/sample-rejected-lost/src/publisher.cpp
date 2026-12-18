@@ -9,7 +9,7 @@
  * samples on RejectedTopic...", "Publisher: sync sent.", "Publisher: done."
  * Any failure path prints a line starting "FAIL:" and exits nonzero.
  */
-#include "status_event.hpp"
+#include "status_event_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 

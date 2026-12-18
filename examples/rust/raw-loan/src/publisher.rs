@@ -9,7 +9,9 @@ use zzdds::{ext, runtime, DDS};
 #[path = "../build/gen/loaned_ping.rs"]
 #[allow(dead_code)]
 mod loaned_ping;
-use loaned_ping::{LoanedPing, LoanedPingTypeSupport};
+#[path = "../build/gen/loaned_ping_zzdds.rs"]
+mod loaned_ping_zzdds;
+use loaned_ping_zzdds::{LoanedPing, LoanedPingTypeSupport};
 
 const SAMPLE_COUNT: i32 = 5;
 const CANCELLED_SEQ_NUM: i32 = -1;

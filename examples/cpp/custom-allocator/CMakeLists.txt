@@ -23,14 +23,19 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(SENSOR_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/sensor.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/sensor.hpp" "${GENERATED_DIR}/sensor_cdr.cpp"
+    "${GENERATED_DIR}/sensor_zzdds.hpp" "${GENERATED_DIR}/sensor_zzdds.cpp"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/sensor.hpp" "${GENERATED_DIR}/sensor_cdr.cpp"
-    COMMAND "${ZZDDS_ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${SENSOR_IDL}"
-    DEPENDS "${SENSOR_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZZDDS_ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${SENSOR_IDL}"
+    DEPENDS "${ZZDDS_ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${SENSOR_IDL}"
     COMMENT "Generating SensorSample C++ TypeSupport from sensor.idl"
     VERBATIM
 )
-add_custom_target(generate_sensor_types DEPENDS "${GENERATED_DIR}/sensor.hpp" "${GENERATED_DIR}/sensor_cdr.cpp")
+add_custom_target(generate_sensor_types DEPENDS ${TOPIC_FILES})
 
 # zzdds's own pre-generated DCPS entity implementation (DomainParticipant,
 # Topic, Publisher/Subscriber, DataWriter/DataReader, ...) -- compiled by
@@ -40,6 +45,7 @@ add_library(custom_allocator_dcps_impl STATIC
     "${ZZDDS_DCPS_IMPL_CPP}"
     "${ZZDDS_ZZDDS_IMPL_CPP}"
     "${GENERATED_DIR}/sensor_cdr.cpp"
+    "${GENERATED_DIR}/sensor_zzdds.cpp"
 )
 add_dependencies(custom_allocator_dcps_impl generate_sensor_types)
 target_include_directories(custom_allocator_dcps_impl PUBLIC "${GENERATED_DIR}")

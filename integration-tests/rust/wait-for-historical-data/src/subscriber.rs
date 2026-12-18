@@ -9,7 +9,9 @@ use zzdds::{ext, DDS};
 #[path = "../build/gen/history_event.rs"]
 #[allow(dead_code)]
 mod history_event;
-use history_event::{HistoryEventDataReader, HistoryEventTypeSupport};
+#[path = "../build/gen/history_event_zzdds.rs"]
+mod history_event_zzdds;
+use history_event_zzdds::{HistoryEventDataReader, HistoryEventTypeSupport};
 
 const HISTORICAL_COUNT: usize = 8;
 const LIVE_COUNT: usize = 4;

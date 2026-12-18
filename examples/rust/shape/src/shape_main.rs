@@ -14,7 +14,9 @@ use zzdds::{ext, runtime, DDS};
 #[path = "../build/gen/shape.rs"]
 #[allow(dead_code)]
 mod shape;
-use shape::{
+#[path = "../build/gen/shape_zzdds.rs"]
+mod shape_zzdds;
+use shape_zzdds::{
     ShapeType, ShapeTypeDataReader, ShapeTypeDataWriter, ShapeTypeSample, ShapeTypeTypeSupport,
 };
 

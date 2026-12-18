@@ -23,16 +23,21 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(LIVELINESS_EVENT_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/liveliness_event.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/liveliness_event.h" "${GENERATED_DIR}/liveliness_event_cdr.c"
+    "${GENERATED_DIR}/liveliness_event_zzdds.h" "${GENERATED_DIR}/liveliness_event_zzdds.c"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/liveliness_event.h" "${GENERATED_DIR}/liveliness_event_cdr.c"
-    COMMAND "${ZIDL_EXECUTABLE}" -b c --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${LIVELINESS_EVENT_IDL}"
-    DEPENDS "${LIVELINESS_EVENT_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b c --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${LIVELINESS_EVENT_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${LIVELINESS_EVENT_IDL}"
     COMMENT "Generating LivelinessEvent TypeSupport from liveliness_event.idl"
     VERBATIM
 )
-add_custom_target(generate_liveliness_lost_types DEPENDS "${GENERATED_DIR}/liveliness_event.h" "${GENERATED_DIR}/liveliness_event_cdr.c")
+add_custom_target(generate_liveliness_lost_types DEPENDS ${TOPIC_FILES})
 
-add_library(liveliness_lost_types STATIC "${GENERATED_DIR}/liveliness_event_cdr.c")
+add_library(liveliness_lost_types STATIC "${GENERATED_DIR}/liveliness_event_cdr.c" "${GENERATED_DIR}/liveliness_event_zzdds.c")
 add_dependencies(liveliness_lost_types generate_liveliness_lost_types)
 target_include_directories(liveliness_lost_types PUBLIC "${GENERATED_DIR}")
 target_link_libraries(liveliness_lost_types PUBLIC ZZDDS::zzdds)

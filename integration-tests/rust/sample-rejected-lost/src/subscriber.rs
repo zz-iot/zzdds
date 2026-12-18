@@ -8,7 +8,9 @@ use zzdds::{ext, DDS};
 #[path = "../build/gen/status_event.rs"]
 #[allow(dead_code)]
 mod status_event;
-use status_event::{StatusEventDataReader, StatusEventTypeSupport};
+#[path = "../build/gen/status_event_zzdds.rs"]
+mod status_event_zzdds;
+use status_event_zzdds::{StatusEventDataReader, StatusEventTypeSupport};
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(20);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(20);

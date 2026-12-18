@@ -9,7 +9,9 @@ use zzdds::{ext, runtime, DDS};
 #[path = "../build/gen/config_event.rs"]
 #[allow(dead_code)]
 mod config_event;
-use config_event::{ConfigEvent, ConfigEventDataWriter, ConfigEventTypeSupport};
+#[path = "../build/gen/config_event_zzdds.rs"]
+mod config_event_zzdds;
+use config_event_zzdds::{ConfigEvent, ConfigEventDataWriter, ConfigEventTypeSupport};
 
 const SAMPLE_COUNT: i32 = 5;
 const PRE_ENABLE_DELAY: Duration = Duration::from_secs(4);

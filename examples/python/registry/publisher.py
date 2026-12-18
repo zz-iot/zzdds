@@ -10,7 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext, runtime
-from registry_sample import SensorReading, SensorReadingDataWriter, SensorReadingTypeSupport
+from registry_sample import SensorReading
+from registry_sample_zzdds import SensorReadingDataWriter, SensorReadingTypeSupport
 
 READER_READY_TIMEOUT_S = 10.0
 DRAIN_TIMEOUT_S = 15.0

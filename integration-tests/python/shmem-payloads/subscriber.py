@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext
-from payload_frame import PayloadFrameDataReader, PayloadFrameTypeSupport
+from payload_frame_zzdds import PayloadFrameDataReader, PayloadFrameTypeSupport
 
 FRAME_BYTES = 256 * 1024
 LATE_MIN = 10

@@ -1,7 +1,7 @@
 package io.zzdds.runtime;
 
 /**
- * Hand-written native runtime backing zidl's `--generate-zzdds-wrappers`
+ * Hand-written native runtime backing the zzdds plugin's
  * Java output (`<Topic>TypeSupport`/`<Topic>DataWriter`/`<Topic>DataReader`).
  *
  * Unlike C/C++, Java's CDR is inlined into each generated type (no companion

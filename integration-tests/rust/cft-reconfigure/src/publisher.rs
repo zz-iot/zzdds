@@ -10,7 +10,9 @@ use zzdds::DDS;
 #[path = "../build/gen/cft_event.rs"]
 #[allow(dead_code)]
 mod cft_event;
-use cft_event::{CftEvent, CftEventDataReader, CftEventDataWriter, CftEventTypeSupport};
+#[path = "../build/gen/cft_event_zzdds.rs"]
+mod cft_event_zzdds;
+use cft_event_zzdds::{CftEvent, CftEventDataReader, CftEventDataWriter, CftEventTypeSupport};
 
 const PHASE1_COUNT: i32 = 5;
 const PHASE2_COUNT: i32 = 5;

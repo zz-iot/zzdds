@@ -28,7 +28,7 @@
  * Programmatic mode additionally prints "Config round-trip OK: ...". Any
  * failure path prints a line starting "FAIL:" and exits nonzero.
  */
-#include "config_ping.h"
+#include "config_ping_zzdds.h"
 #include "zzdds_c.h"
 #include "zzdds.h"
 

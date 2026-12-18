@@ -22,12 +22,14 @@ pub fn build(b: *std.Build) void {
 
     // Generate PresenceBeacon Zig bindings from idl/presence_sample.idl.
     const gen_presence = b.addRunArtifact(zidl_exe);
-    gen_presence.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_presence.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_presence.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_presence.addArg("-o");
     const presence_gen_dir = gen_presence.addOutputDirectoryArg("presence-generated");
     gen_presence.addFileArg(b.path("idl/presence_sample.idl"));
 
     const presence_gen_mod = b.createModule(.{
-        .root_source_file = presence_gen_dir.path(b, "presence_sample.zig"),
+        .root_source_file = presence_gen_dir.path(b, "presence_sample_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{

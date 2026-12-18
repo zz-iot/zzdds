@@ -32,7 +32,7 @@
  * through delete_datawriter (safe).", "Publisher: done." Any failure path
  * prints a line starting "FAIL:" and exits nonzero.
  */
-#include "waitset_sample.h"
+#include "waitset_sample_zzdds.h"
 #include "zzdds_c.h"
 #include "zzdds.h"
 

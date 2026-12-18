@@ -10,7 +10,7 @@
  * order." Programmatic mode additionally prints "Config round-trip OK: ...".
  * Any failure path prints a line starting "FAIL:" and exits nonzero.
  */
-#include "config_ping.hpp"
+#include "config_ping_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 

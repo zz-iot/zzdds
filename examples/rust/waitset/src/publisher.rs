@@ -8,7 +8,9 @@ use zzdds::{runtime, DDS};
 #[path = "../build/gen/waitset_sample.rs"]
 #[allow(dead_code)]
 mod waitset_sample;
-use waitset_sample::{WaitsetSample, WaitsetSampleDataWriter, WaitsetSampleTypeSupport};
+#[path = "../build/gen/waitset_sample_zzdds.rs"]
+mod waitset_sample_zzdds;
+use waitset_sample_zzdds::{WaitsetSample, WaitsetSampleDataWriter, WaitsetSampleTypeSupport};
 
 const SAMPLE_COUNT: i32 = 10;
 const WAIT_STEP_SEC: i32 = 1;

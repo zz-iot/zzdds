@@ -24,7 +24,7 @@
  * (writer):", "Publisher: wrote count=", "Publisher: done." Any failure
  * path prints a line starting "FAIL:" and exits nonzero.
  */
-#include "discovery_ping.hpp"
+#include "discovery_ping_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 

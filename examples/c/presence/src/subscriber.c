@@ -11,7 +11,7 @@
  * "Subscriber: observed full online -> offline -> online cycle." Any
  * failure path prints a line starting "FAIL:" and exits nonzero.
  */
-#include "presence_sample.h"
+#include "presence_sample_zzdds.h"
 #include "zzdds_c.h"
 
 /* atomic_bool/atomic_int's inter-thread guarantees matter here: these

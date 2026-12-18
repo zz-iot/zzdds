@@ -8,7 +8,9 @@ use zzdds::{ext, DDS};
 #[path = "../build/gen/catchup_sample.rs"]
 #[allow(dead_code)]
 mod catchup_sample;
-use catchup_sample::{HistoryEvent, HistoryEventDataWriter, HistoryEventTypeSupport};
+#[path = "../build/gen/catchup_sample_zzdds.rs"]
+mod catchup_sample_zzdds;
+use catchup_sample_zzdds::{HistoryEvent, HistoryEventDataWriter, HistoryEventTypeSupport};
 
 const HISTORICAL_COUNT: i32 = 10;
 const LIVE_COUNT: i32 = 5;

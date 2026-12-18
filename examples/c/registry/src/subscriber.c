@@ -13,7 +13,7 @@
  * "Subscriber: all three instance lifecycles observed correctly." Any
  * failure path prints a line starting "FAIL:" and exits nonzero.
  */
-#include "registry_sample.h"
+#include "registry_sample_zzdds.h"
 #include "zzdds_c.h"
 
 /* atomic_bool/atomic_int's inter-thread guarantees matter here: these

@@ -9,7 +9,7 @@
  * additional-payload/size-modulo, content-filtering, presentation/coherent,
  * take-read/read-only).
  */
-#include "shape.hpp"
+#include "shape_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 

@@ -10,14 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext, runtime
-from pose_group import (
-    Position,
-    PositionDataWriter,
-    PositionTypeSupport,
-    Velocity,
-    VelocityDataWriter,
-    VelocityTypeSupport,
-)
+from pose_group import Position, Velocity
+from pose_group_zzdds import PositionDataWriter, PositionTypeSupport, VelocityDataWriter, VelocityTypeSupport
 
 GROUP_COUNT = 20
 WRITE_GAP_S = 0.008

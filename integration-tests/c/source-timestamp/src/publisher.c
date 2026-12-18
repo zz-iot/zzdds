@@ -15,7 +15,7 @@
  * instance with explicit timestamp", "Publisher: done." Any failure path
  * prints a line starting "FAIL:" and exits nonzero.
  */
-#include "timestamp_event.h"
+#include "timestamp_event_zzdds.h"
 #include "zzdds_c.h"
 
 #include <stdatomic.h>

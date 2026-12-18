@@ -9,7 +9,7 @@
  * binary, -P/-S selects mode, matching the dds-rtps interop harness
  * convention of one binary path for both roles.
  */
-#include "shape.h"
+#include "shape_zzdds.h"
 #include "zzdds_c.h"
 
 #include <stdio.h>

@@ -21,14 +21,19 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(PRESENCE_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/presence_sample.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/presence_sample.hpp" "${GENERATED_DIR}/presence_sample_cdr.cpp"
+    "${GENERATED_DIR}/presence_sample_zzdds.hpp" "${GENERATED_DIR}/presence_sample_zzdds.cpp"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/presence_sample.hpp" "${GENERATED_DIR}/presence_sample_cdr.cpp"
-    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${PRESENCE_IDL}"
-    DEPENDS "${PRESENCE_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${PRESENCE_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${PRESENCE_IDL}"
     COMMENT "Generating PresenceBeacon C++ TypeSupport from presence_sample.idl"
     VERBATIM
 )
-add_custom_target(generate_presence_types DEPENDS "${GENERATED_DIR}/presence_sample.hpp" "${GENERATED_DIR}/presence_sample_cdr.cpp")
+add_custom_target(generate_presence_types DEPENDS ${TOPIC_FILES})
 
 # zzdds's own pre-generated DCPS entity implementation, compiled directly by
 # consumers -- see cpp/custom-allocator/CMakeLists.txt's matching comment
@@ -37,6 +42,7 @@ add_library(presence_dcps_impl STATIC
     "${ZZDDS_DCPS_IMPL_CPP}"
     "${ZZDDS_ZZDDS_IMPL_CPP}"
     "${GENERATED_DIR}/presence_sample_cdr.cpp"
+    "${GENERATED_DIR}/presence_sample_zzdds.cpp"
 )
 add_dependencies(presence_dcps_impl generate_presence_types)
 target_include_directories(presence_dcps_impl PUBLIC "${GENERATED_DIR}")

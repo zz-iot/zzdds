@@ -19,12 +19,14 @@ pub fn build(b: *std.Build) void {
     const zidl_bindings_mod = zzdds_dep.module("zidl_bindings");
 
     const gen_history_event = b.addRunArtifact(zidl_exe);
-    gen_history_event.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_history_event.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_history_event.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_history_event.addArg("-o");
     const history_event_gen_dir = gen_history_event.addOutputDirectoryArg("history-event-generated");
     gen_history_event.addFileArg(b.path("idl/history_event.idl"));
 
     const history_event_gen_mod = b.createModule(.{
-        .root_source_file = history_event_gen_dir.path(b, "history_event.zig"),
+        .root_source_file = history_event_gen_dir.path(b, "history_event_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{

@@ -8,7 +8,9 @@ use zzdds::{runtime, DDS};
 #[path = "../build/gen/waitset_sample.rs"]
 #[allow(dead_code)]
 mod waitset_sample;
-use waitset_sample::{WaitsetSampleDataReader, WaitsetSampleTypeSupport};
+#[path = "../build/gen/waitset_sample_zzdds.rs"]
+mod waitset_sample_zzdds;
+use waitset_sample_zzdds::{WaitsetSampleDataReader, WaitsetSampleTypeSupport};
 
 const EXPECTED_SAMPLES: i32 = 10;
 const HIGH_PRIORITY_THRESHOLD: &str = "4";

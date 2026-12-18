@@ -22,12 +22,14 @@ pub fn build(b: *std.Build) void {
 
     // Generate Position/Velocity Zig bindings from idl/pose_group.idl.
     const gen_pose_group = b.addRunArtifact(zidl_exe);
-    gen_pose_group.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_pose_group.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_pose_group.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_pose_group.addArg("-o");
     const pose_group_gen_dir = gen_pose_group.addOutputDirectoryArg("pose-group-generated");
     gen_pose_group.addFileArg(b.path("idl/pose_group.idl"));
 
     const pose_group_gen_mod = b.createModule(.{
-        .root_source_file = pose_group_gen_dir.path(b, "pose_group.zig"),
+        .root_source_file = pose_group_gen_dir.path(b, "pose_group_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{

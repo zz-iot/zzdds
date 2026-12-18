@@ -14,7 +14,7 @@
  * "Subscriber: observed historical batch then live batch correctly." Any
  * failure path prints a line starting "FAIL:" and exits nonzero.
  */
-#include "catchup_sample.h"
+#include "catchup_sample_zzdds.h"
 #include "zzdds_c.h"
 
 /* atomic_bool/atomic_int's inter-thread guarantees matter here: these

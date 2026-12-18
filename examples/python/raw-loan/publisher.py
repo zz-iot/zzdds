@@ -11,7 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 import zidl_cdr
 from zzdds import DDS, ext, runtime
-from loaned_ping import LoanedPing, LoanedPingTypeSupport
+from loaned_ping import LoanedPing
+from loaned_ping_zzdds import LoanedPingTypeSupport
 
 SAMPLE_COUNT = 5
 CANCELLED_SEQ_NUM = -1

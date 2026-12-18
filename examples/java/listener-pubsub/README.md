@@ -63,4 +63,4 @@ Both `Publisher`/`Subscriber` use nothing but the generated Java API —
 `Subscriber`, `DataWriter`/`DataReader`, QoS structs (passing `null` for
 "use default" throughout), and a registered `DataReaderListener` — plus the
 typed `SensorSampleTypeSupport`/`DataWriter`/`DataReader` wrappers generated
-from `idl/sensor.idl` by `zidl -b java --generate-zzdds-wrappers`.
+from `idl/sensor.idl` by `zidl -b java --plugin zzdds`.

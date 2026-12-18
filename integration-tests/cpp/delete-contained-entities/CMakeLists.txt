@@ -22,19 +22,25 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(SESSION_EVENT_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/session_event.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/session_event.hpp" "${GENERATED_DIR}/session_event_cdr.cpp"
+    "${GENERATED_DIR}/session_event_zzdds.hpp" "${GENERATED_DIR}/session_event_zzdds.cpp"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/session_event.hpp" "${GENERATED_DIR}/session_event_cdr.cpp"
-    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${SESSION_EVENT_IDL}"
-    DEPENDS "${SESSION_EVENT_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${SESSION_EVENT_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${SESSION_EVENT_IDL}"
     COMMENT "Generating SessionEvent C++ TypeSupport from session_event.idl"
     VERBATIM
 )
-add_custom_target(generate_delete_contained_entities_types DEPENDS "${GENERATED_DIR}/session_event.hpp" "${GENERATED_DIR}/session_event_cdr.cpp")
+add_custom_target(generate_delete_contained_entities_types DEPENDS ${TOPIC_FILES})
 
 add_library(delete_contained_entities_dcps_impl STATIC
     "${ZZDDS_DCPS_IMPL_CPP}"
     "${ZZDDS_ZZDDS_IMPL_CPP}"
     "${GENERATED_DIR}/session_event_cdr.cpp"
+    "${GENERATED_DIR}/session_event_zzdds.cpp"
 )
 add_dependencies(delete_contained_entities_dcps_impl generate_delete_contained_entities_types)
 target_include_directories(delete_contained_entities_dcps_impl PUBLIC "${GENERATED_DIR}")

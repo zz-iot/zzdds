@@ -17,14 +17,19 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(DISCOVERY_PING_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/discovery_ping.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/discovery_ping.hpp" "${GENERATED_DIR}/discovery_ping_cdr.cpp"
+    "${GENERATED_DIR}/discovery_ping_zzdds.hpp" "${GENERATED_DIR}/discovery_ping_zzdds.cpp"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/discovery_ping.hpp" "${GENERATED_DIR}/discovery_ping_cdr.cpp"
-    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${DISCOVERY_PING_IDL}"
-    DEPENDS "${DISCOVERY_PING_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${DISCOVERY_PING_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${DISCOVERY_PING_IDL}"
     COMMENT "Generating DiscoveryPing C++ TypeSupport from discovery_ping.idl"
     VERBATIM
 )
-add_custom_target(generate_discovery_ping_types DEPENDS "${GENERATED_DIR}/discovery_ping.hpp" "${GENERATED_DIR}/discovery_ping_cdr.cpp")
+add_custom_target(generate_discovery_ping_types DEPENDS ${TOPIC_FILES})
 
 # zzdds's own pre-generated DCPS entity implementation, compiled directly by
 # consumers -- see cpp/custom-allocator/CMakeLists.txt's matching comment
@@ -33,6 +38,7 @@ add_library(discovery_dcps_impl STATIC
     "${ZZDDS_DCPS_IMPL_CPP}"
     "${ZZDDS_ZZDDS_IMPL_CPP}"
     "${GENERATED_DIR}/discovery_ping_cdr.cpp"
+    "${GENERATED_DIR}/discovery_ping_zzdds.cpp"
 )
 add_dependencies(discovery_dcps_impl generate_discovery_ping_types)
 target_include_directories(discovery_dcps_impl PUBLIC "${GENERATED_DIR}")

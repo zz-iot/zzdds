@@ -952,7 +952,7 @@ generate these don't exist yet — see `zidl/docs/roadmap.md`.
 - **.NET** — inline CDR; C-ABI layer via P/Invoke.
 - **Rust** — **Implemented** ([design doc](design/rust-bindings-plan.md)):
   pure-Rust zero-dependency `#![forbid(unsafe_code)]` `zidl-cdr` crate (`zidl/packages/zidl-cdr-rust/`)
-  + generated owned Rust topic codecs and `--generate-zzdds-wrappers`, paired with generated
+  + generated owned Rust topic codecs and `--plugin zzdds`, paired with generated
   C-ABI FFI + safe wrappers over `libzzdds` (`-Drust-binding=true`, `rust_runtime/`, panic-safe
   listeners, handle retirement, borrow-checked `RawLoanGuard`/`WriterLoanGuard`, zero-copy
   `CdrReader`/`FixedOutput` over DDS loans, WaitSet leased attachments, and `ZidlAllocator`

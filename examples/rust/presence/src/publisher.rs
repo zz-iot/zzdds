@@ -8,7 +8,9 @@ use zzdds::{ext, runtime, DDS};
 #[path = "../build/gen/presence_sample.rs"]
 #[allow(dead_code)]
 mod presence_sample;
-use presence_sample::{PresenceBeacon, PresenceBeaconDataWriter, PresenceBeaconTypeSupport};
+#[path = "../build/gen/presence_sample_zzdds.rs"]
+mod presence_sample_zzdds;
+use presence_sample_zzdds::{PresenceBeacon, PresenceBeaconDataWriter, PresenceBeaconTypeSupport};
 
 const ONLINE_BEACON_COUNT: i32 = 8;
 const BEACON_PERIOD: Duration = Duration::from_millis(500);

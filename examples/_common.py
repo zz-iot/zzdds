@@ -111,6 +111,12 @@ def python_cmd(script: Path, *args: str) -> list[str]:
     return [sys.executable, "-u", "-B", str(script), *args]
 
 
+def zzdds_plugin_args(zig_out: Path) -> list[str]:
+    """Use the SDK plugin even if ZIDL_EXECUTABLE selects another compiler."""
+    plugin = executable_path(zig_out / "bin" / "zidl-gen-zzdds")
+    return ["--plugin", "zzdds", "--plugin-path", f"zzdds={plugin}"]
+
+
 def python_build_idl(zig_out: Path, idl_path: Path, out_dir: Path, *, wrappers: bool = True) -> int:
     zidl = executable_path(zig_out / "bin" / "zidl")
     if not require_path(zidl, "Build zzdds with -Dpython-binding=true first."):
@@ -118,7 +124,7 @@ def python_build_idl(zig_out: Path, idl_path: Path, out_dir: Path, *, wrappers: 
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = [str(zidl), "-b", "python"]
     if wrappers:
-        cmd.append("--generate-zzdds-wrappers")
+        cmd.extend(zzdds_plugin_args(zig_out))
     cmd.extend(["-o", str(out_dir), str(idl_path)])
     proc = subprocess.run(cmd)
     return proc.returncode
@@ -219,7 +225,7 @@ def rust_build_example(
     for idl_path in idl_paths:
         cmd = [str(zidl), "-b", "rust"]
         if wrappers:
-            cmd.append("--generate-zzdds-wrappers")
+            cmd.extend(zzdds_plugin_args(zig_out))
         cmd.extend(["-o", str(gen_dir), str(idl_path)])
         rc = subprocess.run(cmd).returncode
         if rc != 0:

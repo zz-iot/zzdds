@@ -8,7 +8,9 @@ use zzdds::{ext, runtime, DDS};
 #[path = "../build/gen/config_ping.rs"]
 #[allow(dead_code)]
 mod config_ping;
-use config_ping::{ConfigPing, ConfigPingDataWriter, ConfigPingTypeSupport};
+#[path = "../build/gen/config_ping_zzdds.rs"]
+mod config_ping_zzdds;
+use config_ping_zzdds::{ConfigPing, ConfigPingDataWriter, ConfigPingTypeSupport};
 
 const SAMPLE_COUNT: i32 = 3;
 const READER_READY_TIMEOUT: Duration = Duration::from_secs(10);

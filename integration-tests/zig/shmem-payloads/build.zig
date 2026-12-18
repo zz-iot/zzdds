@@ -20,12 +20,14 @@ pub fn build(b: *std.Build) void {
     const zidl_bindings_mod = zzdds_dep.module("zidl_bindings");
 
     const gen_frame = b.addRunArtifact(zidl_exe);
-    gen_frame.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_frame.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_frame.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_frame.addArg("-o");
     const frame_gen_dir = gen_frame.addOutputDirectoryArg("frame-generated");
     gen_frame.addFileArg(b.path("idl/payload_frame.idl"));
 
     const frame_gen_mod = b.createModule(.{
-        .root_source_file = frame_gen_dir.path(b, "payload_frame.zig"),
+        .root_source_file = frame_gen_dir.path(b, "payload_frame_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{

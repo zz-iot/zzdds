@@ -9,7 +9,9 @@ use zzdds::{ext, runtime, DDS};
 #[path = "../build/gen/session_event.rs"]
 #[allow(dead_code)]
 mod session_event;
-use session_event::{
+#[path = "../build/gen/session_event_zzdds.rs"]
+mod session_event_zzdds;
+use session_event_zzdds::{
     SessionEvent, SessionEventDataReader, SessionEventDataWriter, SessionEventTypeSupport,
 };
 

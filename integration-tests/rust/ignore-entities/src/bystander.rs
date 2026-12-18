@@ -8,7 +8,9 @@ use zzdds::DDS;
 #[path = "../build/gen/ignore_event.rs"]
 #[allow(dead_code)]
 mod ignore_event;
-use ignore_event::{IgnoreEvent, IgnoreEventDataWriter, IgnoreEventTypeSupport};
+#[path = "../build/gen/ignore_event_zzdds.rs"]
+mod ignore_event_zzdds;
+use ignore_event_zzdds::{IgnoreEvent, IgnoreEventDataWriter, IgnoreEventTypeSupport};
 
 const SAMPLE_COUNT: i32 = 5;
 const PRE_WRITER_DELAY: Duration = Duration::from_secs(22);

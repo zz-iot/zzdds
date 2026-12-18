@@ -14,7 +14,7 @@
  * "Subscriber: received all N samples in order." Any failure path prints
  * a line starting "FAIL:" and exits nonzero.
  */
-#include "loaned_ping.h"
+#include "loaned_ping_zzdds.h"
 #include "zzdds_c.h"
 #include "zidl_cdr.h"
 

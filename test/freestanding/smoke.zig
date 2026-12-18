@@ -5,7 +5,7 @@
 //! (Cortex-M33) and `riscv32-freestanding`:
 //!   - explicit monotonic clock (no RTC -> INFO_TS invalidate), hardware entropy,
 //!     and reclaiming bounded allocator installation
-//!   - generated zidl typed wrappers (--generate-zzdds-wrappers --no-typeobject-support)
+//!   - generated zidl typed wrappers (--plugin zzdds --no-typeobject-support)
 //!   - SpdpSedpDiscovery + stub Transport (with send_gather) + DomainParticipantFactoryImpl
 //!   - Config.constrainedDefaults() with unicast-only SPDP (multicast_enabled = false)
 //!   - topic/pub/sub/writer/reader creation, fragmented DATA_FRAG write, rt.drive(),

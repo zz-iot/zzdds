@@ -31,8 +31,8 @@ struct LoanedPing {
 
 Topic name `LoanedPing`. Deliberately keyless and minimal, like
 `hello_world`/`presence` — the payload is incidental to what's being
-demonstrated. Keyless is also a deliberate scope decision, not an
-oversight: the raw ops require the *caller* to supply `key_hash` directly
+demonstrated. The publishers use 16 zero bytes for the single keyless
+instance. The raw ops require the *caller* to supply `key_hash` directly
 (no `TypeSupport` in the loop to compute it automatically), and how a
 caller without `TypeSupport` should compute a correct key hash for a real
 keyed type is a separate, meatier question — see "Deliberately out of
@@ -227,7 +227,7 @@ special case, `isWriteLoanBufferOp` in `java.zig`, using a
 preserve pointer identity across the call pair). C++'s backend never got
 an equivalent special case — and, notably,
 `PresenceBeaconDataReader::Loan` (the *typed* generated read-loan
-convenience wrapper, `--generate-zzdds-wrappers`) already keeps the raw
+convenience wrapper, `--plugin zzdds`) already keeps the raw
 `DDS_OctetSeqSeq`/`DDS_SampleInfoSeq` C structs directly rather than
 copying through `std::vector`, so it does **not** have this bug — only
 the untyped `::DDS::DataWriter`/`::DDS::DataReader` interface-level raw
