@@ -10,6 +10,7 @@ pub const c = @import("c.zig");
 pub const cpp = @import("cpp.zig");
 pub const python = @import("python.zig");
 pub const java = @import("java.zig");
+pub const rust = @import("rust.zig");
 pub const zig = @import("zig.zig");
 
 pub fn dispatch(
@@ -31,6 +32,10 @@ pub fn dispatch(
     }
     if (std.mem.eql(u8, req.language, "java")) {
         try java.generate(alloc, req, out_files);
+        return null;
+    }
+    if (std.mem.eql(u8, req.language, "rust")) {
+        try rust.generate(alloc, req, out_files);
         return null;
     }
     if (std.mem.eql(u8, req.language, "zig")) {
@@ -109,6 +114,10 @@ test "processRequest handles java, unsupported language, and invalid requests" {
     const py_req = try std.mem.replaceOwned(u8, alloc, c_req, "\"c\"", "\"python\"");
     const py_resp = try processRequest(alloc, py_req);
     try std.testing.expect(std.mem.indexOf(u8, py_resp, "demo_zzdds.py") != null);
+
+    const rs_req = try std.mem.replaceOwned(u8, alloc, c_req, "\"c\"", "\"rust\"");
+    const rs_resp = try processRequest(alloc, rs_req);
+    try std.testing.expect(std.mem.indexOf(u8, rs_resp, "demo_zzdds.rs") != null);
 
     // Unsupported language returns error JSON.
     const bad_lang_req =

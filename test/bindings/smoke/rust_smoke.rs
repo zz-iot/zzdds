@@ -28,7 +28,8 @@ use zzdds::{ext, runtime, DDS};
 
 #[allow(dead_code)]
 mod binding_smoke;
-use binding_smoke::{
+mod binding_smoke_zzdds;
+use binding_smoke_zzdds::{
     BindingSmokeBigKey, BindingSmokeBigKeyDataWriter, BindingSmokeBigKeyTypeSupport,
     BindingSmokeBlob, BindingSmokeBlobDataWriter, BindingSmokeBlobTypeSupport, BindingSmokeStatus,
     BindingSmokeStatusDataReader, BindingSmokeStatusDataWriter, BindingSmokeStatusTypeSupport,
@@ -459,6 +460,16 @@ fn main() {
         count: 100,
         label: "zero-copy-loan".into(),
     };
+    // Exercise the companion trait directly even while the pinned core
+    // also has an inherent get_field_from_cdr method.
+    for version in [XcdrVersion::Xcdr1, XcdrVersion::Xcdr2] {
+        let payload = sample2.to_cdr(version, ByteOrder::Little).unwrap();
+        let field = |name| <BindingSmokeStatus as runtime::TopicType>::get_field_from_cdr(&payload, name);
+        assert_eq!(field("id").unwrap(), Some(FilterFieldValue::Uint(8)));
+        assert_eq!(field("label").unwrap(), Some(FilterFieldValue::String(sample2.label.clone())));
+        assert_eq!(field("missing").unwrap(), None);
+        assert!(<BindingSmokeStatus as runtime::TopicType>::get_field_from_cdr(&payload[..1], "id").is_err());
+    }
     let exact_len = sample2.cdr_size(XcdrVersion::Xcdr1, ByteOrder::Little).unwrap();
     let mut loan = runtime::loan_raw(&raw_writer, exact_len).expect("loan_raw");
     assert_eq!(loan.len(), exact_len);

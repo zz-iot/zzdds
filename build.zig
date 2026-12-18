@@ -2168,15 +2168,18 @@ pub fn build(b: *std.Build) void {
                 .root_module = probe_mod,
             });
 
-            // Generate binding_smoke.rs with --generate-zzdds-wrappers
+            // Stage the core and companion as sibling Rust modules.
             const gen_smoke_rs = b.addRunArtifact(zidl_exe);
-            gen_smoke_rs.addArgs(&.{ "-b", "rust", "--generate-zzdds-wrappers", "-o" });
+            gen_smoke_rs.addArgs(&.{ "-b", "rust", "--plugin", "zzdds", "--plugin-path" });
+            gen_smoke_rs.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+            gen_smoke_rs.addArg("-o");
             const gen_smoke_rs_dir = gen_smoke_rs.addOutputDirectoryArg("zzdds-rust-binding-smoke");
             gen_smoke_rs.addFileArg(smoke_idl);
 
             const stage_smoke_rs = b.addWriteFiles();
             const staged_smoke_main = stage_smoke_rs.addCopyFile(b.path("test/bindings/smoke/rust_smoke.rs"), "rust_smoke.rs");
             _ = stage_smoke_rs.addCopyFile(gen_smoke_rs_dir.path(b, "binding_smoke.rs"), "binding_smoke.rs");
+            _ = stage_smoke_rs.addCopyFile(gen_smoke_rs_dir.path(b, "binding_smoke_zzdds.rs"), "binding_smoke_zzdds.rs");
 
             const rs_lib_dir: std.Build.LazyPath = .{ .relative = .{
                 .base = if (target.result.os.tag == .windows) .install_bin else .install_lib,
