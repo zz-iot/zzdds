@@ -10,7 +10,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "view_smoke.h"
+#include "view_smoke_zzdds.h"
 #include "zzdds_c.h"
 
 #include <assert.h>
