@@ -386,11 +386,12 @@ fn emitSource(
 
         if (!s.has_key) {
             const app_dh = if (appendable)
-                \\    if (_w->xcdr_version == ZIDL_XCDR2) {
-                \\        size_t _dh = 0;
-                \\        int _rc = zidl_cdr_write_dheader_begin(_w, &_dh);
+                \\    size_t _dh = 0;
+                \\    int _rc = zidl_cdr_reserve_dheader_maybe(_w, &_dh);
+                \\    if (_rc) return _rc;
+                \\    if (_dh != (size_t)-1) {
+                \\        _rc = zidl_cdr_patch_dheader_checked(_w, _dh);
                 \\        if (_rc) return _rc;
-                \\        return zidl_cdr_write_dheader_end(_w, _dh);
                 \\    }
                 \\
             else
@@ -1062,7 +1063,8 @@ test "c emitter generates companion header and source for keyed, keyless, and vi
     try std.testing.expect(std.mem.indexOf(u8, src, "ZZDDS_FILTER_KIND_F128") != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "PfxMod_Keyed_free(&_v);") != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "PfxKeyless_zzdds_serialize_key(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, src, "zidl_cdr_write_dheader_begin") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "zidl_cdr_reserve_dheader_maybe") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "zidl_cdr_patch_dheader_checked") != null);
 
     // pragma_once + no_typesupport paths.
     var req2 = parsed.request;

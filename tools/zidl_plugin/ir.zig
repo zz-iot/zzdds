@@ -406,7 +406,7 @@ fn maxKeyTypeSize(
                 16
             else
                 return null;
-            const al = @min(sz, 8);
+            const al = @min(sz, 4);
             break :blk alignUp(start_pos, al) + sz;
         },
         .string => |bound_opt| blk: {
@@ -431,7 +431,7 @@ fn maxKeyTypeSize(
                 .bitmask => |bm| {
                     const bb = bm.bit_bound orelse 32;
                     const sz: usize = if (bb <= 8) 1 else if (bb <= 16) 2 else if (bb <= 32) 4 else 8;
-                    break :blk alignUp(start_pos, sz) + sz;
+                    break :blk alignUp(start_pos, @min(sz, 4)) + sz;
                 },
                 .struct_ => |*st| break :blk maxKeyStructSize(type_table, st, start_pos, false, depth + 1),
                 .typedef => |*td| {
@@ -1000,6 +1000,18 @@ test "structHasHeapFields and forceMd5 cover nested structs, unions, typedefs, a
         \\          { "name": "k", "type": { "kind": "named", "name": "SmallArr", "qualified_name": "SmallArr", "decl_kind": "typedef" }, "resolved_type": { "kind": "named", "name": "SmallArr", "qualified_name": "SmallArr", "decl_kind": "typedef" }, "dimensions": [], "annotations": { "is_key": true, "is_optional": false } },
         \\          { "name": "v", "type": { "kind": "named", "name": "StrArr", "qualified_name": "StrArr", "decl_kind": "typedef" }, "resolved_type": { "kind": "named", "name": "StrArr", "qualified_name": "StrArr", "decl_kind": "typedef" }, "dimensions": [], "annotations": { "is_key": false, "is_optional": false } }
         \\        ]
+        \\      },
+        \\      {
+        \\        "kind": "struct",
+        \\        "name": "Xcdr2Align16",
+        \\        "qualified_name": "Xcdr2Align16",
+        \\        "has_key": true,
+        \\        "annotations": { "extensibility": "final", "is_topic": true, "is_nested": false },
+        \\        "members": [
+        \\          { "name": "a", "type": { "kind": "base", "name": "octet" }, "resolved_type": { "kind": "base", "name": "octet" }, "dimensions": [], "annotations": { "is_key": true, "is_optional": false } },
+        \\          { "name": "b", "type": { "kind": "base", "name": "int64" }, "resolved_type": { "kind": "base", "name": "int64" }, "dimensions": [], "annotations": { "is_key": true, "is_optional": false } },
+        \\          { "name": "c", "type": { "kind": "base", "name": "int32" }, "resolved_type": { "kind": "base", "name": "int32" }, "dimensions": [], "annotations": { "is_key": true, "is_optional": false } }
+        \\        ]
         \\      }
         \\    ],
         \\    "type_table": {
@@ -1021,6 +1033,8 @@ test "structHasHeapFields and forceMd5 cover nested structs, unions, typedefs, a
     try std.testing.expect(forceMd5(tt, &parsed.request.items[1].struct_));
     try std.testing.expect(structHasHeapFields(tt, &parsed.request.items[2].struct_));
     try std.testing.expect(!forceMd5(tt, &parsed.request.items[2].struct_));
+    // XCDR2 aligns 8-byte primitives to 4: 1 -> 4 + 8 = 12 -> +4 = 16 (raw, not MD5).
+    try std.testing.expect(!forceMd5(tt, &parsed.request.items[3].struct_));
     try std.testing.expectEqualStrings("ZIDL_EXT_FINAL", encapKindC(.final));
     try std.testing.expectEqualStrings("ZIDL_EXT_APPENDABLE", encapKindC(.appendable));
     try std.testing.expectEqualStrings("ZIDL_EXT_MUTABLE", encapKindC(.mutable));
