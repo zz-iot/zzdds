@@ -22,11 +22,7 @@ foreach(_target ZZDDS::zzdds ZZDDS::zidl_cdr)
     endif()
 endforeach()
 
-if(NOT DEFINED ZZDDS_ZIDL_EXECUTABLE OR NOT EXISTS "${ZZDDS_ZIDL_EXECUTABLE}")
-    message(FATAL_ERROR "ZZDDS_ZIDL_EXECUTABLE missing or does not exist: '${ZZDDS_ZIDL_EXECUTABLE}'")
-endif()
-
-foreach(_var ZZDDS_DCPS_IMPL_CPP ZZDDS_ZZDDS_IMPL_CPP)
+foreach(_var ZZDDS_ZIDL_EXECUTABLE ZZDDS_ZIDL_PLUGIN_EXECUTABLE ZZDDS_DCPS_IMPL_CPP ZZDDS_ZZDDS_IMPL_CPP)
     if(NOT DEFINED ${_var} OR NOT EXISTS "${${_var}}")
         message(FATAL_ERROR "${_var} missing or does not exist: '${${_var}}'")
     endif()

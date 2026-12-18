@@ -4,8 +4,8 @@
 Packages the prebuilt `zzdds` Python binding (`dcps.py`, `zzdds.py`, `runtime.py`,
 `_zzdds_py.abi3.so`/`.pyd`, `_zzdds_py.pyi`, `py.typed`), the bundled `libzzdds`
 shared library (resolved via `$ORIGIN` / `@loader_path` / `os.add_dll_directory`),
-`zidl_cdr`, and (by default) the standalone `zidl` IDL compiler exposed as a
-`zidl` console script.
+`zidl_cdr`, and (by default) the `zidl` console script with the IDL compiler
+and its sibling `zidl-gen-zzdds` plugin.
 
 Uses only the Python standard library so CI and release runners do not need
 third-party wheel build dependencies.
@@ -241,15 +241,20 @@ def build_wheel(
             raise FileNotFoundError(f"missing required Python SDK file in {prefix}: {req}")
 
     ext_path, shlib_path = _find_extension_and_shlib(prefix)
-    zidl_bin: Path | None = None
+    tools: list[Path] = []
     if include_zidl:
         zidl_candidates = [prefix / "bin" / "zidl.exe", prefix / "bin" / "zidl"]
         zidl_bin = next((p for p in zidl_candidates if p.is_file()), None)
         if zidl_bin is None:
             raise FileNotFoundError(f"no bundled bin/zidl found under {prefix}")
 
+        plugin = zidl_bin.with_name("zidl-gen-zzdds" + zidl_bin.suffix)
+        if not plugin.is_file():
+            raise FileNotFoundError(f"missing zzdds code generator plugin: {plugin}")
+        tools = [zidl_bin, plugin]
+
     pep440_ver = normalize_pep440_version(version)
-    tag_binaries = [shlib_path, ext_path] + ([zidl_bin] if zidl_bin is not None else [])
+    tag_binaries = [shlib_path, ext_path, *tools]
     plat_tag = platform_tag or detect_platform_tag(tag_binaries)
 
     entries: list[tuple[str, bytes, int]] = []
@@ -262,8 +267,8 @@ def build_wheel(
     for arcname, src, mode in _iter_package_files(py_zidl_cdr, "zidl_cdr"):
         entries.append((arcname, src.read_bytes(), mode))
 
-    if zidl_bin is not None:
-        entries.append((f"zzdds/bin/{zidl_bin.name}", zidl_bin.read_bytes(), 0o755))
+    for tool in tools:
+        entries.append((f"zzdds/bin/{tool.name}", tool.read_bytes(), 0o755))
 
     dist_info = f"zzdds-{pep440_ver}.dist-info"
     tag = f"cp311-abi3-{plat_tag}"
@@ -271,9 +276,10 @@ def build_wheel(
     desc_lines = [
         "Python 3.11+ abi3 binding for zzdds (native Zig DDS/RTPS implementation).",
         "",
-        "Bundles the compiled _zzdds_py Stable ABI extension, libzzdds, zidl_cdr,",
-        "and the zidl IDL code generator CLI.",
+        "Bundles the compiled _zzdds_py Stable ABI extension, libzzdds and zidl_cdr.",
     ]
+    if include_zidl:
+        desc_lines.append("Includes the zidl CLI and zidl-gen-zzdds plugin.")
     if raw_version_note and raw_version_note != pep440_ver:
         desc_lines.append("")
         desc_lines.append(f"Built from zzdds version {raw_version_note}.")
@@ -365,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--no-zidl",
         action="store_true",
-        help="omit the bundled bin/zidl CLI binary and console_scripts entry point",
+        help="omit zidl, zidl-gen-zzdds and the console script",
     )
     args = ap.parse_args(argv)
 

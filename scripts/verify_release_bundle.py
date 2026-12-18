@@ -13,13 +13,13 @@ Steps:
 
   1. Structural completeness -- every file `find_package(ZZDDS)` / pkg-config /
      the C++ "three-artifact" build path needs is present (a superset of
-     `package-libs`' inline check: also `bin/zidl`, `src/*.cpp`, `zzdds_c.h`,
+     `package-libs`' inline check: also `src/*.cpp`, `zzdds_c.h`,
      `zidl_allocator.h`), and no static `zidl_cdr` library: libzzdds
      carries zidl-cdr's C API, and a second copy would mean a second
      allocator.
   2. Relocatability -- `zzdds.pc` and `zzdds-config.cmake` derive their prefix
      from their own location, with no absolute build path baked in.
-  3. The bundled `bin/zidl` code generator runs on this platform.
+  3. The bundled `bin/zidl` finds and runs its sibling `zidl-gen-zzdds` plugin.
   4. `find_package(ZZDDS)` resolves from the relocated prefix and its imported
      targets are usable -- `test/release-bundle/cmake_consumer` (fast, no
      codegen) then the real `examples/<lang>/hello_world` downstream CMake
@@ -127,8 +127,10 @@ def check_structure(prefix: Path) -> None:
     if missing:
         fail("bundle is missing required files:\n  " + "\n  ".join(missing))
 
-    if not any((prefix / rel).is_file() for rel in ("bin/zidl", "bin/zidl.exe")):
-        fail("bundle has no bin/zidl code generator")
+    suffix = ".exe" if sys.platform == "win32" else ""
+    for tool in ("zidl", "zidl-gen-zzdds"):
+        if not (prefix / "bin" / (tool + suffix)).is_file():
+            fail(f"bundle has no bin/{tool}{suffix}")
 
     stale = [rel for rel in ("lib/libzidl_cdr.a", "lib/zidl_cdr.lib") if (prefix / rel).is_file()]
     if stale:
@@ -178,11 +180,28 @@ def check_relocatable(prefix: Path) -> None:
 
 # ── step 3: bundled zidl runs ───────────────────────────────────────────────
 
+def check_plugin(zidl: Path) -> None:
+    """Exercise sibling discovery without a fallback plugin on the host PATH."""
+    with tempfile.TemporaryDirectory(prefix="zzdds plugin ") as temp:
+        work = Path(temp)
+        idl = work / "probe.idl"
+        idl.write_text("struct Probe { @key long id; };\n", encoding="utf-8")
+        env = _clean_python_env()
+        env["PATH"] = temp
+        proc = run([str(zidl.resolve()), "-b", "python", "--plugin", "zzdds", "-o", temp, str(idl)],
+                   cwd=work, env=env, capture=True, timeout=60)
+        companion = work / "probe_zzdds.py"
+        if (proc.returncode or not companion.is_file()
+                or "class ProbeTypeSupport:" not in companion.read_text(encoding="utf-8")):
+            fail(f"{zidl} failed to generate Python topic support with --plugin zzdds:\n{proc.stdout}")
+
+
 def check_zidl_runs(prefix: Path) -> None:
     zidl = prefix / "bin" / ("zidl.exe" if (prefix / "bin/zidl.exe").is_file() else "zidl")
     proc = run([str(zidl), "--version"], capture=True, timeout=60)
     if proc.returncode != 0:
         fail(f"bundled `{zidl.name} --version` exited {proc.returncode}:\n{proc.stdout}")
+    check_plugin(zidl)
     log(f"zidl: bundled generator runs -- {proc.stdout.strip()}")
 
 
@@ -638,6 +657,8 @@ def check_wheel(wheel_path: Path, examples: Path, work: Path, skip_run: bool, do
     ver = run([str(zidl_cli), "--version"], capture=True, timeout=60)
     if ver.returncode != 0:
         fail(f"wheel zidl --version exited {ver.returncode}:\n{ver.stdout}")
+
+    check_plugin(zidl_cli)
 
     example_copy = work / "wheel_hello_world"
     shutil.copytree(examples / "python/hello_world", example_copy, ignore=shutil.ignore_patterns("build", "__pycache__"))

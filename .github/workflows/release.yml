@@ -378,6 +378,12 @@ jobs:
             if [ -f "$cand" ]; then pyext="$cand"; break; fi
           done
           [ -n "$pyext" ] || { echo "::error::no compiled _zzdds_py abi3 extension found under zig-out/python/zzdds/"; fail=1; }
+          for tool in zidl zidl-gen-zzdds; do
+            if [ ! -f "zig-out/bin/$tool" ] && [ ! -f "zig-out/bin/$tool.exe" ]; then
+              echo "::error::missing zig-out/bin/$tool"
+              fail=1
+            fi
+          done
           for f in zig-out/include/dcps.h zig-out/include/zzdds.h zig-out/include/zidl_cdr.h \
                    zig-out/lib/pkgconfig/zzdds.pc zig-out/lib/cmake/ZZDDS/zzdds-config.cmake \
                    zig-out/share/java/zzdds.jar \
@@ -589,7 +595,7 @@ jobs:
           and \`zzdds-<version>-<platform>.zip\` (Windows x64/arm64) below each unpack
           to a relocatable install prefix (\`include/\`, \`lib/\` with pkg-config +
           CMake package files, \`share/java/zzdds.jar\`, \`java/\`, \`python/\`,
-          \`rust/\`, and \`bin/zidl\`). Point \`CMAKE_PREFIX_PATH\` at the unpacked
+          \`rust/\`, \`bin/zidl\`, and \`bin/zidl-gen-zzdds\`). Point \`CMAKE_PREFIX_PATH\` at the unpacked
           directory, \`PKG_CONFIG_PATH\` at its \`lib/pkgconfig\` subdirectory,
           \`PYTHONPATH\` at its \`python/\` subdirectory, or Cargo path dependencies
           at \`rust/zzdds\` and \`rust/zidl-cdr\`.
@@ -603,7 +609,7 @@ jobs:
           \`zzdds-<version>-cp311-abi3-<platform>.whl\` below are self-contained
           wheels (Linux \`manylinux_2_28\` x86_64/aarch64, macOS arm64/x86_64,
           Windows amd64/arm64) bundling \`zzdds\`, \`zidl_cdr\`, \`libzzdds\`, PEP 561
-          typing stubs, and the \`zidl\` CLI (\`pip install <wheel>\`).
+          typing stubs, the \`zidl\` CLI, and its \`zidl-gen-zzdds\` plugin (\`pip install <wheel>\`).
 
           ## Checksums
           \`SHA256SUMS.txt\` lists SHA-256 digests for all release assets." \

@@ -1465,6 +1465,7 @@ pub fn build(b: *std.Build) void {
             \\endif()
             \\
             \\set(ZZDDS_ZIDL_EXECUTABLE "${{_ZZDDS_PREFIX}}/bin/{s}")
+            \\set(ZZDDS_ZIDL_PLUGIN_EXECUTABLE "${{_ZZDDS_PREFIX}}/bin/{s}")
             \\set(ZZDDS_DCPS_IMPL_CPP   "${{_ZZDDS_PREFIX}}/src/dcps_impl.cpp")
             \\set(ZZDDS_ZZDDS_IMPL_CPP  "${{_ZZDDS_PREFIX}}/src/zzdds_impl.cpp")
             \\set(ZZDDS_VERSION         "{s}")
@@ -1473,7 +1474,7 @@ pub fn build(b: *std.Build) void {
             \\unset(_ZZDDS_DIR)
             \\unset(_ZZDDS_PREFIX)
             \\
-        , .{ zidl_exe.out_filename, package_version });
+        , .{ zidl_exe.out_filename, zidl_plugin_exe.out_filename, package_version });
         const cmake_wf = b.addWriteFiles();
         const cmake_lp = cmake_wf.add("zzdds-config.cmake", cmake_cfg_content);
         const install_cmake = b.addInstallFileWithDir(cmake_lp, .{ .custom = "lib/cmake/ZZDDS" }, "zzdds-config.cmake");
