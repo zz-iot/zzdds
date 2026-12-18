@@ -238,7 +238,7 @@ extern "C" {
 
 // ── TopicType trait & typed errors / samples ─────────────────────────────────
 
-/// Implemented automatically by `zidl -b rust --generate-zzdds-wrappers` for
+/// Implemented automatically by `zidl -b rust --plugin zzdds` for
 /// every non-nested IDL topic struct.
 pub trait TopicType: Sized + Default + 'static {
     const TYPE_NAME: &'static str;
