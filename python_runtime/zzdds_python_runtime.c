@@ -1,5 +1,5 @@
 /* Hand-written Py_LIMITED_API (Python 3.11+ abi3) runtime backing the zzdds
- * Python binding (zzdds.runtime and zidl's --generate-zzdds-wrappers Python
+ * Python binding (zzdds.runtime and the zzdds plugin's Python
  * output). Python 3.11 abi3 provides Py_bf_getbuffer / Py_bf_releasebuffer so
  * WriterLoan and ReaderLoan export true zero-copy, ownership-tracked buffers.
  *

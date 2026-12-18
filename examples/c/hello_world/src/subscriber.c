@@ -12,7 +12,7 @@
  * all 10 samples in order." Any failure path prints a line starting
  * "FAIL:" and exits nonzero.
  */
-#include "hello_world.h"
+#include "hello_world_zzdds.h"
 #include "zzdds_c.h"
 
 /* atomic_bool/atomic_int's inter-thread guarantees matter here: these

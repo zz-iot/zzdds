@@ -20,12 +20,14 @@ pub fn build(b: *std.Build) void {
     const zidl_bindings_mod = zzdds_dep.module("zidl_bindings");
 
     const gen_timestamp_event = b.addRunArtifact(zidl_exe);
-    gen_timestamp_event.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_timestamp_event.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_timestamp_event.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_timestamp_event.addArg("-o");
     const timestamp_event_gen_dir = gen_timestamp_event.addOutputDirectoryArg("timestamp-event-generated");
     gen_timestamp_event.addFileArg(b.path("idl/timestamp_event.idl"));
 
     const timestamp_event_gen_mod = b.createModule(.{
-        .root_source_file = timestamp_event_gen_dir.path(b, "timestamp_event.zig"),
+        .root_source_file = timestamp_event_gen_dir.path(b, "timestamp_event_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{

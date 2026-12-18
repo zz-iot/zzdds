@@ -26,7 +26,7 @@
  * samples.", "Subscriber: done." Any failure path prints a line starting
  * "FAIL:" and exits nonzero.
  */
-#include "waitset_sample.hpp"
+#include "waitset_sample_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 

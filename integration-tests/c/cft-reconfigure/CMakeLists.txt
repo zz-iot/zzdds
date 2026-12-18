@@ -27,16 +27,21 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(CFT_EVENT_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/cft_event.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/cft_event.h" "${GENERATED_DIR}/cft_event_cdr.c"
+    "${GENERATED_DIR}/cft_event_zzdds.h" "${GENERATED_DIR}/cft_event_zzdds.c"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/cft_event.h" "${GENERATED_DIR}/cft_event_cdr.c"
-    COMMAND "${ZIDL_EXECUTABLE}" -b c --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${CFT_EVENT_IDL}"
-    DEPENDS "${CFT_EVENT_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b c --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${CFT_EVENT_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${CFT_EVENT_IDL}"
     COMMENT "Generating CftEvent TypeSupport from cft_event.idl"
     VERBATIM
 )
-add_custom_target(generate_cft_reconfigure_types DEPENDS "${GENERATED_DIR}/cft_event.h" "${GENERATED_DIR}/cft_event_cdr.c")
+add_custom_target(generate_cft_reconfigure_types DEPENDS ${TOPIC_FILES})
 
-add_library(cft_reconfigure_types STATIC "${GENERATED_DIR}/cft_event_cdr.c")
+add_library(cft_reconfigure_types STATIC "${GENERATED_DIR}/cft_event_cdr.c" "${GENERATED_DIR}/cft_event_zzdds.c")
 add_dependencies(cft_reconfigure_types generate_cft_reconfigure_types)
 target_include_directories(cft_reconfigure_types PUBLIC "${GENERATED_DIR}")
 target_link_libraries(cft_reconfigure_types PUBLIC ZZDDS::zzdds)

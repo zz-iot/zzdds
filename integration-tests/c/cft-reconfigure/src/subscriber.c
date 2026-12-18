@@ -43,7 +43,7 @@
  * live re-filtering without CFT recreation.", "Subscriber: done." Any
  * failure path prints a line starting "FAIL:" and exits nonzero.
  */
-#include "cft_event.h"
+#include "cft_event_zzdds.h"
 #include "zzdds_c.h"
 
 #include <stdatomic.h>

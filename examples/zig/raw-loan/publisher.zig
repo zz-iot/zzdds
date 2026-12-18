@@ -92,7 +92,8 @@ fn loanAndSerialize(dw: DDS.DataWriter, xcdr2: bool, value: loaned_ping_gen.Loan
 fn publishLoaned(dw: DDS.DataWriter, xcdr2: bool, value: loaned_ping_gen.LoanedPing) !void {
     var cdr_payload = try loanAndSerialize(dw, xcdr2, value);
 
-    var key_hash_bytes = loaned_ping_gen.LoanedPing.computeKeyHash(&value);
+    // LoanedPing is keyless. Its single instance has an all-zero key hash.
+    var key_hash_bytes: [16]u8 = @splat(0);
     const key_hash = DDS.OctetSeq{ ._buffer = &key_hash_bytes, ._length = 16, ._maximum = 16, ._release = false };
 
     if (dw.publish_loan_raw(&cdr_payload, &key_hash, DDS.HANDLE_NIL, .ALIVE_WRITE_KIND, .{ .sec = DDS.TIME_INVALID_SEC, .nanosec = DDS.TIME_INVALID_NSEC }) != DDS.RETCODE_OK) return error.PublishFailed;

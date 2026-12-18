@@ -10,7 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext, runtime
-from presence_sample import PresenceBeacon, PresenceBeaconDataWriter, PresenceBeaconTypeSupport
+from presence_sample import PresenceBeacon
+from presence_sample_zzdds import PresenceBeaconDataWriter, PresenceBeaconTypeSupport
 
 ONLINE_BEACON_COUNT = 8
 BEACON_PERIOD_S = 0.5

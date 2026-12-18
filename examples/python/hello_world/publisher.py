@@ -10,7 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext, runtime
-from hello_world import HelloWorld, HelloWorldDataWriter, HelloWorldTypeSupport
+from hello_world import HelloWorld
+from hello_world_zzdds import HelloWorldDataWriter, HelloWorldTypeSupport
 
 SAMPLE_COUNT = 10
 READER_READY_TIMEOUT_S = 10.0

@@ -8,7 +8,9 @@ use zzdds::DDS;
 #[path = "../build/gen/ignore_event.rs"]
 #[allow(dead_code)]
 mod ignore_event;
-use ignore_event::{
+#[path = "../build/gen/ignore_event_zzdds.rs"]
+mod ignore_event_zzdds;
+use ignore_event_zzdds::{
     IgnoreEvent, IgnoreEventDataReader, IgnoreEventDataWriter, IgnoreEventTypeSupport,
 };
 

@@ -7,7 +7,9 @@ use zzdds::{ext, DDS};
 #[path = "../build/gen/presence_sample.rs"]
 #[allow(dead_code)]
 mod presence_sample;
-use presence_sample::{PresenceBeaconDataReader, PresenceBeaconTypeSupport};
+#[path = "../build/gen/presence_sample_zzdds.rs"]
+mod presence_sample_zzdds;
+use presence_sample_zzdds::{PresenceBeaconDataReader, PresenceBeaconTypeSupport};
 
 const CYCLE_TIMEOUT: Duration = Duration::from_secs(30);
 

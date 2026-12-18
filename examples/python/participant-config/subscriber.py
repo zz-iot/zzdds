@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext, runtime
-from config_ping import ConfigPingDataReader, ConfigPingTypeSupport
+from config_ping_zzdds import ConfigPingDataReader, ConfigPingTypeSupport
 
 EXPECTED_SAMPLES = 3
 RECEIVE_TIMEOUT_S = 30.0

@@ -11,7 +11,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext, runtime
-from session_event import SessionEvent, SessionEventDataReader, SessionEventDataWriter, SessionEventTypeSupport
+from session_event import SessionEvent
+from session_event_zzdds import SessionEventDataReader, SessionEventDataWriter, SessionEventTypeSupport
 
 SAMPLE_COUNT = 5
 RECEIVE_TARGET = 2

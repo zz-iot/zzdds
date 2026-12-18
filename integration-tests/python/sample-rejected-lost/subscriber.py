@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext
-from status_event import StatusEventDataReader, StatusEventTypeSupport
+from status_event_zzdds import StatusEventDataReader, StatusEventTypeSupport
 
 SYNC_TIMEOUT_S = 20.0
 STATUS_TIMEOUT_S = 20.0

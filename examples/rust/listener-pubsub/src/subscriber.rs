@@ -7,7 +7,9 @@ use zzdds::{ext, DDS};
 #[path = "../build/gen/sensor.rs"]
 #[allow(dead_code)]
 mod sensor;
-use sensor::{SensorSampleDataReader, SensorSampleTypeSupport};
+#[path = "../build/gen/sensor_zzdds.rs"]
+mod sensor_zzdds;
+use sensor_zzdds::{SensorSampleDataReader, SensorSampleTypeSupport};
 
 const DOMAIN_ID: DDS::DomainId_t = 0;
 const EXPECTED_SAMPLES: usize = 10;

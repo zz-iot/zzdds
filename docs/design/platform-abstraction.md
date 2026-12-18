@@ -216,7 +216,7 @@ factory or participant:
 | `src/util/listener_identity.zig` | 64 mutex stripes + `smp_allocator` | Collapse `STRIPE_COUNT` to `1` on `single_threaded`; default allocator `Allocator.failing` until `configureFreestandingAllocator` is called. |
 | `src/dcps/factory.zig` | `runtime/default_registry.zig` (`OwnedRuntime` → `std.Io.Threaded`, `PollBackend`, `smp_allocator`) | Require an explicit `.manual` runtime (`factory.selectRuntime(rt)`) on freestanding; never touch `default_registry.global`. |
 | `src/dcps/participant.zig` | `tcp.zig`, `shmem/transport.zig`, `broker/*`, `c_abi/extensions.zig` | Reject `tcp.enabled` and `shmem.enabled` cleanly without compiling POSIX/shmem code; keep broker wire/state POSIX-free or gated when unused. |
-| `zidl` generated wrappers | `zidl-cdr` is freestanding-clean; `zidl-bindings/entity_box.zig:177` uses `page_allocator` | Generate with `--generate-zzdds-wrappers --no-typeobject-support` (no `--zig-generate-c-api`); do not export `zzdds_handle_retire`. |
+| `zidl` generated wrappers | `zidl-cdr` is freestanding-clean; `zidl-bindings/entity_box.zig:177` uses `page_allocator` | Generate with `--plugin zzdds --no-typeobject-support` (no `--zig-generate-c-api`); do not export `zzdds_handle_retire`. |
 
 #### Reclaiming bounded allocator requirement (steady-state churn)
 The initial Nov 2026 Pico 2 W probe used `std.heap.FixedBufferAllocator` (a bump
@@ -321,7 +321,7 @@ unresolved symbols. CI must **link a complete freestanding ELF** for both:
 
 The linked smoke firmware must exercise the **real demo path** end-to-end:
 1. Explicit freestanding clock, entropy, and reclaiming bounded allocator installation.
-2. Generated `zidl` typed wrappers (`--generate-zzdds-wrappers --no-typeobject-support`).
+2. Generated `zidl` typed wrappers (`--plugin zzdds --no-typeobject-support`).
 3. `SpdpSedpDiscovery` + stub `Transport` (with `send_gather`) + `DomainParticipantFactoryImpl` + `selectRuntime(&rt)`.
 4. Topic, Publisher, Subscriber, DataWriter, DataReader creation.
 5. Fragmented `DATA_FRAG` write + `rt.drive(...)` + clean teardown.

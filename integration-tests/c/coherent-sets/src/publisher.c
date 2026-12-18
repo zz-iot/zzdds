@@ -12,7 +12,7 @@
  * x2, "Publisher: wrote group N", "Publisher: done." Any failure path
  * prints a line starting "FAIL:" and exits nonzero.
  */
-#include "pose_group.h"
+#include "pose_group_zzdds.h"
 #include "zzdds_c.h"
 #include "zzdds.h"
 

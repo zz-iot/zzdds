@@ -15,16 +15,21 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(DISCOVERY_PING_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/discovery_ping.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/discovery_ping.h" "${GENERATED_DIR}/discovery_ping_cdr.c"
+    "${GENERATED_DIR}/discovery_ping_zzdds.h" "${GENERATED_DIR}/discovery_ping_zzdds.c"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/discovery_ping.h" "${GENERATED_DIR}/discovery_ping_cdr.c"
-    COMMAND "${ZIDL_EXECUTABLE}" -b c --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${DISCOVERY_PING_IDL}"
-    DEPENDS "${DISCOVERY_PING_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b c --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${DISCOVERY_PING_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${DISCOVERY_PING_IDL}"
     COMMENT "Generating DiscoveryPing TypeSupport from discovery_ping.idl"
     VERBATIM
 )
-add_custom_target(generate_discovery_ping_types DEPENDS "${GENERATED_DIR}/discovery_ping.h" "${GENERATED_DIR}/discovery_ping_cdr.c")
+add_custom_target(generate_discovery_ping_types DEPENDS ${TOPIC_FILES})
 
-add_library(discovery_ping_types STATIC "${GENERATED_DIR}/discovery_ping_cdr.c")
+add_library(discovery_ping_types STATIC "${GENERATED_DIR}/discovery_ping_cdr.c" "${GENERATED_DIR}/discovery_ping_zzdds.c")
 add_dependencies(discovery_ping_types generate_discovery_ping_types)
 target_include_directories(discovery_ping_types PUBLIC "${GENERATED_DIR}")
 target_link_libraries(discovery_ping_types PUBLIC ZZDDS::zzdds)

@@ -8,7 +8,9 @@ use zzdds::{ext, runtime, DDS};
 #[path = "../build/gen/discovery_ping.rs"]
 #[allow(dead_code)]
 mod discovery_ping;
-use discovery_ping::{DiscoveryPing, DiscoveryPingDataWriter, DiscoveryPingTypeSupport};
+#[path = "../build/gen/discovery_ping_zzdds.rs"]
+mod discovery_ping_zzdds;
+use discovery_ping_zzdds::{DiscoveryPing, DiscoveryPingDataWriter, DiscoveryPingTypeSupport};
 
 const SAMPLE_COUNT: i32 = 3;
 const READER_READY_TIMEOUT: Duration = Duration::from_secs(10);

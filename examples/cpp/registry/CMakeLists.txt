@@ -17,19 +17,25 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(REGISTRY_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/registry_sample.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/registry_sample.hpp" "${GENERATED_DIR}/registry_sample_cdr.cpp"
+    "${GENERATED_DIR}/registry_sample_zzdds.hpp" "${GENERATED_DIR}/registry_sample_zzdds.cpp"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/registry_sample.hpp" "${GENERATED_DIR}/registry_sample_cdr.cpp"
-    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${REGISTRY_IDL}"
-    DEPENDS "${REGISTRY_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${REGISTRY_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${REGISTRY_IDL}"
     COMMENT "Generating SensorReading C++ TypeSupport from registry_sample.idl"
     VERBATIM
 )
-add_custom_target(generate_registry_types DEPENDS "${GENERATED_DIR}/registry_sample.hpp" "${GENERATED_DIR}/registry_sample_cdr.cpp")
+add_custom_target(generate_registry_types DEPENDS ${TOPIC_FILES})
 
 add_library(registry_dcps_impl STATIC
     "${ZZDDS_DCPS_IMPL_CPP}"
     "${ZZDDS_ZZDDS_IMPL_CPP}"
     "${GENERATED_DIR}/registry_sample_cdr.cpp"
+    "${GENERATED_DIR}/registry_sample_zzdds.cpp"
 )
 add_dependencies(registry_dcps_impl generate_registry_types)
 target_include_directories(registry_dcps_impl PUBLIC "${GENERATED_DIR}")

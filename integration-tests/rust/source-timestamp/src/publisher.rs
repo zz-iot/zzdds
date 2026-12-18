@@ -10,7 +10,9 @@ use zzdds::DDS;
 #[path = "../build/gen/timestamp_event.rs"]
 #[allow(dead_code)]
 mod timestamp_event;
-use timestamp_event::{TimestampEvent, TimestampEventDataWriter, TimestampEventTypeSupport};
+#[path = "../build/gen/timestamp_event_zzdds.rs"]
+mod timestamp_event_zzdds;
+use timestamp_event_zzdds::{TimestampEvent, TimestampEventDataWriter, TimestampEventTypeSupport};
 
 const SAMPLE_COUNT: i32 = 5;
 const WRITE_BASE_SEC: i32 = 1_000_000;

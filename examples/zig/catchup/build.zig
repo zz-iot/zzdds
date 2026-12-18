@@ -22,12 +22,14 @@ pub fn build(b: *std.Build) void {
 
     // Generate HistoryEvent Zig bindings from idl/catchup_sample.idl.
     const gen_catchup = b.addRunArtifact(zidl_exe);
-    gen_catchup.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_catchup.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_catchup.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_catchup.addArg("-o");
     const catchup_gen_dir = gen_catchup.addOutputDirectoryArg("catchup-generated");
     gen_catchup.addFileArg(b.path("idl/catchup_sample.idl"));
 
     const catchup_gen_mod = b.createModule(.{
-        .root_source_file = catchup_gen_dir.path(b, "catchup_sample.zig"),
+        .root_source_file = catchup_gen_dir.path(b, "catchup_sample_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{

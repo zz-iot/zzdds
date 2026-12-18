@@ -9,12 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext
-from pose_group import (
-    PositionDataReader,
-    PositionTypeSupport,
-    VelocityDataReader,
-    VelocityTypeSupport,
-)
+from pose_group_zzdds import PositionDataReader, PositionTypeSupport, VelocityDataReader, VelocityTypeSupport
 
 GROUP_COUNT = 20
 WAIT_STEP_SEC = 1

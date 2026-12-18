@@ -47,14 +47,19 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(WAITSET_SAMPLE_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/waitset_sample.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/waitset_sample.hpp" "${GENERATED_DIR}/waitset_sample_cdr.cpp"
+    "${GENERATED_DIR}/waitset_sample_zzdds.hpp" "${GENERATED_DIR}/waitset_sample_zzdds.cpp"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/waitset_sample.hpp" "${GENERATED_DIR}/waitset_sample_cdr.cpp"
-    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${WAITSET_SAMPLE_IDL}"
-    DEPENDS "${WAITSET_SAMPLE_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${WAITSET_SAMPLE_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${WAITSET_SAMPLE_IDL}"
     COMMENT "Generating WaitsetSample C++ TypeSupport from waitset_sample.idl"
     VERBATIM
 )
-add_custom_target(generate_waitset_sample_types DEPENDS "${GENERATED_DIR}/waitset_sample.hpp" "${GENERATED_DIR}/waitset_sample_cdr.cpp")
+add_custom_target(generate_waitset_sample_types DEPENDS ${TOPIC_FILES})
 
 # zzdds's own pre-generated DCPS entity implementation, compiled directly by
 # consumers -- see cpp/hello_world/CMakeLists.txt's matching comment
@@ -63,6 +68,7 @@ add_library(waitset_dcps_impl STATIC
     "${ZZDDS_DCPS_IMPL_CPP}"
     "${ZZDDS_ZZDDS_IMPL_CPP}"
     "${GENERATED_DIR}/waitset_sample_cdr.cpp"
+    "${GENERATED_DIR}/waitset_sample_zzdds.cpp"
 )
 add_dependencies(waitset_dcps_impl generate_waitset_sample_types)
 target_include_directories(waitset_dcps_impl PUBLIC "${GENERATED_DIR}")

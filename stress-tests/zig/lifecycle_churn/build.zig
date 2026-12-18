@@ -35,12 +35,14 @@ pub fn build(b: *std.Build) void {
     const zidl_bindings_mod = zzdds_dep.module("zidl_bindings");
 
     const gen = b.addRunArtifact(zidl_exe);
-    gen.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen.addArg("-o");
     const gen_dir = gen.addOutputDirectoryArg("messenger-generated");
     gen.addFileArg(b.path("idl/messenger.idl"));
 
     const gen_mod = b.createModule(.{
-        .root_source_file = gen_dir.path(b, "messenger.zig"),
+        .root_source_file = gen_dir.path(b, "messenger_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .sanitize_thread = sanitize_thread,

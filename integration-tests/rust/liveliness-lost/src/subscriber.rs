@@ -9,7 +9,9 @@ use zzdds::DDS;
 #[path = "../build/gen/liveliness_event.rs"]
 #[allow(dead_code)]
 mod liveliness_event;
-use liveliness_event::LivelinessEventTypeSupport;
+#[path = "../build/gen/liveliness_event_zzdds.rs"]
+mod liveliness_event_zzdds;
+use liveliness_event_zzdds::LivelinessEventTypeSupport;
 
 const LEASE_DURATION_SEC: i32 = 2;
 const OBSERVE_WINDOW: Duration = Duration::from_secs(12);

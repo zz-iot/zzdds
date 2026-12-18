@@ -9,7 +9,7 @@
  * delete_contained_entities." Any failure path prints a line starting
  * "FAIL:" and exits nonzero.
  */
-#include "session_event.hpp"
+#include "session_event_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 

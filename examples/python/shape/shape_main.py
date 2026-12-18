@@ -13,7 +13,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext, runtime
-from shape import ShapeType, ShapeTypeDataReader, ShapeTypeDataWriter, ShapeTypeTypeSupport
+from shape import ShapeType
+from shape_zzdds import ShapeTypeDataReader, ShapeTypeDataWriter, ShapeTypeTypeSupport
 
 MAX_TOPICS = 16
 MAX_SAMPLES_PER_READ = 256

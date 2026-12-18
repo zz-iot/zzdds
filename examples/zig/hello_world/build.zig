@@ -24,12 +24,14 @@ pub fn build(b: *std.Build) void {
 
     // Generate HelloWorld Zig bindings from idl/hello_world.idl.
     const gen_hello = b.addRunArtifact(zidl_exe);
-    gen_hello.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_hello.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_hello.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_hello.addArg("-o");
     const hello_gen_dir = gen_hello.addOutputDirectoryArg("hello-world-generated");
     gen_hello.addFileArg(b.path("idl/hello_world.idl"));
 
     const hello_gen_mod = b.createModule(.{
-        .root_source_file = hello_gen_dir.path(b, "hello_world.zig"),
+        .root_source_file = hello_gen_dir.path(b, "hello_world_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{

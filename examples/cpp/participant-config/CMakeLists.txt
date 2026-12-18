@@ -17,14 +17,19 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(CONFIG_PING_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/config_ping.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/config_ping.hpp" "${GENERATED_DIR}/config_ping_cdr.cpp"
+    "${GENERATED_DIR}/config_ping_zzdds.hpp" "${GENERATED_DIR}/config_ping_zzdds.cpp"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/config_ping.hpp" "${GENERATED_DIR}/config_ping_cdr.cpp"
-    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${CONFIG_PING_IDL}"
-    DEPENDS "${CONFIG_PING_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${CONFIG_PING_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${CONFIG_PING_IDL}"
     COMMENT "Generating ConfigPing C++ TypeSupport from config_ping.idl"
     VERBATIM
 )
-add_custom_target(generate_config_ping_types DEPENDS "${GENERATED_DIR}/config_ping.hpp" "${GENERATED_DIR}/config_ping_cdr.cpp")
+add_custom_target(generate_config_ping_types DEPENDS ${TOPIC_FILES})
 
 # zzdds's own pre-generated DCPS entity implementation, compiled directly by
 # consumers -- see cpp/custom-allocator/CMakeLists.txt's matching comment
@@ -33,6 +38,7 @@ add_library(participant_config_dcps_impl STATIC
     "${ZZDDS_DCPS_IMPL_CPP}"
     "${ZZDDS_ZZDDS_IMPL_CPP}"
     "${GENERATED_DIR}/config_ping_cdr.cpp"
+    "${GENERATED_DIR}/config_ping_zzdds.cpp"
 )
 add_dependencies(participant_config_dcps_impl generate_config_ping_types)
 target_include_directories(participant_config_dcps_impl PUBLIC "${GENERATED_DIR}")

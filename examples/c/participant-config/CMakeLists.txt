@@ -15,16 +15,21 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(CONFIG_PING_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/config_ping.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/config_ping.h" "${GENERATED_DIR}/config_ping_cdr.c"
+    "${GENERATED_DIR}/config_ping_zzdds.h" "${GENERATED_DIR}/config_ping_zzdds.c"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/config_ping.h" "${GENERATED_DIR}/config_ping_cdr.c"
-    COMMAND "${ZIDL_EXECUTABLE}" -b c --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${CONFIG_PING_IDL}"
-    DEPENDS "${CONFIG_PING_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b c --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${CONFIG_PING_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${CONFIG_PING_IDL}"
     COMMENT "Generating ConfigPing TypeSupport from config_ping.idl"
     VERBATIM
 )
-add_custom_target(generate_config_ping_types DEPENDS "${GENERATED_DIR}/config_ping.h" "${GENERATED_DIR}/config_ping_cdr.c")
+add_custom_target(generate_config_ping_types DEPENDS ${TOPIC_FILES})
 
-add_library(config_ping_types STATIC "${GENERATED_DIR}/config_ping_cdr.c")
+add_library(config_ping_types STATIC "${GENERATED_DIR}/config_ping_cdr.c" "${GENERATED_DIR}/config_ping_zzdds.c")
 add_dependencies(config_ping_types generate_config_ping_types)
 target_include_directories(config_ping_types PUBLIC "${GENERATED_DIR}")
 target_link_libraries(config_ping_types PUBLIC ZZDDS::zzdds)

@@ -6,7 +6,7 @@
 // ownership strength, xcdr repr, partition, multi-instance/topic,
 // additional-payload/size-modulo, content-filtering, presentation/coherent,
 // take-read/read-only), including take_next_instance/take_n/read_n now that
-// zidl's Java --generate-zzdds-wrappers backend generates them (it didn't
+// the zzdds Java plugin generates them (it didn't
 // used to -- see runSubscriber's read loop below for the same per-instance-
 // drain/bulk-read semantics C/C++/Zig already had).
 //

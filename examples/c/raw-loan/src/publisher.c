@@ -17,7 +17,7 @@
  * cancelling loan for sequence=", "Publisher: done." Any failure path
  * prints a line starting "FAIL:" and exits nonzero.
  */
-#include "loaned_ping.h"
+#include "loaned_ping_zzdds.h"
 #include "zzdds_c.h"
 #include "zzdds.h"
 #include "zidl_cdr.h"
@@ -114,8 +114,8 @@ static int publish_loaned(DDS_DataWriter dw, const LoanedPing *value) {
     DDS_OctetSeq cdr_payload;
     if (loan_and_serialize(dw, value, &cdr_payload) != 0) return -1;
 
-    uint8_t hash_bytes[16];
-    LoanedPing_compute_key_hash(value, hash_bytes);
+    // LoanedPing is keyless. Its single instance has an all-zero key hash.
+    uint8_t hash_bytes[16] = {0};
     DDS_OctetSeq key_hash;
     key_hash._buffer = hash_bytes;
     key_hash._length = 16;

@@ -1656,8 +1656,8 @@ pub fn build(b: *std.Build) void {
         b.getInstallStep().dependOn(&install_zzdds_ext_java.step);
 
         // Install the hand-written io.zzdds.runtime.ZzddsRuntime.java — the
-        // small fixed contract the generated --generate-zzdds-wrappers Java
-        // output calls into (see java_runtime/ZzddsRuntime.java's javadoc).
+        // small fixed contract generated Java wrappers
+        // call into (see java_runtime/ZzddsRuntime.java's javadoc).
         // Must land at the path matching its package for a plain `javac`
         // over zig-out/java/ to find it.
         const install_zzdds_runtime_java = b.addInstallFileWithDir(

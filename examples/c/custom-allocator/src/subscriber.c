@@ -4,7 +4,7 @@
  * allocation the factory and everything it creates makes -- no libc
  * malloc/free anywhere in this process's steady-state receive loop.
  */
-#include "sensor.h"
+#include "sensor_zzdds.h"
 #include "zzdds_c.h"
 #include "static_pool_allocator.h"
 #include "noalloc_guard.h"

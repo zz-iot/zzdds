@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext
-from sensor import SensorSampleDataReader, SensorSampleTypeSupport
+from sensor_zzdds import SensorSampleDataReader, SensorSampleTypeSupport
 
 DOMAIN_ID = 0
 EXPECTED_SAMPLES = 10

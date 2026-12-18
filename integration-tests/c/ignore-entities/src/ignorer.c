@@ -55,7 +55,7 @@
  * done." Any failure path prints a line starting "FAIL:" and exits
  * nonzero.
  */
-#include "ignore_event.h"
+#include "ignore_event_zzdds.h"
 #include "zzdds_c.h"
 
 #include <stdio.h>

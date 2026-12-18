@@ -15,7 +15,7 @@
  * round-trip OK for sensor_id=", "Publisher: done." Any failure path
  * prints a line starting "FAIL:" and exits nonzero.
  */
-#include "registry_sample.h"
+#include "registry_sample_zzdds.h"
 #include "zzdds_c.h"
 #include "zzdds.h"
 

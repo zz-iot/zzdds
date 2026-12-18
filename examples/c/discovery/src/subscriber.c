@@ -18,7 +18,7 @@
  * received all 3 samples in order." Any failure path prints a line
  * starting "FAIL:" and exits nonzero.
  */
-#include "discovery_ping.h"
+#include "discovery_ping_zzdds.h"
 #include "zzdds_c.h"
 #include "zzdds.h"
 

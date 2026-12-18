@@ -9,7 +9,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext
-from ignore_event import IgnoreEvent, IgnoreEventDataWriter, IgnoreEventTypeSupport
+from ignore_event import IgnoreEvent
+from ignore_event_zzdds import IgnoreEventDataWriter, IgnoreEventTypeSupport
 
 SAMPLE_COUNT = 5
 PRE_WRITER_DELAY_S = 22.0

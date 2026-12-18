@@ -27,16 +27,21 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(HISTORY_EVENT_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/history_event.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/history_event.h" "${GENERATED_DIR}/history_event_cdr.c"
+    "${GENERATED_DIR}/history_event_zzdds.h" "${GENERATED_DIR}/history_event_zzdds.c"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/history_event.h" "${GENERATED_DIR}/history_event_cdr.c"
-    COMMAND "${ZIDL_EXECUTABLE}" -b c --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${HISTORY_EVENT_IDL}"
-    DEPENDS "${HISTORY_EVENT_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b c --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${HISTORY_EVENT_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${HISTORY_EVENT_IDL}"
     COMMENT "Generating HistoryEvent TypeSupport from history_event.idl"
     VERBATIM
 )
-add_custom_target(generate_wait_for_historical_data_types DEPENDS "${GENERATED_DIR}/history_event.h" "${GENERATED_DIR}/history_event_cdr.c")
+add_custom_target(generate_wait_for_historical_data_types DEPENDS ${TOPIC_FILES})
 
-add_library(wait_for_historical_data_types STATIC "${GENERATED_DIR}/history_event_cdr.c")
+add_library(wait_for_historical_data_types STATIC "${GENERATED_DIR}/history_event_cdr.c" "${GENERATED_DIR}/history_event_zzdds.c")
 add_dependencies(wait_for_historical_data_types generate_wait_for_historical_data_types)
 target_include_directories(wait_for_historical_data_types PUBLIC "${GENERATED_DIR}")
 target_link_libraries(wait_for_historical_data_types PUBLIC ZZDDS::zzdds)

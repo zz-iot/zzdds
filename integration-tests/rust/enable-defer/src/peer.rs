@@ -8,7 +8,9 @@ use zzdds::{ext, DDS};
 #[path = "../build/gen/config_event.rs"]
 #[allow(dead_code)]
 mod config_event;
-use config_event::{ConfigEventDataReader, ConfigEventTypeSupport};
+#[path = "../build/gen/config_event_zzdds.rs"]
+mod config_event_zzdds;
+use config_event_zzdds::{ConfigEventDataReader, ConfigEventTypeSupport};
 
 const SAMPLE_TARGET: i32 = 5;
 const PREMATURE_CHECK_WINDOW: Duration = Duration::from_secs(3);

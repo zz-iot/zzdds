@@ -14,7 +14,7 @@
  * no premature match; matched and received cleanly after enable()." Any
  * failure path prints a line starting "FAIL:" and exits nonzero.
  */
-#include "config_event.h"
+#include "config_event_zzdds.h"
 #include "zzdds_c.h"
 #include "zzdds.h"
 

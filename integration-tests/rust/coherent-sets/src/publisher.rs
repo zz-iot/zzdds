@@ -9,7 +9,9 @@ use zzdds::{ext, runtime, DDS};
 #[path = "../build/gen/pose_group.rs"]
 #[allow(dead_code)]
 mod pose_group;
-use pose_group::{
+#[path = "../build/gen/pose_group_zzdds.rs"]
+mod pose_group_zzdds;
+use pose_group_zzdds::{
     Position, PositionDataWriter, PositionTypeSupport, Velocity, VelocityDataWriter,
     VelocityTypeSupport,
 };

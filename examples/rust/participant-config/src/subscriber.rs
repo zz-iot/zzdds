@@ -7,7 +7,9 @@ use zzdds::{ext, runtime, DDS};
 #[path = "../build/gen/config_ping.rs"]
 #[allow(dead_code)]
 mod config_ping;
-use config_ping::{ConfigPingDataReader, ConfigPingTypeSupport};
+#[path = "../build/gen/config_ping_zzdds.rs"]
+mod config_ping_zzdds;
+use config_ping_zzdds::{ConfigPingDataReader, ConfigPingTypeSupport};
 
 const EXPECTED_SAMPLES: i32 = 3;
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(30);

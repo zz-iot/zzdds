@@ -3,7 +3,7 @@
 // --outlive), the frame check and the required stdout markers. Any failure
 // path prints a line starting "FAIL:" and exits nonzero.
 
-#include "payload_frame.hpp"
+#include "payload_frame_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 

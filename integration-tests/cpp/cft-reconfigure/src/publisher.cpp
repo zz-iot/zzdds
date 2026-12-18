@@ -9,7 +9,7 @@
  * "Publisher: wrote phase2 seq=", "Publisher: done." Any failure path
  * prints a line starting "FAIL:" and exits nonzero.
  */
-#include "cft_event.hpp"
+#include "cft_event_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 

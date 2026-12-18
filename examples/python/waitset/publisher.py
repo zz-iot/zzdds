@@ -10,7 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS
-from waitset_sample import WaitsetSample, WaitsetSampleDataWriter, WaitsetSampleTypeSupport
+from waitset_sample import WaitsetSample
+from waitset_sample_zzdds import WaitsetSampleDataWriter, WaitsetSampleTypeSupport
 
 SAMPLE_COUNT = 10
 WAIT_STEP_SEC = 1

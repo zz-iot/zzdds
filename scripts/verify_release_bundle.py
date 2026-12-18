@@ -417,7 +417,7 @@ def check_java(prefix: Path, examples: Path, work: Path, skip_run: bool, domain:
     cls_dir.mkdir(parents=True, exist_ok=True)
     zidl = prefix / "bin" / ("zidl.exe" if (prefix / "bin/zidl.exe").is_file() else "zidl")
     gen = run(
-        [str(zidl), "-b", "java", "--generate-zzdds-wrappers", "--java-import-package", "DDS=io.zzdds.dcps",
+        [str(zidl), "-b", "java", "--plugin", "zzdds", "--java-import-package", "DDS=io.zzdds.dcps",
          "-o", str(gen_dir), str(jar_work / "idl/hello_world.idl")],
         capture=True,
         timeout=120,
@@ -590,7 +590,7 @@ def check_python(prefix: Path, examples: Path, work: Path, skip_run: bool, domai
     gen_dir.mkdir(parents=True, exist_ok=True)
     zidl = prefix / "bin" / ("zidl.exe" if (prefix / "bin/zidl.exe").is_file() else "zidl")
     proc = run(
-        [str(zidl), "-b", "python", "--generate-zzdds-wrappers", "-o", str(gen_dir), str(example_copy / "idl/hello_world.idl")],
+        [str(zidl), "-b", "python", "--plugin", "zzdds", "-o", str(gen_dir), str(example_copy / "idl/hello_world.idl")],
         capture=True,
         timeout=120,
     )
@@ -598,7 +598,7 @@ def check_python(prefix: Path, examples: Path, work: Path, skip_run: bool, domai
         fail(f"relocated zidl failed to generate Python hello_world:\n{proc.stdout}")
 
     gen_check = subprocess.run(
-        [sys.executable, "-c", "import hello_world; assert hasattr(hello_world, 'HelloWorldDataWriter')"],
+        [sys.executable, "-c", "from hello_world_zzdds import HelloWorldDataWriter"],
         env=_clean_python_env([py_root, gen_dir]),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -665,7 +665,7 @@ def check_wheel(wheel_path: Path, examples: Path, work: Path, skip_run: bool, do
     gen_dir = example_copy / "build" / "gen"
     gen_dir.mkdir(parents=True, exist_ok=True)
     gen = run(
-        [str(zidl_cli), "-b", "python", "--generate-zzdds-wrappers", "-o", str(gen_dir), str(example_copy / "idl/hello_world.idl")],
+        [str(zidl_cli), "-b", "python", "--plugin", "zzdds", "-o", str(gen_dir), str(example_copy / "idl/hello_world.idl")],
         capture=True,
         timeout=120,
     )
@@ -673,7 +673,7 @@ def check_wheel(wheel_path: Path, examples: Path, work: Path, skip_run: bool, do
         fail(f"wheel zidl failed to generate hello_world:\n{gen.stdout}")
 
     gen_check = subprocess.run(
-        [str(venv_python), "-c", "import hello_world; assert hasattr(hello_world, 'HelloWorldDataWriter')"],
+        [str(venv_python), "-c", "from hello_world_zzdds import HelloWorldDataWriter"],
         env=_clean_python_env([gen_dir]),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -712,7 +712,7 @@ def check_rust(prefix: Path, examples: Path, work: Path, skip_run: bool, domain:
     gen_dir.mkdir(parents=True, exist_ok=True)
     zidl = prefix / "bin" / ("zidl.exe" if (prefix / "bin/zidl.exe").is_file() else "zidl")
     proc = run(
-        [str(zidl), "-b", "rust", "--generate-zzdds-wrappers", "-o", str(gen_dir), str(example_copy / "idl/hello_world.idl")],
+        [str(zidl), "-b", "rust", "--plugin", "zzdds", "-o", str(gen_dir), str(example_copy / "idl/hello_world.idl")],
         capture=True,
         timeout=120,
     )

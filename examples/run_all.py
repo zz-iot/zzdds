@@ -136,12 +136,14 @@ def main() -> int:
     # Mirrors zzdds/build.zig exactly: -Dc-binding installs include/zzdds_c.h;
     # -Dcpp-binding additionally installs src/dcps_impl.cpp; -Djava-binding
     # installs java/; -Dpython-binding installs python/zzdds/ and (like every
-    # binding) needs the shared bin/zidl.
+    # binding) needs both generator executables.
     c_binding = (zig_out / "include" / "zzdds_c.h").is_file()
     cpp_binding = (zig_out / "src" / "dcps_impl.cpp").is_file()
-    java_binding = (zig_out / "java").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
-    python_binding = (zig_out / "python" / "zzdds").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
-    rust_binding = (zig_out / "rust" / "zzdds").is_dir() and executable_path(zig_out / "bin" / "zidl").is_file()
+    generators = all(executable_path(zig_out / "bin" / tool).is_file()
+                     for tool in ("zidl", "zidl-gen-zzdds"))
+    java_binding = (zig_out / "java").is_dir() and generators
+    python_binding = (zig_out / "python" / "zzdds").is_dir() and generators
+    rust_binding = (zig_out / "rust" / "zzdds").is_dir() and generators
     opencv = has_opencv()
 
     print(f"ZZDDS_ZIG_OUT={zig_out}")
@@ -173,7 +175,7 @@ def main() -> int:
 
         run_section("java", run_java)
     else:
-        skip_or_fail("java", "zzdds not built with -Djava-binding=true (missing java/ or bin/zidl)", strict)
+        skip_or_fail("java", "zzdds not built with -Djava-binding=true (missing java/ or zidl tools)", strict)
 
     # ── Python ───────────────────────────────────────────────────────────
     if python_binding:
@@ -183,7 +185,7 @@ def main() -> int:
 
         run_section("python", run_python)
     else:
-        skip_or_fail("python", "zzdds not built with -Dpython-binding=true (missing python/zzdds/ or bin/zidl)", strict)
+        skip_or_fail("python", "zzdds not built with -Dpython-binding=true (missing python/zzdds/ or zidl tools)", strict)
 
     # ── Rust ─────────────────────────────────────────────────────────────
     if rust_binding:
@@ -193,7 +195,7 @@ def main() -> int:
 
         run_section("rust", run_rust)
     else:
-        skip_or_fail("rust", "zzdds not built with -Drust-binding=true (missing rust/zzdds/ or bin/zidl)", strict)
+        skip_or_fail("rust", "zzdds not built with -Drust-binding=true (missing rust/zzdds/ or zidl tools)", strict)
 
     # ── Cross-binding interop (needs both c and cpp) ────────────────────
     if c_binding and cpp_binding:

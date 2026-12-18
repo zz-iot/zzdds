@@ -8,7 +8,7 @@
  * zidl::setCppAllocator's std::pmr routing) -- no libc malloc/free/operator
  * new anywhere in this process's steady-state publishing loop.
  */
-#include "sensor.hpp"
+#include "sensor_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 #include "static_pool_allocator.h"

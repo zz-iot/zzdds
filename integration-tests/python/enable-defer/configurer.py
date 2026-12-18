@@ -10,7 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext, runtime
-from config_event import ConfigEvent, ConfigEventDataWriter, ConfigEventTypeSupport
+from config_event import ConfigEvent
+from config_event_zzdds import ConfigEventDataWriter, ConfigEventTypeSupport
 
 SAMPLE_COUNT = 5
 PRE_ENABLE_DELAY_S = 4.0

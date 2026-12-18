@@ -25,7 +25,7 @@
  * delete_contained_entities." Any failure path prints a line starting
  * "FAIL:" and exits nonzero.
  */
-#include "session_event.h"
+#include "session_event_zzdds.h"
 #include "zzdds_c.h"
 #include "zzdds.h"
 

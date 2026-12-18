@@ -22,19 +22,25 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(FRAME_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/payload_frame.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/payload_frame.hpp" "${GENERATED_DIR}/payload_frame_cdr.cpp"
+    "${GENERATED_DIR}/payload_frame_zzdds.hpp" "${GENERATED_DIR}/payload_frame_zzdds.cpp"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/payload_frame.hpp" "${GENERATED_DIR}/payload_frame_cdr.cpp"
-    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${FRAME_IDL}"
-    DEPENDS "${FRAME_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${FRAME_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${FRAME_IDL}"
     COMMENT "Generating PayloadFrame C++ TypeSupport from payload_frame.idl"
     VERBATIM
 )
-add_custom_target(generate_shmem_payloads_types DEPENDS "${GENERATED_DIR}/payload_frame.hpp" "${GENERATED_DIR}/payload_frame_cdr.cpp")
+add_custom_target(generate_shmem_payloads_types DEPENDS ${TOPIC_FILES})
 
 add_library(shmem_payloads_dcps_impl STATIC
     "${ZZDDS_DCPS_IMPL_CPP}"
     "${ZZDDS_ZZDDS_IMPL_CPP}"
     "${GENERATED_DIR}/payload_frame_cdr.cpp"
+    "${GENERATED_DIR}/payload_frame_zzdds.cpp"
 )
 add_dependencies(shmem_payloads_dcps_impl generate_shmem_payloads_types)
 target_include_directories(shmem_payloads_dcps_impl PUBLIC "${GENERATED_DIR}")

@@ -17,19 +17,25 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(CATCHUP_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/catchup_sample.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/catchup_sample.hpp" "${GENERATED_DIR}/catchup_sample_cdr.cpp"
+    "${GENERATED_DIR}/catchup_sample_zzdds.hpp" "${GENERATED_DIR}/catchup_sample_zzdds.cpp"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/catchup_sample.hpp" "${GENERATED_DIR}/catchup_sample_cdr.cpp"
-    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${CATCHUP_IDL}"
-    DEPENDS "${CATCHUP_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${CATCHUP_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${CATCHUP_IDL}"
     COMMENT "Generating HistoryEvent C++ TypeSupport from catchup_sample.idl"
     VERBATIM
 )
-add_custom_target(generate_catchup_types DEPENDS "${GENERATED_DIR}/catchup_sample.hpp" "${GENERATED_DIR}/catchup_sample_cdr.cpp")
+add_custom_target(generate_catchup_types DEPENDS ${TOPIC_FILES})
 
 add_library(catchup_dcps_impl STATIC
     "${ZZDDS_DCPS_IMPL_CPP}"
     "${ZZDDS_ZZDDS_IMPL_CPP}"
     "${GENERATED_DIR}/catchup_sample_cdr.cpp"
+    "${GENERATED_DIR}/catchup_sample_zzdds.cpp"
 )
 add_dependencies(catchup_dcps_impl generate_catchup_types)
 target_include_directories(catchup_dcps_impl PUBLIC "${GENERATED_DIR}")

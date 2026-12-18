@@ -10,7 +10,7 @@
  * correctly returned PRECONDITION_NOT_MET.", "Configurer: done." Any failure
  * path prints a line starting "FAIL:" and exits nonzero.
  */
-#include "config_event.hpp"
+#include "config_event_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 

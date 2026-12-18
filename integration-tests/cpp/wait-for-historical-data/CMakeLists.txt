@@ -22,19 +22,25 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(HISTORY_EVENT_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/history_event.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/history_event.hpp" "${GENERATED_DIR}/history_event_cdr.cpp"
+    "${GENERATED_DIR}/history_event_zzdds.hpp" "${GENERATED_DIR}/history_event_zzdds.cpp"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/history_event.hpp" "${GENERATED_DIR}/history_event_cdr.cpp"
-    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${HISTORY_EVENT_IDL}"
-    DEPENDS "${HISTORY_EVENT_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b cpp --generate-interfaces --cpp-pmr-containers --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${HISTORY_EVENT_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${HISTORY_EVENT_IDL}"
     COMMENT "Generating HistoryEvent C++ TypeSupport from history_event.idl"
     VERBATIM
 )
-add_custom_target(generate_wait_for_historical_data_types DEPENDS "${GENERATED_DIR}/history_event.hpp" "${GENERATED_DIR}/history_event_cdr.cpp")
+add_custom_target(generate_wait_for_historical_data_types DEPENDS ${TOPIC_FILES})
 
 add_library(wait_for_historical_data_dcps_impl STATIC
     "${ZZDDS_DCPS_IMPL_CPP}"
     "${ZZDDS_ZZDDS_IMPL_CPP}"
     "${GENERATED_DIR}/history_event_cdr.cpp"
+    "${GENERATED_DIR}/history_event_zzdds.cpp"
 )
 add_dependencies(wait_for_historical_data_dcps_impl generate_wait_for_historical_data_types)
 target_include_directories(wait_for_historical_data_dcps_impl PUBLIC "${GENERATED_DIR}")

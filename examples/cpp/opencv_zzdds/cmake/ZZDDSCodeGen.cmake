@@ -4,28 +4,26 @@
 # adds a build-time code-generation step and wires the generated sources into a
 # target.
 #
-# Requires: ZZDDS::zzdds imported target (from FindZZDDS.cmake) and
-#           ZZDDS_ZIDL_EXECUTABLE.
+# Requires: ZZDDS::zzdds imported target (from find_package(ZZDDS CONFIG)) and
+#           ZZDDS_ZIDL_EXECUTABLE, plus ZZDDS_ZIDL_PLUGIN_EXECUTABLE for WRAPPERS.
 #
 # Usage:
 #
 #   zzdds_add_idl(<target>
 #       IDL_FILE   <path-to-idl>
 #       [LANGUAGE  cpp|c]            # default: cpp
-#       [WRAPPERS]                   # pass --generate-zzdds-wrappers
+#       [WRAPPERS]                   # pass --plugin zzdds
 #       [SPLIT_FILES]                # pass --split-files
 #       [OUTPUT_DIR <dir>]           # default: ${CMAKE_CURRENT_BINARY_DIR}/zzdds-gen
 #       [DEFINES  <D1> <D2> ...]     # preprocessor defines passed to zidl (-D)
 #   )
 #
 #   The function:
-#     - Runs zidl at build time to produce .hpp and _cdr.cpp files
+#     - Runs zidl at build time to produce codecs and optional wrapper sources
 #     - Adds generated sources to <target>
 #     - Adds the output directory to <target>'s include path
 #     - Links <target> against ZZDDS::zzdds
 #
-#   The zidl_cdr.c runtime file must also be compiled once per executable.
-#   See the CMakeLists.txt in this project for the pattern.
 
 cmake_minimum_required(VERSION 3.16)
 
@@ -60,9 +58,11 @@ function(zzdds_add_idl target)
     get_filename_component(_stem "${ARG_IDL_FILE}" NAME_WLE)
 
     # Build the zidl command line
+    set(_deps "${_idl_abs}" "${ZZDDS_ZIDL_EXECUTABLE}")
     set(_zidl_args -b "${ARG_LANGUAGE}")
     if(ARG_WRAPPERS)
-        list(APPEND _zidl_args --generate-zzdds-wrappers)
+        list(APPEND _zidl_args --plugin zzdds --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}")
+        list(APPEND _deps "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}")
     endif()
     if(ARG_SPLIT_FILES)
         list(APPEND _zidl_args --split-files)
@@ -70,30 +70,45 @@ function(zzdds_add_idl target)
     foreach(_def IN LISTS ARG_DEFINES)
         list(APPEND _zidl_args -D "${_def}")
     endforeach()
-    list(APPEND _zidl_args -o "${ARG_OUTPUT_DIR}" "${_idl_abs}")
-
-    # Predict generated output file names (matches zidl single-file output)
+    file(MAKE_DIRECTORY "${ARG_OUTPUT_DIR}")
     if(ARG_LANGUAGE STREQUAL "cpp")
-        set(_gen_header  "${ARG_OUTPUT_DIR}/${_stem}.hpp")
-        set(_gen_cdr_src "${ARG_OUTPUT_DIR}/${_stem}_cdr.cpp")
-        set(_gen_outputs "${_gen_header}" "${_gen_cdr_src}")
+        set(_header hpp)
+        set(_source cpp)
     else()
-        set(_gen_header  "${ARG_OUTPUT_DIR}/${_stem}.h")
-        set(_gen_cdr_src "${ARG_OUTPUT_DIR}/${_stem}_cdr.c")
-        set(_gen_outputs "${_gen_header}" "${_gen_cdr_src}")
+        set(_header h)
+        set(_source c)
     endif()
 
-    file(MAKE_DIRECTORY "${ARG_OUTPUT_DIR}")
+    set(_base "${ARG_OUTPUT_DIR}/${_stem}")
+    if(ARG_SPLIT_FILES OR ARG_WRAPPERS)
+        # Split codecs depend on declaration names, and the plugin only
+        # emits companions for IDLs with topics. Probe in a private directory
+        # so stale or unrelated outputs cannot be linked.
+        set(_probe "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/${target}-${_stem}-idl")
+        file(REMOVE_RECURSE "${_probe}")
+        file(MAKE_DIRECTORY "${_probe}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_deps})
+        execute_process(COMMAND "${ZZDDS_ZIDL_EXECUTABLE}" ${_zidl_args} -o "${_probe}" "${_idl_abs}"
+                        RESULT_VARIABLE _rc)
+        if(NOT _rc STREQUAL "0")
+            message(FATAL_ERROR "Failed to determine generated outputs for ${_idl_abs}")
+        endif()
+        file(GLOB _gen_outputs RELATIVE "${_probe}" "${_probe}/*.${_header}" "${_probe}/*.${_source}")
+        list(TRANSFORM _gen_outputs PREPEND "${ARG_OUTPUT_DIR}/")
+    else()
+        set(_gen_outputs "${_base}.${_header}" "${_base}_cdr.${_source}")
+    endif()
+    list(APPEND _zidl_args -o "${ARG_OUTPUT_DIR}" "${_idl_abs}")
 
     add_custom_command(
         OUTPUT  ${_gen_outputs}
         COMMAND "${ZZDDS_ZIDL_EXECUTABLE}" ${_zidl_args}
-        DEPENDS "${_idl_abs}"
+        DEPENDS ${_deps}
         COMMENT "Generating ${ARG_LANGUAGE} bindings for ${ARG_IDL_FILE}"
         VERBATIM
     )
 
-    target_sources("${target}" PRIVATE "${_gen_cdr_src}")
+    target_sources("${target}" PRIVATE ${_gen_outputs})
     target_include_directories("${target}" PRIVATE "${ARG_OUTPUT_DIR}")
     target_link_libraries("${target}" PRIVATE ZZDDS::zzdds)
 endfunction()

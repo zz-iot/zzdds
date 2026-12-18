@@ -34,7 +34,7 @@
  * done." Any failure path prints a line starting "FAIL:" and exits
  * nonzero.
  */
-#include "liveliness_event.h"
+#include "liveliness_event_zzdds.h"
 #include "zzdds_c.h"
 
 #include <stdatomic.h>

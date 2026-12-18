@@ -10,7 +10,9 @@ use zzdds::{ext, runtime, DDS};
 #[path = "../build/gen/status_event.rs"]
 #[allow(dead_code)]
 mod status_event;
-use status_event::{StatusEvent, StatusEventDataWriter, StatusEventTypeSupport};
+#[path = "../build/gen/status_event_zzdds.rs"]
+mod status_event_zzdds;
+use status_event_zzdds::{StatusEvent, StatusEventDataWriter, StatusEventTypeSupport};
 
 const READER_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);

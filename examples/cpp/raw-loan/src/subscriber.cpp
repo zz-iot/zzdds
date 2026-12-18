@@ -10,7 +10,7 @@
  * "Subscriber: received all N samples in order." Any failure path prints
  * a line starting "FAIL:" and exits nonzero.
  */
-#include "loaned_ping.hpp"
+#include "loaned_ping_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 

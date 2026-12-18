@@ -16,7 +16,7 @@
  * count=", "on_publication_matched", "Publisher: done." Any failure path
  * prints a line starting "FAIL:" and exits nonzero.
  */
-#include "hello_world.hpp"
+#include "hello_world_zzdds.hpp"
 #include "zzdds_cpp.hpp"
 #include "dcps_impl.hpp"
 

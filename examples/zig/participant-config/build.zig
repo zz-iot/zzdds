@@ -30,12 +30,14 @@ pub fn build(b: *std.Build) void {
 
     // Generate ConfigPing Zig bindings from idl/config_ping.idl.
     const gen_ping = b.addRunArtifact(zidl_exe);
-    gen_ping.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_ping.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_ping.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_ping.addArg("-o");
     const ping_gen_dir = gen_ping.addOutputDirectoryArg("participant-config-generated");
     gen_ping.addFileArg(b.path("idl/config_ping.idl"));
 
     const ping_gen_mod = b.createModule(.{
-        .root_source_file = ping_gen_dir.path(b, "config_ping.zig"),
+        .root_source_file = ping_gen_dir.path(b, "config_ping_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{

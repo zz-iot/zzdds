@@ -8,7 +8,9 @@ use zzdds::{ext, DDS};
 #[path = "../build/gen/discovery_ping.rs"]
 #[allow(dead_code)]
 mod discovery_ping;
-use discovery_ping::{DiscoveryPingDataReader, DiscoveryPingTypeSupport};
+#[path = "../build/gen/discovery_ping_zzdds.rs"]
+mod discovery_ping_zzdds;
+use discovery_ping_zzdds::{DiscoveryPingDataReader, DiscoveryPingTypeSupport};
 
 const EXPECTED_SAMPLES: i32 = 3;
 const MATCH_TIMEOUT: Duration = Duration::from_secs(10);

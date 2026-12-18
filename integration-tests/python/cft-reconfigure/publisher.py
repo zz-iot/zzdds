@@ -9,7 +9,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext
-from cft_event import CftEvent, CftEventDataReader, CftEventDataWriter, CftEventTypeSupport
+from cft_event import CftEvent
+from cft_event_zzdds import CftEventDataReader, CftEventDataWriter, CftEventTypeSupport
 
 PHASE1_COUNT = 5
 PHASE2_COUNT = 5

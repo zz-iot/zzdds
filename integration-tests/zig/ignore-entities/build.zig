@@ -21,12 +21,14 @@ pub fn build(b: *std.Build) void {
     const zidl_bindings_mod = zzdds_dep.module("zidl_bindings");
 
     const gen_ignore_event = b.addRunArtifact(zidl_exe);
-    gen_ignore_event.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_ignore_event.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_ignore_event.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_ignore_event.addArg("-o");
     const ignore_event_gen_dir = gen_ignore_event.addOutputDirectoryArg("ignore-event-generated");
     gen_ignore_event.addFileArg(b.path("idl/ignore_event.idl"));
 
     const ignore_event_gen_mod = b.createModule(.{
-        .root_source_file = ignore_event_gen_dir.path(b, "ignore_event.zig"),
+        .root_source_file = ignore_event_gen_dir.path(b, "ignore_event_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{

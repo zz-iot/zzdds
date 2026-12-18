@@ -35,12 +35,14 @@ pub fn build(b: *std.Build) void {
 
     // Generate WaitsetSample's Zig bindings from idl/waitset_sample.idl.
     const gen_sample = b.addRunArtifact(zidl_exe);
-    gen_sample.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_sample.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_sample.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_sample.addArg("-o");
     const sample_gen_dir = gen_sample.addOutputDirectoryArg("waitset-generated");
     gen_sample.addFileArg(b.path("idl/waitset_sample.idl"));
 
     const sample_gen_mod = b.createModule(.{
-        .root_source_file = sample_gen_dir.path(b, "waitset_sample.zig"),
+        .root_source_file = sample_gen_dir.path(b, "waitset_sample_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .sanitize_thread = sanitize_thread,

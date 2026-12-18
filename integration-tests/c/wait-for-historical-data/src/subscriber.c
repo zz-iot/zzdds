@@ -32,7 +32,7 @@
  * historical batch then live batch correctly." Any failure path prints a line
  * starting "FAIL:" and exits nonzero.
  */
-#include "history_event.h"
+#include "history_event_zzdds.h"
 #include "zzdds_c.h"
 
 #include <stdatomic.h>

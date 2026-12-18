@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext
-from presence_sample import PresenceBeaconDataReader, PresenceBeaconTypeSupport
+from presence_sample_zzdds import PresenceBeaconDataReader, PresenceBeaconTypeSupport
 
 CYCLE_TIMEOUT_S = 30.0
 

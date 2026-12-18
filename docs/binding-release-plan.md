@@ -5,7 +5,7 @@ zzdds client surfaces.
 
 ## Release Gates
 
-- Release zidl with `--generate-zzdds-wrappers` support for Zig, C, and C++.
+- Release zidl with built-in wrapper support for Zig, C, and C++.
   *(done — shipped in `zidl v0.3.11-zig.0.16.0`.)*
 - Update `build.zig.zon` from the local `../zidl` path to the released zidl
   package URL/hash after that tag exists.
@@ -18,15 +18,15 @@ zzdds client surfaces.
   `zig build test-bindings -Dc-binding=true -Dcpp-binding=true`.
 - Before merging any PR that modifies `.github/workflows/release.yml`, run the
   `Release` workflow from that PR's branch with `dry_run: true` and confirm
-  `test`, `self-interop`, and all four `package-libs` legs pass. `publish` is
+  `test`, `self-interop`, and all `package-libs` legs pass. `publish` is
   skipped on a dry run. Much of `package-libs` (the install-tree checks, the
   prebuilt-bundle consume check) runs *only* in `release.yml`, so ordinary CI
   never exercises it.
 
 ## Current Smoke Surface
 
-`test/bindings/smoke/binding_smoke.idl` is generated for Zig, C, and C++ with
-`--generate-zzdds-wrappers`. The smoke binaries verify:
+`test/bindings/smoke/binding_smoke.idl` is generated for Zig, C, C++, Java, Python, and Rust
+with `--plugin zzdds`. The smoke binaries verify:
 
 - generated CDR serialize/deserialize functions compile and round-trip data;
 - key-hash helpers agree between typed values and serialized CDR;

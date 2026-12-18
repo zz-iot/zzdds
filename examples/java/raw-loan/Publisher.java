@@ -73,7 +73,8 @@ public class Publisher {
         java.nio.ByteBuffer loan = writer.loan_raw(payload.length);
         if (loan == null) return false;
         loan.put(payload);
-        byte[] hash = value.computeKeyHash();
+        // LoanedPing is keyless. Its single instance has an all-zero key hash.
+        byte[] hash = new byte[16];
         int rc = writer.publish_loan_raw(loan, toByteList(hash), 0, Dcps.DDS.WriteKind.ALIVE_WRITE_KIND, new Dcps.DDS.Time_t(-1, 0xffffffff));
         return rc == Dcps.DDS.RETCODE_OK.value;
     }

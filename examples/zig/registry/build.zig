@@ -21,12 +21,14 @@ pub fn build(b: *std.Build) void {
 
     // Generate SensorReading Zig bindings from idl/registry_sample.idl.
     const gen_registry = b.addRunArtifact(zidl_exe);
-    gen_registry.addArgs(&.{ "-b", "zig", "--split-files", "--generate-zzdds-wrappers", "-o" });
+    gen_registry.addArgs(&.{ "-b", "zig", "--split-files", "--plugin", "zzdds", "--plugin-path" });
+    gen_registry.addPrefixedFileArg("zzdds=", zzdds_dep.artifact("zidl-gen-zzdds").getEmittedBin());
+    gen_registry.addArg("-o");
     const registry_gen_dir = gen_registry.addOutputDirectoryArg("registry-generated");
     gen_registry.addFileArg(b.path("idl/registry_sample.idl"));
 
     const registry_gen_mod = b.createModule(.{
-        .root_source_file = registry_gen_dir.path(b, "registry_sample.zig"),
+        .root_source_file = registry_gen_dir.path(b, "registry_sample_zzdds.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{

@@ -10,7 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "build" / "gen"))
 
 from zzdds import DDS, ext, runtime
-from status_event import StatusEvent, StatusEventDataWriter, StatusEventTypeSupport
+from status_event import StatusEvent
+from status_event_zzdds import StatusEventDataWriter, StatusEventTypeSupport
 
 READER_READY_TIMEOUT_S = 10.0
 DRAIN_TIMEOUT_S = 15.0

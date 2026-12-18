@@ -15,16 +15,21 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
 set(REGISTRY_IDL "${CMAKE_CURRENT_SOURCE_DIR}/idl/registry_sample.idl")
 
+set(TOPIC_FILES
+    "${GENERATED_DIR}/registry_sample.h" "${GENERATED_DIR}/registry_sample_cdr.c"
+    "${GENERATED_DIR}/registry_sample_zzdds.h" "${GENERATED_DIR}/registry_sample_zzdds.c"
+)
 add_custom_command(
-    OUTPUT "${GENERATED_DIR}/registry_sample.h" "${GENERATED_DIR}/registry_sample_cdr.c"
-    COMMAND "${ZIDL_EXECUTABLE}" -b c --generate-zzdds-wrappers -o "${GENERATED_DIR}" "${REGISTRY_IDL}"
-    DEPENDS "${REGISTRY_IDL}"
+    OUTPUT ${TOPIC_FILES}
+    COMMAND "${ZIDL_EXECUTABLE}" -b c --plugin zzdds
+            --plugin-path "zzdds=${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" -o "${GENERATED_DIR}" "${REGISTRY_IDL}"
+    DEPENDS "${ZIDL_EXECUTABLE}" "${ZZDDS_ZIDL_PLUGIN_EXECUTABLE}" "${REGISTRY_IDL}"
     COMMENT "Generating SensorReading TypeSupport from registry_sample.idl"
     VERBATIM
 )
-add_custom_target(generate_registry_types DEPENDS "${GENERATED_DIR}/registry_sample.h" "${GENERATED_DIR}/registry_sample_cdr.c")
+add_custom_target(generate_registry_types DEPENDS ${TOPIC_FILES})
 
-add_library(registry_types STATIC "${GENERATED_DIR}/registry_sample_cdr.c")
+add_library(registry_types STATIC "${GENERATED_DIR}/registry_sample_cdr.c" "${GENERATED_DIR}/registry_sample_zzdds.c")
 add_dependencies(registry_types generate_registry_types)
 target_include_directories(registry_types PUBLIC "${GENERATED_DIR}")
 target_link_libraries(registry_types PUBLIC ZZDDS::zzdds)
