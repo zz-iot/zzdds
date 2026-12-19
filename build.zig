@@ -236,14 +236,14 @@ fn linkCdr(module: *std.Build.Module, library: *std.Build.Step.Compile) void {
     module.linkLibrary(library);
 }
 
-fn localZidl(b: *std.Build, source: ZidlSource, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
-    const xtypes = b.createModule(.{ .root_source_file = source.path("packages/zidl-xtypes/src/root.zig"), .target = b.graph.host, .optimize = optimize });
-    const compiler = b.createModule(.{ .root_source_file = source.path("src/root.zig"), .target = b.graph.host, .optimize = optimize, .imports = &.{.{ .name = "zidl_xtypes", .module = xtypes }} });
+fn localZidl(b: *std.Build, source: ZidlSource, host: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const xtypes = b.createModule(.{ .root_source_file = source.path("packages/zidl-xtypes/src/root.zig"), .target = host, .optimize = optimize });
+    const compiler = b.createModule(.{ .root_source_file = source.path("src/root.zig"), .target = host, .optimize = optimize, .imports = &.{.{ .name = "zidl_xtypes", .module = xtypes }} });
     const options = b.addOptions();
     options.addOption([]const u8, "version_string", "zidl local-development override");
     return b.addExecutable(.{ .name = "zidl", .root_module = b.createModule(.{
         .root_source_file = source.path("src/main.zig"),
-        .target = b.graph.host,
+        .target = host,
         .optimize = optimize,
         .imports = &.{ .{ .name = "zidl", .module = compiler }, .{ .name = "build_options", .module = options.createModule() } },
     }) });
@@ -278,12 +278,15 @@ pub fn build(b: *std.Build) void {
     }) };
     // Code generation runs on the build host, even when DDS targets another OS.
     // Keep the target runtime from zidl_dep; the compiler has its own host graph.
+    // Both tools also ship in the SDK and wheels. Use the host architecture's
+    // baseline CPU so users don't need the build runner's instruction set.
+    const tool_host = b.resolveTargetQuery(.{ .cpu_model = .baseline });
     const zidl_tool_dep = b.dependency("zidl", .{
-        .target = b.graph.host,
+        .target = tool_host,
         .optimize = optimize,
         .@"sanitize-thread" = sanitize_thread,
     });
-    const zidl_exe = if (zidl_source != null) localZidl(b, zidl_dep, optimize) else zidl_tool_dep.artifact("zidl");
+    const zidl_exe = if (zidl_source != null) localZidl(b, zidl_dep, tool_host, optimize) else zidl_tool_dep.artifact("zidl");
     const runtime = runtimeModules(b, zidl_dep, zidl_dep.dependency, target, optimize, sanitize_thread);
 
     // Re-export the same modules so downstream code shares types and registries.
@@ -295,7 +298,7 @@ pub fn build(b: *std.Build) void {
         .name = "zidl-gen-zzdds",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/zidl_plugin/main.zig"),
-            .target = b.graph.host,
+            .target = tool_host,
             .optimize = optimize,
         }),
     });

@@ -308,22 +308,22 @@ jobs:
             export_jar: false
           - name: macos-arm64
             os: macos-latest
-            zig_target: ""
+            zig_target: -Dcpu=baseline
             archive: tar.gz
             export_jar: false
           - name: macos-x86_64
             os: macos-15-intel
-            zig_target: ""
+            zig_target: -Dcpu=baseline
             archive: tar.gz
             export_jar: false
           - name: windows-x86_64
             os: windows-latest
-            zig_target: ""
+            zig_target: -Dcpu=baseline
             archive: zip
             export_jar: false
           - name: windows-arm64
             os: windows-11-arm
-            zig_target: ""
+            zig_target: -Dcpu=baseline
             archive: zip
             export_jar: false
     runs-on: ${{ matrix.os }}
@@ -353,6 +353,10 @@ jobs:
       - name: Build install tree (C + C++ + Java + Python + Rust bindings)
         shell: bash
         run: zig build ${{ matrix.zig_target }} "-Drelease-version=${{ needs.prepare.outputs.full_version }}" -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Drust-binding=true -Doptimize=ReleaseSafe install --summary all
+
+      - name: Check Linux x86_64 SDK binaries for AVX instructions
+        if: matrix.name == 'linux-x86_64'
+        run: bash scripts/check_x86_64_baseline.sh
 
       - name: Verify install tree is complete
         shell: bash
