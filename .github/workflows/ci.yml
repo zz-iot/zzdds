@@ -15,7 +15,7 @@ on:
           - default
           - all
       dds_rtps_ref:
-        description: 'zz-iot/dds-rtps branch or tag to check out (default: pinned release tag)'
+        description: 'zz-iot/dds-rtps ref to check out (default: pinned commit)'
         required: false
         default: ''
         type: string
@@ -31,13 +31,13 @@ concurrency:
 # Pinned omg-dds/dds-rtps release used for vendor interop binaries.
 # Bump this tag when you want to pick up a new release (may change the vendor list).
 #
-# INTEROP_RTPS_REF: zz-iot/dds-rtps branch/tag checked out for the test harness.
-# Includes split zidl runtime support in the zzdds harness.
+# INTEROP_RTPS_REF: zz-iot/dds-rtps ref checked out for the test harness.
+# Generates ShapeType with the zzdds plugin.
 # Override via the dds_rtps_ref workflow_dispatch input to test a different branch or tag.
 env:
   INTEROP_RELEASE_TAG: v2.1.2026
   # Keep the fallback below and release.yml on the same harness revision.
-  INTEROP_RTPS_REF: ${{ inputs.dds_rtps_ref || 'zenzen-76cd6f4' }}
+  INTEROP_RTPS_REF: ${{ inputs.dds_rtps_ref || 'b5d9d720a9e9e311cf247bc19a9e8424b28e6e8e' }}
 
 jobs:
   design-validation:
