@@ -15,7 +15,7 @@ on:
           - default
           - all
       dds_rtps_ref:
-        description: 'zz-iot/dds-rtps ref to check out (default: pinned commit)'
+        description: 'zz-iot/dds-rtps ref to check out (default: pinned harness tag)'
         required: false
         default: ''
         type: string
@@ -37,7 +37,7 @@ concurrency:
 env:
   INTEROP_RELEASE_TAG: v2.1.2026
   # Keep the fallback below and release.yml on the same harness revision.
-  INTEROP_RTPS_REF: ${{ inputs.dds_rtps_ref || 'b5d9d720a9e9e311cf247bc19a9e8424b28e6e8e' }}
+  INTEROP_RTPS_REF: ${{ inputs.dds_rtps_ref || 'zenzen-b5d9d72' }}
 
 jobs:
   design-validation:
