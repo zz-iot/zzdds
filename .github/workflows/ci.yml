@@ -522,7 +522,7 @@ jobs:
             zig_target: -Dtarget=x86_64-linux-gnu.2.28
           - name: macos-arm64
             os: macos-latest
-            zig_target: ""
+            zig_target: -Dcpu=baseline
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
 
@@ -555,6 +555,10 @@ jobs:
 
       - name: Build install tree (as package-libs)
         run: zig build ${{ matrix.zig_target }} -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Drust-binding=true -Doptimize=ReleaseSafe install
+
+      - name: Check Linux x86_64 SDK binaries for AVX instructions
+        if: matrix.name == 'linux-x86_64'
+        run: bash scripts/check_x86_64_baseline.sh
 
       - name: Package
         run: |
