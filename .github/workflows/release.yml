@@ -204,7 +204,7 @@ jobs:
     # the newer Ubuntu that ubuntu-latest now resolves to.
     runs-on: ubuntu-24.04
     env:
-      INTEROP_RTPS_REF: zenzen-76cd6f4
+      INTEROP_RTPS_REF: zenzen-b5d9d72
 
     steps:
       - name: Check out zzdds

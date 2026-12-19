@@ -1,5 +1,6 @@
 #pragma once
 
+#include "zzdds_c.h"
 #include "zzdds_impl.hpp"
 #include "zidl_allocator_pmr.hpp"
 
