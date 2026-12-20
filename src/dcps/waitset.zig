@@ -1674,6 +1674,7 @@ pub const QueryConditionImpl = struct {
     /// returns error.ParseError from init, so the caller returns NIL.
     /// AST node slices borrow from `query_expression`; free before it.
     parsed_expr: ?*filter_mod.AstNode,
+    field_plan: filter_mod.FieldPlan = .{},
     /// One box for the *whole* object, shared across all three interface
     /// views (QueryCondition, ReadCondition, Condition) — including the
     /// ReadCondition/Condition views normally reached through the embedded
@@ -1720,7 +1721,8 @@ pub const QueryConditionImpl = struct {
             }
         }
 
-        const parsed = try filter_mod.parse(alloc, expr_copy);
+        var plan: filter_mod.FieldPlan = .{};
+        const parsed = try filter_mod.parseWithPlan(alloc, expr_copy, &plan);
 
         self.* = .{
             .alloc = alloc,
@@ -1741,6 +1743,7 @@ pub const QueryConditionImpl = struct {
             .query_expression = expr_copy,
             .query_parameters = params,
             .parsed_expr = parsed,
+            .field_plan = plan,
         };
         // Set after the literal above (can't self-reference `self` while
         // constructing it) -- see owner_qc's doc comment on ReadConditionImpl.
@@ -1790,26 +1793,12 @@ pub const QueryConditionImpl = struct {
         payload: []const u8,
         get_field_fn: filter_mod.CdrFieldGetter,
     ) bool {
-        var pool = filter_mod.ScratchPool{};
-        var ctx = FieldCtx{ .payload = payload, .get_fn = get_field_fn, .pool = &pool };
-        const accessor = filter_mod.FieldAccessor{ .ctx = &ctx, .get = FieldCtx.get };
         const params_mu = @constCast(&self.params_mu);
         params_mu.lock();
         defer params_mu.unlock();
         const params_slice: []const []const u8 = @ptrCast(self.query_parameters.items);
-        return filter_mod.eval(self.parsed_expr, accessor, params_slice);
+        return filter_mod.evalCdr(self.parsed_expr, &self.field_plan, params_slice, payload, get_field_fn);
     }
-
-    const FieldCtx = struct {
-        payload: []const u8,
-        get_fn: filter_mod.CdrFieldGetter,
-        pool: *filter_mod.ScratchPool,
-
-        fn get(ctx: *anyopaque, field: []const u8) ?filter_mod.FilterValue {
-            const self: *const FieldCtx = @ptrCast(@alignCast(ctx));
-            return self.get_fn.get(self.payload, field, self.pool.nextSlot());
-        }
-    };
 
     pub fn toDDSQueryCondition(self: *Self) DDS.QueryCondition {
         return .{ .ptr = self, .vtable = &vtable };

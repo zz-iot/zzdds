@@ -950,6 +950,8 @@ pub const TypeSupport = struct {
     /// doc comment for why a returned string must be copied there rather
     /// than pointing into this function's own locals.
     get_field: ?*const fn (ctx: *anyopaque, payload: []const u8, field: []const u8, scratch: []u8) ?filter_mod.FilterValue = null,
+    /// Optional projection of several fields, paired with get_field and its ctx.
+    get_fields: ?filter_mod.BatchGetter = null,
     /// Optional cleanup called when the participant deinits this TypeSupport entry.
     /// Use to free any ctx allocation.  null = no cleanup needed (e.g. ctx = undefined).
     deinit: ?*const fn (ctx: *anyopaque) void = null,
@@ -965,7 +967,7 @@ pub const TypeSupport = struct {
     fn fieldGetter(self: TypeSupport) ?filter_mod.CdrFieldGetter {
         const func = self.get_field orelse return null;
         const pin = if (self.sample_processor) |p| (if (p.ctx == self.ctx) p else null) else null;
-        return .{ .ctx = self.ctx, .func = func, .retain = if (pin) |p| p.retain else null, .release = if (pin) |p| p.release else null };
+        return .{ .ctx = self.ctx, .func = func, .get_fields = self.get_fields, .retain = if (pin) |p| p.retain else null, .release = if (pin) |p| p.release else null };
     }
 };
 

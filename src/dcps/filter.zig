@@ -53,10 +53,107 @@ pub const CdrFieldGetter = struct {
     release: ?*const fn (*anyopaque) void = null,
     func: *const fn (ctx: *anyopaque, payload: []const u8, field: []const u8, scratch: []u8) ?FilterValue,
 
+    /// Optional, synchronous, side-effect-free projection on the same context.
+    /// Return false to retry with func when a failure cannot be attributed to
+    /// a field. A null result on success means just that field is unavailable.
+    get_fields: ?BatchGetter = null,
+
     pub fn get(self: CdrFieldGetter, payload: []const u8, field: []const u8, scratch: []u8) ?FilterValue {
         return self.func(self.ctx, payload, field, scratch);
     }
 };
+
+/// One caller-owned result per distinct name. Copy strings into this slot's
+/// scratch before destroying the decoded sample. Never retain these slices.
+pub const FieldResult = struct {
+    value: ?FilterValue = null,
+    scratch: [ScratchPool.SLOT_SIZE]u8 = undefined,
+};
+
+/// names and results have equal lengths. Each name occurs once, in order
+/// of first use. The input, names, and result slots are borrowed for the call.
+pub const BatchGetter = *const fn (
+    ctx: *anyopaque,
+    payload: []const u8,
+    names: []const []const u8,
+    results: []FieldResult,
+) bool;
+
+/// Borrows names from the expression just like the AST. Keep at most 2 KiB
+/// of string scratch per batch. Wider expressions use scalar evaluation.
+pub const FieldPlan = struct {
+    const capacity = 8;
+    names: [capacity][]const u8 = undefined,
+    len: usize = 0,
+    repeated: bool = false,
+    overflow: bool = false,
+
+    fn add(self: *FieldPlan, name: []const u8) void {
+        if (self.overflow) return;
+        for (self.names[0..self.len]) |existing| {
+            if (std.mem.eql(u8, name, existing)) {
+                self.repeated = true;
+                return;
+            }
+        }
+        if (self.len == capacity) {
+            self.overflow = true;
+            return;
+        }
+        self.names[self.len] = name;
+        self.len += 1;
+    }
+};
+
+const Batch = struct {
+    names: []const []const u8,
+    results: [FieldPlan.capacity]FieldResult = undefined,
+
+    fn get(ctx: *anyopaque, field: []const u8) ?FilterValue {
+        const self: *const Batch = @ptrCast(@alignCast(ctx));
+        for (self.names, 0..) |name, i| {
+            if (std.mem.eql(u8, field, name)) return self.results[i].value;
+        }
+        return null;
+    }
+
+    // Keep the large scratch buffers off the scalar path. A failed batch
+    // returns before starting scalar evaluation, so the buffers never overlap.
+    noinline fn run(node: ?*const AstNode, params: []const []const u8, names: []const []const u8, payload: []const u8, ctx: *anyopaque, project: BatchGetter) ?bool {
+        var batch = Batch{ .names = names };
+        const results = batch.results[0..names.len];
+        for (results) |*slot| slot.value = null;
+        if (!project(ctx, payload, names, results)) return null;
+        return eval(node, .{ .ctx = &batch, .get = get }, params);
+    }
+};
+
+const Scalar = struct {
+    payload: []const u8,
+    getter: CdrFieldGetter,
+    pool: ScratchPool = .{},
+
+    fn get(ctx: *anyopaque, field: []const u8) ?FilterValue {
+        const self: *Scalar = @ptrCast(@alignCast(ctx));
+        return self.getter.get(self.payload, field, self.pool.nextSlot());
+    }
+
+    noinline fn run(node: ?*const AstNode, params: []const []const u8, payload: []const u8, getter: CdrFieldGetter) bool {
+        var scalar = Scalar{ .payload = payload, .getter = getter };
+        return eval(node, .{ .ctx = &scalar, .get = get }, params);
+    }
+};
+
+/// Caller holds the expression/parameter lock and borrows the current getter.
+/// The evaluator still decides which missing fields matter via short circuiting.
+pub fn evalCdr(node: ?*const AstNode, plan: *const FieldPlan, params: []const []const u8, payload: []const u8, getter: CdrFieldGetter) bool {
+    if (getter.get_fields) |project| {
+        if (!plan.overflow and (plan.len > 1 or plan.repeated)) {
+            if (Batch.run(node, params, plan.names[0..plan.len], payload, getter.ctx, project)) |matches| return matches;
+        }
+    }
+    return Scalar.run(node, params, payload, getter);
+}
 
 /// Small round-robin pool of fixed-size scratch buffers for `CdrFieldGetter`
 /// string results, one per `matches()`/`matchSample()` call. Bounds "how many
@@ -136,10 +233,16 @@ pub const AstNode = union(enum) {
 /// expression string is empty (a null/empty expression means "no filter").
 /// Caller must free the returned tree with `freeAst` when done.
 pub fn parse(alloc: std.mem.Allocator, expr: []const u8) !?*AstNode {
+    return parseWithPlan(alloc, expr, null);
+}
+
+pub fn parseWithPlan(alloc: std.mem.Allocator, expr: []const u8, plan: ?*FieldPlan) !?*AstNode {
+    if (plan) |out| out.* = .{};
     if (!build_opts.content_subscription_profile) return null;
     const trimmed = std.mem.trim(u8, expr, &std.ascii.whitespace);
     if (trimmed.len == 0) return null;
     var p = Parser.init(alloc, trimmed);
+    p.plan = plan;
     const root = try p.parseExpr();
     errdefer freeAst(alloc, root);
     if (p.lex.nextToken().kind != .eof) return error.ParseError;
@@ -356,6 +459,7 @@ fn tok(kind: TK, text: []const u8) Token {
 const Parser = struct {
     alloc: std.mem.Allocator,
     lex: Lexer,
+    plan: ?*FieldPlan = null,
 
     fn init(alloc: std.mem.Allocator, src: []const u8) Parser {
         return .{ .alloc = alloc, .lex = .{ .src = src } };
@@ -479,7 +583,10 @@ const Parser = struct {
     fn parseOperand(self: *Parser) !Operand {
         const t = self.lex.nextToken();
         return switch (t.kind) {
-            .ident => .{ .field = t.text },
+            .ident => blk: {
+                if (self.plan) |plan| plan.add(t.text);
+                break :blk .{ .field = t.text };
+            },
             .param => blk: {
                 // text is "%n" — parse the decimal index after '%'
                 const idx = std.fmt.parseInt(u8, t.text[1..], 10) catch return error.ParseError;

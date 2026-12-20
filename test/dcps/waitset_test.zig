@@ -849,7 +849,7 @@ test "QueryConditionImpl: matchSample with simple field expression" {
         DDS.ANY_SAMPLE_STATE,
         DDS.ANY_VIEW_STATE,
         DDS.ANY_INSTANCE_STATE,
-        "x = 'hello'",
+        "x = 'hello' AND y = 'world'",
         DDS.StringSeq{},
         readerHasData,
         &g_reader_sentinel,
@@ -861,15 +861,29 @@ test "QueryConditionImpl: matchSample with simple field expression" {
     );
     defer qc.deinit();
 
+    var calls: usize = 0;
     const GetField = struct {
+        fn batch(ctx: *anyopaque, _: []const u8, names: []const []const u8, out: []zzdds.dcps.filter.FieldResult) bool {
+            const count: *usize = @ptrCast(@alignCast(ctx));
+            count.* += 1;
+            if (names.len != 2) return false;
+            out[0].value = .{ .string = "hello" };
+            out[1].value = .{ .string = "other" };
+            return true;
+        }
+
         fn get(_: *anyopaque, payload: []const u8, field: []const u8, _: []u8) ?zzdds.dcps.filter.FilterValue {
             _ = payload;
             if (std.mem.eql(u8, field, "x"))
                 return .{ .string = "hello" };
-            return null;
+            return .{ .string = "world" };
         }
     };
 
+    if (qc.parsed_expr == null) return error.SkipZigTest;
+    try testing.expect(!qc.matchSample("ignored", .{ .ctx = &calls, .func = GetField.get, .get_fields = GetField.batch }));
+    try testing.expectEqual(1, calls);
+    // A different registration can still use single-field extraction.
     try testing.expect(qc.matchSample("ignored", .{ .ctx = undefined, .func = GetField.get }));
 }
 

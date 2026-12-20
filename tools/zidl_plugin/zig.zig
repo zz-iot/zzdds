@@ -126,6 +126,7 @@ fn emitItems(
 }
 
 const FilterScan = struct {
+    filterable_mask: u64 = 0,
     has_any: bool = false,
     has_scratch: bool = false,
 };
@@ -136,11 +137,13 @@ fn scanFilterFields(req: *const ir.Request, s: *const ir.StructDecl, scan: *Filt
             if (entry == .struct_) scanFilterFields(req, &entry.struct_, scan);
         }
     }
-    for (s.members) |m| {
+    for (s.members, 0..) |m, index| {
         if (m.dimensions.len > 0) continue;
         if (m.resolved_type == .named and std.mem.eql(u8, m.resolved_type.named.decl_kind, "typedef")) continue;
         const fk = classifyZigFilter(m.resolved_type);
-        if (fk != .skip) scan.has_any = true;
+        if (fk == .skip) continue;
+        scan.has_any = true;
+        if (s.has_field_mask) scan.filterable_mask |= @as(u64, 1) << @intCast(index);
         if (fk == .string_like or fk == .wstring_like) scan.has_scratch = true;
     }
 }
@@ -351,6 +354,10 @@ fn emitTypeSupport(
     const x2_hdr = xcdr2HeaderMethod(s.annotations.extensibility);
     const appendable = s.annotations.extensibility == .appendable;
 
+    var scan: FilterScan = .{};
+    scanFilterFields(req, s, &scan);
+    const batch = s.has_field_mask and scan.has_any;
+
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     try buf.appendSlice(alloc, try std.fmt.allocPrint(alloc,
         \\pub const {[t]s}TypeSupport = struct {{
@@ -363,6 +370,7 @@ fn emitTypeSupport(
         \\            .compute_key_hash_key_only = computeKeyHashFromCdrKeyOnly,
         \\            .has_key = {[t]s}.has_key,
         \\            .get_field = getFieldFromCdr,
+        \\            .get_fields = if (@hasDecl(@This(), "getFieldsFromCdr")) @This().getFieldsFromCdr else null,
         \\            .deinit = release,
         \\            .key_projection = .{{ .ctx = undefined, .project = projectKeyFromCdr }},
         \\        }});
@@ -473,8 +481,30 @@ fn emitTypeSupport(
         , .{ .t = type_name, .x2 = x2_hdr, .adh = app_dheader }));
     }
 
-    var scan: FilterScan = .{};
-    scanFilterFields(req, s, &scan);
+    if (batch) {
+        try buf.print(alloc,
+            \\    pub fn getFieldsFromCdr(ctx: *anyopaque, payload: []const u8, names: []const []const u8, results: []_zzdds.dcps.filter.FieldResult) bool {{
+            \\        if (names.len != results.len) return false;
+            \\        const allocator: *const std.mem.Allocator = @ptrCast(@alignCast(ctx));
+            \\        var mask: {[t]s}.FieldMask = 0;
+            \\        for (names) |field| {{
+            \\            const index = {[t]s}.fieldIndex(field) orelse continue;
+            \\            mask |= @as({[t]s}.FieldMask, 1) << index;
+            \\        }}
+            \\        // Do not materialize unfilterable members on a skipped branch.
+            \\        mask &= 0x{[allowed]x};
+            \\        var reader = zidl_cdr.CdrReader.init(payload) catch return false;
+            \\        var value: {[t]s} = .{{}};
+            \\        defer value.deinitSelected(mask, allocator.*);
+            \\        {[t]s}.deserializeSelected(&reader, mask, &value, allocator.*) catch return false;
+            \\        for (names, results) |field, *result| {{
+            \\            result.value = extractField(&value, field, &result.scratch);
+            \\        }}
+            \\        return true;
+            \\    }}
+            \\
+        , .{ .t = type_name, .allowed = scan.filterable_mask });
+    }
     try buf.appendSlice(alloc, "    pub fn getFieldFromCdr(ctx: *anyopaque, payload: []const u8, field: []const u8, scratch: []u8) ?_zzdds.dcps.filter.FilterValue {\n");
     if (!scan.has_any) {
         try buf.appendSlice(alloc,
@@ -1036,6 +1066,11 @@ test "zig emitter generates companion file with TypeSupport, DataWriter, DataRea
         \\          },
         \\          {
         \\            "kind": "struct",
+        \\            "name": "Projected", "qualified_name": "Mod::Projected", "has_field_mask": true,
+        \\            "members": [{"name":"x","type":{"kind":"base","name":"int32"}}]
+        \\          },
+        \\          {
+        \\            "kind": "struct",
         \\            "name": "KeylessEmpty",
         \\            "qualified_name": "Mod::KeylessEmpty",
         \\            "has_key": false,
@@ -1080,6 +1115,9 @@ test "zig emitter generates companion file with TypeSupport, DataWriter, DataRea
     try std.testing.expect(std.mem.indexOf(u8, body, "pub fn take_view(self: @This()) !?ViewSample {") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "_base.id") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "pub const PfxKeylessEmptyTypeSupport = struct {") != null);
+
+    try std.testing.expectEqual(1, std.mem.count(u8, body, "pub fn getFieldsFromCdr("));
+    try std.testing.expectEqual(1, std.mem.count(u8, body, "PfxProjected.deserializeSelected(&reader, mask,"));
 
     var req_ifaces = parsed.request;
     req_ifaces.options.generate_interfaces = true;

@@ -662,9 +662,9 @@ pub const ContentFilteredTopicImpl = struct {
     name: [:0]u8, // owned, null-terminated for C API
     filter_expr: [:0]u8, // owned, null-terminated for C API
     expr_params: std.ArrayListUnmanaged([]u8), // owned copies
-    /// Guards `filter_expr`, `parsed_expr` and `expr_params`.
+    /// Guards the expression, its AST and field plan, and the parameters.
     /// `set_expression_parameters` and zzdds's `set_filter_expression` run on
-    /// an application thread and replace them; `matchSample` runs on the RTPS
+    /// an application thread and replace them. `matchCdr` runs on the RTPS
     /// receive thread that delivers a sample to a reader built on this CFT
     /// and reads them by reference for the duration of `filter_mod.eval`.
     /// Without this, a concurrent reconfigure frees the strings
@@ -694,6 +694,7 @@ pub const ContentFilteredTopicImpl = struct {
     /// content-subscription profile is disabled.  AST node slices borrow from
     /// `filter_expr`, so this must be freed before `filter_expr`.
     parsed_expr: ?*filter_mod.AstNode,
+    field_plan: filter_mod.FieldPlan = .{},
     /// One box for the whole object, shared across both interface views
     /// (TopicDescription, ContentFilteredTopic) — see `views` below and
     /// zidl/docs/design/binding-c-abi-identity.md.
@@ -732,7 +733,8 @@ pub const ContentFilteredTopicImpl = struct {
         }
 
         // Parse the filter expression (borrows slices from expr_copy).
-        const parsed = try filter_mod.parse(alloc, expr_copy);
+        var plan: filter_mod.FieldPlan = .{};
+        const parsed = try filter_mod.parseWithPlan(alloc, expr_copy, &plan);
 
         self.* = .{
             .alloc = alloc,
@@ -743,6 +745,7 @@ pub const ContentFilteredTopicImpl = struct {
             .related_impl = related_impl,
             .participant = participant,
             .parsed_expr = parsed,
+            .field_plan = plan,
         };
         return self;
     }
@@ -810,6 +813,13 @@ pub const ContentFilteredTopicImpl = struct {
         return filter_mod.eval(self.parsed_expr, accessor, params_slice);
     }
 
+    pub fn matchCdr(self: *Self, payload: []const u8, getter: filter_mod.CdrFieldGetter) bool {
+        self.params_lock.lock();
+        defer self.params_lock.unlock();
+        const params: []const []const u8 = @ptrCast(self.expr_params.items);
+        return filter_mod.evalCdr(self.parsed_expr, &self.field_plan, params, payload, getter);
+    }
+
     /// zzdds::ContentFilteredTopic::set_filter_expression: replaces the filter
     /// expression and its parameters together. Everything that can fail (parse,
     /// copies, retired-list capacity) happens before the swap, so on error the
@@ -823,7 +833,8 @@ pub const ContentFilteredTopicImpl = struct {
         const expr_copy = self.alloc.dupeSentinel(u8, filter_expression, 0) catch return DDS.RETCODE_OUT_OF_RESOURCES;
         var expr_owned = true;
         defer if (expr_owned) self.alloc.free(expr_copy);
-        const parsed = filter_mod.parse(self.alloc, expr_copy) catch |err| return switch (err) {
+        var plan: filter_mod.FieldPlan = .{};
+        const parsed = filter_mod.parseWithPlan(self.alloc, expr_copy, &plan) catch |err| return switch (err) {
             error.OutOfMemory => DDS.RETCODE_OUT_OF_RESOURCES,
             else => DDS.RETCODE_BAD_PARAMETER,
         };
@@ -853,6 +864,7 @@ pub const ContentFilteredTopicImpl = struct {
         self.retired_exprs.appendAssumeCapacity(self.filter_expr);
         self.filter_expr = expr_copy;
         self.parsed_expr = parsed;
+        self.field_plan = plan;
         std.mem.swap(std.ArrayListUnmanaged([]u8), &self.expr_params, &params);
         expr_owned = false;
         parsed_owned = false;
