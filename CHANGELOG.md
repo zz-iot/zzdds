@@ -36,6 +36,9 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 - Generated Zig type supports can read multiple fields in one pass for
   content filters and query conditions. Regenerate Zig wrappers to opt in.
   Existing single-field callbacks continue to work.
+- C and C++ wrappers also support single-pass filter reads. Regenerate the
+  wrappers and link with the updated library to enable them. The C ABI adds
+  batch variants of all four type support registration functions.
 
 ## 2026-12-18
 

@@ -65,6 +65,44 @@ pub const ZzddsGetFieldFromCdrFn = *const fn (
     scratch_len: usize,
 ) callconv(.c) bool;
 
+/// Matches zzdds_filter_field. Each value starts unavailable and borrows
+/// its own scratch from the caller for the duration of this evaluation.
+pub const ZzddsFilterField = extern struct {
+    name: [*]const u8,
+    name_len: usize,
+    scratch: [*]u8,
+    scratch_len: usize,
+    value: ZzddsFilterValue = .{ .kind = -1 },
+};
+
+pub const ZzddsGetFieldsFromCdrFn = *const fn (
+    ctx: ?*anyopaque,
+    payload: [*]const u8,
+    payload_len: usize,
+    fields: [*]ZzddsFilterField,
+    count: usize,
+) callconv(.c) bool;
+
+fn projectFields(callback: ZzddsGetFieldsFromCdrFn, ctx: ?*anyopaque, payload: []const u8, names: []const []const u8, results: []filter_mod.FieldResult) bool {
+    var fields: [filter_mod.FieldPlan.capacity]ZzddsFilterField = undefined;
+    if (names.len > fields.len or names.len != results.len) return false;
+    for (names, results, 0..) |name, *result, i| {
+        fields[i] = .{ .name = name.ptr, .name_len = name.len, .scratch = &result.scratch, .scratch_len = result.scratch.len };
+    }
+    if (!callback(ctx, payload.ptr, payload.len, &fields, names.len)) return false;
+    for (fields[0..names.len], results) |field, *result| {
+        const v = field.value;
+        // Validate against the original slot, never a pointer supplied back
+        // by the binding. An invalid string is unavailable only for this field.
+        result.value = if (v.kind == 0 and v.s_len != 0 and
+            (v.s_ptr != result.scratch[0..].ptr or v.s_len > result.scratch.len))
+            null
+        else
+            v.toZig();
+    }
+    return true;
+}
+
 /// Per-registration adapter. Heap-allocated via the owning participant's
 /// allocator (impl.alloc) when zzdds_register_type_support is called; freed
 /// with the same allocator when the participant deinits or replaces this
@@ -82,6 +120,12 @@ const CTypeSupportAdapter = struct {
     key_hash_fn: ?ZzddsComputeKeyHashFn,
     key_hash_only_fn: ?ZzddsComputeKeyHashFn,
     get_field_fn: ?ZzddsGetFieldFromCdrFn,
+    batch_fn: ?ZzddsGetFieldsFromCdrFn,
+
+    fn getFields(ctx: *anyopaque, payload: []const u8, names: []const []const u8, results: []filter_mod.FieldResult) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return projectFields(self.batch_fn.?, null, payload, names, results);
+    }
 
     fn computeKeyHash(ctx: *anyopaque, payload: []const u8) [16]u8 {
         const self: *CTypeSupportAdapter = @ptrCast(@alignCast(ctx));
@@ -145,6 +189,18 @@ pub export fn zzdds_register_type_support(
     compute_key_hash_key_only_fn: ?ZzddsComputeKeyHashFn,
     get_field_fn: ?ZzddsGetFieldFromCdrFn,
 ) callconv(.c) c_int {
+    return zzdds_register_type_support_batch(participant, type_name, compute_key_hash_fn, compute_key_hash_key_only_fn, get_field_fn, null);
+}
+
+pub export fn zzdds_register_type_support_batch(
+    participant: ?*anyopaque,
+    type_name: [*:0]const u8,
+    compute_key_hash_fn: ?ZzddsComputeKeyHashFn,
+    compute_key_hash_key_only_fn: ?ZzddsComputeKeyHashFn,
+    get_field_fn: ?ZzddsGetFieldFromCdrFn,
+    batch_fn: ?ZzddsGetFieldsFromCdrFn,
+) callconv(.c) c_int {
+    if (batch_fn != null and get_field_fn == null) return -1;
     // The ABI parameter must be nullable: a non-null Zig pointer lets the
     // optimizer assume this check cannot fail in optimized builds.
     // zidl_bindings.unboxAs dereferences its argument unconditionally -- a literal
@@ -164,6 +220,7 @@ pub export fn zzdds_register_type_support(
         .key_hash_fn = compute_key_hash_fn,
         .key_hash_only_fn = compute_key_hash_key_only_fn,
         .get_field_fn = get_field_fn,
+        .batch_fn = batch_fn,
     };
     if (!impl.registerTypeSupport(name, TypeSupport{
         .ctx = adapter,
@@ -173,6 +230,7 @@ pub export fn zzdds_register_type_support(
         // `<Type>_compute_key_hash_from_cdr`; a keyless type passes NULL.
         .has_key = compute_key_hash_fn != null,
         .get_field = if (get_field_fn != null) CTypeSupportAdapter.getField else null,
+        .get_fields = if (batch_fn != null) CTypeSupportAdapter.getFields else null,
         .deinit = CTypeSupportAdapter.deinitAdapter,
     })) {
         // registerTypeSupport consumes the adapter on failure as well.
@@ -225,6 +283,12 @@ const CtxTypeSupportAdapter = struct {
     get_field_fn: ?ZzddsGetFieldFromCdrCtxFn,
     user_ctx: ?*anyopaque,
     user_deinit: ?*const fn (?*anyopaque) callconv(.c) void,
+    batch_fn: ?ZzddsGetFieldsFromCdrFn,
+
+    fn getFields(ctx: *anyopaque, payload: []const u8, names: []const []const u8, results: []filter_mod.FieldResult) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return projectFields(self.batch_fn.?, self.user_ctx, payload, names, results);
+    }
 
     fn computeKeyHash(ctx: *anyopaque, payload: []const u8) [16]u8 {
         const self: *CtxTypeSupportAdapter = @ptrCast(@alignCast(ctx));
@@ -292,6 +356,20 @@ pub export fn zzdds_register_type_support_ctx(
     ctx: ?*anyopaque,
     ctx_deinit: ?*const fn (?*anyopaque) callconv(.c) void,
 ) callconv(.c) c_int {
+    return zzdds_register_type_support_ctx_batch(participant, type_name, compute_key_hash_fn, compute_key_hash_key_only_fn, get_field_fn, null, ctx, ctx_deinit);
+}
+
+pub export fn zzdds_register_type_support_ctx_batch(
+    participant: ?*anyopaque,
+    type_name: [*:0]const u8,
+    compute_key_hash_fn: ?ZzddsComputeKeyHashCtxFn,
+    compute_key_hash_key_only_fn: ?ZzddsComputeKeyHashCtxFn,
+    get_field_fn: ?ZzddsGetFieldFromCdrCtxFn,
+    batch_fn: ?ZzddsGetFieldsFromCdrFn,
+    ctx: ?*anyopaque,
+    ctx_deinit: ?*const fn (?*anyopaque) callconv(.c) void,
+) callconv(.c) c_int {
+    if (batch_fn != null and get_field_fn == null) return -1;
     const handle = participant orelse return -1;
     const p = zidl_bindings.unboxAsView(DDS.DomainParticipant, handle);
     if (nil.isNil(p)) return -1;
@@ -304,6 +382,7 @@ pub export fn zzdds_register_type_support_ctx(
         .key_hash_fn = compute_key_hash_fn,
         .key_hash_only_fn = compute_key_hash_key_only_fn,
         .get_field_fn = get_field_fn,
+        .batch_fn = batch_fn,
         .user_ctx = ctx,
         .user_deinit = ctx_deinit,
     };
@@ -313,6 +392,7 @@ pub export fn zzdds_register_type_support_ctx(
         .compute_key_hash_key_only = CtxTypeSupportAdapter.computeKeyHashKeyOnly,
         .has_key = compute_key_hash_fn != null,
         .get_field = if (get_field_fn != null) CtxTypeSupportAdapter.getField else null,
+        .get_fields = if (batch_fn != null) CtxTypeSupportAdapter.getFields else null,
         .deinit = CtxTypeSupportAdapter.deinitAdapter,
     })) {
         // registerTypeSupport consumes the adapter on failure as well.
@@ -337,6 +417,12 @@ const CheckedTypeSupportAdapter = struct {
     user_ctx: ?*anyopaque = null,
     user_deinit: ?*const fn (?*anyopaque) callconv(.c) void = null,
     has_key: bool,
+    batch_fn: ?ZzddsGetFieldsFromCdrFn,
+
+    fn getFields(ctx: *anyopaque, payload: []const u8, names: []const []const u8, results: []filter_mod.FieldResult) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return projectFields(self.batch_fn.?, self.user_ctx, payload, names, results);
+    }
 
     fn retain(ctx: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -372,7 +458,7 @@ const CheckedTypeSupportAdapter = struct {
     fn same(a: *anyopaque, b: *anyopaque) bool {
         const x: *@This() = @ptrCast(@alignCast(a));
         const y: *@This() = @ptrCast(@alignCast(b));
-        return x.process_fn == y.process_fn and x.process_ctx_fn == y.process_ctx_fn and x.field_fn == y.field_fn and x.field_ctx_fn == y.field_ctx_fn and x.user_ctx == y.user_ctx and x.user_deinit == y.user_deinit and x.has_key == y.has_key;
+        return x.process_fn == y.process_fn and x.process_ctx_fn == y.process_ctx_fn and x.field_fn == y.field_fn and x.field_ctx_fn == y.field_ctx_fn and x.batch_fn == y.batch_fn and x.user_ctx == y.user_ctx and x.user_deinit == y.user_deinit and x.has_key == y.has_key;
     }
     fn install(self: *@This(), impl: *DomainParticipantImpl, name: []const u8) c_int {
         const ts = TypeSupport{
@@ -383,6 +469,7 @@ const CheckedTypeSupportAdapter = struct {
             .compute_key_hash = unusedHash,
             .compute_key_hash_key_only = unusedHash,
             .get_field = if (self.field_fn != null or self.field_ctx_fn != null) getField else null,
+            .get_fields = if (self.batch_fn != null) getFields else null,
             .deinit = release,
         };
         const installed = impl.installCheckedTypeSupport(name, ts) catch {
@@ -398,26 +485,36 @@ const CheckedTypeSupportAdapter = struct {
 /// Checked registrations are immutable; install before creating topics.
 /// Identical registrations are idempotent, conflicts/downgrades reject.
 pub export fn zzdds_register_type_support_checked(participant: ?*anyopaque, type_name: [*:0]const u8, process_fn: ?ZzddsProcessSampleFn, has_key: c_int, field_fn: ?ZzddsGetFieldFromCdrFn) callconv(.c) c_int {
+    return zzdds_register_type_support_checked_batch(participant, type_name, process_fn, has_key, field_fn, null);
+}
+
+pub export fn zzdds_register_type_support_checked_batch(participant: ?*anyopaque, type_name: [*:0]const u8, process_fn: ?ZzddsProcessSampleFn, has_key: c_int, field_fn: ?ZzddsGetFieldFromCdrFn, batch_fn: ?ZzddsGetFieldsFromCdrFn) callconv(.c) c_int {
+    if (batch_fn != null and field_fn == null) return -1;
     const handle = participant orelse return -1;
     if (process_fn == null or (has_key != 0 and has_key != 1)) return -1;
     const p = zidl_bindings.unboxAsView(DDS.DomainParticipant, handle);
     if (nil.isNil(p)) return -1;
     const impl: *DomainParticipantImpl = @ptrCast(@alignCast(p.ptr));
     const adapter = impl.alloc.create(CheckedTypeSupportAdapter) catch return -1;
-    adapter.* = .{ .alloc = impl.alloc, .process_fn = process_fn, .field_fn = field_fn, .has_key = has_key != 0 };
+    adapter.* = .{ .alloc = impl.alloc, .process_fn = process_fn, .field_fn = field_fn, .batch_fn = batch_fn, .has_key = has_key != 0 };
     return adapter.install(impl, std.mem.span(type_name));
 }
 
 /// ctx ownership transfers on a new successful install only. A repeated
 /// identical ctx registration does not transfer or release it a second time.
 pub export fn zzdds_register_type_support_checked_ctx(participant: ?*anyopaque, type_name: [*:0]const u8, process_fn: ?ZzddsProcessSampleCtxFn, has_key: c_int, field_fn: ?ZzddsGetFieldFromCdrCtxFn, ctx: ?*anyopaque, ctx_deinit: ?*const fn (?*anyopaque) callconv(.c) void) callconv(.c) c_int {
+    return zzdds_register_type_support_checked_ctx_batch(participant, type_name, process_fn, has_key, field_fn, null, ctx, ctx_deinit);
+}
+
+pub export fn zzdds_register_type_support_checked_ctx_batch(participant: ?*anyopaque, type_name: [*:0]const u8, process_fn: ?ZzddsProcessSampleCtxFn, has_key: c_int, field_fn: ?ZzddsGetFieldFromCdrCtxFn, batch_fn: ?ZzddsGetFieldsFromCdrFn, ctx: ?*anyopaque, ctx_deinit: ?*const fn (?*anyopaque) callconv(.c) void) callconv(.c) c_int {
+    if (batch_fn != null and field_fn == null) return -1;
     const handle = participant orelse return -1;
     if (process_fn == null or (has_key != 0 and has_key != 1)) return -1;
     const p = zidl_bindings.unboxAsView(DDS.DomainParticipant, handle);
     if (nil.isNil(p)) return -1;
     const impl: *DomainParticipantImpl = @ptrCast(@alignCast(p.ptr));
     const adapter = impl.alloc.create(CheckedTypeSupportAdapter) catch return -1;
-    adapter.* = .{ .alloc = impl.alloc, .process_ctx_fn = process_fn, .field_ctx_fn = field_fn, .has_key = has_key != 0, .user_ctx = ctx, .user_deinit = ctx_deinit };
+    adapter.* = .{ .alloc = impl.alloc, .process_ctx_fn = process_fn, .field_ctx_fn = field_fn, .batch_fn = batch_fn, .has_key = has_key != 0, .user_ctx = ctx, .user_deinit = ctx_deinit };
     return adapter.install(impl, std.mem.span(type_name));
 }
 

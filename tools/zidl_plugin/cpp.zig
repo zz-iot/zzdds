@@ -1,6 +1,7 @@
 //! C++ topic wrappers for zidl-gen-zzdds.
 const std = @import("std");
 const ir = @import("ir.zig");
+const batch = @import("c_filter.zig");
 
 pub fn generate(
     alloc: std.mem.Allocator,
@@ -32,6 +33,7 @@ pub fn generate(
         const name = try ir.prefixedCNameFromQualified(alloc, s.qualified_name, opts.type_prefix);
         const qname = try std.fmt.allocPrint(alloc, "::{s}{s}{s}", .{ ns, if (ns.len == 0) "" else "::", s.qualified_name });
         try h.print("extern \"C\" {s}{s}bool {s}_get_field_from_cdr(const uint8_t *, size_t, const char *, size_t, zzdds_filter_value *, uint8_t *, size_t);\n", .{ opts.export_macro, if (opts.export_macro.len == 0) "" else " ", name });
+        if (batch.mask(req, s) != 0) try h.print("extern \"C\" {s}{s}bool {s}_get_fields_from_cdr(void *, const uint8_t *, size_t, zzdds_filter_field *, size_t);\n", .{ opts.export_macro, if (opts.export_macro.len == 0) "" else " ", name });
         try h.emitStructZzddsWrapperDecls(s, qname);
         if (!s.has_key) try src.emitKeyless(s, name, qname);
         try src.emitStructZzddsWrappers(s, name, qname);
@@ -311,8 +313,16 @@ const Generator = struct {
     }
 
     fn emitGetFieldFromCdr(self: *Generator, s: *const ir.StructDecl, c_name: []const u8, cpp_qname: []const u8) !void {
+        try self.print("static bool {s}_zzdds_extract_field(const {s} &_v, const char *_field, size_t _field_len, zzdds_filter_value *_out, uint8_t *_scratch, size_t _scratch_len) {{\n", .{ c_name, cpp_qname });
+        try self.writeI("(void)_v; (void)_field; (void)_field_len; (void)_out; (void)_scratch; (void)_scratch_len;\n");
+        try self.writeI("bool _matched = false;\n");
+        var first = true;
+        try self.emitFilterBranches(s, &first);
+        if (!first) try self.writeI("}\n");
+        try self.writeI("return _matched;\n}\n\n");
+        try batch.emit(self.alloc, &self.out, c_name, cpp_qname, batch.mask(self.req, s));
+
         try self.print("bool {s}_get_field_from_cdr(const uint8_t *_payload, size_t _payload_len, const char *_field, size_t _field_len, zzdds_filter_value *_out, uint8_t *_scratch, size_t _scratch_len) {{\n", .{c_name});
-        try self.writeI("(void)_field; (void)_field_len; (void)_out; (void)_scratch; (void)_scratch_len;\n");
         try self.writeI("bool _matched = false;\n");
         // zzdds calls this from C: no exception may escape it.
         try self.emitAllocationTry();
@@ -325,9 +335,7 @@ const Generator = struct {
         try self.printI("{s} _v{{}};\n", .{cpp_qname});
         try self.printI("_rc = {s}_deserialize_selected(_r, _want, &_v);\n", .{c_name});
         try self.writeI("if (_rc) return false;\n");
-        var first = true;
-        try self.emitFilterBranches(s, &first);
-        if (!first) try self.writeI("}\n");
+        try self.printI("_matched = {s}_zzdds_extract_field(_v, _field, _field_len, _out, _scratch, _scratch_len);\n", .{c_name});
         try self.emitRetcodeCatch("_matched = false;", "_matched = false;");
         try self.writeI("return _matched;\n");
         try self.write("}\n\n");
@@ -669,7 +677,10 @@ const Generator = struct {
         try self.print("int {s}TypeSupport::register_type(DDS_DomainParticipant participant, const char *type_name) {{\n", .{class_name});
         // fallback type_name uses IDL-scoped name (e.g. "ovidds::Frame")
         try self.printI("const char *_name = type_name ? type_name : \"{s}\";\n", .{s.qualified_name});
-        try self.printI("int _rc = zzdds_register_type_support(participant, _name, {s}_compute_key_hash_from_cdr, {s}_compute_key_hash_from_cdr_key_only, {s}_get_field_from_cdr);\n", .{ c_name, c_name, c_name });
+        if (batch.mask(self.req, s) != 0)
+            try self.printI("int _rc = zzdds_register_type_support_batch(participant, _name, {0s}_compute_key_hash_from_cdr, {0s}_compute_key_hash_from_cdr_key_only, {0s}_get_field_from_cdr, {0s}_get_fields_from_cdr);\n", .{c_name})
+        else
+            try self.printI("int _rc = zzdds_register_type_support(participant, _name, {s}_compute_key_hash_from_cdr, {s}_compute_key_hash_from_cdr_key_only, {s}_get_field_from_cdr);\n", .{ c_name, c_name, c_name });
         // See c.zig: without a projection, instances keep their first sample.
         try self.printI("if (_rc == 0) (void)zzdds_set_key_projection(participant, _name, {s}_project_key_from_cdr, nullptr, nullptr);\n", .{class_name});
         // zidl's C++ codec gives the struct `type_information`/`type_objects`

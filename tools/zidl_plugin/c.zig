@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const ir = @import("ir.zig");
+const batch = @import("c_filter.zig");
 
 pub fn generate(
     alloc: std.mem.Allocator,
@@ -116,6 +117,8 @@ fn emitHeader(
             \\
             \\
         , .{ .c = c_name, .em = em, .sp = sp }));
+
+        if (batch.mask(req, s) != 0) try out.print(alloc, "{s}{s}bool {s}_get_fields_from_cdr(void *, const uint8_t *, size_t, zzdds_filter_field *, size_t);\n", .{ em, sp, c_name });
 
         if (req.options.generate_views) {
             try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
@@ -228,7 +231,7 @@ fn appendCFilterBranches(
         if (m.annotations.is_optional) {
             try out.appendSlice(alloc, try std.fmt.allocPrint(
                 alloc,
-                "        if (_v.{s}_present & (1ULL << {d}u)) {{\n",
+                "        if (_v->{s}_present & (1ULL << {d}u)) {{\n",
                 .{ prefix, optBitIdx(s, idx) },
             ));
         }
@@ -238,21 +241,21 @@ fn appendCFilterBranches(
             .int_like => {
                 try out.appendSlice(alloc, try std.fmt.allocPrint(
                     alloc,
-                    "{[i]s}_out->kind = ZZDDS_FILTER_KIND_I64;\n{[i]s}_out->i = (int64_t)(_v.{[a]s});\n{[i]s}_matched = true;\n",
+                    "{[i]s}_out->kind = ZZDDS_FILTER_KIND_I64;\n{[i]s}_out->i = (int64_t)(_v->{[a]s});\n{[i]s}_matched = true;\n",
                     .{ .i = ind, .a = access },
                 ));
             },
             .uint_like => {
                 try out.appendSlice(alloc, try std.fmt.allocPrint(
                     alloc,
-                    "{[i]s}_out->kind = ZZDDS_FILTER_KIND_U64;\n{[i]s}_out->u = (uint64_t)(_v.{[a]s});\n{[i]s}_matched = true;\n",
+                    "{[i]s}_out->kind = ZZDDS_FILTER_KIND_U64;\n{[i]s}_out->u = (uint64_t)(_v->{[a]s});\n{[i]s}_matched = true;\n",
                     .{ .i = ind, .a = access },
                 ));
             },
             .char_like => {
                 try out.appendSlice(alloc, try std.fmt.allocPrint(
                     alloc,
-                    "{[i]s}_out->kind = ZZDDS_FILTER_KIND_U64;\n{[i]s}_out->u = (uint64_t)(unsigned char)(_v.{[a]s});\n{[i]s}_matched = true;\n",
+                    "{[i]s}_out->kind = ZZDDS_FILTER_KIND_U64;\n{[i]s}_out->u = (uint64_t)(unsigned char)(_v->{[a]s});\n{[i]s}_matched = true;\n",
                     .{ .i = ind, .a = access },
                 ));
             },
@@ -260,21 +263,21 @@ fn appendCFilterBranches(
                 const km = if (kind == .float32) "ZZDDS_FILTER_KIND_F32" else "ZZDDS_FILTER_KIND_F64";
                 try out.appendSlice(alloc, try std.fmt.allocPrint(
                     alloc,
-                    "{[i]s}_out->kind = {[k]s};\n{[i]s}_out->f = (double)(_v.{[a]s});\n{[i]s}_matched = true;\n",
+                    "{[i]s}_out->kind = {[k]s};\n{[i]s}_out->f = (double)(_v->{[a]s});\n{[i]s}_matched = true;\n",
                     .{ .i = ind, .k = km, .a = access },
                 ));
             },
             .float128 => {
                 try out.appendSlice(alloc, try std.fmt.allocPrint(
                     alloc,
-                    "{[i]s}_out->kind = ZZDDS_FILTER_KIND_F128;\n{[i]s}memcpy(_out->f128_bytes, _v.{[a]s}.bytes, 16);\n{[i]s}_matched = true;\n",
+                    "{[i]s}_out->kind = ZZDDS_FILTER_KIND_F128;\n{[i]s}memcpy(_out->f128_bytes, _v->{[a]s}.bytes, 16);\n{[i]s}_matched = true;\n",
                     .{ .i = ind, .a = access },
                 ));
             },
             .string_like => {
                 try out.appendSlice(alloc, try std.fmt.allocPrint(
                     alloc,
-                    \\{[i]s}const char *_s = _v.{[a]s};
+                    \\{[i]s}const char *_s = _v->{[a]s};
                     \\{[i]s}size_t _s_len = _s ? strlen(_s) : 0;
                     \\{[i]s}if (_s_len <= _scratch_len) {{
                     \\{[i]s}    if (_s_len > 0) memcpy(_scratch, _s, _s_len);
@@ -291,7 +294,7 @@ fn appendCFilterBranches(
             .wstring_like => {
                 try out.appendSlice(alloc, try std.fmt.allocPrint(
                     alloc,
-                    \\{[i]s}const uint16_t *_ws = _v.{[a]s};
+                    \\{[i]s}const uint16_t *_ws = _v->{[a]s};
                     \\{[i]s}size_t _w_len = 0;
                     \\{[i]s}while (_ws && _ws[_w_len]) _w_len++;
                     \\{[i]s}size_t _s_len = 0;
@@ -443,10 +446,22 @@ fn emitSource(
             , .{ .c = c_name, .adh = app_dh, .adhr = app_dheader_read }));
         }
 
+        const allowed = batch.mask(req, s);
+        try out.print(alloc,
+            \\static bool {0s}_zzdds_extract_field(const {0s} *_v, const char *_field, size_t _field_len, zzdds_filter_value *_out, uint8_t *_scratch, size_t _scratch_len) {{
+            \\    (void)_v; (void)_field; (void)_field_len; (void)_out; (void)_scratch; (void)_scratch_len;
+            \\    bool _matched = false;
+            \\
+        , .{c_name});
+        var first = true;
+        try appendCFilterBranches(alloc, req, s, "", &first, &out);
+        if (!first) try out.appendSlice(alloc, "    }\n");
+        try out.appendSlice(alloc, "    return _matched;\n}\n\n");
+        try batch.emit(alloc, &out, c_name, null, allowed);
+
         // get_field_from_cdr
         try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
             \\bool {[c]s}_get_field_from_cdr(const uint8_t *_payload, size_t _payload_len, const char *_field, size_t _field_len, zzdds_filter_value *_out, uint8_t *_scratch, size_t _scratch_len) {{
-            \\    (void)_field; (void)_field_len; (void)_out; (void)_scratch; (void)_scratch_len;
             \\    ZidlCdrReader _r_data;
             \\    int _rc = zidl_cdr_reader_init(&_r_data, _payload, _payload_len);
             \\    if (_rc) return false;
@@ -456,12 +471,9 @@ fn emitSource(
             \\    memset(&_v, 0, sizeof(_v));
             \\    _rc = {[c]s}_deserialize_selected(&_r_data, _want, &_v);
             \\    if (_rc) {{ {[c]s}_deinit_selected(&_v, _want); return false; }}
-            \\    bool _matched = false;
+            \\    bool _matched = {[c]s}_zzdds_extract_field(&_v, _field, _field_len, _out, _scratch, _scratch_len);
             \\
         , .{ .c = c_name }));
-        var first = true;
-        try appendCFilterBranches(alloc, req, s, "", &first, &out);
-        if (!first) try out.appendSlice(alloc, "    }\n");
         try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
             \\    {[c]s}_deinit_selected(&_v, _want);
             \\    return _matched;
@@ -538,7 +550,7 @@ fn emitSource(
             \\
             \\int {[c]s}TypeSupport_register(DDS_DomainParticipant participant, const char *type_name) {{
             \\    const char *_name = type_name ? type_name : "{[qn]s}";
-            \\    int _rc = zzdds_register_type_support(participant, _name, {[khc]s}, {[khko]s}, {[c]s}_get_field_from_cdr);
+            \\    int _rc = zzdds_register_type_support{[suffix]s}(participant, _name, {[khc]s}, {[khko]s}, {[c]s}_get_field_from_cdr{[extra]s});
             \\    if (_rc == 0) (void)zzdds_set_key_projection(participant, _name, {[c]s}_project_key_from_cdr, NULL, NULL);
             \\{[md]s}    return _rc;
             \\}}
@@ -550,6 +562,8 @@ fn emitSource(
             .sk = ser_key_fn,
             .pb = project_body,
             .qn = s.qualified_name,
+            .suffix = if (allowed != 0) "_batch" else "",
+            .extra = if (allowed != 0) try std.fmt.allocPrint(alloc, ", {s}_get_fields_from_cdr", .{c_name}) else "",
             .khc = kh_cdr_fn,
             .khko = kh_ko_fn,
             .md = metadata_call,
