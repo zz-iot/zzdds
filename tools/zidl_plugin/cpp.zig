@@ -168,7 +168,7 @@ const Generator = struct {
             // reservations point into the loan while it is active, which
             // publish_builder or cancel_builder ends, and destruction or
             // reset() cancels.
-            try self.write("    class BuilderLoan {\n");
+            try self.print("    class {s}{s}BuilderLoan {{\n", .{ api, if (api.len == 0) "" else " " });
             try self.write("    public:\n");
             try self.write("        BuilderLoan() = default;\n");
             try self.write("        BuilderLoan(const BuilderLoan&) = delete;\n");
@@ -216,7 +216,7 @@ const Generator = struct {
         try self.print("class {s}{s}{s}DataReader {{\n", .{ api, if (api.len == 0) "" else " ", class_name });
         try self.write("public:\n");
         try self.print("    struct Sample {{ {s} value; DDS_SampleInfo info; }};\n", .{cpp_qname});
-        try self.write("    class Loan {\n");
+        try self.print("    class {s}{s}Loan {{\n", .{ api, if (api.len == 0) "" else " " });
         try self.write("    public:\n");
         try self.write("        Loan() = default;\n");
         // Loan owns the two raw sequences until reset or destruction.
@@ -260,7 +260,7 @@ const Generator = struct {
             // returns. The view is held in a std::optional so that dropping
             // it only destroys it: a fresh view may allocate (an owned
             // member's @default string), and reset() runs in the destructor.
-            try self.write("    class ViewLoan {\n");
+            try self.print("    class {s}{s}ViewLoan {{\n", .{ api, if (api.len == 0) "" else " " });
             try self.write("    public:\n");
             try self.write("        ViewLoan() = default;\n");
             try self.write("        ViewLoan(const ViewLoan&) = delete;\n");
@@ -310,22 +310,25 @@ const Generator = struct {
         }
     }
 
-    // The pinned core only emits selective decoders with legacy wrappers.
-    // Use ordinary decode for filtering and key projection until that changes.
     fn emitGetFieldFromCdr(self: *Generator, s: *const ir.StructDecl, c_name: []const u8, cpp_qname: []const u8) !void {
         try self.print("bool {s}_get_field_from_cdr(const uint8_t *_payload, size_t _payload_len, const char *_field, size_t _field_len, zzdds_filter_value *_out, uint8_t *_scratch, size_t _scratch_len) {{\n", .{c_name});
+        try self.writeI("(void)_field; (void)_field_len; (void)_out; (void)_scratch; (void)_scratch_len;\n");
+        try self.writeI("bool _matched = false;\n");
+        // zzdds calls this from C: no exception may escape it.
+        try self.emitAllocationTry();
         try self.writeI("ZidlCdrReader _r_data;\n");
         try self.writeI("int _rc = zidl_cdr_reader_init(&_r_data, _payload, _payload_len);\n");
         try self.writeI("if (_rc) return false;\n");
         try self.writeI("ZidlCdrReader *_r = &_r_data;\n");
-        try self.printI("{s} _v;\n", .{cpp_qname});
-        try self.printI("_rc = {s}_deserialize(_r, &_v);\n", .{c_name});
+        try self.writeI("uint32_t _fi = 0;\n");
+        try self.printI("const uint64_t _want = {s}_field_index(_field, _field_len, &_fi) ? (static_cast<uint64_t>(1) << _fi) : 0;\n", .{c_name});
+        try self.printI("{s} _v{{}};\n", .{cpp_qname});
+        try self.printI("_rc = {s}_deserialize_selected(_r, _want, &_v);\n", .{c_name});
         try self.writeI("if (_rc) return false;\n");
-        try self.writeI("(void)_field; (void)_field_len; (void)_out; (void)_scratch; (void)_scratch_len;\n");
-        try self.writeI("bool _matched = false;\n");
         var first = true;
         try self.emitFilterBranches(s, &first);
         if (!first) try self.writeI("}\n");
+        try self.emitRetcodeCatch("_matched = false;", "_matched = false;");
         try self.writeI("return _matched;\n");
         try self.write("}\n\n");
     }
@@ -464,7 +467,7 @@ const Generator = struct {
         try self.emitAllocationTry();
         try self.printI("{s} _tmp{{}};\n", .{cpp_qname});
         try self.writeI("ZidlCdrReader _r;\n");
-        try self.printI("if (zidl_cdr_reader_init(&_r, _buf, _len) != 0 || (_key_only ? {s}_deserialize_key(&_r, &_tmp) : {s}_deserialize(&_r, &_tmp)) != 0) {{\n", .{ c_name, c_name });
+        try self.printI("if (zidl_cdr_reader_init(&_r, _buf, _len) != 0 || (_key_only ? {s}_deserialize_key(&_r, &_tmp) : {s}_deserialize_selected(&_r, {s}_KEY_FIELD_MASK, &_tmp)) != 0) {{\n", .{ c_name, c_name, c_name });
         try self.writeI("    _rc = DDS_RETCODE_ERROR;\n");
         try self.writeI("} else {\n");
         self.indent_depth -= 1;
@@ -519,7 +522,7 @@ const Generator = struct {
             try self.writeI("ZidlCdrKeyHash _h;\n");
             try self.writeI("zidl_cdr_key_hash_init(&_h);\n");
             try self.printI("int _rc = {s}Builder_serialize_key_holder(&_h.writer, &_b);\n", .{c_name});
-            try self.printI("if (!_rc) zidl_cdr_key_hash_finish(&_h, {s}, _hash);\n", .{if (ir.forceMd5(&self.req.type_table, s)) "true" else "false"});
+            try self.printI("if (!_rc) zidl_cdr_key_hash_finish(&_h, {s}_KEY_HASH_FORCE_MD5 != 0, _hash);\n", .{c_name});
             try self.writeI("return _rc;\n");
         } else {
             try self.writeI("(void)_b;\n");
@@ -632,12 +635,20 @@ const Generator = struct {
         try self.writeI("DDS_ReturnCode_t _rc = DDS_RETCODE_ERROR;\n");
         // zzdds calls this from C: no exception may escape it.
         try self.emitAllocationTry();
-        try self.printI("{s} _tmp{{}};\n", .{cpp_qname});
-        try self.writeI("ZidlCdrReader _r;\n");
-        try self.printI("if (zidl_cdr_reader_init(&_r, sample, sample_len) == 0 && {s}_deserialize(&_r, &_tmp) == 0) {{\n", .{c_name});
-        // Counted, then written straight into `out` when it fits.
-        try self.writeI("    const int _version = _r.xcdr_version == ZIDL_XCDR2 ? ZIDL_XCDR2 : ZIDL_XCDR1;\n");
-        try self.printI("    const {s}_Payload _p{{ &_tmp, true }};\n", .{class_name});
+        if (s.has_key) {
+            try self.printI("{s} _tmp{{}};\n", .{cpp_qname});
+            try self.writeI("ZidlCdrReader _r;\n");
+            try self.printI("if (zidl_cdr_reader_init(&_r, sample, sample_len) == 0 && {s}_deserialize_selected(&_r, {s}_KEY_FIELD_MASK, &_tmp) == 0) {{\n", .{ c_name, c_name });
+            // Counted, then written straight into `out` when it fits.
+            try self.writeI("    const int _version = _r.xcdr_version == ZIDL_XCDR2 ? ZIDL_XCDR2 : ZIDL_XCDR1;\n");
+            try self.printI("    const {s}_Payload _p{{ &_tmp, true }};\n", .{class_name});
+        } else {
+            try self.writeI("ZidlCdrReader _r;\n");
+            try self.writeI("if (zidl_cdr_reader_init(&_r, sample, sample_len) == 0) {\n");
+            // Counted, then written straight into `out` when it fits.
+            try self.writeI("    const int _version = _r.xcdr_version == ZIDL_XCDR2 ? ZIDL_XCDR2 : ZIDL_XCDR1;\n");
+            try self.printI("    const {s}_Payload _p{{ nullptr, true }};\n", .{class_name});
+        }
         try self.writeI("    ZidlCdrWriter _w;\n");
         try self.writeI("    zidl_cdr_writer_init_counting(&_w, _version);\n");
         try self.printI("    if ({s}_payload(&_w, &_p) == 0) {{\n", .{class_name});
@@ -1281,10 +1292,10 @@ test "C++ companions preserve module scope, inherited keys, filters and view hel
     try std.testing.expectEqual(2, files.items.len);
     try std.testing.expectEqualStrings("demo_zzdds.hpp", files.items[0].path);
     try std.testing.expectEqualStrings("demo_zzdds.cpp", files.items[1].path);
-    for ([_][]const u8{ "#ifndef MY_DEMO_ZZDDS_HPP", "namespace A {\nnamespace B {", "class API ChildDataWriter", "P_A_B_Child_get_field_from_cdr", "take_view", "~ViewLoan() { reset(); }", "loan_builder", "cancel_builder", "publish_builder" }) |needle|
+    for ([_][]const u8{ "#ifndef MY_DEMO_ZZDDS_HPP", "namespace A {\nnamespace B {", "class API ChildDataWriter", "class API BuilderLoan", "class API Loan", "class API ViewLoan", "P_A_B_Child_get_field_from_cdr", "take_view", "~ViewLoan() { reset(); }", "loan_builder", "cancel_builder", "publish_builder" }) |needle|
         try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, needle) != null);
     const src = files.items[1].content;
-    for ([_][]const u8{ "_v.id", "key_holder.id", "_v.count.has_value()", "static_cast<unsigned char>(_v.ch)", "ZZDDS_FILTER_KIND_F32", "ZZDDS_FILTER_KIND_F64", "_v.big.bytes", "_v.label.data()", "zidl_cdr_wchar_to_utf8", "zidl_cdr_reserve_dheader_maybe", "zidl_cdr_patch_dheader_checked", "zidl_cdr_read_mutable_dheader" }) |needle|
+    for ([_][]const u8{ "_v.id", "key_holder.id", "_v.count.has_value()", "static_cast<unsigned char>(_v.ch)", "ZZDDS_FILTER_KIND_F32", "ZZDDS_FILTER_KIND_F64", "_v.big.bytes", "_v.label.data()", "zidl_cdr_wchar_to_utf8", "zidl_cdr_reserve_dheader_maybe", "zidl_cdr_patch_dheader_checked", "zidl_cdr_read_mutable_dheader", "P_A_B_Child_field_index(_field, _field_len, &_fi)", "P_A_B_Child_deserialize_selected(_r, _want, &_v)", "P_A_B_Child_deserialize_selected(&_r, P_A_B_Child_KEY_FIELD_MASK, &_tmp)", "P_A_B_Child_KEY_HASH_FORCE_MD5 != 0", "_matched = false;" }) |needle|
         try std.testing.expect(std.mem.indexOf(u8, src, needle) != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "_v.array") == null);
 
