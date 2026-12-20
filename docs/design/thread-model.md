@@ -56,6 +56,8 @@ XTypes support covers announcing and serving a type's metadata:
   `xtypes.Registry`, which is guarded by its own leaf lock. Entries are immutable once
   registered and live as long as the participant; registering a name again with the same
   bytes succeeds, and with different bytes is refused.
+  Each generated `TypeSupport` register call makes it after its type support registers,
+  ignoring the result, for every type zidl generates metadata for.
 - SEDP writer and reader announcements include `PID_TYPE_INFORMATION` when `-Dxtypes=true`
   and the type's metadata is registered.
 - The TypeLookup server's request reader runs under the builtin reader's lock, so it only

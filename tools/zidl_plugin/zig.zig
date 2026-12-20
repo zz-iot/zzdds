@@ -357,7 +357,8 @@ fn emitTypeSupport(
         \\    pub fn register(participant: _zzdds.DDS.DomainParticipant, type_name: ?[]const u8, allocator: std.mem.Allocator) bool {{
         \\        const ctx = allocator.create(std.mem.Allocator) catch return false;
         \\        ctx.* = allocator;
-        \\        return _zzdds.registerTypeSupport(participant, type_name orelse "{[qn]s}", .{{
+        \\        const _name = type_name orelse "{[qn]s}";
+        \\        if (!_zzdds.registerTypeSupport(participant, _name, .{{
         \\            .ctx = ctx,
         \\            .compute_key_hash = computeKeyHashFromCdr,
         \\            .compute_key_hash_key_only = computeKeyHashFromCdrKeyOnly,
@@ -365,7 +366,8 @@ fn emitTypeSupport(
         \\            .get_field = getFieldFromCdr,
         \\            .deinit = release,
         \\            .key_projection = .{{ .ctx = undefined, .project = projectKeyFromCdr }},
-        \\        }});
+        \\        }})) return false;
+        \\{[md]s}        return true;
         \\    }}
         \\
         \\    fn release(ctx: *anyopaque) void {{
@@ -373,7 +375,16 @@ fn emitTypeSupport(
         \\        allocator.*.destroy(allocator);
         \\    }}
         \\
-    , .{ .t = type_name, .qn = s.qualified_name }));
+    , .{
+        .t = type_name,
+        .qn = s.qualified_name,
+        // zidl's Zig codec gives the type `type_information`/`type_objects`
+        // exactly when the request sets `has_type_metadata`.
+        .md = if (s.has_type_metadata)
+            try std.fmt.allocPrint(alloc, "        _zzdds.registerTypeMetadata(participant, _name, {0s}.type_information, {0s}.type_objects) catch {{}};\n", .{type_name})
+        else
+            "",
+    }));
 
     if (s.has_key) {
         try buf.appendSlice(alloc, try std.fmt.allocPrint(alloc,
@@ -1039,6 +1050,7 @@ test "zig emitter generates companion file with TypeSupport, DataWriter, DataRea
         \\            "name": "KeylessEmpty",
         \\            "qualified_name": "Mod::KeylessEmpty",
         \\            "has_key": false,
+        \\            "has_type_metadata": true,
         \\            "annotations": { "extensibility": "final", "is_topic": true, "is_nested": false },
         \\            "members": []
         \\          }
@@ -1080,6 +1092,9 @@ test "zig emitter generates companion file with TypeSupport, DataWriter, DataRea
     try std.testing.expect(std.mem.indexOf(u8, body, "pub fn take_view(self: @This()) !?ViewSample {") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "_base.id") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "pub const PfxKeylessEmptyTypeSupport = struct {") != null);
+    // Only KeylessEmpty sets has_type_metadata.
+    try std.testing.expect(std.mem.indexOf(u8, body, "            })) return false;\n            _zzdds.registerTypeMetadata(participant, _name, PfxKeylessEmpty.type_information, PfxKeylessEmpty.type_objects) catch {};\n            return true;\n") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "registerTypeMetadata"));
 
     var req_ifaces = parsed.request;
     req_ifaces.options.generate_interfaces = true;

@@ -60,6 +60,12 @@ int main(void) {
     DDS_DomainParticipant dp = DDS_DomainParticipantFactory_create_participant(dds_factory, test_domain(), NULL, NULL, 0);
     assert(dp != NULL);
     assert(ViewSmokeFrameTypeSupport_register(dp, "ViewSmokeFrame") == DDS_RETCODE_OK);
+    /* register also registered the type's metadata: other bytes now conflict. */
+    {
+        static const uint8_t other[1] = {0};
+        assert(zzdds_register_type_metadata(dp, "ViewSmokeFrame", other, sizeof other, other, sizeof other) == DDS_RETCODE_PRECONDITION_NOT_MET);
+        assert(zzdds_register_type_metadata(dp, "ViewSmokeFrame", ViewSmokeFrame_type_information, sizeof ViewSmokeFrame_type_information, ViewSmokeFrame_type_objects, sizeof ViewSmokeFrame_type_objects) == DDS_RETCODE_OK);
+    }
     DDS_Topic topic = DDS_DomainParticipant_create_topic(dp, "ViewSmokeC", "ViewSmokeFrame", NULL, NULL, 0);
     assert(topic != NULL);
 

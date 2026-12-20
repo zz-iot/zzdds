@@ -236,12 +236,39 @@ fn emitTypeSupport(
         \\public final class {[c]s}TypeSupport {{
         \\    private {[c]s}TypeSupport() {{}}
         \\
-        \\    public static int register(Object participant, String typeName) {{
-        \\        return io.zzdds.runtime.ZzddsRuntime.registerTypeSupport(
-        \\            participant, typeName != null ? typeName : "{[qn]s}", {[c]s}TypeSupport.class);
-        \\    }}
         \\
-    , .{ .c = c_name, .qn = s.qualified_name }));
+    , .{ .c = c_name }));
+    if (s.has_type_metadata) {
+        // zidl's Java codec gives the type `typeInformation()`/`typeObjects()`
+        // exactly when the request sets `has_type_metadata`. The helpers read
+        // them outside `register`, where a type named like a parameter would
+        // resolve to the parameter instead.
+        try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
+            \\    private static byte[] _typeInformation() {{
+            \\        return {[t]s}.typeInformation();
+            \\    }}
+            \\
+            \\    private static byte[] _typeObjects() {{
+            \\        return {[t]s}.typeObjects();
+            \\    }}
+            \\
+            \\    public static int register(Object participant, String typeName) {{
+            \\        String _name = typeName != null ? typeName : "{[qn]s}";
+            \\        int _rc = io.zzdds.runtime.ZzddsRuntime.registerTypeSupport(participant, _name, {[c]s}TypeSupport.class);
+            \\        if (_rc == 0) io.zzdds.runtime.ZzddsRuntime.registerTypeMetadata(participant, _name, _typeInformation(), _typeObjects());
+            \\        return _rc;
+            \\    }}
+            \\
+        , .{ .c = c_name, .qn = s.qualified_name, .t = type_java }));
+    } else {
+        try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
+            \\    public static int register(Object participant, String typeName) {{
+            \\        return io.zzdds.runtime.ZzddsRuntime.registerTypeSupport(
+            \\            participant, typeName != null ? typeName : "{[qn]s}", {[c]s}TypeSupport.class);
+            \\    }}
+            \\
+        , .{ .c = c_name, .qn = s.qualified_name }));
+    }
 
     if (s.has_key) {
         try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
@@ -764,6 +791,7 @@ test "java emitter generates TypeSupport, DataWriter, DataReader for keyed and k
         \\        "name": "Keyed",
         \\        "qualified_name": "Keyed",
         \\        "has_key": true,
+        \\        "has_type_metadata": true,
         \\        "annotations": { "extensibility": "final", "is_topic": true, "is_nested": false },
         \\        "members": [
         \\          { "name": "id", "type": { "kind": "base", "name": "int32" }, "resolved_type": { "kind": "base", "name": "int32" }, "dimensions": [], "annotations": { "is_key": true, "is_optional": false, "member_id": 0 } },
@@ -802,6 +830,25 @@ test "java emitter generates TypeSupport, DataWriter, DataReader for keyed and k
     try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "return new byte[16];") != null);
     try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "Keyless.fieldIndex(_field)") != null);
     try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "Keyless.deserializeSelected(_buf, 4, _xcdrVersion, _fi < 0 ? 0L : (1L << _fi))") != null);
+    // Only Keyed sets has_type_metadata.
+    try std.testing.expect(std.mem.indexOf(u8, files.items[0].content,
+        \\    private static byte[] _typeInformation() {
+        \\        return Demo.Keyed.typeInformation();
+        \\    }
+        \\
+        \\    private static byte[] _typeObjects() {
+        \\        return Demo.Keyed.typeObjects();
+        \\    }
+        \\
+        \\    public static int register(Object participant, String typeName) {
+        \\        String _name = typeName != null ? typeName : "Keyed";
+        \\        int _rc = io.zzdds.runtime.ZzddsRuntime.registerTypeSupport(participant, _name, KeyedTypeSupport.class);
+        \\        if (_rc == 0) io.zzdds.runtime.ZzddsRuntime.registerTypeMetadata(participant, _name, _typeInformation(), _typeObjects());
+        \\        return _rc;
+        \\    }
+        \\    public static byte[] computeKeyHashFromCdr(byte[] _payload) {
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "registerTypeMetadata") == null);
 }
 
 test "java emitter covers all filter types, optionals, inheritance, modules, and options" {

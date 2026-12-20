@@ -375,6 +375,12 @@ fn emitSource(
             try std.fmt.allocPrint(alloc, "{s}_compute_key_hash_from_cdr_key_only", .{c_name})
         else
             try std.fmt.allocPrint(alloc, "{s}_zzdds_compute_key_hash_from_cdr_key_only", .{c_name});
+        // zidl's C codec declares `<name>_type_information`/`_type_objects` as
+        // sized arrays exactly when the request sets `has_type_metadata`.
+        const metadata_call = if (s.has_type_metadata)
+            try std.fmt.allocPrint(alloc, "    if (_rc == 0) (void)zzdds_register_type_metadata(participant, _name, {0s}_type_information, sizeof {0s}_type_information, {0s}_type_objects, sizeof {0s}_type_objects);\n", .{c_name})
+        else
+            "";
         const ser_key_fn = if (s.has_key)
             try std.fmt.allocPrint(alloc, "{s}_serialize_key", .{c_name})
         else
@@ -534,7 +540,7 @@ fn emitSource(
             \\    const char *_name = type_name ? type_name : "{[qn]s}";
             \\    int _rc = zzdds_register_type_support(participant, _name, {[khc]s}, {[khko]s}, {[c]s}_get_field_from_cdr);
             \\    if (_rc == 0) (void)zzdds_set_key_projection(participant, _name, {[c]s}_project_key_from_cdr, NULL, NULL);
-            \\    return _rc;
+            \\{[md]s}    return _rc;
             \\}}
             \\
             \\
@@ -546,6 +552,7 @@ fn emitSource(
             .qn = s.qualified_name,
             .khc = kh_cdr_fn,
             .khko = kh_ko_fn,
+            .md = metadata_call,
         }));
 
         // DataWriter
@@ -1027,6 +1034,7 @@ test "c emitter generates companion header and source for keyed, keyless, and vi
         \\        "qualified_name": "Mod::Keyed",
         \\        "base": "Mod::Base",
         \\        "has_key": true,
+        \\        "has_type_metadata": true,
         \\        "annotations": { "extensibility": "appendable", "is_topic": true, "is_nested": false },
         \\        "members": [
         \\          { "name": "ch", "type": { "kind": "base", "name": "char" }, "resolved_type": { "kind": "base", "name": "char" }, "dimensions": [], "annotations": { "is_key": false, "is_optional": false, "member_id": 1 } },
@@ -1104,6 +1112,9 @@ test "c emitter generates companion header and source for keyed, keyless, and vi
     try std.testing.expect(std.mem.indexOf(u8, src, "zidl_cdr_reserve_dheader_maybe") != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "zidl_cdr_patch_dheader_checked") != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "zidl_cdr_read_mutable_dheader(_r, &_end)") != null);
+    // Only Keyed sets has_type_metadata; Keyless omits it.
+    try std.testing.expect(std.mem.indexOf(u8, src, "if (_rc == 0) (void)zzdds_set_key_projection(participant, _name, PfxMod_Keyed_project_key_from_cdr, NULL, NULL);\n    if (_rc == 0) (void)zzdds_register_type_metadata(participant, _name, PfxMod_Keyed_type_information, sizeof PfxMod_Keyed_type_information, PfxMod_Keyed_type_objects, sizeof PfxMod_Keyed_type_objects);\n    return _rc;") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "zzdds_register_type_metadata"));
 
     // pragma_once + no_typesupport paths.
     var req2 = parsed.request;

@@ -41,6 +41,8 @@ test "take_view decodes a live sample in place, and its deinit ends the loan" {
         testing.expectEqual(DDS.RETCODE_OK, dpf.delete_participant(dp)) catch unreachable;
     }
     try testing.expect(gen.ViewSmokeFrameTypeSupport.register(dp, "ViewSmokeFrame", alloc));
+    // register also registered the type's metadata: other bytes now conflict.
+    try testing.expectError(error.ConflictingTypeMetadata, zzdds.registerTypeMetadata(dp, "ViewSmokeFrame", &.{0}, &.{0}));
     const topic = dp.create_topic("ViewSmokeZig", "ViewSmokeFrame", .{}, null, 0);
     try testing.expect(topic.ptr != zzdds.dcps.NIL_PTR);
 

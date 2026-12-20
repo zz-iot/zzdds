@@ -10,6 +10,15 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-20
 
+- Generated type supports register their type's XTypes metadata. zidl 0.6.1's plugin
+  requests mark the structs it generates TypeInformation and TypeObjects for. For those,
+  every generated type support registration (C `<T>TypeSupport_register`, C++
+  `register_type`, Java, Python, Rust and Zig `register`, and the Python and Rust
+  `register_checked` variants) also registers the metadata with the participant once the
+  type support registers. A failure there is ignored and leaves the
+  return value unchanged. Writers and readers of these types now announce
+  `PID_TYPE_INFORMATION`, and the TypeLookup server serves them, without a separate
+  `register_type_metadata` call.
 - The Java runtime passes strings to and from the C API as standard UTF-8. zidl's
   generated JNI bridges (entity names, filter expressions and parameters, among others)
   have done so since the zidl v0.6.0 pin (2026-12-19, v0.4.0), but the runtime kept JNI's
@@ -33,7 +42,7 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
     `zzdds.registerTypeMetadata` (Zig), `ZzddsRuntime.registerTypeMetadata` (Java) and
     `register_type_metadata` (Python, Rust). Registering a name again with the same bytes
     succeeds; different bytes return `PRECONDITION_NOT_MET`. zidl's generated wrappers don't
-    call it yet.
+    call it yet (they do since 2026-12-20).
   - Writer and reader announcements carry the registered `PID_TYPE_INFORMATION`. Readers
     did not announce it before.
   - A TypeLookup server (XTypes 1.3 §7.6.3.3.4) answers getTypes and getTypeDependencies
