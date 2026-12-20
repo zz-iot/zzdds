@@ -73,17 +73,24 @@ static bool zzdds_java_require_non_null(JNIEnv *env, jobject obj, const char *pa
     return false;
 }
 
+/* zidl's generated JNI bridge (dcps_jni.c, linked into this library) converts
+ * strings between Java and standard UTF-8, what the C API takes and returns.
+ * JNI's own GetStringUTFChars/NewStringUTF use modified UTF-8, which differs
+ * for characters above U+FFFF. Each returns NULL for a NULL argument, or with
+ * an exception pending on failure; zidl_java_to_utf8's result is freed with
+ * free(). These prototypes must match zidl's definitions. */
+extern char *zidl_java_to_utf8(JNIEnv *env, jstring s, void *(*alloc)(size_t));
+extern jstring zidl_java_from_utf8(JNIEnv *env, const char *s);
+
 /* Same null-guard as zzdds_java_require_non_null, plus converts `str` to a
- * NUL-terminated UTF-8 C string for the (several) C-ABI functions in this
+ * NUL-terminated UTF-8 C string (free() it) for the C-ABI functions in this
  * file that take a non-nullable `const char *`/`[*:0]const u8` path/name
  * parameter. Returns NULL -- with a pending Java exception, either the
- * NullPointerException thrown here or whatever GetStringUTFChars itself
- * already threw on allocation failure per its own JNI contract -- on
- * either failure; callers must check for NULL and bail out without calling
- * ReleaseStringUTFChars. */
-static const char *zzdds_java_require_utf_chars(JNIEnv *env, jstring str, const char *param_name) {
+ * NullPointerException thrown here or the OutOfMemoryError of a failed
+ * conversion -- on either failure; callers must check for NULL and bail out. */
+static char *zzdds_java_require_utf8(JNIEnv *env, jstring str, const char *param_name) {
     if (!zzdds_java_require_non_null(env, (jobject)str, param_name)) return NULL;
-    return (*env)->GetStringUTFChars(env, str, NULL);
+    return zidl_java_to_utf8(env, str, malloc);
 }
 
 /* Combines zzdds_java_require_non_null with zzdds_java_unbox: throws
@@ -794,7 +801,7 @@ static bool zzdds_java_get_field_from_cdr_ctx(
     }
 
     /* `field`/`field_len` is a non-null-terminated byte range (matches every
-     * other binding's get_field_from_cdr contract) -- NewStringUTF needs a
+     * other binding's get_field_from_cdr contract) -- zidl_java_from_utf8 needs a
      * null-terminated one. Field names are short IDL identifiers; a filter
      * expression referencing one longer than this never matches any real
      * member anyway, so treating it as "no match" here is harmless. */
@@ -805,7 +812,12 @@ static bool zzdds_java_get_field_from_cdr_ctx(
     }
     memcpy(namebuf, field, field_len);
     namebuf[field_len] = '\0';
-    jstring jfield = (*env)->NewStringUTF(env, namebuf);
+    jstring jfield = zidl_java_from_utf8(env, namebuf);
+    if (jfield == NULL) {
+        (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, arr);
+        return false;
+    }
 
     jobject result = (*env)->CallStaticObjectMethod(env, ctx->cls, ctx->get_field_mid, arr, jfield);
     (*env)->DeleteLocalRef(env, arr);
@@ -932,7 +944,12 @@ JNIEXPORT jint JNICALL Java_io_zzdds_runtime_ZzddsRuntime_registerTypeSupport(
     ctx->get_field_mid = (*env)->GetStaticMethodID(env, typeClass, "getFieldFromCdr", "([BLjava/lang/String;)Ljava/lang/Object;");
     if (ctx->get_field_mid == NULL) (*env)->ExceptionClear(env);
 
-    const char *type_name_c = (*env)->GetStringUTFChars(env, typeName, NULL);
+    char *type_name_c = zidl_java_to_utf8(env, typeName, malloc);
+    if (type_name_c == NULL) {
+        (*env)->DeleteGlobalRef(env, ctx->cls);
+        free(ctx);
+        return -1;
+    }
     /* Only wire each optional trampoline in when the class actually has the
      * matching method to call -- passing it unconditionally would still
      * behave correctly (each trampoline checks its own mid and reports "no
@@ -943,7 +960,7 @@ JNIEXPORT jint JNICALL Java_io_zzdds_runtime_ZzddsRuntime_registerTypeSupport(
     zzdds_get_field_from_cdr_ctx_fn get_field_fn = ctx->get_field_mid != NULL ? zzdds_java_get_field_from_cdr_ctx : NULL;
     int rc = zzdds_register_type_support_ctx(p, type_name_c, zzdds_java_compute_key_hash_ctx, key_only_fn, get_field_fn, ctx, zzdds_java_ts_ctx_deinit);
     if (rc == 0) zzdds_java_set_key_projection(env, p, type_name_c, typeClass);
-    (*env)->ReleaseStringUTFChars(env, typeName, type_name_c);
+    free(type_name_c);
 
     if (rc != 0) {
         /* Registration didn't take — nothing installed it, so nothing will
@@ -977,11 +994,11 @@ JNIEXPORT jint JNICALL Java_io_zzdds_runtime_ZzddsRuntime_registerTypeMetadata(
         (*env)->ReleaseByteArrayElements(env, typeInformation, ti, JNI_ABORT);
         return DDS_RETCODE_OUT_OF_RESOURCES;
     }
-    const char *type_name_c = (*env)->GetStringUTFChars(env, typeName, NULL);
+    char *type_name_c = zidl_java_to_utf8(env, typeName, malloc);
     DDS_ReturnCode_t rc = type_name_c == NULL
         ? DDS_RETCODE_OUT_OF_RESOURCES
         : zzdds_register_type_metadata(p, type_name_c, (const uint8_t *)ti, (size_t)ti_len, (const uint8_t *)to, (size_t)to_len);
-    if (type_name_c != NULL) (*env)->ReleaseStringUTFChars(env, typeName, type_name_c);
+    free(type_name_c);
     (*env)->ReleaseByteArrayElements(env, typeObjects, to, JNI_ABORT);
     (*env)->ReleaseByteArrayElements(env, typeInformation, ti, JNI_ABORT);
     return rc;
@@ -1150,7 +1167,9 @@ static bool zzdds_java_cft_get(void *ctx_v, const char *field, size_t field_len,
     memcpy(field_buf, field, field_len);
     field_buf[field_len] = '\0';
 
-    jstring jfield = (*env)->NewStringUTF(env, field_buf);
+    /* On failure the OutOfMemoryError stays pending, as an accessor's would. */
+    jstring jfield = zidl_java_from_utf8(env, field_buf);
+    if (jfield == NULL) return false;
     jobject result = (*env)->CallObjectMethod(env, ctx->accessor, ctx->get_mid, jfield);
     (*env)->DeleteLocalRef(env, jfield);
     /* Leave any accessor exception pending so cftMatchSample propagates it
@@ -1307,10 +1326,10 @@ JNIEXPORT jint JNICALL Java_io_zzdds_runtime_ZzddsRuntime_configureFromFile(
     JNIEnv *env, jclass self_cls, jstring path)
 {
     (void)self_cls;
-    const char *c_path = zzdds_java_require_utf_chars(env, path, "path");
+    char *c_path = zzdds_java_require_utf8(env, path, "path");
     if (c_path == NULL) return (jint)DDS_RETCODE_BAD_PARAMETER;
     DDS_ReturnCode_t rc = zzdds_process_configure_from_file(c_path, NULL);
-    (*env)->ReleaseStringUTFChars(env, path, c_path);
+    free(c_path);
     return (jint)rc;
 }
 
