@@ -12,6 +12,7 @@
 const std = @import("std");
 const wire = @import("wire.zig");
 const Mutex = @import("../util/mutex.zig").Mutex;
+const assignability = @import("assignability.zig");
 
 const TypeKey = wire.TypeKey;
 const Reader = wire.Reader;
@@ -183,6 +184,30 @@ pub const Registry = struct {
 
     fn objectLocked(self: *Registry, k: TypeKey) ?Object {
         for (self.entries.items) |e| for (e.objects) |o| if (o.key.eql(k)) return o;
+        return null;
+    }
+};
+
+/// The TypeObjects of a TypeIdentifierTypeObjectPairSeq, by key, as an
+/// assignability source. Borrows the buffer.
+pub const ObjectTable = struct {
+    objects: []Object,
+
+    pub fn init(alloc: std.mem.Allocator, type_objects: []const u8) RegisterError!ObjectTable {
+        return .{ .objects = try parseObjects(alloc, type_objects) };
+    }
+
+    pub fn deinit(self: ObjectTable, alloc: std.mem.Allocator) void {
+        alloc.free(self.objects);
+    }
+
+    pub fn source(self: *const ObjectTable) assignability.Source {
+        return .{ .ctx = self, .objectFn = object };
+    }
+
+    fn object(ctx: *const anyopaque, key: TypeKey) ?[]const u8 {
+        const self: *const ObjectTable = @ptrCast(@alignCast(ctx));
+        for (self.objects) |o| if (o.key.eql(key)) return o.bytes;
         return null;
     }
 };

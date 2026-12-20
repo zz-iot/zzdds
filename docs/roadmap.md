@@ -620,7 +620,9 @@ Generated type supports register their type's metadata, which is announced in
 `PID_TYPE_INFORMATION` on writers and readers and served by a TypeLookup server (getTypes,
 getTypeDependencies). Left: a TypeLookup client, and matching on type identity and
 assignability rather than type name. A client is also the clean long-term fix for the
-keyed-instance-NIL gap above. `design/thread-model.md`.
+keyed-instance-NIL gap above. Plan and phasing: `design/type-consistency.md`; the
+assignability rules (`src/xtypes/assignability.zig`) are in, not yet used by matching.
+`design/thread-model.md`.
 
 Its Topic rules replace two of DDS 1.4's, which zzdds follows until then:
 

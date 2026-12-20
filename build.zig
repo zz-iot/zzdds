@@ -2713,6 +2713,41 @@ pub fn build(b: *std.Build) void {
     }
 
     {
+        // Type assignability, judged on zidl's generated TypeObjects.
+        const step = b.step("test-xtypes-assignability", "Check type assignability on generated TypeObjects");
+        const gen = b.addRunArtifact(zidl_exe);
+        gen.addArgs(&.{ "-b", "zig", "-o" });
+        const dir = gen.addOutputDirectoryArg("xtypes-assignability");
+        gen.addFileArg(b.path("test/xtypes/assignability_types.idl"));
+        const types_mod = b.createModule(.{
+            .root_source_file = dir.path(b, "assignability_types.zig"),
+            .target = target,
+            .imports = &.{
+                .{ .name = "zidl_cdr", .module = runtime.codec },
+                .{ .name = "zidl_bindings", .module = runtime.bindings },
+            },
+        });
+        const t = b.addTest(.{
+            .name = "xtypes_assignability_test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/xtypes/assignability_test.zig"),
+                .target = target,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "zzdds", .module = zzdds_mod },
+                    .{ .name = "assignability_types", .module = types_mod },
+                },
+            }),
+        });
+        const run = b.addRunArtifact(t);
+        step.dependOn(&run.step);
+        test_step.dependOn(&run.step);
+        emit_tests_step.dependOn(&b.addInstallArtifact(t, .{
+            .dest_dir = .{ .override = .{ .custom = "tests" } },
+        }).step);
+    }
+
+    {
         const step = b.step("test-checked-admission-generated", "Check generated native callbacks at legacy ingress");
         const gen = b.addRunArtifact(zidl_exe);
         gen.addArgs(&.{ "-b", "c", "-o" });
