@@ -65,10 +65,10 @@ Both optimizations require a 64-bit field mask. Older plugin requests and
 unsupported layouts use full decoding. Checked registration still validates
 the entire sample on admission.
 
-Each Python and Rust lookup traverses the sample separately. The Python bridge also copies
-the payload into a Python bytes object for each callback.
+Each Python lookup traverses the sample separately and copies the payload
+into a Python bytes object.
 
-Generated C, C++ and Zig wrappers use one masked read for a ContentFilteredTopic or
+Generated C, C++, Rust and Zig wrappers use one masked read for a ContentFilteredTopic or
 QueryCondition that references several fields or repeats a field. The parser
 collects distinct names, including both comparison operands and BETWEEN bounds.
 Changing parameters reuses that list. Replacing an expression replaces the
@@ -82,6 +82,13 @@ so it must be safe to read them eagerly. Each result has its own 256-byte
 string buffer. Set an unavailable result to null and return true. Return
 false on a projection failure to retry through the single-field callback.
 Only a field the evaluator actually uses affects the outcome.
+
+Rust applications can opt in through `TopicType::GET_FIELDS_FROM_CDR`.
+The callback borrows the payload and receives one `FilterField` per distinct
+name. Leave unavailable values as `None`. Returning `Err` retries individual
+lookups. Existing manual implementations default to individual lookups.
+Link the updated Rust runtime with a zzdds library providing the `_batch`
+registration functions.
 
 The C ABI adds a `_batch` variant of each type support registration function
 in `zzdds_c.h`. The original entry points keep their signatures and use

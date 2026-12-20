@@ -479,6 +479,17 @@ fn main() {
         let pos = bad.windows(label.len()).position(|w| w == label).unwrap();
         bad[pos] = 0xff;
         type Status = BindingSmokeStatus;
+        let project = <Status as runtime::TopicType>::GET_FIELDS_FROM_CDR.unwrap();
+        let mut fields = ["label", "missing", "id", "count"]
+            .map(|name| runtime::FilterField { name, value: None });
+        project(&payload, &mut fields).unwrap();
+        for f in &fields {
+            assert_eq!(f.value, field(f.name).unwrap());
+        }
+        assert!(project(&bad, &mut fields).is_err());
+        project(&bad, &mut fields[2..]).unwrap();
+        assert_eq!(fields[2].value, Some(FilterFieldValue::Uint(8)));
+        assert_eq!(fields[3].value, Some(FilterFieldValue::Uint(100)));
         assert_eq!(<Status as runtime::TopicType>::get_field_from_cdr(&bad, "id").unwrap(),
                    Some(FilterFieldValue::Uint(8)));
         assert!(<Status as runtime::TopicType>::get_field_from_cdr(&bad, "label").is_err());
@@ -514,12 +525,19 @@ fn main() {
         assert_eq!(got[1], sample2);
     }
 
+    // Check both outcomes of a query on the checked registration path.
+    for dp in [&dp_w, &dp_r] {
+        assert_eq!(
+            BindingSmokeStatusTypeSupport::register_checked_as(dp, "RsSmokeLoanStatus"),
+            DDS::RETCODE_OK
+        );
+    }
     // RawLoanGuard direct zero-copy read
     let rl_topic_w = dp_w
-        .create_topic("RsSmokeReaderLoan", "BindingSmokeStatus", &topic_qos, None, 0)
+        .create_topic("RsSmokeReaderLoan", "RsSmokeLoanStatus", &topic_qos, None, 0)
         .expect("rl_topic_w");
     let rl_topic_r = dp_r
-        .create_topic("RsSmokeReaderLoan", "BindingSmokeStatus", &topic_qos, None, 0)
+        .create_topic("RsSmokeReaderLoan", "RsSmokeLoanStatus", &topic_qos, None, 0)
         .expect("rl_topic_r");
     let rl_w_raw = pub_.create_datawriter(&rl_topic_w, &wq, None, 0).expect("rl_w_raw");
     let rl_r_raw = sub.create_datareader(&rl_topic_r, &rq, None, 0).expect("rl_r_raw");
@@ -530,6 +548,21 @@ fn main() {
         label: "loan-bounds".into(),
     };
     assert_eq!(rl_w.write(&rl_sample, DDS::HANDLE_NIL), DDS::RETCODE_OK);
+
+    let query = |expr: &str| rl_r_raw.create_querycondition(
+        DDS::ANY_SAMPLE_STATE, DDS::ANY_VIEW_STATE, DDS::ANY_INSTANCE_STATE,
+        expr, &Vec::new(),
+    ).expect("query");
+    let yes = query("id = 77 AND label = 'loan-bounds' AND id > count");
+    let no = query("id = 77 AND label = 'other'");
+    for _ in 0..100 {
+        if yes.get_trigger_value() { break; }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(yes.get_trigger_value());
+    assert!(!no.get_trigger_value());
+    assert_eq!(rl_r_raw.delete_readcondition(&yes), DDS::RETCODE_OK);
+    assert_eq!(rl_r_raw.delete_readcondition(&no), DDS::RETCODE_OK);
 
     let mut decoded_loan = None;
     for _ in 0..100 {
@@ -720,6 +753,11 @@ fn main() {
     let keys = <BindingSmokeBlob as runtime::TopicType>::deserialize_keys_from_sample(&mut reader).unwrap();
     assert_eq!(keys.id, blob.id);
     assert!(keys.data.is_empty());
+    let project = <BindingSmokeBlob as runtime::TopicType>::GET_FIELDS_FROM_CDR.unwrap();
+    let mut fields = ["data", "id"].map(|name| runtime::FilterField { name, value: None });
+    project(&payload, &mut fields).unwrap();
+    assert_eq!(fields[0].value, None);
+    assert_eq!(fields[1].value, Some(FilterFieldValue::Uint(55)));
     assert_eq!(blob_w.write(&blob, DDS::HANDLE_NIL), DDS::RETCODE_OK);
     let blob_h = blob_w.lookup_instance(&blob);
     assert_ne!(blob_h, DDS::HANDLE_NIL);
@@ -734,7 +772,7 @@ fn main() {
 
     // ── 5. ContentFilteredTopic automatic filtering + cft_match_sample ────────
     let cft = dp_r
-        .create_contentfilteredtopic("RsSmokeCft", &topic_r, "id > 50", &Vec::new())
+        .create_contentfilteredtopic("RsSmokeCft", &topic_r, "id > 50 AND label = 'passes-filter'", &Vec::new())
         .expect("cft");
     let cft_ready = Event::new();
     let cft_got = Event::new();
@@ -749,6 +787,13 @@ fn main() {
         .expect("cft_reader");
     assert!(cft_ready.wait_timeout(Duration::from_secs(15)), "CFT reader ready");
 
+    assert_eq!(
+        writer.write(
+            &BindingSmokeStatus { id: 98, count: 2, label: "wrong-label".into() },
+            DDS::HANDLE_NIL,
+        ),
+        DDS::RETCODE_OK
+    );
     assert_eq!(
         writer.write(
             &BindingSmokeStatus {
@@ -774,12 +819,16 @@ fn main() {
     assert!(cft_got.wait_timeout(Duration::from_secs(10)), "CFT matching sample arrived");
     {
         let items = cft_items.lock().unwrap();
-        assert!(items.iter().all(|s| s.id > 50), "CFT leaked non-matching sample: {:?}", *items);
+        assert!(items.iter().all(|s| s.id > 50 && s.label == "passes-filter"), "CFT leaked non-matching sample: {:?}", *items);
         assert!(items.iter().any(|s| s.id == 99 && s.label == "passes-filter"));
     }
 
     assert!(runtime::cft_match_sample(&cft, |f| {
-        if f == "id" { Some(FilterFieldValue::Int(100)) } else { None }
+        match f {
+            "id" => Some(FilterFieldValue::Int(100)),
+            "label" => Some(FilterFieldValue::String("passes-filter".into())),
+            _ => None,
+        }
     }));
     assert!(!runtime::cft_match_sample(&cft, |f| {
         if f == "id" { Some(FilterFieldValue::Int(5)) } else { None }

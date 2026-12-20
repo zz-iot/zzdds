@@ -1,18 +1,5 @@
 //! Shared C and C++ batch lookup for the zzdds C ABI.
 const std = @import("std");
-const ir = @import("ir.zig");
-
-// Field indices include collections and other members we cannot expose.
-// Exclude them even if a short-circuited branch mentions one by name.
-pub fn mask(req: *const ir.Request, s: *const ir.StructDecl) u64 {
-    if (!s.has_field_mask) return 0;
-    var bits: u64 = 0;
-    for (s.members, 0..) |m, i| {
-        if (m.dimensions.len != 0 or ir.classifyFilterKind(m.resolved_type, &req.type_table) == .skip) continue;
-        bits |= @as(u64, 1) << @intCast(i);
-    }
-    return bits;
-}
 
 pub fn emit(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), name: []const u8, cpp_type: ?[]const u8, allowed: u64) !void {
     if (allowed == 0) return;

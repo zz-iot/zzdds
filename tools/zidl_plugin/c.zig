@@ -118,7 +118,7 @@ fn emitHeader(
             \\
         , .{ .c = c_name, .em = em, .sp = sp }));
 
-        if (batch.mask(req, s) != 0) try out.print(alloc, "{s}{s}bool {s}_get_fields_from_cdr(void *, const uint8_t *, size_t, zzdds_filter_field *, size_t);\n", .{ em, sp, c_name });
+        if (ir.filterableMask(req, s) != 0) try out.print(alloc, "{s}{s}bool {s}_get_fields_from_cdr(void *, const uint8_t *, size_t, zzdds_filter_field *, size_t);\n", .{ em, sp, c_name });
 
         if (req.options.generate_views) {
             try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
@@ -446,7 +446,7 @@ fn emitSource(
             , .{ .c = c_name, .adh = app_dh, .adhr = app_dheader_read }));
         }
 
-        const allowed = batch.mask(req, s);
+        const allowed = ir.filterableMask(req, s);
         try out.print(alloc,
             \\static bool {0s}_zzdds_extract_field(const {0s} *_v, const char *_field, size_t _field_len, zzdds_filter_value *_out, uint8_t *_scratch, size_t _scratch_len) {{
             \\    (void)_v; (void)_field; (void)_field_len; (void)_out; (void)_scratch; (void)_scratch_len;

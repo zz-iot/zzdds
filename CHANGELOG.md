@@ -10,6 +10,10 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-20
 
+- Generated Rust type supports now decode multiple or repeated filter fields
+  in one CDR pass for types with a field mask. Both checked and ordinary
+  registrations support this for ContentFilteredTopic and QueryCondition.
+
 - Generated type supports register their type's XTypes metadata. zidl 0.6.1's plugin
   requests mark the structs it generates TypeInformation and TypeObjects for. For those,
   every generated type support registration (C `<T>TypeSupport_register`, C++
