@@ -304,6 +304,9 @@ public class JavaSmoke {
 
         // A large sample: its instance keeps only the key, so no reader is needed.
         check(BindingSmokeBlobTypeSupport.register(dp, null) == 0, "TypeSupport.register (blob)");
+        // register also registered the type's metadata: other bytes now conflict.
+        check(io.zzdds.runtime.ZzddsRuntime.registerTypeMetadata(dp, "BindingSmokeBlob", new byte[1], new byte[1])
+                == Dcps.DDS.RETCODE_PRECONDITION_NOT_MET.value, "TypeSupport.register registers type metadata");
         Dcps.DDS.Topic blobTopic = dp.create_topic("JavaSmokeBlob", "BindingSmokeBlob", null, null, 0);
         Dcps.DDS.DataWriter blobRaw = publisher.create_datawriter(blobTopic, null, null, 0);
         check(blobTopic != null && blobRaw != null, "create_topic/create_datawriter (blob)");

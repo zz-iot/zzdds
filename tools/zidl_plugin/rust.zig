@@ -182,7 +182,7 @@ const Generator = struct {
             \\    }}
             \\
             \\    pub fn register_as(participant: &impl ::zzdds::dcps::DDS::DomainParticipantHandle, type_name: &str) -> ::zzdds::dcps::DDS::ReturnCode_t {{
-            \\        ::zzdds::runtime::register_type_support::<{[n]s}>(participant, type_name)
+            \\        {[reg]s}
             \\    }}
             \\
             \\    pub fn register_checked(participant: &impl ::zzdds::dcps::DDS::DomainParticipantHandle) -> ::zzdds::dcps::DDS::ReturnCode_t {{
@@ -190,7 +190,7 @@ const Generator = struct {
             \\    }}
             \\
             \\    pub fn register_checked_as(participant: &impl ::zzdds::dcps::DDS::DomainParticipantHandle, type_name: &str) -> ::zzdds::dcps::DDS::ReturnCode_t {{
-            \\        ::zzdds::runtime::register_type_support_checked::<{[n]s}>(participant, type_name)
+            \\        {[regc]s}
             \\    }}
             \\}}
             \\
@@ -198,7 +198,28 @@ const Generator = struct {
             \\pub type {[n]s}DataWriter = ::zzdds::runtime::TypedDataWriter<{[n]s}>;
             \\pub type {[n]s}DataReader = ::zzdds::runtime::TypedDataReader<{[n]s}>;
             \\
-        , .{ .n = name, .q = s.qualified_name });
+        , .{
+            .n = name,
+            .q = s.qualified_name,
+            .reg = try self.registerBody(name, "register_type_support", s.has_type_metadata),
+            .regc = try self.registerBody(name, "register_type_support_checked", s.has_type_metadata),
+        });
+    }
+
+    /// The body of `register_as`/`register_checked_as`. zidl's Rust codec
+    /// gives the type `TYPE_INFORMATION`/`TYPE_OBJECTS` exactly when the
+    /// request sets `has_type_metadata`; then a successful registration also
+    /// registers them. `_rc` can't name an IDL constant: IDL identifiers
+    /// don't start with `_`.
+    fn registerBody(self: *Generator, name: []const u8, runtime_fn: []const u8, has_type_metadata: bool) ![]const u8 {
+        if (!has_type_metadata) return std.fmt.allocPrint(self.alloc, "::zzdds::runtime::{s}::<{s}>(participant, type_name)", .{ runtime_fn, name });
+        return std.fmt.allocPrint(self.alloc,
+            \\let _rc = ::zzdds::runtime::{0s}::<{1s}>(participant, type_name);
+            \\        if _rc == ::zzdds::dcps::DDS::RETCODE_OK {{
+            \\            let _ = ::zzdds::runtime::register_type_metadata(participant, type_name, {1s}::TYPE_INFORMATION, {1s}::TYPE_OBJECTS);
+            \\        }}
+            \\        _rc
+        , .{ runtime_fn, name });
     }
 };
 
@@ -254,4 +275,36 @@ test "Rust wrappers preserve scope, split exports and typed inherited filters" {
     req.items = req.items[1..];
     try generate(alloc, req, &files);
     try std.testing.expectEqual(0, files.items.len);
+}
+
+test "Rust register also registers type metadata when the request has it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const fixture =
+        \\{"protocol_version":1,"zidl_version":"0.6.1","language":"rust","input_stem":"demo","input_path":"demo.idl",
+        \\ "options":{},"plugin_options":{},"core_files":[],"spec":{"items":[
+        \\ {"kind":"struct","name":"Described","qualified_name":"Described","has_type_metadata":true,"members":[]},
+        \\ {"kind":"struct","name":"Plain","qualified_name":"Plain","members":[]}],"type_table":{}}}
+    ;
+    var parsed = try ir.parseRequest(alloc, fixture);
+    defer parsed.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(alloc, &parsed.request, &files);
+    const src = files.items[0].content;
+    inline for (.{ "register_type_support", "register_type_support_checked" }) |runtime_fn| {
+        try std.testing.expect(std.mem.indexOf(u8, src,
+            \\type_name: &str) -> ::zzdds::dcps::DDS::ReturnCode_t {
+            \\        let _rc = ::zzdds::runtime::
+        ++ runtime_fn ++
+            \\::<Described>(participant, type_name);
+            \\        if _rc == ::zzdds::dcps::DDS::RETCODE_OK {
+            \\            let _ = ::zzdds::runtime::register_type_metadata(participant, type_name, Described::TYPE_INFORMATION, Described::TYPE_OBJECTS);
+            \\        }
+            \\        _rc
+            \\    }
+        ) != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "        ::zzdds::runtime::" ++ runtime_fn ++ "::<Plain>(participant, type_name)\n    }") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, src, "register_type_metadata("));
 }

@@ -274,12 +274,17 @@ def main() -> int:
     # Type metadata reaches zzdds, which refuses bytes that don't parse.
     check(runtime.register_type_metadata(dp_w, "PySmokeMetadata", b"\x01\x02\x03", b"\x04\x05\x06") == DDS.RETCODE_BAD_PARAMETER,
           "unparsable type metadata rejected")
+    # register also registered each type's metadata: other bytes now conflict.
+    check(runtime.register_type_metadata(dp_w, "BindingSmokeStatus", b"\x00", b"\x00") == DDS.RETCODE_PRECONDITION_NOT_MET,
+          "TypeSupport.register registers type metadata")
 
     # Conflicting ordinary TypeSupport over checked TypeSupport fails cleanly without double-free.
     check(BindingSmokeStatusTypeSupport.register_checked(dp_w, "PySmokeCheckedOnly") == DDS.RETCODE_OK,
           "checked TypeSupport registration OK")
     check(BindingSmokeStatusTypeSupport.register(dp_w, "PySmokeCheckedOnly") != DDS.RETCODE_OK,
           "ordinary TypeSupport conflict rejected cleanly")
+    check(runtime.register_type_metadata(dp_w, "PySmokeCheckedOnly", b"\x00", b"\x00") == DDS.RETCODE_PRECONDITION_NOT_MET,
+          "TypeSupport.register_checked registers type metadata")
 
     check(data_ev.wait(timeout=10.0), "zero-copy loaned sample delivered within 10s")
     check(len(received) == 2 and received[1].id == 8 and received[1].label == "zero-copy-loan",

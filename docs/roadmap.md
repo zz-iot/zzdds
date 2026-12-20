@@ -616,9 +616,9 @@ framing.
 ### DDS-XTypes v1.3 + TypeLookup
 
 TypeObject / TypeIdentifier / TypeMapping, for type-safe cross-vendor type discovery.
-Registered type metadata is announced in `PID_TYPE_INFORMATION` on writers and readers and
-served by a TypeLookup server (getTypes, getTypeDependencies). Left: generated wrappers
-registering their metadata (zidl), a TypeLookup client, and matching on type identity and
+Generated type supports register their type's metadata, which is announced in
+`PID_TYPE_INFORMATION` on writers and readers and served by a TypeLookup server (getTypes,
+getTypeDependencies). Left: a TypeLookup client, and matching on type identity and
 assignability rather than type name. A client is also the clean long-term fix for the
 keyed-instance-NIL gap above. `design/thread-model.md`.
 

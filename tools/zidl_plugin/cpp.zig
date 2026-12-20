@@ -672,6 +672,10 @@ const Generator = struct {
         try self.printI("int _rc = zzdds_register_type_support(participant, _name, {s}_compute_key_hash_from_cdr, {s}_compute_key_hash_from_cdr_key_only, {s}_get_field_from_cdr);\n", .{ c_name, c_name, c_name });
         // See c.zig: without a projection, instances keep their first sample.
         try self.printI("if (_rc == 0) (void)zzdds_set_key_projection(participant, _name, {s}_project_key_from_cdr, nullptr, nullptr);\n", .{class_name});
+        // zidl's C++ codec gives the struct `type_information`/`type_objects`
+        // static members exactly when the request sets `has_type_metadata`.
+        if (s.has_type_metadata)
+            try self.printI("if (_rc == 0) (void)zzdds_register_type_metadata(participant, _name, {0s}::type_information, sizeof {0s}::type_information, {0s}::type_objects, sizeof {0s}::type_objects);\n", .{cpp_qname});
         try self.writeI("return _rc;\n");
         try self.write("}\n\n");
 
@@ -1279,7 +1283,7 @@ test "C++ companions preserve module scope, inherited keys, filters and view hel
         \\  {"name":"label","type":{"kind":"string"}},
         \\  {"name":"wide","type":{"kind":"wstring"}},
         \\  {"name":"array","type":{"kind":"base","name":"int32"},"dimensions":[3]}]},
-        \\ {"kind":"struct","name":"Plain","qualified_name":"Plain","has_key":false,"annotations":{"is_topic":true},"members":[]},
+        \\ {"kind":"struct","name":"Plain","qualified_name":"Plain","has_key":false,"has_type_metadata":true,"annotations":{"is_topic":true},"members":[]},
         \\ {"kind":"struct","name":"App","qualified_name":"App","has_key":false,"annotations":{"is_topic":true,"extensibility":"appendable"},"members":[]}],
         \\ "type_table":{"A::Base":{"kind":"struct","name":"Base","qualified_name":"A::Base","has_key":true,
         \\ "members":[{"name":"id","type":{"kind":"base","name":"int32"},"annotations":{"is_key":true}}]}}}}
@@ -1298,6 +1302,9 @@ test "C++ companions preserve module scope, inherited keys, filters and view hel
     for ([_][]const u8{ "_v.id", "key_holder.id", "_v.count.has_value()", "static_cast<unsigned char>(_v.ch)", "ZZDDS_FILTER_KIND_F32", "ZZDDS_FILTER_KIND_F64", "_v.big.bytes", "_v.label.data()", "zidl_cdr_wchar_to_utf8", "zidl_cdr_reserve_dheader_maybe", "zidl_cdr_patch_dheader_checked", "zidl_cdr_read_mutable_dheader", "P_A_B_Child_field_index(_field, _field_len, &_fi)", "P_A_B_Child_deserialize_selected(_r, _want, &_v)", "P_A_B_Child_deserialize_selected(&_r, P_A_B_Child_KEY_FIELD_MASK, &_tmp)", "P_A_B_Child_KEY_HASH_FORCE_MD5 != 0", "_matched = false;" }) |needle|
         try std.testing.expect(std.mem.indexOf(u8, src, needle) != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "_v.array") == null);
+    // Only Plain sets has_type_metadata.
+    try std.testing.expect(std.mem.indexOf(u8, src, "if (_rc == 0) (void)zzdds_set_key_projection(participant, _name, Plain_project_key_from_cdr, nullptr, nullptr);\n    if (_rc == 0) (void)zzdds_register_type_metadata(participant, _name, ::Plain::type_information, sizeof ::Plain::type_information, ::Plain::type_objects, sizeof ::Plain::type_objects);\n    return _rc;") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "zzdds_register_type_metadata"));
 
     files.clearRetainingCapacity();
     req.options = .{ .pragma_once = true, .split_files = true, .cpp_namespace = "app" };
@@ -1305,6 +1312,7 @@ test "C++ companions preserve module scope, inherited keys, filters and view hel
     try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "#include \"demo_all.hpp\"") != null);
     try std.testing.expect(std.mem.startsWith(u8, files.items[0].content, "#pragma once"));
     try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "::app::A::B::Child") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[1].content, "sizeof ::app::Plain::type_objects);") != null);
     try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "take_view") == null);
     files.clearRetainingCapacity();
     req.options.no_typesupport = true;

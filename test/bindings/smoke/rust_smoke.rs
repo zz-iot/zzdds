@@ -317,6 +317,11 @@ fn main() {
         runtime::register_type_metadata(&dp_w, "RsSmokeMetadata", &[1, 2, 3], &[4, 5, 6]),
         DDS::RETCODE_BAD_PARAMETER
     );
+    // register also registered each type's metadata: other bytes now conflict.
+    assert_eq!(
+        runtime::register_type_metadata(&dp_w, "BindingSmokeStatus", &[0], &[0]),
+        DDS::RETCODE_PRECONDITION_NOT_MET
+    );
 
     // ── Discovery status & DiscoveryStatusListener (no broker) ───────────────
     {
@@ -673,6 +678,10 @@ fn main() {
     assert_ne!(
         BindingSmokeStatusTypeSupport::register_as(&dp_w, "RsSmokeCheckedOnly"),
         DDS::RETCODE_OK
+    );
+    assert_eq!(
+        runtime::register_type_metadata(&dp_w, "RsSmokeCheckedOnly", &[0], &[0]),
+        DDS::RETCODE_PRECONDITION_NOT_MET
     );
 
     // ── 4. Big key (>4 KiB) + Blob key projection ─────────────────────────────

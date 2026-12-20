@@ -58,6 +58,9 @@ pub const StructDecl = struct {
     base: ?[]const u8 = null,
     has_field_mask: bool = false,
     has_key: bool = false,
+    /// zidl generated TypeObject/TypeInformation constants for this struct, so
+    /// the wrapper's register call also registers them with the participant.
+    has_type_metadata: bool = false,
     annotations: TypeAnnotations = .{},
     members: []const StructMember = &.{},
 };
@@ -588,6 +591,7 @@ fn parseStruct(alloc: std.mem.Allocator, obj: std.json.ObjectMap) anyerror!Struc
         // Older generators omit the capability. Never project inherited fields.
         .has_field_mask = optBool(obj, "has_field_mask", false) and base == null and members.len > 0 and members.len <= 64,
         .has_key = optBool(obj, "has_key", false),
+        .has_type_metadata = optBool(obj, "has_type_metadata", false),
         .annotations = ann,
         .members = members,
     };

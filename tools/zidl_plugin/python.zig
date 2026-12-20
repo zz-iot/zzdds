@@ -105,6 +105,42 @@ fn emitFields(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Str
     }
 }
 
+/// `register` and `register_checked`. zidl's Python codec gives the data
+/// type `TYPE_INFORMATION`/`TYPE_OBJECTS` bytes exactly when the request sets
+/// `has_type_metadata`; then a successful registration also registers them.
+fn registerMethods(alloc: std.mem.Allocator, has_type_metadata: bool) ![]const u8 {
+    var out: Buffer = .empty;
+    for ([_][]const u8{ "register", "register_checked" }, [_][]const u8{ "register_type_support", "register_type_support_checked" }) |method, runtime_fn| {
+        try out.print(alloc,
+            \\    @classmethod
+            \\    def {s}(cls, participant: Any, type_name: str | None = None) -> int:
+            \\
+        , .{method});
+        if (has_type_metadata) {
+            try out.print(alloc,
+                \\        name = type_name if type_name is not None else cls.TYPE_NAME
+                \\        rc = _zzdds_rt.{s}(participant, name, cls)
+                \\        if rc == 0:
+                \\            _zzdds_rt.register_type_metadata(
+                \\                participant, name, cls.DATA_TYPE.TYPE_INFORMATION, cls.DATA_TYPE.TYPE_OBJECTS
+                \\            )
+                \\        return rc
+                \\
+                \\
+            , .{runtime_fn});
+        } else {
+            try out.print(alloc,
+                \\        return _zzdds_rt.{s}(
+                \\            participant, type_name if type_name is not None else cls.TYPE_NAME, cls
+                \\        )
+                \\
+                \\
+            , .{runtime_fn});
+        }
+    }
+    return out.items;
+}
+
 fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.StructDecl, out: *Buffer) !void {
     const c_name = try ir.prefixedCNameFromQualified(alloc, s.qualified_name, req.options.type_prefix);
     const py_type = try typePath(alloc, s.qualified_name, req.options.type_prefix);
@@ -135,19 +171,7 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
     try out.print(alloc,
         \\        return None
         \\
-        \\    @classmethod
-        \\    def register(cls, participant: Any, type_name: str | None = None) -> int:
-        \\        return _zzdds_rt.register_type_support(
-        \\            participant, type_name if type_name is not None else cls.TYPE_NAME, cls
-        \\        )
-        \\
-        \\    @classmethod
-        \\    def register_checked(cls, participant: Any, type_name: str | None = None) -> int:
-        \\        return _zzdds_rt.register_type_support_checked(
-        \\            participant, type_name if type_name is not None else cls.TYPE_NAME, cls
-        \\        )
-        \\
-        \\
+        \\{[reg]s}
         \\class {[cn]s}DataWriter:
         \\    XCDR1: ClassVar[int] = 1
         \\    XCDR2: ClassVar[int] = 2
@@ -512,7 +536,7 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\    def lookup_instance(self, key: {[pt]s}) -> int:
         \\        return _zzdds_rt.lookup_instance_reader_raw(self._reader, key.compute_key_hash())
         \\
-    , .{ .cn = c_name, .pt = py_type });
+    , .{ .cn = c_name, .pt = py_type, .reg = try registerMethods(alloc, s.has_type_metadata) });
     // Preserve the scoped spelling alongside the flattened wrapper names.
     if (std.mem.indexOf(u8, s.qualified_name, "::") != null) {
         inline for (.{ "TypeSupport", "DataWriter", "DataReader" }) |suffix| {
@@ -566,4 +590,42 @@ test "Python companions resolve split modules, scoped types, inherited filters a
     req.items = req.items[1..];
     try generate(alloc, req, &files);
     try std.testing.expectEqual(0, files.items.len);
+}
+
+test "Python register also registers type metadata when the request has it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const fixture =
+        \\{"protocol_version":1,"zidl_version":"0.6.1","language":"python","input_stem":"demo","input_path":"demo.idl",
+        \\ "options":{},"plugin_options":{},"core_files":["demo.py"],"spec":{"items":[
+        \\ {"kind":"struct","name":"Described","qualified_name":"Described","has_type_metadata":true,"members":[]},
+        \\ {"kind":"struct","name":"Plain","qualified_name":"Plain","members":[]}],"type_table":{}}}
+    ;
+    var parsed = try ir.parseRequest(alloc, fixture);
+    defer parsed.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(alloc, &parsed.request, &files);
+    const src = files.items[0].content;
+    inline for (.{ "register", "register_checked" }, .{ "register_type_support", "register_type_support_checked" }) |method, runtime_fn| {
+        try std.testing.expect(std.mem.indexOf(u8, src,
+            \\    @classmethod
+            \\    def
+        ++ " " ++ method ++
+            \\(cls, participant: Any, type_name: str | None = None) -> int:
+            \\        name = type_name if type_name is not None else cls.TYPE_NAME
+            \\        rc = _zzdds_rt.
+        ++ runtime_fn ++
+            \\(participant, name, cls)
+            \\        if rc == 0:
+            \\            _zzdds_rt.register_type_metadata(
+            \\                participant, name, cls.DATA_TYPE.TYPE_INFORMATION, cls.DATA_TYPE.TYPE_OBJECTS
+            \\            )
+            \\        return rc
+            \\
+        ) != null);
+    }
+    // Plain omits has_type_metadata: one call per Described method only.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, src, "register_type_metadata("));
+    try std.testing.expect(std.mem.indexOf(u8, src, "\n\n\nclass DescribedDataWriter:") != null);
 }
