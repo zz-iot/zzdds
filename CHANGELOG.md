@@ -33,6 +33,9 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   Rust content filters and reader and writer key lookups. Regenerate the
   topic wrappers with the bundled compiler and plugin to use this feature.
   Existing Rust `TopicType` implementations retain full decoding by default.
+- Generated Zig type supports can read multiple fields in one pass for
+  content filters and query conditions. Regenerate Zig wrappers to opt in.
+  Existing single-field callbacks continue to work.
 
 ## 2026-12-18
 

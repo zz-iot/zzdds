@@ -1030,3 +1030,133 @@ test "cft: TypeSupport.get_field wires cft_filter automatically: reader delivers
     try testing.expectEqualSlices(u8, &matching, first.data);
     try testing.expect(zzdds.takeRaw(dr) == null);
 }
+
+const BatchProbe = struct {
+    calls: usize = 0,
+    singles: usize = 0,
+    count: usize = 0,
+    fail: bool = false,
+
+    fn getter(self: *BatchProbe) filter.CdrFieldGetter {
+        return .{ .ctx = self, .func = single, .get_fields = batch };
+    }
+
+    fn value(name: []const u8, scratch: []u8) ?FilterValue {
+        if (std.mem.eql(u8, name, "missing")) return null;
+        if (name.len == 1) {
+            scratch[0] = name[0];
+            return .{ .string = scratch[0..1] };
+        }
+        return .{ .int = if (std.mem.eql(u8, name, "low")) 1 else if (std.mem.eql(u8, name, "high")) 3 else 2 };
+    }
+
+    fn single(ctx: *anyopaque, _: []const u8, name: []const u8, scratch: []u8) ?FilterValue {
+        const self: *BatchProbe = @ptrCast(@alignCast(ctx));
+        self.singles += 1;
+        return value(name, scratch);
+    }
+
+    fn batch(ctx: *anyopaque, _: []const u8, names: []const []const u8, results: []filter.FieldResult) bool {
+        const self: *BatchProbe = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        self.count = names.len;
+        for (names, results) |name, *result| result.value = value(name, &result.scratch);
+        return !self.fail;
+    }
+};
+
+test "cft: batch fields track expression swaps and preserve short circuit and fallback" {
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const topic = fx.dp_r.create_contentfilteredtopic("BatchPlan", fx.topic_r, "item BETWEEN low AND high AND item > %0", null);
+    defer _ = fx.dp_r.delete_contentfilteredtopic(topic);
+    const cft: *ContentFilteredTopicImpl = @ptrCast(@alignCast(topic.ptr));
+    if (cft.parsed_expr == null) return error.SkipZigTest;
+    var probe = BatchProbe{};
+    var args = [_][*:0]const u8{"1"};
+    var params = DDS.StringSeq{ ._buffer = @ptrCast(&args), ._length = 1, ._maximum = 1 };
+    try testing.expectEqual(DDS.RETCODE_OK, topic.vtable.set_expression_parameters(topic.ptr, &params));
+    try testing.expect(cft.matchCdr("", probe.getter()));
+    try testing.expectEqual(3, probe.count);
+    try testing.expectEqual(1, probe.calls);
+    args[0] = "3";
+    try testing.expectEqual(DDS.RETCODE_OK, topic.vtable.set_expression_parameters(topic.ptr, &params));
+    try testing.expect(!cft.matchCdr("", probe.getter()));
+    try testing.expectEqual(2, probe.calls);
+    try testing.expectEqual(0, probe.singles);
+
+    try testing.expectEqual(DDS.RETCODE_OK, cft.setFilterExpression("item < low AND missing = 1", null));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, cft.setFilterExpression("other =", null));
+    // A missing field on the skipped branch must not cause fail-open delivery.
+    try testing.expect(!cft.matchCdr("", probe.getter()));
+    try testing.expectEqual(3, probe.count);
+    probe.fail = true;
+    try testing.expect(!cft.matchCdr("", probe.getter()));
+    try testing.expectEqual(2, probe.singles);
+    try testing.expectEqual(4, probe.calls);
+    probe.fail = false;
+    try testing.expectEqual(DDS.RETCODE_OK, cft.setFilterExpression("item = 2 AND missing = 1", null));
+    try testing.expect(cft.matchCdr("", probe.getter()));
+    try testing.expectEqual(2, probe.count);
+    try testing.expectEqual(DDS.RETCODE_OK, cft.setFilterExpression("item = item", null));
+    try testing.expect(cft.matchCdr("", probe.getter()));
+    try testing.expectEqual(1, probe.count);
+    try testing.expectEqual(6, probe.calls);
+    // Each evaluation uses the current registration, even for the same AST.
+    var scalar = probe.getter();
+    scalar.get_fields = null;
+    try testing.expect(cft.matchCdr("", scalar));
+    try testing.expectEqual(4, probe.singles);
+    try testing.expectEqual(DDS.RETCODE_OK, cft.setFilterExpression("item > 3", null));
+    try testing.expect(!cft.matchCdr("", probe.getter()));
+    try testing.expectEqual(5, probe.singles);
+}
+
+test "filter: batch strings stay distinct across clauses, overflow stays scalar" {
+    for ([_][]const u8{
+        "a < b AND c < d AND e < f AND g < h AND a < h",
+        "a < b AND c < d AND e < f AND g < h AND a < i",
+    }, 0..) |expression, i| {
+        var plan: filter.FieldPlan = .{};
+        const node = try filter.parseWithPlan(testing.allocator, expression, &plan) orelse return error.SkipZigTest;
+        defer filter.freeAst(testing.allocator, node);
+        var probe = BatchProbe{};
+        try testing.expect(filter.evalCdr(node, &plan, &.{}, "", probe.getter()));
+        try testing.expectEqual(1 - i, probe.calls);
+        try testing.expectEqual(i * 10, probe.singles);
+    }
+}
+
+test "filter: simultaneous evaluations share only the field plan" {
+    const Worker = struct {
+        node: *const AstNode,
+        plan: *const filter.FieldPlan,
+        payload: []const u8,
+        passed: bool = false,
+
+        fn project(_: *anyopaque, payload: []const u8, _: []const []const u8, results: []filter.FieldResult) bool {
+            for (results) |*slot| {
+                slot.scratch[0] = payload[0];
+                slot.value = .{ .string = slot.scratch[0..1] };
+            }
+            return true;
+        }
+
+        fn run(self: *@This()) void {
+            const getter = filter.CdrFieldGetter{ .ctx = self, .func = valueField, .get_fields = project };
+            for (0..1000) |_| {
+                if (!filter.evalCdr(self.node, self.plan, &.{self.payload}, self.payload, getter)) return;
+            }
+            self.passed = true;
+        }
+    };
+    var plan: filter.FieldPlan = .{};
+    const node = try filter.parseWithPlan(testing.allocator, "a = %0 AND b = %0 AND a = b", &plan) orelse return error.SkipZigTest;
+    defer filter.freeAst(testing.allocator, node);
+    var left = Worker{ .node = node, .plan = &plan, .payload = "x" };
+    var right = Worker{ .node = node, .plan = &plan, .payload = "y" };
+    const worker = try std.Thread.spawn(.{}, Worker.run, .{&left});
+    right.run();
+    worker.join();
+    try testing.expect(left.passed and right.passed);
+}

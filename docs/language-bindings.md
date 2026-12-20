@@ -65,8 +65,28 @@ Both optimizations require a 64-bit field mask. Older plugin requests and
 unsupported layouts use full decoding. Checked registration still validates
 the entire sample on admission.
 
-Each lookup traverses the sample separately. The Python bridge also copies
+Each Python and Rust lookup traverses the sample separately. The Python bridge also copies
 the payload into a Python bytes object for each callback.
+
+Generated Zig wrappers use one masked read for a ContentFilteredTopic or
+QueryCondition that references several fields or repeats a field. The parser
+collects distinct names, including both comparison operands and BETWEEN bounds.
+Changing parameters reuses that list. Replacing an expression replaces the
+list with it. The active type support maps names to its own mask on each call,
+so replacing the registration cannot leave stale field indices.
+
+Zig applications can provide the optional `TypeSupport.get_fields` alongside
+`get_field`. It shares the same context and runs synchronously under the same
+locks. It can receive names from a branch the evaluator will short-circuit,
+so it must be safe to read them eagerly. Each result has its own 256-byte
+string buffer. Set an unavailable result to null and return true. Return
+false on a projection failure to retry through the single-field callback.
+Only a field the evaluator actually uses affects the outcome.
+
+The runtime reserves at most eight result slots per evaluation, with 2 KiB
+of string storage in total. Expressions with more distinct fields, a single
+field reference, or no batch callback keep the single-field path. A batch
+can cost more when the first comparison usually decides the outcome.
 
 | Backend | Companion output for `readings.idl` |
 | --- | --- |

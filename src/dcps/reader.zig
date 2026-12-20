@@ -104,25 +104,8 @@ pub const CftFilterState = struct {
     get_field_fn: filter_mod.CdrFieldGetter,
 
     pub fn matches(self: *const CftFilterState, payload: []const u8) bool {
-        var pool = filter_mod.ScratchPool{};
-        var ctx = FieldCtx{ .payload = payload, .get_fn = self.get_field_fn, .pool = &pool };
-        const accessor = filter_mod.FieldAccessor{
-            .ctx = &ctx,
-            .get = FieldCtx.get,
-        };
-        return self.cft_ptr.matchSample(accessor);
+        return self.cft_ptr.matchCdr(payload, self.get_field_fn);
     }
-
-    const FieldCtx = struct {
-        payload: []const u8,
-        get_fn: filter_mod.CdrFieldGetter,
-        pool: *filter_mod.ScratchPool,
-
-        fn get(ctx: *anyopaque, field: []const u8) ?filter_mod.FilterValue {
-            const self: *const FieldCtx = @ptrCast(@alignCast(ctx));
-            return self.get_fn.get(self.payload, field, self.pool.nextSlot());
-        }
-    };
 };
 
 /// Per-writer liveliness tracking entry.

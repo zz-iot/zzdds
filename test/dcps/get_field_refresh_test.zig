@@ -101,15 +101,25 @@ test "get_field refresh: CFT association survives a getter loss and restore" {
     var fx = try Fixture.init(alloc);
     defer fx.deinit();
 
+    const Project = struct {
+        fn batch(ctx: *anyopaque, _: []const u8, _: []const []const u8, results: []zzdds.dcps.filter.FieldResult) bool {
+            const calls: *usize = @ptrCast(@alignCast(ctx));
+            calls.* += 1;
+            for (results) |*result| result.value = .{ .int = 1 };
+            return true;
+        }
+    };
+    var calls: usize = 0;
     // Register TypeSupport with a get_field getter *before* creating the
     // reader, so cft_filter is populated right away at creation time.
     _ = fx.dpImpl().registerTypeSupport("GfrType", .{
-        .ctx = undefined,
+        .ctx = &calls,
         .compute_key_hash = noopKeyHash,
         .get_field = getFieldA,
+        .get_fields = Project.batch,
     });
 
-    const cft_dds = fx.dp_r.create_contentfilteredtopic("GfrCft", fx.topic_r, "", &DDS.StringSeq{});
+    const cft_dds = fx.dp_r.create_contentfilteredtopic("GfrCft", fx.topic_r, "x = 1 AND y = 1", &DDS.StringSeq{});
     defer _ = fx.dp_r.vtable.delete_contentfilteredtopic(fx.dp_r.ptr, cft_dds);
     const cft: *ContentFilteredTopicImpl = @ptrCast(@alignCast(cft_dds.ptr));
 
@@ -120,7 +130,10 @@ test "get_field refresh: CFT association survives a getter loss and restore" {
     try testing.expect(dr.cft_ptr == cft);
     try testing.expect(dr.cft_filter != null);
     try testing.expectEqual(&getFieldA, dr.cft_filter.?.get_field_fn.func);
+    const matched = dr.cft_filter.?.matches("");
     dr.mu.unlock();
+    try testing.expect(matched);
+    if (cft.parsed_expr != null) try testing.expectEqual(1, calls);
 
     // Replace TypeSupport with one that offers no get_field at all -- this
     // is the "type re-registered without get_field" scenario. cft_filter
@@ -152,6 +165,8 @@ test "get_field refresh: CFT association survives a getter loss and restore" {
     try testing.expect(dr.cft_filter != null);
     try testing.expect(dr.cft_filter.?.cft_ptr == cft);
     try testing.expectEqual(&getFieldB, dr.cft_filter.?.get_field_fn.func);
+    try testing.expect(dr.cft_filter.?.get_field_fn.get_fields == null);
+    if (cft.parsed_expr != null) try testing.expect(!dr.cft_filter.?.matches(""));
 }
 
 test "get_field refresh: reader created against a CFT before any TypeSupport has no cft_filter yet" {

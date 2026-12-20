@@ -87,6 +87,27 @@ test "take_view decodes a live sample in place, and its deinit ends the loan" {
 
     // Decoded in place: the string and sequences point into the loan.
     const loaned = sample.raw.data;
+    // A single projection owns the string only until the callback returns.
+    // The stored value must then point at the result slot, independent of the loan.
+    const filter = zzdds.dcps.filter;
+    var context = alloc;
+    const names = [_][]const u8{ "label", "id", "missing" };
+    var results: [names.len]filter.FieldResult = undefined;
+    const project = gen.ViewSmokeFrameTypeSupport.getFieldsFromCdr;
+    try testing.expect(project(&context, loaned, &names, &results));
+    try testing.expectEqualStrings("view smoke", results[0].value.?.string);
+    try testing.expect(within(&results[0].scratch, results[0].value.?.string));
+    try testing.expectEqual(3, results[1].value.?.uint);
+    try testing.expect(results[2].value == null);
+    // The payload sequence is not filterable. An allocator that rejects all
+    // allocations proves it is skipped even if the expression names it.
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var no_alloc = failing.allocator();
+    try testing.expect(project(&no_alloc, loaned, &.{ "id", "payload" }, results[0..2]));
+    try testing.expect(!failing.has_induced_failure);
+    try testing.expectEqual(3, results[0].value.?.uint);
+    try testing.expect(results[1].value == null);
+    try testing.expect(!project(&context, loaned[0..1], &names, &results));
     try testing.expectEqual(@as(u32, 3), sample.view.id);
     try testing.expectEqualStrings("view smoke", sample.view.label);
     try testing.expect(within(loaned, sample.view.label));
