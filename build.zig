@@ -279,8 +279,13 @@ pub fn build(b: *std.Build) void {
     // Code generation runs on the build host, even when DDS targets another OS.
     // Keep the target runtime from zidl_dep; the compiler has its own host graph.
     // Both tools also ship in the SDK and wheels. Use the host architecture's
-    // baseline CPU so users don't need the build runner's instruction set.
-    const tool_host = b.resolveTargetQuery(.{ .cpu_model = .baseline });
+    // baseline CPU (and macOS 13 deployment floor on macOS) so users don't need
+    // the build runner's instruction set or OS version.
+    var tool_host_query: std.Target.Query = .{ .cpu_model = .baseline };
+    if (builtin.os.tag == .macos) {
+        tool_host_query.os_version_min = .{ .semver = .{ .major = 13, .minor = 0, .patch = 0 } };
+    }
+    const tool_host = b.resolveTargetQuery(tool_host_query);
     const zidl_tool_dep = b.dependency("zidl", .{
         .target = tool_host,
         .optimize = optimize,
