@@ -108,6 +108,22 @@ int main(void) {
     ViewSmokeFrameDataWriter_init(&writer, dw, ZIDL_XCDR2);
     assert(ViewSmokeFrameDataWriter_write(&writer, &sample, DDS_HANDLE_NIL) == DDS_RETCODE_OK);
 
+    /* Exercise the generated batch callback through the live reader. Both
+     * queries match id. Only the first matches the projected string too. */
+    DDS_StringSeq params = { 0, 0, NULL, false };
+    DDS_QueryCondition yes = DDS_DataReader_create_querycondition(dr, DDS_ANY_SAMPLE_STATE,
+        DDS_ANY_VIEW_STATE, DDS_ANY_INSTANCE_STATE, "id = 3 AND label = 'view smoke'", &params);
+    DDS_QueryCondition no = DDS_DataReader_create_querycondition(dr, DDS_ANY_SAMPLE_STATE,
+        DDS_ANY_VIEW_STATE, DDS_ANY_INSTANCE_STATE, "id = 3 AND label = 'other'", &params);
+    assert(yes != NULL && no != NULL);
+    for (int waited = 0; !DDS_QueryCondition_get_trigger_value(yes); waited += POLL_MS) {
+        assert(waited < TIMEOUT_MS);
+        sleep_ms(POLL_MS);
+    }
+    assert(!DDS_QueryCondition_get_trigger_value(no));
+    assert(DDS_DataReader_delete_readcondition(dr, DDS_QueryCondition_as_DDS_ReadCondition(yes)) == DDS_RETCODE_OK);
+    assert(DDS_DataReader_delete_readcondition(dr, DDS_QueryCondition_as_DDS_ReadCondition(no)) == DDS_RETCODE_OK);
+
     ViewSmokeFrameDataReader reader;
     ViewSmokeFrameDataReader_init(&reader, dr);
     ViewSmokeFrameView view;

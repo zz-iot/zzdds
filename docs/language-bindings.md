@@ -68,7 +68,7 @@ the entire sample on admission.
 Each Python and Rust lookup traverses the sample separately. The Python bridge also copies
 the payload into a Python bytes object for each callback.
 
-Generated Zig wrappers use one masked read for a ContentFilteredTopic or
+Generated C, C++ and Zig wrappers use one masked read for a ContentFilteredTopic or
 QueryCondition that references several fields or repeats a field. The parser
 collects distinct names, including both comparison operands and BETWEEN bounds.
 Changing parameters reuses that list. Replacing an expression replaces the
@@ -82,6 +82,17 @@ so it must be safe to read them eagerly. Each result has its own 256-byte
 string buffer. Set an unavailable result to null and return true. Return
 false on a projection failure to retry through the single-field callback.
 Only a field the evaluator actually uses affects the outcome.
+
+The C ABI adds a `_batch` variant of each type support registration function
+in `zzdds_c.h`. The original entry points keep their signatures and use
+single-field evaluation. For example, `zzdds_register_type_support_batch`
+accepts both `zzdds_get_field_from_cdr_fn` and `zzdds_get_fields_from_cdr_fn`.
+The batch callback receives an array of `zzdds_filter_field` entries and
+the registration context, or NULL for a registration without a context.
+Each entry starts with `ZZDDS_FILTER_KIND_MISSING`. Copy string bytes into
+that entry's scratch buffer and set the value's pointer to the start of
+the buffer. Return false to discard all batch results and retry individual
+fields. Checked registration still validates the complete sample separately.
 
 The runtime reserves at most eight result slots per evaluation, with 2 KiB
 of string storage in total. Expressions with more distinct fields, a single

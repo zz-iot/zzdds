@@ -31,6 +31,30 @@ int main(void) {
     assert(decoded.count == sample.count);
     assert(strcmp(decoded.label, sample.label) == 0);
 
+    uint8_t text[32];
+    zzdds_filter_field fields[4];
+    memset(fields, 0, sizeof(fields));
+    fields[0].name = "label";
+    fields[0].name_len = 5;
+    fields[0].scratch = text;
+    fields[0].scratch_len = sizeof(text);
+    fields[1].name = "missing";
+    fields[1].name_len = 7;
+    fields[2].name = "count";
+    fields[2].name_len = 5;
+    fields[3] = fields[0];
+    fields[3].scratch_len = 1;
+    zzdds_get_fields_from_cdr_fn project = BindingSmokeStatus_get_fields_from_cdr;
+    assert(project(NULL, buffer, writer.len, fields, 4));
+    assert(fields[0].value.kind == ZZDDS_FILTER_KIND_STRING);
+    assert(fields[0].value.s_ptr == text);
+    assert(fields[0].value.s_len == sizeof("c-smoke") - 1);
+    assert(memcmp(text, "c-smoke", fields[0].value.s_len) == 0);
+    assert(fields[1].value.kind == ZZDDS_FILTER_KIND_MISSING);
+    assert(fields[2].value.kind == ZZDDS_FILTER_KIND_U64 && fields[2].value.u == sample.count);
+    assert(fields[3].value.kind == ZZDDS_FILTER_KIND_MISSING);
+    assert(!project(NULL, buffer, 1, fields, 4));
+
     uint8_t from_struct[16];
     uint8_t from_cdr[16];
     check(BindingSmokeStatus_compute_key_hash(&sample, from_struct));

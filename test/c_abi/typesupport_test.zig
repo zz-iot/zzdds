@@ -731,6 +731,12 @@ test "checked field getter contexts retain independent DataReader ownership" {
             out.* = .{ .kind = 1, .i = 42 };
             return true;
         }
+        fn batch(ctx: ?*anyopaque, _: [*]const u8, _: usize, fields: [*]c_abi_ts.ZzddsFilterField, count: usize) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.destroyed != 0 or count != 1) return false;
+            fields[0].value = .{ .kind = 1, .i = 42 };
+            return true;
+        }
         fn destroy(ctx: ?*anyopaque) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.destroyed += 1;
@@ -740,7 +746,7 @@ test "checked field getter contexts retain independent DataReader ownership" {
     var fx = try Fixture.init(testing.allocator);
     var live = true;
     defer if (live) fx.deinit();
-    try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked_ctx(fx.dp_boxed, "CheckedField", State.process, 1, State.field, &state, State.destroy));
+    try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked_ctx_batch(fx.dp_boxed, "CheckedField", State.process, 1, State.field, State.batch, &state, State.destroy));
     const topic = fx.dp.create_topic("CheckedFieldTopic", "CheckedField", .{}, null, 0);
     const sub = fx.dp.create_subscriber(.{}, null, 0);
     const td = @as(*zzdds.dcps.TopicImpl, @ptrCast(@alignCast(topic.ptr))).toTopicDescription();
@@ -755,6 +761,9 @@ test "checked field getter contexts retain independent DataReader ownership" {
     try testing.expectEqual(@as(usize, 0), state.destroyed);
     var scratch: [1]u8 = undefined;
     try testing.expectEqual(@as(i64, 42), getter.get(&.{}, "field", &scratch).?.int);
+    var results: [1]zzdds.dcps.filter.FieldResult = undefined;
+    try testing.expect(getter.get_fields.?(getter.ctx, "", &.{"field"}, &results));
+    try testing.expectEqual(42, results[0].value.?.int);
     getter.release.?(getter.ctx);
     try testing.expectEqual(@as(usize, 1), state.destroyed);
 }
@@ -828,4 +837,73 @@ test "c_abi ZzddsFilterValue.toZig maps all six kinds" {
 
     const bad_val: c_abi_ts.ZzddsFilterValue = .{ .kind = 99 };
     try testing.expect(bad_val.toZig() == null);
+}
+
+const BatchState = struct {
+    calls: usize = 0,
+
+    fn scalar(_: ?*anyopaque, p: [*]const u8, n: usize, name: [*]const u8, len: usize, out: *c_abi_ts.ZzddsFilterValue, scratch: [*]u8, cap: usize) callconv(.c) bool {
+        return stubGetFieldFromCdr(p, n, name, len, out, scratch, cap);
+    }
+
+    fn project(ctx: ?*anyopaque, p: [*]const u8, n: usize, fields: [*]c_abi_ts.ZzddsFilterField, count: usize) callconv(.c) bool {
+        if (ctx) |ptr| {
+            const state: *BatchState = @ptrCast(@alignCast(ptr));
+            state.calls += 1;
+        }
+        if (n == 0) return false;
+        for (fields[0..count]) |*field| {
+            if (field.value.kind != -1) return false;
+            const name = field.name[0..field.name_len];
+            if (std.mem.eql(u8, name, "foreign")) {
+                field.value = .{ .kind = 0, .s_ptr = fields[0].scratch, .s_len = 1 };
+            } else if (std.mem.eql(u8, name, "long")) {
+                field.value = .{ .kind = 0, .s_ptr = field.scratch, .s_len = field.scratch_len + 1 };
+            } else {
+                _ = stubGetFieldFromCdr(p, n, field.name, field.name_len, &field.value, field.scratch, field.scratch_len);
+            }
+        }
+        return true;
+    }
+};
+
+test "batch registration preserves scalar fallback, context and independent string storage" {
+    var state = BatchState{};
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const ts = c_abi_ts;
+    const handle = fx.dp_boxed;
+    try testing.expectEqual(0, ts.zzdds_register_type_support_batch(handle, "Plain", null, null, stubGetFieldFromCdr, BatchState.project));
+    try testing.expectEqual(0, ts.zzdds_register_type_support_ctx_batch(handle, "Ctx", null, null, BatchState.scalar, BatchState.project, &state, null));
+    try testing.expectEqual(0, ts.zzdds_register_type_support_checked_batch(handle, "CheckedBatch", checkedSample, 1, stubGetFieldFromCdr, BatchState.project));
+    // Identical repeats are idempotent. A change to only the batch callback conflicts.
+    try testing.expectEqual(0, ts.zzdds_register_type_support_checked_batch(handle, "CheckedBatch", checkedSample, 1, stubGetFieldFromCdr, BatchState.project));
+    try testing.expectEqual(-1, ts.zzdds_register_type_support_checked(handle, "CheckedBatch", checkedSample, 1, stubGetFieldFromCdr));
+    for ([_][]const u8{ "Plain", "Ctx", "CheckedBatch" }) |name| {
+        const support = fx.impl().type_support_registry.get(name).?;
+        const get = support.get_fields.?;
+        const names = [_][]const u8{ "name", "x", "foreign", "long", "absent" };
+        var slots: [names.len]zzdds.dcps.filter.FieldResult = undefined;
+        try testing.expect(get(support.ctx, &.{ 0, 7, 0, 0, 42 }, &names, &slots));
+        try testing.expectEqualStrings("RED", slots[0].value.?.string);
+        try testing.expectEqual(42, slots[1].value.?.int);
+        for (slots[2..]) |slot| try testing.expect(slot.value == null);
+        try testing.expect(!get(support.ctx, "", &names, &slots));
+        try testing.expect(!get(support.ctx, "", &names, slots[0..1]));
+    }
+    try testing.expectEqual(2, state.calls);
+    try testing.expectEqual(0, ts.zzdds_register_type_support(handle, "Plain", null, null, stubGetFieldFromCdr));
+    try testing.expect(fx.impl().type_support_registry.get("Plain").?.get_fields == null);
+}
+
+test "a batch callback requires a scalar getter on all registration paths" {
+    const ts = c_abi_ts;
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const h = fx.dp_boxed;
+    try testing.expectEqual(-1, ts.zzdds_register_type_support_batch(h, "Bad", null, null, null, BatchState.project));
+    try testing.expectEqual(-1, ts.zzdds_register_type_support_ctx_batch(h, "Bad", null, null, null, BatchState.project, null, null));
+    try testing.expectEqual(-1, ts.zzdds_register_type_support_checked_batch(h, "Bad", checkedSample, 0, null, BatchState.project));
+    try testing.expectEqual(-1, ts.zzdds_register_type_support_checked_ctx_batch(h, "Bad", CheckedContext.process, 0, null, BatchState.project, null, null));
+    try testing.expect(!fx.impl().type_support_registry.contains("Bad"));
 }

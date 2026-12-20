@@ -81,6 +81,29 @@ typedef bool (*zzdds_get_field_from_cdr_ctx_fn)(
     uint8_t *scratch, size_t scratch_len
 );
 
+/* One request and result for a synchronous batch lookup. Only value and
+ * the contents of scratch are writable. Names are length-delimited. All
+ * pointers are borrowed for the call. A nonempty string must start at this
+ * field's scratch pointer and fit in scratch_len bytes. */
+#define ZZDDS_FILTER_KIND_MISSING (-1)
+typedef struct zzdds_filter_field {
+    const char *name;
+    size_t name_len;
+    uint8_t *scratch;
+    size_t scratch_len;
+    zzdds_filter_value value;
+} zzdds_filter_field;
+
+/* Called once with distinct names in expression order, including names that
+ * may be short-circuited. Use the same ctx as the scalar callback (NULL for
+ * registrations without ctx). Leave unavailable values at their initial
+ * MISSING kind. Return true on success, false to discard all results and
+ * retry scalar evaluation. The callback must be safe to call eagerly. */
+typedef bool (*zzdds_get_fields_from_cdr_fn)(
+    void *ctx, const uint8_t *payload, size_t payload_len,
+    zzdds_filter_field *fields, size_t count
+);
+
 /**
  * Function pointer type for zzdds_waitset_attach_condition_with_release's
  * release_fn parameter — same shape as a listener struct's
@@ -317,6 +340,24 @@ int zzdds_register_type_support_checked(DDS_DomainParticipant, const char *, zzd
  * registration with the same ctx does not transfer/release it a second time.
  * On failure the caller retains ctx. Cleanup waits for endpoint processor and field-getter pins. */
 int zzdds_register_type_support_checked_ctx(DDS_DomainParticipant, const char *, zzdds_process_sample_ctx_fn, int has_key, zzdds_get_field_from_cdr_ctx_fn, void *ctx, void (*ctx_deinit)(void *));
+
+/* Additive variants of the four registrations above with the same context
+ * ownership and admission rules. A non-NULL batch callback requires the
+ * scalar callback for fallback. Checked registration identity includes both. */
+int zzdds_register_type_support_batch(
+    DDS_DomainParticipant, const char *, zzdds_compute_key_hash_fn,
+    zzdds_compute_key_hash_fn, zzdds_get_field_from_cdr_fn, zzdds_get_fields_from_cdr_fn);
+int zzdds_register_type_support_ctx_batch(
+    DDS_DomainParticipant, const char *, zzdds_compute_key_hash_ctx_fn,
+    zzdds_compute_key_hash_ctx_fn, zzdds_get_field_from_cdr_ctx_fn,
+    zzdds_get_fields_from_cdr_fn, void *ctx, void (*ctx_deinit)(void *));
+int zzdds_register_type_support_checked_batch(
+    DDS_DomainParticipant, const char *, zzdds_process_sample_fn, int has_key,
+    zzdds_get_field_from_cdr_fn, zzdds_get_fields_from_cdr_fn);
+int zzdds_register_type_support_checked_ctx_batch(
+    DDS_DomainParticipant, const char *, zzdds_process_sample_ctx_fn, int has_key,
+    zzdds_get_field_from_cdr_ctx_fn, zzdds_get_fields_from_cdr_fn,
+    void *ctx, void (*ctx_deinit)(void *));
 
 /* register_instance: the handle of the key hash's instance, registering it if
  * it is not; 0 (DDS_HANDLE_NIL) if it cannot be. key_cdr[0..key_cdr_len], the

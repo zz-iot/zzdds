@@ -82,7 +82,7 @@ pub const BatchGetter = *const fn (
 /// Borrows names from the expression just like the AST. Keep at most 2 KiB
 /// of string scratch per batch. Wider expressions use scalar evaluation.
 pub const FieldPlan = struct {
-    const capacity = 8;
+    pub const capacity = 8;
     names: [capacity][]const u8 = undefined,
     len: usize = 0,
     repeated: bool = false,
