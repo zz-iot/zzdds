@@ -396,6 +396,14 @@ fn emitSource(
                 \\
             else
                 "    (void)_w;\n";
+            const app_dheader_read = if (appendable)
+                \\    if (_r->xcdr_version == ZIDL_XCDR2) {
+                \\        size_t _end;
+                \\        return zidl_cdr_read_mutable_dheader(_r, &_end);
+                \\    }
+                \\
+            else
+                "    (void)_r;\n";
             try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
                 \\static int {[c]s}_zzdds_compute_key_hash(const {[c]s} *_v, uint8_t _hash[16]) {{
                 \\    (void)_v;
@@ -421,50 +429,87 @@ fn emitSource(
                 \\}}
                 \\
                 \\static int {[c]s}_zzdds_deserialize_key(ZidlCdrReader *_r, {[c]s} *_v) {{
-                \\    (void)_r; (void)_v;
-                \\    return ZIDL_CDR_OK;
+                \\    (void)_v;
+                \\{[adhr]s}    return ZIDL_CDR_OK;
                 \\}}
                 \\
                 \\
-            , .{ .c = c_name, .adh = app_dh }));
+            , .{ .c = c_name, .adh = app_dh, .adhr = app_dheader_read }));
         }
 
         // get_field_from_cdr
-        const free_v = if (has_free)
-            try std.fmt.allocPrint(alloc, "    {s}_free(&_v);\n", .{c_name})
-        else
-            "";
-        const free_v_err = if (has_free)
-            try std.fmt.allocPrint(alloc, "    if (_rc) {{ {s}_free(&_v); return false; }}\n", .{c_name})
-        else
-            "    if (_rc) return false;\n";
         try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
             \\bool {[c]s}_get_field_from_cdr(const uint8_t *_payload, size_t _payload_len, const char *_field, size_t _field_len, zzdds_filter_value *_out, uint8_t *_scratch, size_t _scratch_len) {{
             \\    (void)_field; (void)_field_len; (void)_out; (void)_scratch; (void)_scratch_len;
             \\    ZidlCdrReader _r_data;
             \\    int _rc = zidl_cdr_reader_init(&_r_data, _payload, _payload_len);
             \\    if (_rc) return false;
+            \\    uint32_t _fi = 0;
+            \\    const uint64_t _want = {[c]s}_field_index(_field, _field_len, &_fi) ? ((uint64_t)1 << _fi) : 0;
             \\    {[c]s} _v;
             \\    memset(&_v, 0, sizeof(_v));
-            \\    _rc = {[c]s}_deserialize(&_r_data, &_v);
-            \\{[fe]s}    bool _matched = false;
+            \\    _rc = {[c]s}_deserialize_selected(&_r_data, _want, &_v);
+            \\    if (_rc) {{ {[c]s}_deinit_selected(&_v, _want); return false; }}
+            \\    bool _matched = false;
             \\
-        , .{ .c = c_name, .fe = free_v_err }));
+        , .{ .c = c_name }));
         var first = true;
         try appendCFilterBranches(alloc, req, s, "", &first, &out);
         if (!first) try out.appendSlice(alloc, "    }\n");
         try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
-            \\{[fv]s}    return _matched;
+            \\    {[c]s}_deinit_selected(&_v, _want);
+            \\    return _matched;
             \\}}
             \\
             \\
-        , .{ .fv = free_v }));
+        , .{ .c = c_name }));
 
         // Payload + key_cdr + project_key_from_cdr
-        const free_tmp = if (has_free)
-            try std.fmt.allocPrint(alloc, "    {s}_free(&_tmp);\n", .{c_name})
+        const deinit_tmp_key = try std.fmt.allocPrint(alloc, "    {s}_deinit_selected(&_tmp, {s}_KEY_FIELD_MASK);\n", .{ c_name, c_name });
+        const project_body = if (s.has_key)
+            try std.fmt.allocPrint(alloc,
+                \\    {[c]s} _tmp;
+                \\    memset(&_tmp, 0, sizeof(_tmp));
+                \\    ZidlCdrReader _r;
+                \\    if (zidl_cdr_reader_init(&_r, sample, sample_len) == 0 && {[c]s}_deserialize_selected(&_r, {[c]s}_KEY_FIELD_MASK, &_tmp) == 0) {{
+                \\        const int _version = _r.xcdr_version == ZIDL_XCDR2 ? ZIDL_XCDR2 : ZIDL_XCDR1;
+                \\        {[c]s}_Payload _p = {{ &_tmp, 1 }};
+                \\        ZidlCdrWriter _w;
+                \\        zidl_cdr_writer_init_counting(&_w, _version);
+                \\        if ({[c]s}_payload(&_w, &_p) == 0) {{
+                \\            const size_t _len = _w.len;
+                \\            *out_len = _len;
+                \\            if (_len > out_size) {{
+                \\                _rc = DDS_RETCODE_PRECONDITION_NOT_MET;
+                \\            }} else {{
+                \\                zidl_cdr_writer_init_fixed(&_w, out, _len, _version);
+                \\                if ({[c]s}_payload(&_w, &_p) == 0 && _w.len == _len) _rc = DDS_RETCODE_OK;
+                \\            }}
+                \\        }}
+                \\    }}
+                \\{[dt]s}
+            , .{ .c = c_name, .dt = deinit_tmp_key })
         else
-            "";
+            try std.fmt.allocPrint(alloc,
+                \\    ZidlCdrReader _r;
+                \\    if (zidl_cdr_reader_init(&_r, sample, sample_len) == 0) {{
+                \\        const int _version = _r.xcdr_version == ZIDL_XCDR2 ? ZIDL_XCDR2 : ZIDL_XCDR1;
+                \\        {[c]s}_Payload _p = {{ NULL, 1 }};
+                \\        ZidlCdrWriter _w;
+                \\        zidl_cdr_writer_init_counting(&_w, _version);
+                \\        if ({[c]s}_payload(&_w, &_p) == 0) {{
+                \\            const size_t _len = _w.len;
+                \\            *out_len = _len;
+                \\            if (_len > out_size) {{
+                \\                _rc = DDS_RETCODE_PRECONDITION_NOT_MET;
+                \\            }} else {{
+                \\                zidl_cdr_writer_init_fixed(&_w, out, _len, _version);
+                \\                if ({[c]s}_payload(&_w, &_p) == 0 && _w.len == _len) _rc = DDS_RETCODE_OK;
+                \\            }}
+                \\        }}
+                \\    }}
+                \\
+            , .{ .c = c_name });
         try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
             \\typedef struct {{ const {[c]s} *value; int key_only; }} {[c]s}_Payload;
             \\static int {[c]s}_payload(ZidlCdrWriter *_w, const void *_ctx) {{
@@ -482,26 +527,7 @@ fn emitSource(
             \\static DDS_ReturnCode_t {[c]s}_project_key_from_cdr(void *ctx, const uint8_t *sample, size_t sample_len, uint8_t *out, size_t out_size, size_t *out_len) {{
             \\    (void)ctx;
             \\    DDS_ReturnCode_t _rc = DDS_RETCODE_ERROR;
-            \\    {[c]s} _tmp;
-            \\    memset(&_tmp, 0, sizeof(_tmp));
-            \\    ZidlCdrReader _r;
-            \\    if (zidl_cdr_reader_init(&_r, sample, sample_len) == 0 && {[c]s}_deserialize(&_r, &_tmp) == 0) {{
-            \\        const int _version = _r.xcdr_version == ZIDL_XCDR2 ? ZIDL_XCDR2 : ZIDL_XCDR1;
-            \\        {[c]s}_Payload _p = {{ &_tmp, 1 }};
-            \\        ZidlCdrWriter _w;
-            \\        zidl_cdr_writer_init_counting(&_w, _version);
-            \\        if ({[c]s}_payload(&_w, &_p) == 0) {{
-            \\            const size_t _len = _w.len;
-            \\            *out_len = _len;
-            \\            if (_len > out_size) {{
-            \\                _rc = DDS_RETCODE_PRECONDITION_NOT_MET;
-            \\            }} else {{
-            \\                zidl_cdr_writer_init_fixed(&_w, out, _len, _version);
-            \\                if ({[c]s}_payload(&_w, &_p) == 0 && _w.len == _len) _rc = DDS_RETCODE_OK;
-            \\            }}
-            \\        }}
-            \\    }}
-            \\{[ft]s}    return _rc;
+            \\{[pb]s}    return _rc;
             \\}}
             \\
             \\int {[c]s}TypeSupport_register(DDS_DomainParticipant participant, const char *type_name) {{
@@ -516,7 +542,7 @@ fn emitSource(
             .c = c_name,
             .enc = encap,
             .sk = ser_key_fn,
-            .ft = free_tmp,
+            .pb = project_body,
             .qn = s.qualified_name,
             .khc = kh_cdr_fn,
             .khko = kh_ko_fn,
@@ -626,11 +652,11 @@ fn emitSource(
             \\        {[c]s} _tmp;
             \\        memset(&_tmp, 0, sizeof(_tmp));
             \\        ZidlCdrReader _r;
-            \\        if (zidl_cdr_reader_init(&_r, _buf, _len) != 0 || (_key_only ? {[dk]s}(&_r, &_tmp) : {[c]s}_deserialize(&_r, &_tmp)) != 0)
+            \\        if (zidl_cdr_reader_init(&_r, _buf, _len) != 0 || (_key_only ? {[dk]s}(&_r, &_tmp) : {[c]s}_deserialize_selected(&_r, {[c]s}_KEY_FIELD_MASK, &_tmp)) != 0)
             \\            _rc = DDS_RETCODE_ERROR;
             \\        else
             \\            {[c]s}_swap_key_fields(key_holder, &_tmp);
-            \\{[ft]s}    }}
+            \\    {[ft]s}    }}
             \\    if (_buf != _stack) zidl_cdr_free(_buf, _cap);
             \\    return _rc;
             \\}}
@@ -642,7 +668,7 @@ fn emitSource(
             \\}}
             \\
             \\
-        , .{ .c = c_name, .dk = deser_key_fn, .ft = free_tmp, .kh = kh_fn }));
+        , .{ .c = c_name, .dk = deser_key_fn, .ft = deinit_tmp_key, .kh = kh_fn }));
 
         // DataReader
         const batch_zero = if (has_free)
@@ -732,11 +758,11 @@ fn emitSource(
             \\        {[c]s} _tmp;
             \\        memset(&_tmp, 0, sizeof(_tmp));
             \\        ZidlCdrReader _r;
-            \\        if (zidl_cdr_reader_init(&_r, _buf, _len) != 0 || (_key_only ? {[dk]s}(&_r, &_tmp) : {[c]s}_deserialize(&_r, &_tmp)) != 0)
+            \\        if (zidl_cdr_reader_init(&_r, _buf, _len) != 0 || (_key_only ? {[dk]s}(&_r, &_tmp) : {[c]s}_deserialize_selected(&_r, {[c]s}_KEY_FIELD_MASK, &_tmp)) != 0)
             \\            _rc = DDS_RETCODE_ERROR;
             \\        else
             \\            {[c]s}_swap_key_fields(key_holder, &_tmp);
-            \\{[ft]s}    }}
+            \\    {[ft]s}    }}
             \\    if (_buf != _stack) zidl_cdr_free(_buf, _cap);
             \\    return _rc;
             \\}}
@@ -873,7 +899,7 @@ fn emitSource(
             \\}}
             \\
             \\
-        , .{ .c = c_name, .dk = deser_key_fn, .ft = free_tmp, .kh = kh_fn, .bz = batch_zero, .bfe = batch_free_err }));
+        , .{ .c = c_name, .dk = deser_key_fn, .ft = deinit_tmp_key, .kh = kh_fn, .bz = batch_zero, .bfe = batch_free_err }));
 
         if (req.options.generate_views) {
             const builder_kh_body = if (s.has_key)
@@ -881,9 +907,9 @@ fn emitSource(
                     \\    ZidlCdrKeyHash _h;
                     \\    zidl_cdr_key_hash_init(&_h);
                     \\    int _rc = {s}Builder_serialize_key_holder(&_h.writer, _v);
-                    \\    if (!_rc) zidl_cdr_key_hash_finish(&_h, {s}, _hash);
+                    \\    if (!_rc) zidl_cdr_key_hash_finish(&_h, {s}_KEY_HASH_FORCE_MD5 != 0, _hash);
                     \\    return _rc;
-                , .{ c_name, if (ir.forceMd5(&req.type_table, s)) "true" else "false" })
+                , .{ c_name, c_name })
             else
                 \\    (void)_v;
                 \\    memset(_hash, 0, 16);
@@ -1023,6 +1049,14 @@ test "c emitter generates companion header and source for keyed, keyless, and vi
         \\        "members": [
         \\          { "name": "x", "type": { "kind": "base", "name": "int32" }, "resolved_type": { "kind": "base", "name": "int32" }, "dimensions": [], "annotations": { "is_key": false, "is_optional": false, "member_id": 0 } }
         \\        ]
+        \\      },
+        \\      {
+        \\        "kind": "struct",
+        \\        "name": "KeylessFinal",
+        \\        "qualified_name": "KeylessFinal",
+        \\        "has_key": false,
+        \\        "annotations": { "extensibility": "final", "is_topic": true, "is_nested": false },
+        \\        "members": []
         \\      }
         \\    ],
         \\    "type_table": {
@@ -1061,10 +1095,15 @@ test "c emitter generates companion header and source for keyed, keyless, and vi
 
     const src = files.items[1].content;
     try std.testing.expect(std.mem.indexOf(u8, src, "ZZDDS_FILTER_KIND_F128") != null);
-    try std.testing.expect(std.mem.indexOf(u8, src, "PfxMod_Keyed_free(&_v);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "PfxMod_Keyed_field_index(_field, _field_len, &_fi)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "PfxMod_Keyed_deserialize_selected(&_r_data, _want, &_v)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "PfxMod_Keyed_deinit_selected(&_v, _want);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "PfxMod_Keyed_deserialize_selected(&_r, PfxMod_Keyed_KEY_FIELD_MASK, &_tmp)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "PfxMod_Keyed_KEY_HASH_FORCE_MD5 != 0") != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "PfxKeyless_zzdds_serialize_key(") != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "zidl_cdr_reserve_dheader_maybe") != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "zidl_cdr_patch_dheader_checked") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "zidl_cdr_read_mutable_dheader(_r, &_end)") != null);
 
     // pragma_once + no_typesupport paths.
     var req2 = parsed.request;

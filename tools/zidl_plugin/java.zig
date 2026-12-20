@@ -301,29 +301,18 @@ fn emitTypeSupport(
         , .{ .x2 = xcdr2_id, .adh = app_dheader }));
     }
 
-    // getFieldFromCdr: uses deserializeSelected on keyed structs (where core zidl
-    // emits fieldIndex + deserializeSelected), and deserializeFrom on keyless structs.
-    try out.appendSlice(alloc,
-        \\    public static Object getFieldFromCdr(byte[] _payload, String _field) {
+    // getFieldFromCdr: uses fieldIndex + deserializeSelected on all topic structs.
+    try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
+        \\    public static Object getFieldFromCdr(byte[] _payload, String _field) {{
         \\        io.zidl.cdr.Cdr.requireApi(2);
         \\        java.nio.ByteBuffer _buf = java.nio.ByteBuffer.wrap(_payload).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         \\        int _xcdrVersion = io.zidl.cdr.Cdr.detectXcdr(_payload);
         \\        _buf.position(4);
+        \\        int _fi = {[t]s}.fieldIndex(_field);
+        \\        {[t]s} _obj = {[t]s}.deserializeSelected(_buf, 4, _xcdrVersion, _fi < 0 ? 0L : (1L << _fi));
+        \\        switch (_field) {{
         \\
-    );
-    if (s.has_key) {
-        try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
-            \\        int _fi = {[t]s}.fieldIndex(_field);
-            \\        {[t]s} _obj = {[t]s}.deserializeSelected(_buf, 4, _xcdrVersion, _fi < 0 ? 0L : (1L << _fi));
-            \\
-        , .{ .t = type_java }));
-    } else {
-        try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
-            \\        {[t]s} _obj = {[t]s}.deserializeFrom(_buf, 4, _xcdrVersion);
-            \\
-        , .{ .t = type_java }));
-    }
-    try out.appendSlice(alloc, "        switch (_field) {\n");
+    , .{ .t = type_java }));
     try appendFilterCases(alloc, req, s, &out);
     try out.appendSlice(alloc,
         \\            default: return null;
@@ -811,6 +800,8 @@ test "java emitter generates TypeSupport, DataWriter, DataReader for keyed and k
     try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "case \"ld\": return _obj.get_ld();") != null);
     try std.testing.expectEqualStrings("KeylessTypeSupport.java", files.items[3].path);
     try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "return new byte[16];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "Keyless.fieldIndex(_field)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "Keyless.deserializeSelected(_buf, 4, _xcdrVersion, _fi < 0 ? 0L : (1L << _fi))") != null);
 }
 
 test "java emitter covers all filter types, optionals, inheritance, modules, and options" {
