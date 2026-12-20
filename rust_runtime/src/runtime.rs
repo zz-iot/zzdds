@@ -248,6 +248,10 @@ pub trait TopicType: Sized + Default + 'static {
     fn serialize<O: CdrOutput>(&self, w: &mut CdrWriter<O>) -> zidl_cdr::Result<()>;
     fn deserialize(r: &mut CdrReader<'_>) -> zidl_cdr::Result<Self>;
     fn serialize_key<O: CdrOutput>(&self, w: &mut CdrWriter<O>) -> zidl_cdr::Result<()>;
+    /// Decode the keys of a full sample. Only key fields of the result are used.
+    fn deserialize_keys_from_sample(r: &mut CdrReader<'_>) -> zidl_cdr::Result<Self> {
+        Self::deserialize(r)
+    }
     fn deserialize_key(r: &mut CdrReader<'_>) -> zidl_cdr::Result<Self>;
     fn copy_key_fields_from(&mut self, other: &Self);
     fn compute_key_hash(&self) -> zidl_cdr::Result<[u8; 16]>;
@@ -1440,7 +1444,7 @@ impl<T: TopicType> TypedDataWriter<T> {
         let decoded = if key_only {
             T::deserialize_key(&mut r)
         } else {
-            T::deserialize(&mut r)
+            T::deserialize_keys_from_sample(&mut r)
         };
         match decoded {
             Ok(val) => {
@@ -1845,7 +1849,7 @@ impl<T: TopicType> TypedDataReader<T> {
         let decoded = if key_only {
             T::deserialize_key(&mut r)
         } else {
-            T::deserialize(&mut r)
+            T::deserialize_keys_from_sample(&mut r)
         };
         match decoded {
             Ok(val) => {

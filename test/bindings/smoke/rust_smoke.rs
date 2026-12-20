@@ -460,8 +460,7 @@ fn main() {
         count: 100,
         label: "zero-copy-loan".into(),
     };
-    // Exercise the companion trait directly even while the pinned core
-    // also has an inherent get_field_from_cdr method.
+    // Exercise the companion trait directly for both encodings.
     for version in [XcdrVersion::Xcdr1, XcdrVersion::Xcdr2] {
         let payload = sample2.to_cdr(version, ByteOrder::Little).unwrap();
         let field = |name| <BindingSmokeStatus as runtime::TopicType>::get_field_from_cdr(&payload, name);
@@ -469,6 +468,19 @@ fn main() {
         assert_eq!(field("label").unwrap(), Some(FilterFieldValue::String(sample2.label.clone())));
         assert_eq!(field("missing").unwrap(), None);
         assert!(<BindingSmokeStatus as runtime::TopicType>::get_field_from_cdr(&payload[..1], "id").is_err());
+        // Invalid UTF-8 is skippable for projection, but never for admission.
+        let mut bad = payload.clone();
+        let label = sample2.label.as_bytes();
+        let pos = bad.windows(label.len()).position(|w| w == label).unwrap();
+        bad[pos] = 0xff;
+        type Status = BindingSmokeStatus;
+        assert_eq!(<Status as runtime::TopicType>::get_field_from_cdr(&bad, "id").unwrap(),
+                   Some(FilterFieldValue::Uint(8)));
+        assert!(<Status as runtime::TopicType>::get_field_from_cdr(&bad, "label").is_err());
+        assert!(<Status as runtime::TopicType>::process_sample_from_cdr(&bad, false).is_err());
+        let mut reader = CdrReader::from_bytes(&bad).unwrap();
+        let keys = <Status as runtime::TopicType>::deserialize_keys_from_sample(&mut reader).unwrap();
+        assert_eq!((keys.id, keys.count, keys.label.as_str()), (8, 0, ""));
     }
     let exact_len = sample2.cdr_size(XcdrVersion::Xcdr1, ByteOrder::Little).unwrap();
     let mut loan = runtime::loan_raw(&raw_writer, exact_len).expect("loan_raw");
@@ -694,6 +706,11 @@ fn main() {
         id: 55,
         data: blob_data,
     };
+    let payload = blob.to_cdr(XcdrVersion::Xcdr2, ByteOrder::Big).unwrap();
+    let mut reader = CdrReader::from_bytes(&payload).unwrap();
+    let keys = <BindingSmokeBlob as runtime::TopicType>::deserialize_keys_from_sample(&mut reader).unwrap();
+    assert_eq!(keys.id, blob.id);
+    assert!(keys.data.is_empty());
     assert_eq!(blob_w.write(&blob, DDS::HANDLE_NIL), DDS::RETCODE_OK);
     let blob_h = blob_w.lookup_instance(&blob);
     assert_ne!(blob_h, DDS::HANDLE_NIL);

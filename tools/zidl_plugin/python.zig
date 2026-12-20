@@ -78,13 +78,13 @@ fn typePath(alloc: std.mem.Allocator, qname: []const u8, prefix: []const u8) ![]
     return path.items;
 }
 
-fn emitFields(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.StructDecl, out: *Buffer) !void {
+fn emitFields(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.StructDecl, selected: bool, out: *Buffer) !void {
     if (s.base) |name| {
         if (req.type_table.getPtr(name)) |base| {
-            if (base.* == .struct_) try emitFields(alloc, req, &base.struct_, out);
+            if (base.* == .struct_) try emitFields(alloc, req, &base.struct_, false, out);
         }
     }
-    for (s.members) |m| {
+    for (s.members, 0..) |m, index| {
         if (m.dimensions.len != 0) continue;
         const tr = m.resolved_type;
         const kind = ir.classifyFilterKind(tr, &req.type_table);
@@ -96,7 +96,11 @@ fn emitFields(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Str
             .u64 => if (tr == .base and (std.mem.eql(u8, tr.base, "char") or std.mem.eql(u8, tr.base, "wchar"))) "str" else "int",
         };
         const attr = try escapeIdent(alloc, m.name);
-        try out.print(alloc, "        if field_name == \"{s}\":\n            value = cls.DATA_TYPE.from_cdr(payload).{s}\n", .{ m.name, attr });
+        try out.print(alloc, "        if field_name == \"{s}\":\n", .{m.name});
+        if (selected) {
+            // Use declaration positions, including fields the filter cannot expose.
+            try out.print(alloc, "            value = cls.DATA_TYPE.deserialize_selected(zidl_cdr.CdrReader.from_bytes(payload), 1 << {d}).{s}\n", .{ index, attr });
+        } else try out.print(alloc, "            value = cls.DATA_TYPE.from_cdr(payload).{s}\n", .{attr});
         if (cast.len == 0) try out.appendSlice(alloc, "            return value\n") else try out.print(alloc, "            return None if value is None else {s}(value)\n", .{cast});
     }
 }
@@ -117,10 +121,17 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\    process_sample_from_cdr = DATA_TYPE.process_sample_from_cdr
         \\
         \\    @classmethod
+        \\    def _keys_from_sample(cls, reader: zidl_cdr.CdrReader) -> {s}:
+        \\        return cls.DATA_TYPE.{s}
+        \\
+        \\    @classmethod
         \\    def get_field_from_cdr(cls, payload: bytes | bytearray | memoryview, field_name: str) -> int | float | str | zidl_cdr.Float128 | None:
         \\
-    , .{ c_name, s.qualified_name, py_type });
-    try emitFields(alloc, req, s, out);
+    , .{ c_name, s.qualified_name, py_type, py_type, if (s.has_field_mask)
+        "deserialize_selected(reader, cls.DATA_TYPE.KEY_FIELD_MASK)"
+    else
+        "deserialize(reader)" });
+    try emitFields(alloc, req, s, s.has_field_mask, out);
     try out.print(alloc,
         \\        return None
         \\
@@ -250,7 +261,7 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\            return _rc
         \\        try:
         \\            _r = zidl_cdr.CdrReader.from_bytes(_payload)
-        \\            _decoded = {[pt]s}.deserialize_key(_r) if _key_only else {[pt]s}.deserialize(_r)
+        \\            _decoded = {[pt]s}.deserialize_key(_r) if _key_only else {[cn]s}TypeSupport._keys_from_sample(_r)
         \\            key_holder.copy_key_fields_from(_decoded)
         \\        except zidl_cdr.CdrError:
         \\            return 1
@@ -492,7 +503,7 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\            return _rc
         \\        try:
         \\            _r = zidl_cdr.CdrReader.from_bytes(_payload)
-        \\            _decoded = {[pt]s}.deserialize_key(_r) if _key_only else {[pt]s}.deserialize(_r)
+        \\            _decoded = {[pt]s}.deserialize_key(_r) if _key_only else {[cn]s}TypeSupport._keys_from_sample(_r)
         \\            key_holder.copy_key_fields_from(_decoded)
         \\        except zidl_cdr.CdrError:
         \\            return 1

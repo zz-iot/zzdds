@@ -20,6 +20,10 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   `configureFromFile` path, and the field names a content filter looks up. A type name
   that runs out of memory converting now fails registration instead of reaching zzdds as
   a null name.
+- Update zidl to 0.6.1 and use selective decoding in generated Python and
+  Rust content filters and reader and writer key lookups. Regenerate the
+  topic wrappers with the bundled compiler and plugin to use this feature.
+  Existing Rust `TopicType` implementations retain full decoding by default.
 
 ## 2026-12-18
 

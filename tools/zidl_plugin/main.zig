@@ -134,3 +134,31 @@ test "processRequest handles java, unsupported language, and invalid requests" {
 test {
     std.testing.refAllDecls(@This());
 }
+
+test "Python and Rust use declaration order only with field mask support" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for ([_][]const u8{ "python", "rust" }) |lang| {
+        for ([_][]const u8{ "", "\"has_field_mask\":false,", "\"has_field_mask\":true," }, 0..) |flag, i| {
+            const fixture = try std.mem.concat(alloc, u8, &.{
+                "{\"protocol_version\":1,\"zidl_version\":\"dev\",\"language\":\"", lang,
+                \\", "input_stem":"demo","input_path":"demo.idl","options":{},"plugin_options":{},"core_files":[],
+                \\ "spec":{"items":[{"kind":"struct","name":"Msg","qualified_name":"Msg","has_key":true,
+                ,
+                flag,
+                \\ "members":[{"name":"data","type":{"kind":"sequence","element":{"kind":"base","name":"octet"}}},
+                \\ {"name":"id","type":{"kind":"base","name":"uint32"},"annotations":{"is_key":true}}]}],"type_table":{}}}
+                ,
+            });
+            const response = try processRequest(alloc, fixture);
+            const selected = i == 2;
+            try std.testing.expect(std.mem.indexOf(u8, response, "MsgTypeSupport") != null);
+            try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "deserialize_selected") != null);
+            try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "<< 1") != null);
+            const is_python = std.mem.eql(u8, lang, "python");
+            try std.testing.expectEqual(@as(usize, @intFromBool(selected)), std.mem.count(u8, response, "KEY_FIELD_MASK"));
+            try std.testing.expectEqual(!selected, std.mem.indexOf(u8, response, if (is_python) "DATA_TYPE.from_cdr(payload)" else "Self::from_cdr(payload)") != null);
+        }
+    }
+}

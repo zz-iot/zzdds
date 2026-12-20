@@ -58,6 +58,16 @@ For a topic named `Reading`, import the data class from `readings` and the
 wrappers from `readings_zzdds`. Register with `ReadingTypeSupport.register`
 so the runtime receives the plugin's content-filter callback.
 
+With zidl 0.6.1, Python and Rust wrappers decode just the requested field
+for each filter lookup. When `get_key_value` receives a full sample, it
+decodes the key fields and leaves the holder's other fields untouched.
+Both optimizations require a 64-bit field mask. Older plugin requests and
+unsupported layouts use full decoding. Checked registration still validates
+the entire sample on admission.
+
+Each lookup traverses the sample separately. The Python bridge also copies
+the payload into a Python bytes object for each callback.
+
 | Backend | Companion output for `readings.idl` |
 | --- | --- |
 | C | Include `readings_zzdds.h` and compile `readings_zzdds.c` with `readings_cdr.c`. |

@@ -99,13 +99,13 @@ const Generator = struct {
     }
 
     // zidl flattens inherited fields into the derived Rust struct.
-    fn emitFields(self: *Generator, s: *const ir.StructDecl) !void {
+    fn emitFields(self: *Generator, s: *const ir.StructDecl, selected: bool) !void {
         if (s.base) |base| {
             if (self.req.type_table.getPtr(base)) |entry| {
-                if (entry.* == .struct_) try self.emitFields(&entry.struct_);
+                if (entry.* == .struct_) try self.emitFields(&entry.struct_, false);
             }
         }
-        for (s.members) |m| {
+        for (s.members, 0..) |m, index| {
             if (m.dimensions.len != 0) continue;
             const tr = m.resolved_type;
             const value: []const u8 = switch (ir.classifyFilterKind(tr, &self.req.type_table)) {
@@ -119,6 +119,10 @@ const Generator = struct {
             };
             const name = try escapeIdent(self.alloc, m.name);
             try self.out.print(self.alloc, "            \"{s}\" => {{\n", .{m.name});
+            if (selected) {
+                // Count every declared field, even those skipped by the filter.
+                try self.out.print(self.alloc, "                let sample = Self::deserialize_selected(&mut ::zidl_cdr::CdrReader::from_bytes(payload)?, 1u64 << {d})?;\n", .{index});
+            }
             if (m.annotations.is_optional) {
                 try self.out.print(self.alloc, "                let ::core::option::Option::Some(v) = sample.{s} else {{ return ::core::result::Result::Ok(::core::option::Option::None); }};\n", .{name});
             } else try self.out.print(self.alloc, "                let v = sample.{s};\n", .{name});
@@ -144,13 +148,22 @@ const Generator = struct {
             \\    fn project_key_from_cdr(payload: &[u8]) -> ::zidl_cdr::Result<::std::vec::Vec<u8>> {{ Self::project_key_from_cdr(payload) }}
             \\    fn process_sample_from_cdr(payload: &[u8], key_only: bool) -> ::zidl_cdr::Result<[u8; 16]> {{ Self::process_sample_from_cdr(payload, key_only) }}
             \\
-            \\    fn get_field_from_cdr(payload: &[u8], field_name: &str) -> ::zidl_cdr::Result<::core::option::Option<::zidl_cdr::FilterFieldValue>> {{
-            \\
         , .{ .n = name, .q = s.qualified_name });
+        if (s.has_field_mask) try self.out.appendSlice(self.alloc,
+            \\    fn deserialize_keys_from_sample(r: &mut ::zidl_cdr::CdrReader<'_>) -> ::zidl_cdr::Result<Self> {
+            \\        Self::deserialize_selected(r, Self::KEY_FIELD_MASK)
+            \\    }
+            \\
+        );
+        try self.out.appendSlice(self.alloc,
+            \\    fn get_field_from_cdr(payload: &[u8], field_name: &str) -> ::zidl_cdr::Result<::core::option::Option<::zidl_cdr::FilterFieldValue>> {
+            \\
+        );
         const before = self.out.items.len;
-        try self.out.appendSlice(self.alloc, "        let sample = Self::from_cdr(payload)?;\n        match field_name {\n");
+        if (!s.has_field_mask) try self.out.appendSlice(self.alloc, "        let sample = Self::from_cdr(payload)?;\n");
+        try self.out.appendSlice(self.alloc, "        match field_name {\n");
         const start = self.out.items.len;
-        try self.emitFields(s);
+        try self.emitFields(s, s.has_field_mask);
         if (self.out.items.len == start) {
             self.out.shrinkRetainingCapacity(before);
             try self.out.appendSlice(self.alloc, "        let _ = (payload, field_name);\n        ::core::result::Result::Ok(::core::option::Option::None)\n");
