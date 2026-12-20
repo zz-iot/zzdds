@@ -157,7 +157,7 @@ test "Python and Rust use declaration order only with field mask support" {
             try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "deserialize_selected") != null);
             try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "<< 1") != null);
             const is_python = std.mem.eql(u8, lang, "python");
-            try std.testing.expectEqual(if (selected) @as(usize, if (is_python) 2 else 1) else 0, std.mem.count(u8, response, "KEY_FIELD_MASK"));
+            try std.testing.expectEqual(@as(usize, @intFromBool(selected)), std.mem.count(u8, response, "KEY_FIELD_MASK"));
             try std.testing.expectEqual(!selected, std.mem.indexOf(u8, response, if (is_python) "DATA_TYPE.from_cdr(payload)" else "Self::from_cdr(payload)") != null);
         }
     }

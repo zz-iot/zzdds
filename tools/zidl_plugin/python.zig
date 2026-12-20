@@ -121,14 +121,17 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\    process_sample_from_cdr = DATA_TYPE.process_sample_from_cdr
         \\
         \\    @classmethod
+        \\    def _keys_from_sample(cls, reader: zidl_cdr.CdrReader) -> {s}:
+        \\        return cls.DATA_TYPE.{s}
+        \\
+        \\    @classmethod
         \\    def get_field_from_cdr(cls, payload: bytes | bytearray | memoryview, field_name: str) -> int | float | str | zidl_cdr.Float128 | None:
         \\
-    , .{ c_name, s.qualified_name, py_type });
-    try emitFields(alloc, req, s, s.has_field_mask, out);
-    const full_key = if (s.has_field_mask)
-        try std.fmt.allocPrint(alloc, "{s}.deserialize_selected(_r, {s}.KEY_FIELD_MASK)", .{ py_type, py_type })
+    , .{ c_name, s.qualified_name, py_type, py_type, if (s.has_field_mask)
+        "deserialize_selected(reader, cls.DATA_TYPE.KEY_FIELD_MASK)"
     else
-        try std.fmt.allocPrint(alloc, "{s}.deserialize(_r)", .{py_type});
+        "deserialize(reader)" });
+    try emitFields(alloc, req, s, s.has_field_mask, out);
     try out.print(alloc,
         \\        return None
         \\
@@ -258,7 +261,7 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\            return _rc
         \\        try:
         \\            _r = zidl_cdr.CdrReader.from_bytes(_payload)
-        \\            _decoded = {[pt]s}.deserialize_key(_r) if _key_only else {[full_key]s}
+        \\            _decoded = {[pt]s}.deserialize_key(_r) if _key_only else {[cn]s}TypeSupport._keys_from_sample(_r)
         \\            key_holder.copy_key_fields_from(_decoded)
         \\        except zidl_cdr.CdrError:
         \\            return 1
@@ -500,7 +503,7 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\            return _rc
         \\        try:
         \\            _r = zidl_cdr.CdrReader.from_bytes(_payload)
-        \\            _decoded = {[pt]s}.deserialize_key(_r) if _key_only else {[full_key]s}
+        \\            _decoded = {[pt]s}.deserialize_key(_r) if _key_only else {[cn]s}TypeSupport._keys_from_sample(_r)
         \\            key_holder.copy_key_fields_from(_decoded)
         \\        except zidl_cdr.CdrError:
         \\            return 1
@@ -509,7 +512,7 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\    def lookup_instance(self, key: {[pt]s}) -> int:
         \\        return _zzdds_rt.lookup_instance_reader_raw(self._reader, key.compute_key_hash())
         \\
-    , .{ .cn = c_name, .pt = py_type, .full_key = full_key });
+    , .{ .cn = c_name, .pt = py_type });
     // Preserve the scoped spelling alongside the flattened wrapper names.
     if (std.mem.indexOf(u8, s.qualified_name, "::") != null) {
         inline for (.{ "TypeSupport", "DataWriter", "DataReader" }) |suffix| {
