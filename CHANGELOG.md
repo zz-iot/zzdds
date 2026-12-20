@@ -10,6 +10,16 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-20
 
+- The Java runtime passes strings to and from the C API as standard UTF-8. zidl's
+  generated JNI bridges (entity names, filter expressions and parameters, among others)
+  have done so since the zidl v0.6.0 pin (2026-12-19, v0.4.0), but the runtime kept JNI's
+  modified UTF-8, which differs for characters above `U+FFFF` (emoji, for example). In
+  v0.4.0 and v0.4.1, a type name with such a character registered through
+  `ZzddsRuntime.registerTypeSupport` didn't match the same name given to `create_topic`.
+  This covers the type name in `registerTypeSupport` and `registerTypeMetadata`, the
+  `configureFromFile` path, and the field names a content filter looks up. A type name
+  that runs out of memory converting now fails registration instead of reaching zzdds as
+  a null name.
 - Update zidl to 0.6.1 and use selective decoding in generated Python and
   Rust content filters and reader and writer key lookups. Regenerate the
   topic wrappers with the bundled compiler and plugin to use this feature.
@@ -60,7 +70,7 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
     conversion. Note: Java-authored filter expressions and parameters containing
     supplementary Unicode characters above `U+FFFF` (e.g. emoji) currently still reach
     native code as JNI Modified UTF-8 until `zidl`'s Java JNI string marshaling is
-    updated to standard UTF-8.
+    updated to standard UTF-8 (done with the zidl v0.6.0 pin, 2026-12-19).
 
 ## 2026-12-11
 

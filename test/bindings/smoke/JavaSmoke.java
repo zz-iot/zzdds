@@ -500,6 +500,56 @@ public class JavaSmoke {
         System.out.println("  DomainParticipant.set_discovery_listener: OK");
     }
 
+    /** ZzddsRuntime passes strings as standard UTF-8, as the generated bridges do,
+     *  so a name above U+FFFF means the same thing to both. */
+    static void checkStandardUtf8(Dcps.DDS.DomainParticipant dp, Dcps.DDS.Publisher publisher) throws Exception {
+        String typeName = "BindingSmokeBlob\uD83D\uDE00";
+        check(BindingSmokeBlobTypeSupport.register(dp, typeName) == 0, "TypeSupport.register under a type name with an emoji");
+        Dcps.DDS.Topic topic = dp.create_topic("JavaSmokeEmoji", typeName, null, null, 0);
+        Dcps.DDS.DataWriter raw = publisher.create_datawriter(topic, null, null, 0);
+        check(topic != null && raw != null, "create_topic/create_datawriter (emoji type name)");
+        Binding_smoke.BindingSmokeBlob blob = new Binding_smoke.BindingSmokeBlob();
+        blob.set_id(5);
+        check(new BindingSmokeBlobDataWriter(raw).write(blob, 0L) == 0, "write() (emoji type name)");
+        // The writer finds the registration's key projection by its topic's type name.
+        long handle = io.zzdds.runtime.ZzddsRuntime.lookupInstanceWriterRaw(raw, blob.computeKeyHash());
+        byte[][] out = new byte[1][];
+        boolean[] keyOnly = new boolean[1];
+        check(io.zzdds.runtime.ZzddsRuntime.getKeyValueWriter(raw, handle, out, keyOnly) == 0 && out[0] != null && keyOnly[0],
+            "a writer of the type registered under a name with an emoji keeps key-only CDR");
+        check(publisher.delete_datawriter(raw) == 0 && dp.delete_topic(topic) == 0, "delete_datawriter/delete_topic (emoji type name)");
+        // Runs the conversion only: zzdds keeps whatever name it is given.
+        check(io.zzdds.runtime.ZzddsRuntime.registerTypeMetadata(dp, typeName,
+                Binding_smoke.BindingSmokeBlob.typeInformation(), Binding_smoke.BindingSmokeBlob.typeObjects()) == 0,
+            "registerTypeMetadata under a type name with an emoji");
+
+        // On Unix, Java names files in the locale's encoding; Windows takes UTF-16.
+        boolean windows = System.getProperty("os.name", "").startsWith("Windows");
+        if (!windows && !"UTF-8".equalsIgnoreCase(System.getProperty("sun.jnu.encoding", ""))) {
+            System.out.println("  (skipped configureFromFile with an emoji path: locale is not UTF-8)");
+            return;
+        }
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("zzdds-\uD83D\uDE00");
+        java.nio.file.Path file = dir.resolve("process.toml");
+        try {
+            java.nio.file.Files.createFile(file);
+            // The file is read before the config already in place refuses it
+            // (zzdds logs an AlreadyConfigured warning), so on Unix a path that
+            // reached zzdds misencoded would give ERROR instead. Windows decodes
+            // either encoding to the same UTF-16, so there it checks the round trip.
+            check(io.zzdds.runtime.ZzddsRuntime.configureFromFile(file.toString())
+                    == Dcps.DDS.RETCODE_PRECONDITION_NOT_MET.value, "configureFromFile() reads a path with an emoji");
+        } finally {
+            // Best effort: a scanner holding the file mustn't fail the smoke.
+            try {
+                java.nio.file.Files.deleteIfExists(file);
+                java.nio.file.Files.deleteIfExists(dir);
+            } catch (java.io.IOException e) {
+                System.out.println("  (left " + dir + " behind: " + e + ")");
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         System.out.println("Java binding smoke test:");
         checkGeneratedConstruction();
@@ -710,6 +760,8 @@ public class JavaSmoke {
         check(io.zzdds.runtime.ZzddsRuntime.registerTypeMetadata(dpWriter, "JavaSmokeMetadata", new byte[] {1, 2, 3}, new byte[] {4, 5, 6})
                 == Dcps.DDS.RETCODE_BAD_PARAMETER.value, "unparsable type metadata rejected");
         System.out.println("  get_key_value: return codes, key-only storage, key holders: OK");
+        checkStandardUtf8(dpWriter, publisher);
+        System.out.println("  runtime strings above U+FFFF reach zzdds as standard UTF-8: OK");
 
         checkOneIdentity(zdSubscriber, topicReader, readerQos, writer, sample);
         System.out.println("  one listener object runs one callback at a time across readers: OK");
