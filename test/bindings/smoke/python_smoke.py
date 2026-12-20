@@ -14,6 +14,7 @@ import struct
 import sys
 import threading
 import time
+from unittest.mock import patch
 
 import zidl_cdr
 import zzdds
@@ -193,6 +194,27 @@ def main() -> int:
           "companion key-only hash")
     check(support.process_sample_from_cdr(encoded, False) == support.compute_key_hash_from_cdr(encoded),
           "checked and ordinary companion hashes agree")
+    # A malformed UTF-8 label has valid framing. Projections can skip it,
+    # but reading that label or admitting the whole sample must reject it.
+    bad = bytearray(encoded)
+    bad[bad.index(sample2.label.encode())] = 0xff
+    check(support.get_field_from_cdr(bad, "id") == sample2.id, "skip unrequested string")
+    for decode in (lambda: support.get_field_from_cdr(bad, "label"),
+                   lambda: support.process_sample_from_cdr(bad, False)):
+        try:
+            decode()
+        except zidl_cdr.CdrError:
+            pass
+        else:
+            raise AssertionError("invalid UTF-8 accepted")
+    # Exercise both payload forms independently of the instance cache policy.
+    for endpoint, method in ((BindingSmokeStatusDataReader(None), "get_key_value_reader"),
+                             (BindingSmokeStatusDataWriter(None), "get_key_value_writer")):
+        for payload, key_only in ((bad, False), (key_payload, True)):
+            holder = BindingSmokeStatus(id=0, count=7, label="keep")
+            with patch.object(runtime, method, return_value=(0, payload, key_only)):
+                check(endpoint.get_key_value(holder, ih) == DDS.RETCODE_OK, method)
+            check((holder.id, holder.count, holder.label) == (sample2.id, 7, "keep"), method)
     lrc, loan = runtime.loan_raw(raw_writer, len(encoded))
     check(lrc == DDS.RETCODE_OK and loan is not None, "loan_raw succeeded")
     with loan:

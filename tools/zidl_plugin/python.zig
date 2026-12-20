@@ -78,13 +78,13 @@ fn typePath(alloc: std.mem.Allocator, qname: []const u8, prefix: []const u8) ![]
     return path.items;
 }
 
-fn emitFields(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.StructDecl, out: *Buffer) !void {
+fn emitFields(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.StructDecl, selected: bool, out: *Buffer) !void {
     if (s.base) |name| {
         if (req.type_table.getPtr(name)) |base| {
-            if (base.* == .struct_) try emitFields(alloc, req, &base.struct_, out);
+            if (base.* == .struct_) try emitFields(alloc, req, &base.struct_, false, out);
         }
     }
-    for (s.members) |m| {
+    for (s.members, 0..) |m, index| {
         if (m.dimensions.len != 0) continue;
         const tr = m.resolved_type;
         const kind = ir.classifyFilterKind(tr, &req.type_table);
@@ -96,7 +96,11 @@ fn emitFields(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Str
             .u64 => if (tr == .base and (std.mem.eql(u8, tr.base, "char") or std.mem.eql(u8, tr.base, "wchar"))) "str" else "int",
         };
         const attr = try escapeIdent(alloc, m.name);
-        try out.print(alloc, "        if field_name == \"{s}\":\n            value = cls.DATA_TYPE.from_cdr(payload).{s}\n", .{ m.name, attr });
+        try out.print(alloc, "        if field_name == \"{s}\":\n", .{m.name});
+        if (selected) {
+            // Use declaration positions, including fields the filter cannot expose.
+            try out.print(alloc, "            value = cls.DATA_TYPE.deserialize_selected(zidl_cdr.CdrReader.from_bytes(payload), 1 << {d}).{s}\n", .{ index, attr });
+        } else try out.print(alloc, "            value = cls.DATA_TYPE.from_cdr(payload).{s}\n", .{attr});
         if (cast.len == 0) try out.appendSlice(alloc, "            return value\n") else try out.print(alloc, "            return None if value is None else {s}(value)\n", .{cast});
     }
 }
@@ -120,7 +124,11 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\    def get_field_from_cdr(cls, payload: bytes | bytearray | memoryview, field_name: str) -> int | float | str | zidl_cdr.Float128 | None:
         \\
     , .{ c_name, s.qualified_name, py_type });
-    try emitFields(alloc, req, s, out);
+    try emitFields(alloc, req, s, s.has_field_mask, out);
+    const full_key = if (s.has_field_mask)
+        try std.fmt.allocPrint(alloc, "{s}.deserialize_selected(_r, {s}.KEY_FIELD_MASK)", .{ py_type, py_type })
+    else
+        try std.fmt.allocPrint(alloc, "{s}.deserialize(_r)", .{py_type});
     try out.print(alloc,
         \\        return None
         \\
@@ -250,7 +258,7 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\            return _rc
         \\        try:
         \\            _r = zidl_cdr.CdrReader.from_bytes(_payload)
-        \\            _decoded = {[pt]s}.deserialize_key(_r) if _key_only else {[pt]s}.deserialize(_r)
+        \\            _decoded = {[pt]s}.deserialize_key(_r) if _key_only else {[full_key]s}
         \\            key_holder.copy_key_fields_from(_decoded)
         \\        except zidl_cdr.CdrError:
         \\            return 1
@@ -492,7 +500,7 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\            return _rc
         \\        try:
         \\            _r = zidl_cdr.CdrReader.from_bytes(_payload)
-        \\            _decoded = {[pt]s}.deserialize_key(_r) if _key_only else {[pt]s}.deserialize(_r)
+        \\            _decoded = {[pt]s}.deserialize_key(_r) if _key_only else {[full_key]s}
         \\            key_holder.copy_key_fields_from(_decoded)
         \\        except zidl_cdr.CdrError:
         \\            return 1
@@ -501,7 +509,7 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\    def lookup_instance(self, key: {[pt]s}) -> int:
         \\        return _zzdds_rt.lookup_instance_reader_raw(self._reader, key.compute_key_hash())
         \\
-    , .{ .cn = c_name, .pt = py_type });
+    , .{ .cn = c_name, .pt = py_type, .full_key = full_key });
     // Preserve the scoped spelling alongside the flattened wrapper names.
     if (std.mem.indexOf(u8, s.qualified_name, "::") != null) {
         inline for (.{ "TypeSupport", "DataWriter", "DataReader" }) |suffix| {

@@ -57,6 +57,7 @@ pub const StructDecl = struct {
     qualified_name: []const u8,
     base: ?[]const u8 = null,
     has_key: bool = false,
+    has_field_mask: bool = false,
     annotations: TypeAnnotations = .{},
     members: []const StructMember = &.{},
 };
@@ -699,6 +700,8 @@ fn parseStruct(alloc: std.mem.Allocator, obj: std.json.ObjectMap) anyerror!Struc
         .qualified_name = optStr(obj, "qualified_name", ""),
         .base = base,
         .has_key = optBool(obj, "has_key", false),
+        // Older generators omit the capability. Never project inherited fields.
+        .has_field_mask = optBool(obj, "has_field_mask", false) and base == null and members.len > 0 and members.len <= 64,
         .annotations = ann,
         .members = members,
     };
