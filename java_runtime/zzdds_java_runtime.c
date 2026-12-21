@@ -8,6 +8,7 @@
 #include <jni.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -474,16 +475,8 @@ jint zzdds_java_on_load(JavaVM *vm, JNIEnv *env) {
 
 /* ── TypeSupport registration: one native trampoline, ctx-carrying ──────
  *
- * zzdds_register_type_support_ctx (see zzdds_c.h) forwards an opaque ctx
- * to every compute_key_hash call, so — unlike the plain, no-ctx
- * zzdds_register_type_support that C/C++/Zig use — one shared trampoline
- * here can dispatch to whichever Java Class<?>/jmethodID a given
- * registration was for, with no fixed slot table and no per-registration
- * lock: each registration gets its own independent heap allocation, freed
- * by zzdds core (via ctx_deinit) exactly when that registration is replaced
- * or its participant is destroyed — see registerTypeSupport/deinit in
- * zzdds/src/dcps/participant.zig, which already reclaims TypeSupport ctx
- * this way for the non-Java C ABI path too.
+ * zzdds_register_type_support_ctx_batch passes one context to the key
+ * and filter callbacks. The context owns the global class reference.
  */
 /* zidl's generated dcps_jni.c (compiled into this same libzzdds_jni.so)
  * already defines JNI_OnLoad and captures the JavaVM* into its own
@@ -501,6 +494,7 @@ static JNIEnv *zzdds_java_get_env(void) {
 }
 
 typedef struct {
+    atomic_int refs;
     jclass cls;    /* global ref */
     jmethodID mid;
     /* Optional: resolved from the type's own generated
@@ -518,6 +512,7 @@ typedef struct {
      * activate for that type, same as any other binding's TypeSupport with
      * a NULL get_field_fn. */
     jmethodID get_field_mid;
+    jmethodID get_fields_mid; /* Optional batch projection alongside get_field_mid. */
 } zzdds_java_ts_ctx;
 
 /* Shared implementation for zzdds_java_compute_key_hash_ctx and
@@ -779,6 +774,65 @@ static bool zzdds_java_fill_filter_value(
     return false;
 }
 
+/* Filter names are byte ranges. Keep the scalar name limit for batches. */
+static jstring zzdds_java_field_name(JNIEnv *env, const char *field, size_t len) {
+    char name[128];
+    if (len >= sizeof(name)) return NULL;
+    memcpy(name, field, len);
+    name[len] = '\0';
+    return zidl_java_from_utf8(env, name);
+}
+
+static bool zzdds_java_get_fields_from_cdr_ctx(
+    void *ctx_v, const uint8_t *payload, size_t payload_len,
+    zzdds_filter_field *fields, size_t count)
+{
+    zzdds_java_ts_ctx *ctx = (zzdds_java_ts_ctx *)ctx_v;
+    if (!ctx->get_fields_mid || payload_len > INT32_MAX || count > INT32_MAX) return false;
+    JNIEnv *env = zzdds_java_get_env();
+    if (!env) return false;
+    /* A native receive thread may stay attached across many evaluations. */
+    if ((*env)->PushLocalFrame(env, 16) < 0) {
+        (*env)->ExceptionClear(env);
+        return false;
+    }
+    bool ok = false;
+    jclass string_class = (*env)->FindClass(env, "java/lang/String");
+    if (!string_class) goto done;
+    jobjectArray names = (*env)->NewObjectArray(env, (jsize)count, string_class, NULL);
+    if (!names) goto done;
+    for (jsize i = 0; i < (jsize)count; ++i) {
+        jstring name = zzdds_java_field_name(env, fields[i].name, fields[i].name_len);
+        if (!name) goto done;
+        (*env)->SetObjectArrayElement(env, names, i, name);
+        (*env)->DeleteLocalRef(env, name);
+        if ((*env)->ExceptionCheck(env)) goto done;
+    }
+    jbyteArray data = (*env)->NewByteArray(env, (jsize)payload_len);
+    if (!data) goto done;
+    if (payload_len) {
+        (*env)->SetByteArrayRegion(env, data, 0, (jsize)payload_len, (const jbyte *)payload);
+        if ((*env)->ExceptionCheck(env)) goto done;
+    }
+    jobjectArray values = (jobjectArray)(*env)->CallStaticObjectMethod(env, ctx->cls, ctx->get_fields_mid, data, names);
+    if ((*env)->ExceptionCheck(env) || !values || (*env)->GetArrayLength(env, values) != (jsize)count) goto done;
+    for (jsize i = 0; i < (jsize)count; ++i) {
+        jobject value = (*env)->GetObjectArrayElement(env, values, i);
+        if ((*env)->ExceptionCheck(env)) goto done;
+        if (!value) continue;
+        /* Missing and oversized values leave the slot at MISSING. */
+        zzdds_filter_field *f = &fields[i];
+        zzdds_java_fill_filter_value(env, value, &f->value, f->scratch, f->scratch_len, NULL, NULL);
+        (*env)->DeleteLocalRef(env, value);
+        if ((*env)->ExceptionCheck(env)) goto done;
+    }
+    ok = true;
+done:
+    if (!ok) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return ok;
+}
+
 static bool zzdds_java_get_field_from_cdr_ctx(
     void *ctx_v,
     const uint8_t *payload, size_t payload_len,
@@ -800,19 +854,7 @@ static bool zzdds_java_get_field_from_cdr_ctx(
         (*env)->SetByteArrayRegion(env, arr, 0, (jsize)payload_len, (const jbyte *)payload);
     }
 
-    /* `field`/`field_len` is a non-null-terminated byte range (matches every
-     * other binding's get_field_from_cdr contract) -- zidl_java_from_utf8 needs a
-     * null-terminated one. Field names are short IDL identifiers; a filter
-     * expression referencing one longer than this never matches any real
-     * member anyway, so treating it as "no match" here is harmless. */
-    char namebuf[128];
-    if (field_len >= sizeof(namebuf)) {
-        (*env)->DeleteLocalRef(env, arr);
-        return false;
-    }
-    memcpy(namebuf, field, field_len);
-    namebuf[field_len] = '\0';
-    jstring jfield = zidl_java_from_utf8(env, namebuf);
+    jstring jfield = zzdds_java_field_name(env, field, field_len);
     if (jfield == NULL) {
         (*env)->ExceptionClear(env);
         (*env)->DeleteLocalRef(env, arr);
@@ -834,10 +876,9 @@ static bool zzdds_java_get_field_from_cdr_ctx(
     return ok;
 }
 
-/* Called by zzdds core exactly once, when this registration is replaced or
- * its participant is destroyed (see the block comment above). */
-static void zzdds_java_ts_ctx_deinit(void *ctx_v) {
+static void zzdds_java_ts_ctx_release(void *ctx_v) {
     zzdds_java_ts_ctx *ctx = (zzdds_java_ts_ctx *)ctx_v;
+    if (atomic_fetch_sub(&ctx->refs, 1) != 1) return;
     JNIEnv *env = zzdds_java_get_env();
     if (env != NULL) (*env)->DeleteGlobalRef(env, ctx->cls);
     free(ctx);
@@ -943,6 +984,8 @@ JNIEXPORT jint JNICALL Java_io_zzdds_runtime_ZzddsRuntime_registerTypeSupport(
     if (ctx->key_only_mid == NULL) (*env)->ExceptionClear(env);
     ctx->get_field_mid = (*env)->GetStaticMethodID(env, typeClass, "getFieldFromCdr", "([BLjava/lang/String;)Ljava/lang/Object;");
     if (ctx->get_field_mid == NULL) (*env)->ExceptionClear(env);
+    ctx->get_fields_mid = (*env)->GetStaticMethodID(env, typeClass, "getFieldsFromCdr", "([B[Ljava/lang/String;)[Ljava/lang/Object;");
+    if (!ctx->get_fields_mid) (*env)->ExceptionClear(env);
 
     char *type_name_c = zidl_java_to_utf8(env, typeName, malloc);
     if (type_name_c == NULL) {
@@ -958,17 +1001,18 @@ JNIEXPORT jint JNICALL Java_io_zzdds_runtime_ZzddsRuntime_registerTypeSupport(
      * class that will never resolve one. */
     zzdds_compute_key_hash_ctx_fn key_only_fn = ctx->key_only_mid != NULL ? zzdds_java_compute_key_hash_key_only_ctx : NULL;
     zzdds_get_field_from_cdr_ctx_fn get_field_fn = ctx->get_field_mid != NULL ? zzdds_java_get_field_from_cdr_ctx : NULL;
-    int rc = zzdds_register_type_support_ctx(p, type_name_c, zzdds_java_compute_key_hash_ctx, key_only_fn, get_field_fn, ctx, zzdds_java_ts_ctx_deinit);
+    zzdds_get_fields_from_cdr_fn batch = get_field_fn && ctx->get_fields_mid ? zzdds_java_get_fields_from_cdr_ctx : NULL;
+    /* Keep a local reference until registration returns. The participant
+     * releases its reference even on rejection, but early ABI failures
+     * (e.g. adapter allocation) never reach the participant. */
+    atomic_init(&ctx->refs, 2);
+    int rc = zzdds_register_type_support_ctx_batch(p, type_name_c, zzdds_java_compute_key_hash_ctx,
+        key_only_fn, get_field_fn, batch, ctx, zzdds_java_ts_ctx_release);
+    if (rc != 0 && atomic_load(&ctx->refs) == 2) zzdds_java_ts_ctx_release(ctx);
+    zzdds_java_ts_ctx_release(ctx);
     if (rc == 0) zzdds_java_set_key_projection(env, p, type_name_c, typeClass);
     free(type_name_c);
 
-    if (rc != 0) {
-        /* Registration didn't take — nothing installed it, so nothing will
-         * ever call ctx_deinit for it; release what we just allocated
-         * ourselves instead of leaking it. */
-        (*env)->DeleteGlobalRef(env, ctx->cls);
-        free(ctx);
-    }
     return rc;
 }
 
@@ -1133,17 +1177,8 @@ JNIEXPORT jlong JNICALL Java_io_zzdds_runtime_ZzddsRuntime_lookupInstanceReaderR
 
 /* ── ContentFilteredTopic matching ──────────────────────────────────────
  *
- * Mirrors the C/C++ zzdds_cft_match_sample addition (see zzdds_c.h's doc
- * comment on it): zzdds's own internal CFT filtering only activates when
- * TypeSupport.get_field is wired up, which registerTypeSupport above never
- * does for any binding -- so a DataReader created against a
- * DDS_ContentFilteredTopic still delivers every sample unfiltered unless the
- * app re-checks the filter itself. Rather than reimplementing the filter
- * grammar a second time in Java, this JNI method calls back into a small
- * Java-side FieldAccessor (see ZzddsRuntime.FieldAccessor) once per field
- * the native filter evaluator needs, converting each String/Long result to
- * a zzdds_filter_value, and defers to zzdds's own canonical parser/evaluator
- * via zzdds_cft_match_sample.
+ * Explicit cftMatchSample calls use the caller's FieldAccessor for each
+ * lookup. Automatic reader filtering uses the registered CDR callbacks.
  */
 #define ZZDDS_JAVA_CFT_MAX_STRINGS 8
 

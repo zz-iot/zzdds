@@ -3,8 +3,8 @@
 //! Emits `<CName>TypeSupport.java`, `<CName>DataWriter.java`, and
 //! `<CName>DataReader.java` for every non-nested, non-mutable topic struct.
 //! `TypeSupport` owns `register`, `computeKeyHashFromCdr`,
-//! `computeKeyHashFromCdrKeyOnly`, `projectKeyFromCdr`, `getFieldFromCdr`, and
-//! `copyKeyFields`, so `zidl`'s core Java output needs zero `zzdds`-specific code.
+//! `computeKeyHashFromCdrKeyOnly`, `projectKeyFromCdr`, `getFieldFromCdr`,
+//! optional `getFieldsFromCdr`, and `copyKeyFields`, so `zidl`'s core Java output needs zero `zzdds`-specific code.
 
 const std = @import("std");
 const ir = @import("ir.zig");
@@ -328,6 +328,31 @@ fn emitTypeSupport(
         , .{ .x2 = xcdr2_id, .adh = app_dheader }));
     }
 
+    const mask = ir.filterableMask(req, s);
+    if (mask != 0) {
+        try out.print(alloc,
+            \\    public static Object[] getFieldsFromCdr(byte[] _payload, String[] _names) {{
+            \\        io.zidl.cdr.Cdr.requireApi(2);
+            \\        long _mask = 0L;
+            \\        for (String _name : _names) {{
+            \\            int _index = {[t]s}.fieldIndex(_name);
+            \\            if (_index >= 0) _mask |= 1L << _index;
+            \\        }}
+            \\        _mask &= 0x{[mask]x}L;
+            \\        int _xcdrVersion = io.zidl.cdr.Cdr.detectXcdr(_payload);
+            \\        java.nio.ByteBuffer _buf = java.nio.ByteBuffer.wrap(_payload).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            \\        _buf.position(4);
+            \\        {[t]s} _obj = {[t]s}.deserializeSelected(_buf, 4, _xcdrVersion, _mask);
+            \\        Object[] _values = new Object[_names.length];
+            \\        for (int _i = 0; _i < _names.length; ++_i) {{
+            \\            _values[_i] = _filterValue(_obj, _names[_i]);
+            \\        }}
+            \\        return _values;
+            \\    }}
+            \\
+        , .{ .t = type_java, .mask = mask });
+    }
+
     // getFieldFromCdr: uses fieldIndex + deserializeSelected on all topic structs.
     try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
         \\    public static Object getFieldFromCdr(byte[] _payload, String _field) {{
@@ -337,6 +362,10 @@ fn emitTypeSupport(
         \\        _buf.position(4);
         \\        int _fi = {[t]s}.fieldIndex(_field);
         \\        {[t]s} _obj = {[t]s}.deserializeSelected(_buf, 4, _xcdrVersion, _fi < 0 ? 0L : (1L << _fi));
+        \\        return _filterValue(_obj, _field);
+        \\    }}
+        \\
+        \\    private static Object _filterValue({[t]s} _obj, String _field) {{
         \\        switch (_field) {{
         \\
     , .{ .t = type_java }));
@@ -791,6 +820,7 @@ test "java emitter generates TypeSupport, DataWriter, DataReader for keyed and k
         \\        "name": "Keyed",
         \\        "qualified_name": "Keyed",
         \\        "has_key": true,
+        \\        "has_field_mask": true,
         \\        "has_type_metadata": true,
         \\        "annotations": { "extensibility": "final", "is_topic": true, "is_nested": false },
         \\        "members": [
@@ -822,6 +852,10 @@ test "java emitter generates TypeSupport, DataWriter, DataReader for keyed and k
     var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
     try generate(arena.allocator(), &parsed.request, &files);
     try std.testing.expectEqual(@as(usize, 6), files.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "Object[] getFieldsFromCdr(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "_mask &= 0x7L;") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, files.items[0].content, "deserializeSelected(_buf, 4, _xcdrVersion, _mask)"));
+    try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "getFieldsFromCdr") == null);
     try std.testing.expectEqualStrings("KeyedTypeSupport.java", files.items[0].path);
     try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "KeyedTypeSupport.class") != null);
     try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "new java.math.BigInteger(Long.toUnsignedString(_obj.get_u64()))") != null);

@@ -10,6 +10,10 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-21
 
+- Generated Java type supports now use one JNI payload copy and one selective
+  CDR read per batch of filter fields for eligible topics. Rejected Java
+  registrations also release their native context exactly once.
+
 - Generated Python type supports now use one payload copy and one selective
   CDR read per batch of filter fields for eligible topics. This applies to
   ContentFilteredTopic and QueryCondition with either registration mode.

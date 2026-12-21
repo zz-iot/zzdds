@@ -65,7 +65,7 @@ Both optimizations require a 64-bit field mask. Older plugin requests and
 unsupported layouts use full decoding. Checked registration still validates
 the entire sample on admission.
 
-Generated C, C++, Python, Rust and Zig wrappers use one masked read for a
+Generated C, C++, Java, Python, Rust and Zig wrappers use one masked read for a
 ContentFilteredTopic or QueryCondition that references several fields or
 repeats a field. The parser collects distinct names, including both comparison
 operands and BETWEEN bounds.
@@ -80,6 +80,13 @@ so it must be safe to read them eagerly. Each result has its own 256-byte
 string buffer. Set an unavailable result to null and return true. Return
 false on a projection failure to retry through the single-field callback.
 Only a field the evaluator actually uses affects the outcome.
+
+Java type supports can provide a static
+`Object[] getFieldsFromCdr(byte[] payload, String[] names)` alongside
+`getFieldFromCdr`. JNI copies the payload once per batch. Return the values
+in name order, using `null` for each unavailable field. An exception, a
+null array or a length mismatch triggers individual lookups. Older classes
+with only the scalar method continue to work.
 
 Python type supports can provide `get_fields_from_cdr(payload, names)` alongside
 `get_field_from_cdr`. The bridge copies the payload into one `bytes` object
