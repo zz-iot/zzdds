@@ -17,6 +17,8 @@ pub const Error = error{ Truncated, Invalid };
 /// TypeIdentifier discriminators (1.3 §7.3.4.2) zzdds needs by name.
 pub const EK_MINIMAL: u8 = 0xF1;
 pub const EK_COMPLETE: u8 = 0xF2;
+/// A plain collection whose element type describes itself.
+pub const EK_BOTH: u8 = 0xF3;
 pub const TI_STRONGLY_CONNECTED_COMPONENT: u8 = 0xB0;
 
 /// EMHEADER length code 4: the member's length follows, as NEXTINT.
@@ -169,6 +171,13 @@ pub const Writer = struct {
 
     pub fn u8_(self: *Writer, alloc: std.mem.Allocator, v: u8) !void {
         try self.buf.append(alloc, v);
+    }
+
+    pub fn u16_(self: *Writer, alloc: std.mem.Allocator, v: u16) !void {
+        try self.alignTo(alloc, 2);
+        var b: [2]u8 = undefined;
+        std.mem.writeInt(u16, &b, v, .little);
+        try self.buf.appendSlice(alloc, &b);
     }
 
     pub fn u32_(self: *Writer, alloc: std.mem.Allocator, v: u32) !void {

@@ -298,7 +298,7 @@ pub const SpdpSedpDiscovery = struct {
         self.spdp.attachRuntime(rt, &self.ingress, &self.ingress_budget, &self.timers);
         self.sedp.attachRuntime(rt, &self.ingress, &self.ingress_budget);
         self.wlp.attachRuntime(rt);
-        self.type_lookup.attachRuntime(rt);
+        self.type_lookup.attachRuntime(rt, &self.timers);
     }
 
     /// Set the wire tracer on SPDP, SEDP, WLP and TypeLookup state machines.
@@ -340,7 +340,20 @@ pub const SpdpSedpDiscovery = struct {
         .set_endpoint_observer = vtSetEndpointObserver,
         .broker_evidence = vtBrokerEvidence,
         .set_ingress_pending_limit = vtSetIngressPendingLimit,
+        .request_types = vtRequestTypes,
     };
+
+    /// Only while discovery runs.
+    fn vtRequestTypes(ctx: *anyopaque, req: *const iface.TypeRequest) void {
+        if (!build_opts.xtypes) return;
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (self.phase != .started) return;
+        }
+        self.type_lookup.requestTypes(req);
+    }
 
     /// Only while discovery runs: the participant stops what feeds this
     /// before it stops discovery.
@@ -444,8 +457,9 @@ pub const SpdpSedpDiscovery = struct {
         const up = self.gate.start(cbs);
         errdefer self.gate.stop();
         try self.wlp.start(local, up);
-        // A server only: the type metadata of this participant's topic types
-        // is announced on its endpoints (PID_TYPE_INFORMATION).
+        // The type metadata of this participant's topic types is announced
+        // on its endpoints (PID_TYPE_INFORMATION) and served; peers' types
+        // are fetched.
         if (build_opts.xtypes) try self.type_lookup.start(local);
         try self.sedp.start(local, up);
 

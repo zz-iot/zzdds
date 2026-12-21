@@ -3166,11 +3166,13 @@ pub const DomainParticipantImpl = struct {
         return std.mem.zeroes([16]u8);
     }
 
-    /// Endpoints match by type name until zzdds can resolve and compare
-    /// types (DDS-XTypes 1.3 §7.6.3.4). Until then, a remote endpoint whose
-    /// minimal type identifier differs from the one registered here for its
-    /// type name is only logged: equal identifiers confirm the match, and a
-    /// difference may be an assignable change or a real mismatch.
+    /// Endpoints match by type name until zzdds compares types when
+    /// matching (DDS-XTypes 1.3 §7.6.3.4). Until then, a remote endpoint
+    /// whose minimal type identifier differs from the one registered here
+    /// for its type name is logged, and its type fetched and compared with
+    /// the local one, which logs the result: equal identifiers confirm the
+    /// match, and a difference may be an assignable change or a real
+    /// mismatch. Caller holds self.mu: discovery only queues the fetch.
     fn noteRemoteTypeIdentity(self: *Self, kind: []const u8, guid: Guid, type_name: []const u8, type_information: []const u8) void {
         if (!build_opts.xtypes or type_information.len == 0) return;
         const local = self.type_metadata.minimalKey(type_name) orelse return;
@@ -3178,6 +3180,12 @@ pub const DomainParticipantImpl = struct {
         if (local.eql(remote)) return;
         const guid_bytes: [16]u8 = std.mem.toBytes(guid);
         log_mod.dcps.info("remote {s} {x} of type '{s}' has minimal type identifier {f}, not {f}; matched by type name", .{ kind, &guid_bytes, type_name, remote, local });
+        self.discovery.requestTypes(&.{
+            .endpoint = guid,
+            .is_writer = std.mem.eql(u8, kind, "writer"),
+            .type_name = type_name,
+            .type_information = type_information,
+        });
     }
 
     /// Raises the incompatible-QoS notifications recorded on local readers or

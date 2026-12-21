@@ -17,6 +17,12 @@ fn key(comptime X: type) xtypes.TypeKey {
 }
 
 fn check(comptime R: type, comptime W: type, opts: Options) !bool {
+    // Each type's TypeObjects match their identifiers, as fetched ones must,
+    // and its minimal ones are what its complete ones reduce to.
+    _ = try verifyHashes(R.type_objects);
+    _ = try verifyHashes(W.type_objects);
+    try verifyDerived(R);
+    try verifyDerived(W);
     var rt = try xtypes.metadata.ObjectTable.init(alloc, R.type_objects);
     defer rt.deinit(alloc);
     var wt = try xtypes.metadata.ObjectTable.init(alloc, W.type_objects);
@@ -218,4 +224,114 @@ fn judge(rt: xtypes.metadata.ObjectTable, reader: xtypes.TypeKey, objects: []con
         error.OutOfMemory => return err,
         else => {},
     };
+}
+
+test "recursive types' components match their identifiers" {
+    inline for (.{ T.R1.Node, T.R2.Node, T.R3.T, T.R4.T }) |X| {
+        try testing.expect(try verifyHashes(X.type_objects) > 0);
+    }
+}
+
+test "minimal TypeObjects derive from complete ones that carry annotations" {
+    inline for (.{ T.D.Reading, T.D.Hashed, T.D.Aliased }) |X| {
+        try verifyDerived(X);
+        try yes(X, X, .{});
+    }
+}
+
+test "a component's complete TypeObjects are asked for whole, and derived ones must fit" {
+    // R1.Node is in a component: with nothing cached, its complete
+    // component is asked for.
+    const X = T.R1.Node;
+    var cache = xtypes.remote_types.Cache.init(alloc, 1 << 20);
+    defer cache.deinit();
+    const complete = xtypes.metadata.completeKeyOf(X.type_information).?;
+    try cache.hint(@splat(1), key(X), complete);
+    var none = xtypes.remote_types.Cache.init(alloc, 0);
+    defer none.deinit();
+    var out: std.ArrayList(xtypes.TypeKey) = .empty;
+    defer out.deinit(alloc);
+    try xtypes.remote_types.missing(alloc, &cache, @splat(1), none.source(), key(X), &out);
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expect(out.items[0].eql(complete.component()));
+
+    // A cache with room only for the complete TypeObjects.
+    var table = try xtypes.metadata.ObjectTable.init(alloc, T.D.Reading.type_objects);
+    defer table.deinit(alloc);
+    var objects: std.ArrayList(xtypes.metadata.Object) = .empty;
+    defer objects.deinit(alloc);
+    var size: usize = 0;
+    var it = table.objects.iterator();
+    while (it.next()) |e| if (e.key_ptr.kind() == xtypes.wire.EK_COMPLETE) {
+        try objects.append(alloc, .{ .key = e.key_ptr.*, .bytes = e.value_ptr.* });
+        size += e.value_ptr.len;
+    };
+    var small = xtypes.remote_types.Cache.init(alloc, size);
+    defer small.deinit();
+    _ = try small.add(@splat(1), objects.items);
+    try small.hint(@splat(1), key(T.D.Reading), xtypes.metadata.completeKeyOf(T.D.Reading.type_information).?);
+    out.clearRetainingCapacity();
+    try testing.expectError(error.CacheFull, xtypes.remote_types.missing(alloc, &small, @splat(1), none.source(), key(T.D.Reading), &out));
+}
+
+/// Derives `X`'s minimal TypeObjects from its complete ones, as from a
+/// server that sends only complete ones: the same bytes as its own.
+fn verifyDerived(comptime X: type) !void {
+    var table = try xtypes.metadata.ObjectTable.init(alloc, X.type_objects);
+    defer table.deinit(alloc);
+    var complete: std.ArrayList(xtypes.metadata.Object) = .empty;
+    defer complete.deinit(alloc);
+    var minimal_count: usize = 0;
+    var it = table.objects.iterator();
+    while (it.next()) |e| {
+        if (e.key_ptr.kind() == xtypes.wire.EK_COMPLETE) {
+            try complete.append(alloc, .{ .key = e.key_ptr.*, .bytes = e.value_ptr.* });
+        } else minimal_count += 1;
+    }
+    var cache = xtypes.remote_types.Cache.init(alloc, 1 << 20);
+    defer cache.deinit();
+    const added = try cache.add(@splat(1), complete.items);
+    try std.testing.expectEqual(complete.items.len, added.kept);
+    try cache.hint(@splat(1), key(X), xtypes.metadata.completeKeyOf(X.type_information).?);
+    var none = xtypes.remote_types.Cache.init(alloc, 0);
+    defer none.deinit();
+    var out: std.ArrayList(xtypes.TypeKey) = .empty;
+    defer out.deinit(alloc);
+    try xtypes.remote_types.missing(alloc, &cache, @splat(1), none.source(), key(X), &out);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    var derived: usize = 0;
+    for (cache.entries.keys(), cache.entries.values()) |k, v| {
+        if (k.kind() != xtypes.wire.EK_MINIMAL) continue;
+        derived += 1;
+        const own = table.objects.get(k) orelse {
+            std.debug.print("{s}: derived {f}, which it doesn't have\n", .{ @typeName(X), k });
+            return error.TestUnexpectedDerived;
+        };
+        try std.testing.expectEqualSlices(u8, own, v.object);
+    }
+    try std.testing.expectEqual(minimal_count, derived);
+}
+
+/// Checks a table's minimal TypeObjects as fetched ones are checked, and
+/// returns how many were in components.
+fn verifyHashes(objects: []const u8) !usize {
+    var table = try xtypes.metadata.ObjectTable.init(alloc, objects);
+    defer table.deinit(alloc);
+    var minimal: std.ArrayList(xtypes.metadata.Object) = .empty;
+    defer minimal.deinit(alloc);
+    var in_components: usize = 0;
+    var it = table.objects.iterator();
+    while (it.next()) |e| {
+        if (e.key_ptr.kind() != xtypes.wire.EK_MINIMAL) continue;
+        try minimal.append(alloc, .{ .key = e.key_ptr.*, .bytes = e.value_ptr.* });
+        if (e.key_ptr.* == .scc) in_components += 1;
+    }
+    var cache = xtypes.remote_types.Cache.init(alloc, 1 << 20);
+    defer cache.deinit();
+    const added = try cache.add(@splat(1), minimal.items);
+    if (added.kept != minimal.items.len) {
+        std.debug.print("{any}\n", .{added});
+        return error.TestHashMismatch;
+    }
+    return in_components;
 }

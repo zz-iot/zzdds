@@ -41,9 +41,11 @@ const Topic = struct {
     dependencies: []Dependency,
 };
 
-const Object = struct {
+/// A TypeIdentifierTypeObjectPair.
+pub const Object = struct {
     key: TypeKey,
-    /// The TypeObject, from its DHEADER: a slice of `Entry.type_objects`.
+    /// The TypeObject, from its DHEADER: a slice of the buffer it was read
+    /// from.
     bytes: []const u8,
 };
 
@@ -186,6 +188,20 @@ pub const Registry = struct {
         for (self.entries.items) |e| for (e.objects) |o| if (o.key.eql(k)) return o;
         return null;
     }
+
+    /// The registered TypeObjects, as an assignability source. They live as
+    /// long as the registry: entries are only added.
+    pub fn source(self: *Registry) assignability.Source {
+        return .{ .ctx = self, .objectFn = registryObject };
+    }
+
+    fn registryObject(ctx: *const anyopaque, key: TypeKey) ?[]const u8 {
+        const self: *Registry = @ptrCast(@alignCast(@constCast(ctx)));
+        self.mu.lock();
+        defer self.mu.unlock();
+        const o = self.objectLocked(key) orelse return null;
+        return o.bytes;
+    }
 };
 
 /// The TypeObjects of a TypeIdentifierTypeObjectPairSeq, by key, as an
@@ -312,23 +328,35 @@ fn parseObjects(alloc: std.mem.Allocator, buf: []const u8) RegisterError![]Objec
 
 fn parseObjectsWire(alloc: std.mem.Allocator, buf: []const u8) (wire.Error || error{OutOfMemory})![]Object {
     var r: Reader = .{ .buf = buf };
+    const objects = try readObjects(alloc, &r, buf.len);
+    if (r.pos != buf.len) {
+        alloc.free(objects);
+        return error.Invalid;
+    }
+    return objects;
+}
+
+/// Reads a TypeIdentifierTypeObjectPairSeq that ends by `limit`. The
+/// objects are slices of `r.buf`.
+pub fn readObjects(alloc: std.mem.Allocator, r: *Reader, limit: usize) (wire.Error || error{OutOfMemory})![]Object {
     const end = try r.dheader();
+    if (end > limit) return error.Invalid;
     const n = try r.u32_();
     // Each pair takes at least 20 bytes: a 15-byte hash, padding, a DHEADER.
     if (r.pos > end or n > (end - r.pos) / 20) return error.Invalid;
     const objects = try alloc.alloc(Object, n);
     errdefer alloc.free(objects);
     for (objects) |*o| {
-        const key = (try wire.readIdentifier(&r)) orelse return error.Invalid;
+        const key = (try wire.readIdentifier(r)) orelse return error.Invalid;
         if (key == .scc and key.scc.index == 0) return error.Invalid;
         try r.alignTo(4);
         const start = r.pos;
         const object_end = try r.dheader();
         if (object_end > end) return error.Invalid;
         try r.skipTo(object_end);
-        o.* = .{ .key = key, .bytes = buf[start..object_end] };
+        o.* = .{ .key = key, .bytes = r.buf[start..object_end] };
     }
-    if (r.pos != end or end != buf.len) return error.Invalid;
+    if (r.pos != end) return error.Invalid;
     return objects;
 }
 
@@ -389,18 +417,48 @@ fn parseInformationWire(alloc: std.mem.Allocator, buf: []const u8) (wire.Error |
     return topics.toOwnedSlice(alloc);
 }
 
+/// The minimal type identifiers TypeInformation lists the minimal topic
+/// type as depending on, as a peer announced them; the list may be short of
+/// all of them. Null when TypeInformation doesn't parse.
+pub fn minimalDependencies(alloc: std.mem.Allocator, type_information: []const u8) error{OutOfMemory}!?[]TypeKey {
+    const topics = parseInformationWire(alloc, type_information) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer {
+        for (topics) |t| alloc.free(t.dependencies);
+        alloc.free(topics);
+    }
+    for (topics) |t| {
+        if (t.key.kind() != wire.EK_MINIMAL) continue;
+        const keys = try alloc.alloc(TypeKey, t.dependencies.len);
+        for (keys, t.dependencies) |*k, d| k.* = d.key;
+        return keys;
+    }
+    return null;
+}
+
 /// The minimal type identifier in TypeInformation, as a peer announced it,
 /// or null when it doesn't parse. Read little-endian, as implementations
 /// send it: TypeInformation in a big-endian parameter list gives null.
 pub fn minimalKeyOf(type_information: []const u8) ?TypeKey {
+    return keyOf(type_information, ID_MINIMAL, wire.EK_MINIMAL);
+}
+
+/// The complete type identifier in TypeInformation, as `minimalKeyOf`.
+pub fn completeKeyOf(type_information: []const u8) ?TypeKey {
+    return keyOf(type_information, ID_COMPLETE, wire.EK_COMPLETE);
+}
+
+fn keyOf(type_information: []const u8, id: u32, kind: u8) ?TypeKey {
     var r: Reader = .{ .buf = type_information };
     const end = r.dheader() catch return null;
     while (wire.nextMember(&r, end) catch return null) |m| {
-        if (m.id == ID_MINIMAL) {
+        if (m.id == id) {
             r.pos = m.start;
             _ = r.dheader() catch return null;
             const own = readWithSize(&r) catch return null;
-            return if (own.key.kind() == wire.EK_MINIMAL) own.key else null;
+            return if (own.key.kind() == kind) own.key else null;
         }
         r.skipTo(m.end) catch return null;
     }

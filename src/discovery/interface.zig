@@ -470,6 +470,15 @@ pub const Callbacks = struct {
     on_endpoint_dropped: ?*const fn (ctx: *anyopaque, guid: Guid, is_writer: bool) void = null,
 };
 
+/// A remote endpoint whose type differs from the local type of its name.
+pub const TypeRequest = struct {
+    endpoint: Guid,
+    is_writer: bool,
+    type_name: []const u8,
+    /// Its PID_TYPE_INFORMATION.
+    type_information: []const u8,
+};
+
 /// Per-tick facts fed into a Discovery plugin's WLP periodic driver (RTPS
 /// §8.7.2.2.3), gathered by participant.zig's checkTimers() from its
 /// active_writers. The plugin (see discovery/wlp.zig) owns all timing
@@ -610,6 +619,11 @@ pub const Discovery = struct {
         broker_evidence: ?*const fn (ctx: *anyopaque, evidence: *const BrokerEvidence) void = null,
         /// Optional: configure the pending receive queue depth before `attach_runtime`.
         set_ingress_pending_limit: ?*const fn (ctx: *anyopaque, limit: u32) void = null,
+        /// XTypes: fetch the TypeObjects of a remote endpoint's type from its
+        /// participant (TypeLookup, DDS-XTypes 1.3 §7.6.3.3.4). Queues the
+        /// work and returns: callers may hold their own locks. Null for a
+        /// plugin that can't fetch types.
+        request_types: ?*const fn (ctx: *anyopaque, req: *const TypeRequest) void = null,
     };
 
     // Forwarding helpers
@@ -710,6 +724,10 @@ pub const Discovery = struct {
 
     pub fn setIngressPendingLimit(self: Discovery, limit: u32) void {
         if (self.vtable.set_ingress_pending_limit) |f| f(self.ctx, limit);
+    }
+
+    pub fn requestTypes(self: Discovery, req: *const TypeRequest) void {
+        if (self.vtable.request_types) |f| f(self.ctx, req);
     }
 };
 

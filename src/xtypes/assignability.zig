@@ -38,7 +38,7 @@ pub const Source = struct {
     /// The minimal TypeObject of `key`, from its DHEADER, or null.
     objectFn: *const fn (ctx: *const anyopaque, key: TypeKey) ?[]const u8,
 
-    fn object(self: Source, key: TypeKey) ?[]const u8 {
+    pub fn object(self: Source, key: TypeKey) ?[]const u8 {
         return self.objectFn(self.ctx, key);
     }
 };

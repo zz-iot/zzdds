@@ -2572,6 +2572,7 @@ pub fn build(b: *std.Build) void {
     const dcps_test_files = [_][]const u8{
         "test/dcps/loopback_test.zig",
         "test/dcps/wlp_loopback_test.zig",
+        "test/dcps/type_lookup_loopback_test.zig",
         "test/dcps/api_test.zig",
         "test/dcps/mock_loopback_test.zig",
         "test/dcps/presentation_model_test.zig",
@@ -2637,6 +2638,9 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run.step);
         if (std.mem.eql(u8, src, "test/c_abi/typesupport_test.zig") or std.mem.eql(u8, src, "test/dcps/type_support_test.zig")) {
             b.step(if (std.mem.eql(u8, src, "test/c_abi/typesupport_test.zig")) "test-c-abi-typesupport" else "test-native-typesupport", "Check typesupport registration and checked admission").dependOn(&run.step);
+        }
+        if (std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) {
+            b.step("test-type-lookup-loopback", "Fetch and compare peers' types with TypeLookup over loopback UDP").dependOn(&run.step);
         }
         if (std.mem.eql(u8, src, "test/dcps/handle_retirement_test.zig")) {
             b.step("test-handle-retirement", "Check logical handle retirement and deferred entity cleanup").dependOn(&run.step);

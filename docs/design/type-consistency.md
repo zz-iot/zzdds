@@ -1,6 +1,6 @@
 # Type consistency: TypeLookup client and matching on type identity
 
-Status: accepted 2026-12-20; phase 1 in progress. Targets DDS-XTypes 1.3; section
+Status: accepted 2026-12-20; phase 1 done (assignability), phase 2 in progress. Targets DDS-XTypes 1.3; section
 numbers below are 1.3's.
 
 ## Where things stand
@@ -11,8 +11,10 @@ numbers below are 1.3's.
   endpoint's blob (`type_info_cdr`).
 - The TypeLookup server (`src/discovery/type_lookup.zig`, `src/xtypes/type_lookup.zig`)
   answers getTypes and getTypeDependencies from the registry.
+- The assignability engine (`src/xtypes/assignability.zig`) is in, unused by matching.
 - Matching is by topic name and type name. `noteRemoteTypeIdentity` logs a remote
-  endpoint whose minimal identifier differs from the local one, and nothing else.
+  endpoint whose minimal identifier differs from the local one, and, from phase 2, has
+  its type fetched and compared, logging the result.
 - `INCONSISTENT_TOPIC` counts every discovered endpoint that has a local Topic's name and
   another type name (`recordInconsistentLocked`).
 - zzdds neither sends nor reads `PID_TYPE_CONSISTENCY` (0x0074). DataReaderQos has no
@@ -40,9 +42,7 @@ without XTypes reach the same answer.
 
 With TypeInformation, equal hash identifiers prove the types equivalent, with no
 lookup. Assignability between different identifiers needs both TypeObjects, so the
-remote ones are fetched with TypeLookup (§7.6.3.3.4): getTypes for the topic type's
-identifier, and getTypeDependencies (following `continuation_point`) for what it
-depends on.
+remote ones are fetched with TypeLookup (§7.6.3.3.4).
 
 ## Proposal
 
@@ -51,21 +51,44 @@ depends on.
 A participant adds the request writer and the reply reader. They are advertised in its
 BuiltinEndpointSet and matched against peers' server endpoints as the server pair is.
 
-- **Requests.** When a remote endpoint's minimal identifier is neither a local type's
-  nor already cached, the client asks that endpoint's participant. `instanceName` names
-  the participant, and the `SampleIdentity` is the client's own.
-- **Replies.** The client keeps replies whose `related_request_id` is its own, checks
-  each TypeObject against its identifier's hash, and caches it. This hash check is new:
-  the registry checks only a table's shape and identifiers. Requests for the same identifier are coalesced across endpoints.
+- **Requests.** When a remote endpoint's minimal identifier differs from the local type
+  of its name, the client asks that endpoint's participant with getTypes:
+  - first for the type and the dependencies its TypeInformation lists;
+  - then for whatever the TypeObjects received name that neither the registry nor the
+    cache has, a component as a whole;
+  - and so on, at most `max_rounds` times.
+
+  getTypes alone reaches the whole type, so getTypeDependencies isn't used: the walk
+  needs no continuation points, and a short dependency list costs only another round.
+  `instanceName` names the participant, and the `SampleIdentity` is the client's own.
+  An identifier already asked of a peer isn't asked again while that request waits.
+- **Replies.** The client keeps replies whose related `SampleIdentity` is its own.
+- **Checks before use.** Each TypeObject must match its identifier: the first 14 bytes
+  of its MD5 (§7.3.4.9.2). A component's members are checked together, rebuilt with
+  the component's hash zeroed and hashed as one TypeObjectSeq. What doesn't match is
+  dropped. The registry doesn't check this; the client does.
+- **Complete replies.** A server asked for minimal identifiers may send complete
+  TypeObjects instead, with `complete_to_minimal` saying which minimal identifier each is
+  of (§7.6.3.3.4.2); at least one implementation does by default. The client keeps them,
+  checked against their complete identifiers, and derives the minimal TypeObjects
+  (`src/xtypes/minimize.zig`): names become name hashes, details and annotations are
+  left out, and identifiers inside become those of the minimal TypeObjects derived
+  for the types they name. Those come from the complete TypeObjects those types have,
+  asked for by complete identifier when neither the registry nor the cache has them.
+  A component is derived whole, built with a zero hash and hashed as for checking.
+  Derived TypeObjects hash to their own identifiers by construction. One that isn't of
+  the identifier the server said is an invalid comparison. A pair for an identifier
+  not asked of that server is ignored.
+- **Big-endian replies** are dropped and logged: their TypeObjects are big-endian too,
+  while their identifiers hash the little-endian encoding. No implementation tested
+  sends them.
 - **Cache.** Remote TypeObjects are kept per identifier, with the participants that
   supplied them. An entry is dropped when its last such participant is lost. Total size
   is capped, as the reply writer's depth is.
-- **Retries.** A request without a reply is resent with backoff while the peer is alive.
+- **Retries.** A request without a reply is resent with doubling backoff, `max_attempts`
+  times in all; then what waited on it from that peer is given up.
 - **Peers without a server.** A peer whose BuiltinEndpointSet lacks the server bits is
   never asked.
-- **Checks before use.** Fetched TypeObjects are checked against their identifiers'
-  hashes before assignability sees them. Big-endian replies are converted first: the
-  decoder reads little-endian only.
 
 ### 2. Assignability
 
@@ -92,7 +115,10 @@ judge `@ignore_literal_names` or `@non_serialized`. It is stricter than §7.2.4.
 places: enumerations must share a bit bound (their serialized size follows it), bitsets
 must be equivalent, and the key member rules apply to a member that is a key on either
 side. 1.3 leaves EnumTypeFlag unused, so an enumeration that gives no extensibility takes
-the other side's. Each decision is bounded in nesting depth and in work, failing as
+the other side's. 1.4 gives EnumTypeFlag IS_FINAL or IS_APPENDABLE, no flags meaning
+appendable, but a 1.3 peer writes no flags for final enumerations too, and the wire
+doesn't say which a peer follows; extensibility doesn't change an enumeration's
+encoding. Each decision is bounded in nesting depth and in work, failing as
 invalid past either, so a peer's types can't exhaust the stack or the CPU.
 
 ### 3. Matching
@@ -114,11 +140,12 @@ invalid past either, so a peer's types can't exhaust the stack or the CPU.
 - **INCONSISTENT_TOPIC** is counted per writer and reader pair that fails step 1 or 2,
   replacing the type-name comparison in `recordInconsistentLocked`.
 - **`-Dxtypes=false`** keeps today's type-name matching.
-- **Interop risk.** One implementation's TypeObjects for types with collections differ
-  from zidl's in sequence `element_flags`, so their identifiers differ and pairs with it
-  depend on the lookup and on assignability. If its readers send no
-  `PID_TYPE_CONSISTENCY`, they count as DISALLOW_TYPE_COERCION and stop matching zzdds
-  writers of such types. Phase 2 checks what it sends before phase 3 lands.
+- **Interop risk.** Phase 2 checked one implementation's ROS 2 participant. Its
+  identifiers for a type with nested sequences equal zidl's, so such pairs match at
+  once. But its readers leave out `PID_TYPE_CONSISTENCY` at their default,
+  ALLOW_TYPE_COERCION, and 1.3 reads that as DISALLOW_TYPE_COERCION: a zzdds writer
+  whose type's identifier differs from such a reader's would then need equivalent
+  types, which differing identifiers aren't. Phase 3 decides how to handle this.
 
 ### Phasing
 
