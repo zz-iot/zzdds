@@ -10,6 +10,9 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-21
 
+- The installed Rust crate now uses the SDK version without the Zig toolchain
+  suffix. Cargo consumers can require the matching release by version and path.
+
 - Generated Java type supports now use one JNI payload copy and one selective
   CDR read per batch of filter fields for eligible topics. Rejected Java
   registrations also release their native context exactly once.
