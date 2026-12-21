@@ -165,7 +165,11 @@ test "field mask capability and declaration order in generated filter callbacks"
             try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "deserialize_selected") != null);
             try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "<< 1") != null);
             const is_python = std.mem.eql(u8, lang, "python");
-            if (!is_python) {
+            if (is_python) {
+                try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "def get_fields_from_cdr") != null);
+                try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "mask &= 0x6") != null);
+                try std.testing.expectEqual(@as(usize, @intFromBool(selected)), std.mem.count(u8, response, "deserialize_selected(zidl_cdr.CdrReader.from_bytes(payload), mask)"));
+            } else {
                 try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "const GET_FIELDS_FROM_CDR") != null);
                 try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "sample.label.take().map(") != null);
                 try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "mask &= 0x6u64") != null);

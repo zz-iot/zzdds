@@ -58,19 +58,17 @@ For a topic named `Reading`, import the data class from `readings` and the
 wrappers from `readings_zzdds`. Register with `ReadingTypeSupport.register`
 so the runtime receives the plugin's content-filter callback.
 
-With zidl 0.6.1, Python and Rust wrappers decode just the requested field
-for each filter lookup. When `get_key_value` receives a full sample, it
+With zidl 0.6.1, Python and Rust wrappers decode only the requested
+filter fields. When `get_key_value` receives a full sample, it
 decodes the key fields and leaves the holder's other fields untouched.
 Both optimizations require a 64-bit field mask. Older plugin requests and
 unsupported layouts use full decoding. Checked registration still validates
 the entire sample on admission.
 
-Each Python lookup traverses the sample separately and copies the payload
-into a Python bytes object.
-
-Generated C, C++, Rust and Zig wrappers use one masked read for a ContentFilteredTopic or
-QueryCondition that references several fields or repeats a field. The parser
-collects distinct names, including both comparison operands and BETWEEN bounds.
+Generated C, C++, Python, Rust and Zig wrappers use one masked read for a
+ContentFilteredTopic or QueryCondition that references several fields or
+repeats a field. The parser collects distinct names, including both comparison
+operands and BETWEEN bounds.
 Changing parameters reuses that list. Replacing an expression replaces the
 list with it. The active type support maps names to its own mask on each call,
 so replacing the registration cannot leave stale field indices.
@@ -82,6 +80,13 @@ so it must be safe to read them eagerly. Each result has its own 256-byte
 string buffer. Set an unavailable result to null and return true. Return
 false on a projection failure to retry through the single-field callback.
 Only a field the evaluator actually uses affects the outcome.
+
+Python type supports can provide `get_fields_from_cdr(payload, names)` alongside
+`get_field_from_cdr`. The bridge copies the payload into one `bytes` object
+per batch. Return a tuple of values in the order of the distinct names in
+`names`, using `None` for unavailable fields. An exception, a non-tuple
+result or a length mismatch triggers individual lookups. A subclass that
+overrides only the scalar lookup keeps its custom behavior.
 
 Rust applications can opt in through `TopicType::GET_FIELDS_FROM_CDR`.
 The callback borrows the payload and receives one `FilterField` per distinct
