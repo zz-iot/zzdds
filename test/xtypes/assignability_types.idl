@@ -1,0 +1,163 @@
+// Types whose minimal TypeObjects zidl generates for assignability_test.zig:
+// pairs that DDS-XTypes 1.3 §7.2.4.4 makes assignable or not. Minimal
+// TypeObjects carry no type names, so structurally equal types in
+// different modules are equivalent.
+
+// Truncation and extension (§7.2.4.4.8.1).
+module A {
+  @appendable struct P2 { long x; long y; };
+  @appendable struct P3 { long x; long y; long z; };
+  @appendable struct P2Short { long x; short y; };
+  @appendable struct P2Optional { long x; long y; @optional long z; };
+  @appendable struct Swapped { long y; long x; };
+  @appendable struct P2OptionalY { long x; @optional long y; };
+  @appendable struct Ids { @id(0) long x; @id(1) long y; };
+  @appendable struct OtherIds { @id(0) long x; @id(5) long y; };
+};
+module F {
+  @final struct P2 { long x; long y; };
+  @final struct P3 { long x; long y; long z; };
+};
+
+// Mutable types match by member id (§7.2.4.4.8.3).
+module M {
+  @mutable struct V1 { @id(1) long a; @id(2) string b; };
+  @mutable struct V2 { @id(2) string b; @id(1) long a; @id(3) double c; };
+  @mutable struct MustUnderstand { @id(1) long a; @id(2) string b; @id(3) @must_understand double c; };
+  @mutable struct Renamed { @id(1) long alpha; @id(2) string b; };
+  @mutable struct Moved { @id(1) long a; @id(3) string b; };
+  @mutable struct WrongType { @id(1) short a; @id(2) string b; };
+  @mutable struct WrongKind { @id(1) string a; @id(2) string b; };
+  @mutable struct Disjoint { @id(7) long q; };
+  @mutable struct OptionalMustUnderstand { @id(1) long a; @id(2) string b; @id(3) @optional @must_understand double c; };
+  @mutable struct Keyed { @key @id(1) long id; @id(2) long v; };
+  @mutable struct KeyMissing { @id(2) long v; @id(3) long w; };
+  @mutable struct Key10 { @key @id(1) string<10> id; };
+  @mutable struct Key20 { @key @id(1) string<20> id; };
+};
+
+// Inheritance (§7.2.4.4.8.2).
+module I {
+  @appendable struct Base { long x; };
+  @appendable struct Derived : Base { long y; };
+  @appendable struct Flat { long x; long y; };
+};
+
+// Aliases resolve (§7.2.4.4.3).
+module L {
+  typedef long MyLong;
+  @appendable struct P2 { MyLong x; long y; };
+};
+
+// Strings and collections (§7.2.4.4.5, §7.2.4.4.6).
+module C {
+  @appendable struct S10 { string<10> s; };
+  @appendable struct S20 { string<20> s; };
+  @appendable struct W10 { wstring<10> s; };
+  @appendable struct Seq5 { sequence<long, 5> s; };
+  @appendable struct Seq10 { sequence<long, 10> s; };
+  @appendable struct Arr3 { long a[3]; };
+  @appendable struct Arr4 { long a[4]; };
+  @appendable struct SeqP2 { sequence<A::P2> s; };
+  @appendable struct SeqP3 { sequence<A::P3> s; };
+  @appendable struct SeqF2 { sequence<F::P2> s; };
+  @appendable struct SeqF3 { sequence<F::P3> s; };
+  @appendable struct MapLong { map<string, long> m; };
+  @appendable struct MapShort { map<string, short> m; };
+  @appendable struct MapShortKey { map<short, long> m; };
+  @appendable struct ArrF { F::P2 a[3]; };
+  @appendable struct ArrFMore { F::P2 a[3]; long extra; };
+  @appendable struct SeqF2More { sequence<F::P2> s; long extra; };
+};
+
+// Enumerations and bitmasks (§7.2.4.4.7).
+// Enumerators share their module's scope, so each enum has its own.
+module E {
+  module A { @appendable enum E2 { RED, GREEN }; };
+  module B { @appendable enum E3 { RED, GREEN, BLUE }; };
+  module C { @appendable enum Swapped { GREEN, RED }; };
+  module D { @final enum Final2 { RED, GREEN }; };
+  module G { @final enum Final3 { RED, GREEN, BLUE }; };
+  module H { @appendable @bit_bound(8) enum Small { RED, GREEN }; };
+  @bit_bound(8) bitmask Bits { ONE, TWO };
+  @bit_bound(16) bitmask Bits16 { WIDE_ONE, WIDE_TWO };
+  @appendable struct WithE2 { A::E2 e; };
+  @appendable struct WithE3 { B::E3 e; };
+  @appendable struct WithSwapped { C::Swapped e; };
+  @appendable struct WithFinal2 { D::Final2 e; };
+  @appendable struct WithFinal3 { G::Final3 e; };
+  @appendable struct WithSmall { H::Small e; };
+  @appendable struct WithBits { Bits b; };
+  @appendable struct WithBits16 { Bits16 b; };
+  @appendable struct WithOctet { uint8 b; };
+  @appendable struct WithUShort { unsigned short b; };
+};
+
+// Unions (§7.2.4.4.8).
+module U {
+  @appendable union U2 switch (long) { case 1: long a; case 2: string b; };
+  @appendable union U3 switch (long) { case 1: long a; case 2: string b; case 3: double c; };
+  @appendable union U2Short switch (long) { case 1: short a; case 2: string b; };
+  @appendable union UShortDisc switch (short) { case 1: long a; case 2: string b; };
+  @appendable union DefShort switch (long) { case 1: long a; default: short b; };
+  @appendable union DefString switch (long) { case 1: long a; default: string b; };
+  @appendable union Other switch (long) { case 8: long a; case 9: string b; };
+  @final union F2 switch (long) { case 1: long a; case 2: string b; };
+  @final union F3 switch (long) { case 1: long a; case 2: string b; case 3: double c; };
+  @final union F2Bounded switch (long) { case 1: long a; case 2: string<5> b; };
+  @final union F2Other switch (long) { case 1: long a; case 3: string b; };
+  @appendable struct WithU2 { U2 u; };
+  @appendable struct WithU3 { U3 u; };
+  @appendable struct WithU2Short { U2Short u; };
+  @appendable struct WithShortDisc { UShortDisc u; };
+  @appendable struct WithDefShort { DefShort u; };
+  @appendable struct WithDefString { DefString u; };
+  @appendable struct WithOther { Other u; };
+  @appendable struct WithF2 { F2 u; };
+  @appendable struct WithF3 { F3 u; };
+  // Mutable members need only be assignable, not strongly: a final union
+  // isn't delimited.
+  @mutable struct MutF2 { @id(1) F2 u; };
+  @mutable struct MutF3 { @id(1) F3 u; };
+  @mutable struct MutF2Bounded { @id(1) F2Bounded u; };
+  @mutable struct MutF2Other { @id(1) F2Other u; };
+  @mutable struct MutU2 { @id(1) U2 u; };
+};
+
+// Recursion through a strongly connected component.
+module R1 {
+  struct Node;
+  @appendable struct Node { long id; sequence<Node> kids; };
+};
+module R2 {
+  struct Node;
+  @appendable struct Node { long id; sequence<Node> kids; long extra; };
+};
+
+// Arrays and maps in a component have TypeObjects of their own.
+module R3 {
+  struct T;
+  @appendable struct T { long id; map<long, T> m; sequence<T> s[2]; };
+};
+module R4 {
+  struct T;
+  @appendable struct T { long id; map<long, T> m; sequence<T> s[2]; long extra; };
+};
+
+// Key members: KeyErased member types, and KeyHolder rules (§7.2.4.4.8).
+module K {
+  @mutable struct KeyedInner { @key @id(1) long id; @id(2) long v; };
+  @mutable struct InnerNoKey { @id(2) long v; @id(3) long w; };
+  @mutable struct OuterKeyed { @id(1) KeyedInner i; };
+  @mutable struct OuterNoKey { @id(1) InnerNoKey i; };
+  @mutable struct S10 { @key @id(1) string<10> s; @id(2) long x; };
+  @mutable struct S20 { @key @id(1) string<20> s; @id(2) long x; };
+  @mutable struct Hold10 { @key @id(1) S10 k; };
+  @mutable struct Hold20 { @key @id(1) S20 k; };
+  @mutable struct KeyE2 { @key @id(1) E::A::E2 en; };
+  @mutable struct KeyE3 { @key @id(1) E::B::E3 en; };
+  @mutable struct KeySeq5 { @key @id(1) sequence<long, 5> s; };
+  @mutable struct KeySeq10 { @key @id(1) sequence<long, 10> s; };
+  @mutable struct KeyU2 { @key @id(1) U::U2 un; };
+  @mutable struct KeyU3 { @key @id(1) U::U3 un; };
+};

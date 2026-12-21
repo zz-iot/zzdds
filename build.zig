@@ -2712,6 +2712,46 @@ pub fn build(b: *std.Build) void {
         }).step);
     }
 
+    // Type assignability, judged on zidl's generated TypeObjects. The
+    // generated module is shared with the LLVM coverage build below.
+    const assignability_types_dir = blk: {
+        const gen = b.addRunArtifact(zidl_exe);
+        gen.addArgs(&.{ "-b", "zig", "-o" });
+        const dir = gen.addOutputDirectoryArg("xtypes-assignability");
+        gen.addFileArg(b.path("test/xtypes/assignability_types.idl"));
+        break :blk dir;
+    };
+    {
+        const step = b.step("test-xtypes-assignability", "Check type assignability on generated TypeObjects");
+        const dir = assignability_types_dir;
+        const types_mod = b.createModule(.{
+            .root_source_file = dir.path(b, "assignability_types.zig"),
+            .target = target,
+            .imports = &.{
+                .{ .name = "zidl_cdr", .module = runtime.codec },
+                .{ .name = "zidl_bindings", .module = runtime.bindings },
+            },
+        });
+        const t = b.addTest(.{
+            .name = "xtypes_assignability_test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/xtypes/assignability_test.zig"),
+                .target = target,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "zzdds", .module = zzdds_mod },
+                    .{ .name = "assignability_types", .module = types_mod },
+                },
+            }),
+        });
+        const run = b.addRunArtifact(t);
+        step.dependOn(&run.step);
+        test_step.dependOn(&run.step);
+        emit_tests_step.dependOn(&b.addInstallArtifact(t, .{
+            .dest_dir = .{ .override = .{ .custom = "tests" } },
+        }).step);
+    }
+
     {
         const step = b.step("test-checked-admission-generated", "Check generated native callbacks at legacy ingress");
         const gen = b.addRunArtifact(zidl_exe);
@@ -2994,6 +3034,35 @@ pub fn build(b: *std.Build) void {
     emit_tests_llvm_step.dependOn(&b.addInstallArtifact(zidl_plugin_tests_llvm, .{
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
+
+    {
+        const types_mod = b.createModule(.{
+            .root_source_file = assignability_types_dir.path(b, "assignability_types.zig"),
+            .target = target_llvm_safe,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zidl_cdr", .module = runtime_llvm_safe.codec },
+                .{ .name = "zidl_bindings", .module = runtime_llvm_safe.bindings },
+            },
+        });
+        const t = b.addTest(.{
+            .name = "xtypes_assignability_test",
+            .use_llvm = true,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/xtypes/assignability_test.zig"),
+                .target = target_llvm_safe,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "zzdds", .module = zzdds_mod_llvm_safe },
+                    .{ .name = "assignability_types", .module = types_mod },
+                },
+            }),
+        });
+        emit_tests_llvm_step.dependOn(&b.addInstallArtifact(t, .{
+            .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+        }).step);
+    }
 
     for (fuzz_test_files) |src| {
         const t = b.addTest(.{

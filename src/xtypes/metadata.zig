@@ -12,6 +12,7 @@
 const std = @import("std");
 const wire = @import("wire.zig");
 const Mutex = @import("../util/mutex.zig").Mutex;
+const assignability = @import("assignability.zig");
 
 const TypeKey = wire.TypeKey;
 const Reader = wire.Reader;
@@ -184,6 +185,39 @@ pub const Registry = struct {
     fn objectLocked(self: *Registry, k: TypeKey) ?Object {
         for (self.entries.items) |e| for (e.objects) |o| if (o.key.eql(k)) return o;
         return null;
+    }
+};
+
+/// The TypeObjects of a TypeIdentifierTypeObjectPairSeq, by key, as an
+/// assignability source. Borrows the buffer. A key listed twice keeps its
+/// first object.
+pub const ObjectTable = struct {
+    objects: std.ArrayHashMapUnmanaged(TypeKey, []const u8, assignability.KeyContext, true) = .empty,
+
+    pub fn init(alloc: std.mem.Allocator, type_objects: []const u8) RegisterError!ObjectTable {
+        const parsed = try parseObjects(alloc, type_objects);
+        defer alloc.free(parsed);
+        var self: ObjectTable = .{};
+        errdefer self.objects.deinit(alloc);
+        try self.objects.ensureTotalCapacity(alloc, parsed.len);
+        for (parsed) |o| {
+            const gop = self.objects.getOrPutAssumeCapacity(o.key);
+            if (!gop.found_existing) gop.value_ptr.* = o.bytes;
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *ObjectTable, alloc: std.mem.Allocator) void {
+        self.objects.deinit(alloc);
+    }
+
+    pub fn source(self: *const ObjectTable) assignability.Source {
+        return .{ .ctx = self, .objectFn = object };
+    }
+
+    fn object(ctx: *const anyopaque, key: TypeKey) ?[]const u8 {
+        const self: *const ObjectTable = @ptrCast(@alignCast(ctx));
+        return self.objects.get(key);
     }
 };
 
