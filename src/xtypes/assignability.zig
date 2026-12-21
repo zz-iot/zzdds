@@ -85,7 +85,8 @@ pub fn isAssignable(gpa: std.mem.Allocator, reader: Source, reader_type: TypeKey
 /// types, for key members.
 const Mode = enum { top, erased, key_holder };
 
-const KeyContext = struct {
+/// Hashes TypeKeys for hash maps.
+pub const KeyContext = struct {
     pub fn hash(_: KeyContext, k: TypeKey) u32 {
         return hashKey(std.hash.Wyhash.init(0), k);
     }
@@ -463,6 +464,8 @@ const Checker = struct {
     /// The rules for a key member's type beyond assignability (§7.2.4.4.8):
     /// key values T2 can hold, T1 must hold too.
     fn keyMemberAssignable(self: *Checker, r1: TypeRef, r2: TypeRef) Error!bool {
+        // Equal keys name the same TypeObject: neither side need have it.
+        if (r1 == .key and r2 == .key and r1.key.eql(r2.key)) return true;
         const a = try self.resolve(0, r1);
         const b = try self.resolve(1, r2);
         if (a.key != null and b.key != null and a.key.?.eql(b.key.?)) return true;
@@ -708,7 +711,8 @@ fn writeU16(w: *Writer, a: std.mem.Allocator, v: u16) !void {
 
 const TestMember = struct {
     id: u32,
-    ref: union(enum) { primitive: u8, sequence_of: TypeKey },
+    ref: union(enum) { primitive: u8, sequence_of: TypeKey, key: TypeKey },
+    flags: u16 = 0,
     /// The id's bytes when null.
     name: ?[4]u8 = null,
 };
@@ -727,9 +731,10 @@ fn structObject(a: std.mem.Allocator, base: ?TypeKey, members: []const TestMembe
     for (members) |m| {
         const me = try w.reserve(a);
         try w.u32_(a, m.id);
-        try writeU16(&w, a, 0);
+        try writeU16(&w, a, m.flags);
         switch (m.ref) {
             .primitive => |p| try w.u8_(a, p),
+            .key => |k| try wire.writeIdentifier(&w, a, k),
             .sequence_of => |k| {
                 try w.u8_(a, 0x80); // TI_PLAIN_SEQUENCE_SMALL
                 try w.u8_(a, wire.EK_MINIMAL);
@@ -912,4 +917,19 @@ test "a type missing from its side is unresolved" {
     try testing.expectError(error.Unresolved, isAssignable(testing.allocator, reader.source(), testKey(1), writer.source(), testKey(2), .{}));
     // Nor does either side have the other's top-level type.
     try testing.expectError(error.Unresolved, isAssignable(testing.allocator, reader.source(), testKey(2), writer.source(), testKey(1), .{}));
+}
+
+test "a key member of equal keys needs no TypeObject" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Both key members name a type neither side has.
+    var reader: Objects = .{};
+    var writer: Objects = .{};
+    try reader.add(a, testKey(1), try structObject(a, null, &.{.{ .id = 0, .ref = .{ .key = testKey(9) }, .flags = to.IS_KEY }}));
+    try writer.add(a, testKey(2), try structObject(a, null, &.{
+        .{ .id = 0, .ref = .{ .key = testKey(9) }, .flags = to.IS_KEY },
+        .{ .id = 1, .ref = .{ .primitive = long } },
+    }));
+    try testing.expect(try isAssignable(testing.allocator, reader.source(), testKey(1), writer.source(), testKey(2), .{}));
 }

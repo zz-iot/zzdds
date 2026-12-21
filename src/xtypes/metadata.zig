@@ -189,16 +189,26 @@ pub const Registry = struct {
 };
 
 /// The TypeObjects of a TypeIdentifierTypeObjectPairSeq, by key, as an
-/// assignability source. Borrows the buffer.
+/// assignability source. Borrows the buffer. A key listed twice keeps its
+/// first object.
 pub const ObjectTable = struct {
-    objects: []Object,
+    objects: std.ArrayHashMapUnmanaged(TypeKey, []const u8, assignability.KeyContext, true) = .empty,
 
     pub fn init(alloc: std.mem.Allocator, type_objects: []const u8) RegisterError!ObjectTable {
-        return .{ .objects = try parseObjects(alloc, type_objects) };
+        const parsed = try parseObjects(alloc, type_objects);
+        defer alloc.free(parsed);
+        var self: ObjectTable = .{};
+        errdefer self.objects.deinit(alloc);
+        try self.objects.ensureTotalCapacity(alloc, parsed.len);
+        for (parsed) |o| {
+            const gop = self.objects.getOrPutAssumeCapacity(o.key);
+            if (!gop.found_existing) gop.value_ptr.* = o.bytes;
+        }
+        return self;
     }
 
-    pub fn deinit(self: ObjectTable, alloc: std.mem.Allocator) void {
-        alloc.free(self.objects);
+    pub fn deinit(self: *ObjectTable, alloc: std.mem.Allocator) void {
+        self.objects.deinit(alloc);
     }
 
     pub fn source(self: *const ObjectTable) assignability.Source {
@@ -207,8 +217,7 @@ pub const ObjectTable = struct {
 
     fn object(ctx: *const anyopaque, key: TypeKey) ?[]const u8 {
         const self: *const ObjectTable = @ptrCast(@alignCast(ctx));
-        for (self.objects) |o| if (o.key.eql(key)) return o.bytes;
-        return null;
+        return self.objects.get(key);
     }
 };
 

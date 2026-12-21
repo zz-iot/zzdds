@@ -55,8 +55,8 @@ BuiltinEndpointSet and matched against peers' server endpoints as the server pai
   nor already cached, the client asks that endpoint's participant. `instanceName` names
   the participant, and the `SampleIdentity` is the client's own.
 - **Replies.** The client keeps replies whose `related_request_id` is its own, checks
-  each TypeObject against its identifier (the same hash check the registry does), and
-  caches it. Requests for the same identifier are coalesced across endpoints.
+  each TypeObject against its identifier's hash, and caches it. This hash check is new:
+  the registry checks only a table's shape and identifiers. Requests for the same identifier are coalesced across endpoints.
 - **Cache.** Remote TypeObjects are kept per identifier, with the participants that
   supplied them. An entry is dropped when its last such participant is lost. Total size
   is capped, as the reply writer's depth is.

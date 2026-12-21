@@ -17,9 +17,9 @@ fn key(comptime X: type) xtypes.TypeKey {
 }
 
 fn check(comptime R: type, comptime W: type, opts: Options) !bool {
-    const rt = try xtypes.metadata.ObjectTable.init(alloc, R.type_objects);
+    var rt = try xtypes.metadata.ObjectTable.init(alloc, R.type_objects);
     defer rt.deinit(alloc);
-    const wt = try xtypes.metadata.ObjectTable.init(alloc, W.type_objects);
+    var wt = try xtypes.metadata.ObjectTable.init(alloc, W.type_objects);
     defer wt.deinit(alloc);
     return assignability.isAssignable(alloc, rt.source(), key(R), wt.source(), key(W), opts);
 }
@@ -175,7 +175,7 @@ test "equivalent types need no TypeObjects; others do, and must decode" {
     const none: assignability.Source = .{ .ctx = undefined, .objectFn = Empty.object };
     try testing.expect(try assignability.isAssignable(alloc, none, key(T.A.P2), none, key(T.A.P2), .{}));
 
-    const rt = try xtypes.metadata.ObjectTable.init(alloc, T.A.P2.type_objects);
+    var rt = try xtypes.metadata.ObjectTable.init(alloc, T.A.P2.type_objects);
     defer rt.deinit(alloc);
     try testing.expectError(error.Unresolved, assignability.isAssignable(alloc, rt.source(), key(T.A.P2), none, key(T.A.P3), .{}));
     const bad: assignability.Source = .{ .ctx = undefined, .objectFn = Empty.garbage };
@@ -194,7 +194,7 @@ test "malformed TypeObjects fail cleanly" {
         .{ T.C.MapLong, T.C.ArrFMore },
     };
     inline for (Pairs) |p| {
-        const rt = try xtypes.metadata.ObjectTable.init(alloc, p[0].type_objects);
+        var rt = try xtypes.metadata.ObjectTable.init(alloc, p[0].type_objects);
         defer rt.deinit(alloc);
         const objects = p[1].type_objects;
         const copy = try alloc.dupe(u8, objects);
@@ -212,7 +212,7 @@ test "malformed TypeObjects fail cleanly" {
 
 /// Decides, if `objects` parses at all; any answer or error but a crash.
 fn judge(rt: xtypes.metadata.ObjectTable, reader: xtypes.TypeKey, objects: []const u8, writer: xtypes.TypeKey) !void {
-    const wt = xtypes.metadata.ObjectTable.init(alloc, objects) catch return;
+    var wt = xtypes.metadata.ObjectTable.init(alloc, objects) catch return;
     defer wt.deinit(alloc);
     _ = assignability.isAssignable(alloc, rt.source(), reader, wt.source(), writer, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
