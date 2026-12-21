@@ -33,8 +33,10 @@ ALLOWLIST = {
     "test/dcps/view_take_test.zig": (2, "real-stack match and take_view polling"),
     # Real UDP loopback TypeLookup tests: polling for the TypeLookup client's
     # comparison, which follows SPDP discovery and a request/reply round trip
-    # on the real background threads, then for the endpoints to match.
-    "test/dcps/type_lookup_loopback_test.zig": (2, "UDP loopback TypeLookup comparison/match polling"),
+    # on the real background threads, then for the endpoints to match; and,
+    # for a type registered late, for SEDP to discover the remote writer
+    # first, then for the comparison.
+    "test/dcps/type_lookup_loopback_test.zig": (4, "UDP loopback TypeLookup discovery/comparison/match polling"),
     # Real UDP loopback WLP tests: polling for SEDP match completion, and
     # polling get_liveliness_changed_status while the real background
     # checkTimers() thread (real wall-clock, not ManualClock -- WLP's

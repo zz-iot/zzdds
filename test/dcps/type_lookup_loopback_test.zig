@@ -80,6 +80,17 @@ const Side = struct {
         self.udp.deinit();
     }
 
+    /// Whether its participant has discovered a remote writer.
+    fn discoveredWriter(self: *Side) bool {
+        const impl: *zzdds.dcps.DomainParticipantImpl = @ptrCast(@alignCast(self.dp.ptr));
+        impl.mu.lock();
+        defer impl.mu.unlock();
+        for (impl.discovered_writers.keys()) |g| {
+            if (!g.prefix.eql(impl.guid.prefix)) return true;
+        }
+        return false;
+    }
+
     /// The comparisons its TypeLookup client has made.
     fn judged(self: *Side, out: []Judgement) usize {
         const tl = self.disc.type_lookup;
@@ -99,6 +110,37 @@ test "a type whose reply is fragmented arrives whole" {
     // Each member takes 16 bytes: a reply far past a 16 KiB fragment.
     const many: [1500]u8 = @splat(long);
     try fetchBothWays(72, 73, &many);
+}
+
+test "a type registered after its remote endpoints were discovered is still compared" {
+    var a = try Side.init(74);
+    defer a.deinit();
+    var b = try Side.init(75);
+    defer b.deinit();
+    const md_a = try structMetadata(&.{long});
+    defer md_a.deinit(alloc);
+    const md_b = try structMetadata(&.{ long, long });
+    defer md_b.deinit(alloc);
+    try zzdds.registerTypeMetadata(b.dp, "T", md_b.type_information, md_b.type_objects);
+    const topic_b = b.dp.create_topic("TypeLookupTopic", "T", .{}, null, 0);
+    const pub_b = b.dp.create_publisher(.{}, null, 0);
+    _ = pub_b.create_datawriter(topic_b, .{}, null, 0);
+
+    // A knows B's writer before it has a T of its own to compare it with.
+    const deadline = time_mod.nanoTimestamp() + 20 * std.time.ns_per_s;
+    var ja: [4]Judgement = undefined;
+    while (!a.discoveredWriter()) {
+        if (time_mod.nanoTimestamp() > deadline) return error.NeverDiscovered;
+        time_mod.sleepNs(20 * std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(usize, 0), a.judged(&ja));
+    try zzdds.registerTypeMetadata(a.dp, "T", md_a.type_information, md_a.type_objects);
+    while (a.judged(&ja) == 0) {
+        if (time_mod.nanoTimestamp() > deadline) return error.NeverCompared;
+        time_mod.sleepNs(20 * std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(usize, 1), a.judged(&ja));
+    try testing.expectEqual(Judgement.assignable, ja[0]);
 }
 
 /// A reads T{long}; B writes T of `kinds_b`, which A's T can read. Each

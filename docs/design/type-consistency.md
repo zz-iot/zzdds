@@ -62,6 +62,9 @@ BuiltinEndpointSet and matched against peers' server endpoints as the server pai
   needs no continuation points, and a short dependency list costs only another round.
   `instanceName` names the participant, and the `SampleIdentity` is the client's own.
   An identifier already asked of a peer isn't asked again while that request waits.
+  The participant keeps each discovered endpoint's TypeInformation, so endpoints
+  discovered before the local type of their name was registered are compared once it
+  is.
 - **Replies.** The client keeps replies whose related `SampleIdentity` is its own and
   that come from the participant asked. Large replies arrive fragmented: the reply
   reader reassembles them, up to the cache's size.
