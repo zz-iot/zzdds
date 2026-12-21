@@ -49,8 +49,13 @@ public final class ZzddsRuntime {
      *   through unfiltered, the same as any other binding's TypeSupport with
      *   a NULL get_field callback).
      *
-     * Backed by `zzdds_register_type_support_ctx` (see `zzdds_c.h`), which
-     * forwards a per-registration native context to all three callbacks —
+     * - {@code static Object[] getFieldsFromCdr(byte[] payload, String[] fields)}
+     *   may accompany {@code getFieldFromCdr}. Return one result per distinct
+     *   name in the same order, with null for unavailable fields. An exception,
+     *   null array or length mismatch retries individual lookups.
+     *
+     * Backed by `zzdds_register_type_support_ctx_batch` (see `zzdds_c.h`), which
+     * forwards a per-registration native context to the callbacks —
      * unbounded (no fixed slot count) and reclaimed automatically when this
      * registration is replaced or `participant` is destroyed.
      */

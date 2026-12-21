@@ -1699,7 +1699,7 @@ pub fn build(b: *std.Build) void {
             });
             zzdds_jni_mod.addCSourceFile(.{
                 .file = b.path("java_runtime/zzdds_java_runtime.c"),
-                .flags = &.{"-std=c99"},
+                .flags = &.{"-std=c11"},
             });
             zzdds_jni_mod.addIncludePath(gen_c_dir_for_reuse.?);
             zzdds_jni_mod.addIncludePath(gen_zzdds_c_dir_for_reuse.?);

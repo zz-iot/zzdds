@@ -24,6 +24,80 @@ public class JavaSmoke {
         if (!cond) throw new AssertionError("FAIL: " + msg);
     }
 
+    // Delegate to the generated support while observing native filter dispatch.
+    public static final class StatusSupport {
+        static int batches, scalars;
+        static String[] names;
+        static int failure;
+
+        public static byte[] computeKeyHashFromCdr(byte[] data) {
+            return BindingSmokeStatusTypeSupport.computeKeyHashFromCdr(data);
+        }
+        public static byte[] computeKeyHashFromCdrKeyOnly(byte[] data) {
+            return BindingSmokeStatusTypeSupport.computeKeyHashFromCdrKeyOnly(data);
+        }
+        public static byte[] projectKeyFromCdr(byte[] data) {
+            return BindingSmokeStatusTypeSupport.projectKeyFromCdr(data);
+        }
+        public static Object getFieldFromCdr(byte[] data, String field) {
+            ++scalars;
+            return BindingSmokeStatusTypeSupport.getFieldFromCdr(data, field);
+        }
+        public static Object[] getFieldsFromCdr(byte[] data, String[] fields) {
+            ++batches;
+            names = fields;
+            if (failure == 1) throw new IllegalArgumentException("projection failed");
+            if (failure == 2) return new Object[0];
+            return BindingSmokeStatusTypeSupport.getFieldsFromCdr(data, fields);
+        }
+    }
+
+    static Dcps.DDS.QueryCondition query(Dcps.DDS.DataReader reader, String expr) {
+        Dcps.DDS.QueryCondition q = reader.create_querycondition(
+            Dcps.DDS.ANY_SAMPLE_STATE.value, Dcps.DDS.ANY_VIEW_STATE.value,
+            Dcps.DDS.ANY_INSTANCE_STATE.value, expr, java.util.Collections.emptyList());
+        check(q != null, "create_querycondition " + expr);
+        return q;
+    }
+
+    static void checkFilterBatch(Dcps.DDS.DataReader reader, Binding_smoke.BindingSmokeStatus sample) {
+        for (int version : new int[] {1, 2}) {
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(256).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            buf.putInt(version == 1 ? 0x0100 : 0x0900);
+            sample.serialize(buf, 4, version);
+            byte[] data = java.util.Arrays.copyOf(buf.array(), buf.position());
+            String[] names = {"label", "unknown", "id", "count"};
+            Object[] values = BindingSmokeStatusTypeSupport.getFieldsFromCdr(data, names);
+            check(java.util.Arrays.equals(values, new Object[] {"java-smoke", null, 7L, 42L}),
+                  "ordered mixed fields in XCDR" + version);
+        }
+
+        Dcps.DDS.QueryCondition yes = query(reader, "id = 7 AND label = 'java-smoke' AND id < count");
+        Dcps.DDS.QueryCondition no = query(reader, "id = 7 AND label = 'other'");
+        StatusSupport.batches = StatusSupport.scalars = 0;
+        check(yes.get_trigger_value(), "multi-field query matches");
+        check(StatusSupport.batches == 1 && StatusSupport.scalars == 0 &&
+              java.util.Arrays.equals(StatusSupport.names, new String[] {"id", "label", "count"}),
+              "one projection of distinct fields in expression order");
+        check(!no.get_trigger_value(), "query compares the string");
+        Dcps.DDS.QueryCondition repeated = query(reader, "id = 7 AND id < 10");
+        Dcps.DDS.QueryCondition skipped = query(reader, "id = 7 OR unknown = 1");
+        check(repeated.get_trigger_value() && java.util.Arrays.equals(StatusSupport.names, new String[] {"id"}),
+              "a repeated field uses a one-element batch");
+        check(skipped.get_trigger_value() && StatusSupport.scalars == 0,
+              "an unavailable field in a skipped branch does not force scalar retry");
+        check(reader.delete_readcondition(repeated) == 0 && reader.delete_readcondition(skipped) == 0,
+              "delete repeated and short-circuit queries");
+        for (int failure : new int[] {1, 2}) {
+            StatusSupport.failure = failure;
+            StatusSupport.scalars = 0;
+            check(yes.get_trigger_value() && StatusSupport.scalars > 0, "failed batch retries individual fields");
+        }
+        StatusSupport.failure = 0;
+        check(reader.delete_readcondition(yes) == 0 && reader.delete_readcondition(no) == 0, "delete queries");
+        System.out.println("  batch filter projection and scalar retry: OK");
+    }
+
     // On the shared runtime one listener identity runs one invocation at a
     // time wherever it is installed. A Java listener object set on two
     // readers must be one identity: while its callback for one reader is
@@ -571,7 +645,11 @@ public class JavaSmoke {
         checkDiscoveryStatus(dpWriter);
 
         check(BindingSmokeStatusTypeSupport.register(dpWriter, null) == 0, "TypeSupport.register (writer side)");
-        check(BindingSmokeStatusTypeSupport.register(dpReader, null) == 0, "TypeSupport.register (reader side)");
+        check(io.zzdds.runtime.ZzddsRuntime.registerTypeSupport(dpReader, "BindingSmokeStatus", StatusSupport.class) == 0,
+              "register instrumented reader support");
+        check(io.zzdds.runtime.ZzddsRuntime.registerTypeMetadata(dpReader, "BindingSmokeStatus",
+              Binding_smoke.BindingSmokeStatus.typeInformation(), Binding_smoke.BindingSmokeStatus.typeObjects()) == 0,
+              "register reader metadata");
 
         Dcps.DDS.Topic topicWriter = dpWriter.create_topic("JavaSmokeTopic", "BindingSmokeStatus", null, null, 0);
         Dcps.DDS.Topic topicReader = dpReader.create_topic("JavaSmokeTopic", "BindingSmokeStatus", null, null, 0);
@@ -669,6 +747,7 @@ public class JavaSmoke {
         check(dataAvailable.await(10, TimeUnit.SECONDS), "on_data_available fired within 10s");
         System.out.println("  listener fired: OK");
 
+        checkFilterBatch(rawReader, sample);
         BindingSmokeStatusDataReader.Sample got = null;
         for (int i = 0; i < 50 && got == null; i++) {
             got = reader.take();
