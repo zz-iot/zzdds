@@ -2616,6 +2616,7 @@ pub fn build(b: *std.Build) void {
     };
     const resource_test_step = b.step("test-resource-construction", "Test programmatic resource resolution and construction (requires -Dresource-construction=true)");
     for (dcps_test_files) |src| {
+        if (!xtypes and std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) continue;
         const t = b.addTest(.{
             .name = std.fs.path.stem(src),
             .root_module = b.createModule(.{
@@ -3160,6 +3161,7 @@ pub fn build(b: *std.Build) void {
     });
 
     for (dcps_test_files) |src| {
+        if (!xtypes and std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) continue;
         const t = b.addTest(.{
             .name = std.fs.path.stem(src),
             .use_llvm = true,
@@ -3375,6 +3377,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "zzdds", .module = zzdds_mod_tsan }},
     });
     for (dcps_test_files) |src| {
+        if (!xtypes and std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) continue;
         const t = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(src),
             .target = target,

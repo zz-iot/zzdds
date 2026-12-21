@@ -794,7 +794,7 @@ pub const StatefulReader = struct {
         // Validate fragment parameters to avoid divide-by-zero or huge allocs.
         if (df.fragment_size == 0 or df.data_size == 0) return;
 
-        const total_frags: u32 = (df.data_size + df.fragment_size - 1) / df.fragment_size;
+        const total_frags = ReassemblyEntry.fragmentCount(df.data_size, df.fragment_size);
 
         if (wp.?.reassembly.getPtr(sn) == null) {
             switch (self.admitReassemblyLocked(wp.?, sn, df.data_size)) {

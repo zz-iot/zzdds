@@ -52,11 +52,17 @@ pub const ReassemblyEntry = struct {
     group_seq_num: ?SequenceNumber = null,
     group_coherent_sn: ?SequenceNumber = null,
 
+    /// The fragments a sample of `data_size` bytes takes, rounded up; any
+    /// sizes a peer declares, without overflow.
+    pub fn fragmentCount(data_size: u32, fragment_size: u16) u32 {
+        return data_size / fragment_size + @intFromBool(data_size % fragment_size != 0);
+    }
+
     /// An empty reassembly for the sample `df` is a fragment of, or null when
     /// `df` declares no fragments.
     pub fn init(alloc: std.mem.Allocator, df: msg.submessage.DataFragSubmessage, source_timestamp: time_mod.RtpsTimestamp) !?ReassemblyEntry {
         if (df.fragment_size == 0 or df.data_size == 0) return null;
-        const total_frags: u32 = (df.data_size + df.fragment_size - 1) / df.fragment_size;
+        const total_frags = fragmentCount(df.data_size, df.fragment_size);
         const data = try alloc.alloc(u8, df.data_size);
         errdefer alloc.free(data);
         return .{
@@ -134,3 +140,11 @@ pub const ReassemblyEntry = struct {
         }
     }
 };
+
+test "a fragment count is rounded up, for any declared sizes" {
+    try std.testing.expectEqual(@as(u32, 1), ReassemblyEntry.fragmentCount(1, 2));
+    try std.testing.expectEqual(@as(u32, 2), ReassemblyEntry.fragmentCount(4, 2));
+    try std.testing.expectEqual(@as(u32, 3), ReassemblyEntry.fragmentCount(5, 2));
+    try std.testing.expectEqual(@as(u32, 0x80000000), ReassemblyEntry.fragmentCount(0xffffffff, 2));
+    try std.testing.expectEqual(@as(u32, 0xffffffff), ReassemblyEntry.fragmentCount(0xffffffff, 1));
+}
