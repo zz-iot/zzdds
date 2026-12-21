@@ -1442,6 +1442,9 @@ pub fn DDS_Condition_as_DDS_StatusCondition(base: ?*anyopaque) callconv(.c) ?*an
 
 pub fn DDS_Condition_as_DDS_ReadCondition(base: ?*anyopaque) callconv(.c) ?*anyopaque {
     const c = zidl_bindings.unboxAsView(DDS.Condition, base orelse return null);
+    // Python resolves a QueryCondition through Condition -> ReadCondition
+    // first. All three views share the same QueryCondition box.
+    if (c.vtable == &QueryConditionImpl.cond_thunk_vtable) return base;
     if (c.vtable != &ReadConditionImpl.cond_vtable) return null;
     const r: DDS.ReadCondition = .{ .ptr = c.ptr, .vtable = &ReadConditionImpl.vtable };
     return r.vtable.get_c_abi_handle(r.ptr);

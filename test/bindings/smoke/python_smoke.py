@@ -189,6 +189,19 @@ def main() -> int:
     check(support.get_field_from_cdr(encoded, "label") == sample2.label, "companion string filter")
     check(support.get_field_from_cdr(encoded, "count") == sample2.count, "companion numeric filter")
     check(support.get_field_from_cdr(encoded, "unknown") is None, "unknown filter field")
+    with patch.object(BindingSmokeStatus, "deserialize_selected",
+                      wraps=BindingSmokeStatus.deserialize_selected) as selected:
+        check(support.get_fields_from_cdr(encoded, ("label", "unknown", "id", "count")) ==
+              (sample2.label, None, sample2.id, sample2.count), "ordered mixed filter values")
+        selected.assert_called_once()
+
+    class CustomStatus(BindingSmokeStatusTypeSupport):
+        @classmethod
+        def get_field_from_cdr(cls, payload, field_name):
+            return 42 if field_name == "custom" else super().get_field_from_cdr(payload, field_name)
+
+    check(CustomStatus.get_fields_from_cdr(encoded, ("custom", "id")) == (42, sample2.id),
+          "inherited batch respects custom scalar lookup")
     key_payload = support.project_key_from_cdr(encoded)
     check(support.compute_key_hash_from_cdr_key_only(key_payload) == sample2.compute_key_hash(),
           "companion key-only hash")
@@ -199,7 +212,10 @@ def main() -> int:
     bad = bytearray(encoded)
     bad[bad.index(sample2.label.encode())] = 0xff
     check(support.get_field_from_cdr(bad, "id") == sample2.id, "skip unrequested string")
+    check(support.get_fields_from_cdr(bad, ("count", "id")) == (sample2.count, sample2.id),
+          "batch skips unrequested string")
     for decode in (lambda: support.get_field_from_cdr(bad, "label"),
+                   lambda: support.get_fields_from_cdr(bad, ("id", "label")),
                    lambda: support.process_sample_from_cdr(bad, False)):
         try:
             decode()
@@ -291,14 +307,45 @@ def main() -> int:
           f"loaned sample mismatch: {received!r}")
 
     # ReaderLoan bounds checks (64-bit index overflow) and owned payload_view slices.
-    rl_topic_w = dp_w.create_topic("PySmokeReaderLoan", "BindingSmokeStatus", None, None, 0)
-    rl_topic_r = dp_r.create_topic("PySmokeReaderLoan", "BindingSmokeStatus", None, None, 0)
+    # Registration retains the callbacks so we can observe the native query path.
+    with patch.object(support, "get_fields_from_cdr", wraps=support.get_fields_from_cdr) as batch, \
+            patch.object(support, "get_field_from_cdr", wraps=support.get_field_from_cdr) as scalar:
+        check(support.register_checked(dp_r, "PySmokeCheckedOnly") == DDS.RETCODE_OK, "checked reader")
+    rl_topic_w = dp_w.create_topic("PySmokeReaderLoan", "PySmokeCheckedOnly", None, None, 0)
+    rl_topic_r = dp_r.create_topic("PySmokeReaderLoan", "PySmokeCheckedOnly", None, None, 0)
     assert rl_topic_w is not None and rl_topic_r is not None
     rl_w_raw = pub.create_datawriter(rl_topic_w, wq, None, 0)
     rl_r_raw = sub.create_datareader(rl_topic_r, rq, None, 0)
     assert rl_w_raw is not None and rl_r_raw is not None
     rl_w = BindingSmokeStatusDataWriter(rl_w_raw)
     check(rl_w.write(BindingSmokeStatus(id=77, count=3, label="loan-bounds"), 0) == DDS.RETCODE_OK, "rl write OK")
+
+    def query(expr: str) -> DDS.QueryCondition:
+        condition = rl_r_raw.create_querycondition(
+            DDS.ANY_SAMPLE_STATE, DDS.ANY_VIEW_STATE, DDS.ANY_INSTANCE_STATE, expr, [])
+        assert isinstance(condition, DDS.QueryCondition)
+        return condition
+
+    yes = query("id = 77 AND label = 'loan-bounds' AND id > count")
+    no = query("id = 77 AND label = 'other'")
+    for _ in range(100):
+        if yes.get_trigger_value():
+            break
+        time.sleep(0.05)
+    batch.reset_mock()
+    check(yes.get_trigger_value(), "checked multi-field query")
+    batch.assert_called_once()
+    check(batch.call_args.args[1] == ("id", "label", "count"), "distinct names in expression order")
+    check(not no.get_trigger_value(), "checked query compares the string")
+    scalar.assert_not_called()
+    for failure in (ValueError("projection failed"), (None,)):
+        batch.side_effect = [failure]
+        scalar.reset_mock()
+        check(yes.get_trigger_value() and scalar.called, "failed batch retries individual fields")
+    batch.side_effect = None
+    for condition in (yes, no):
+        check(rl_r_raw.delete_readcondition(condition) == DDS.RETCODE_OK, "delete checked query")
+
     rl_loan = None
     for _ in range(100):
         trc, cand = runtime.take_raw_loan(rl_r_raw, 0, None, 0xFFFF, 0xFFFF, 0xFFFF, 4, False, False)
@@ -365,7 +412,7 @@ def main() -> int:
     check(blob_out.id == 55 and blob_out.data == b"keep", "blob key projection preserved non-key data")
 
     # ── 5. ContentFilteredTopic automatic reader-side filtering ───────────────
-    cft = dp_r.create_contentfilteredtopic("PySmokeCft", topic_r, "id > 50", [])
+    cft = dp_r.create_contentfilteredtopic("PySmokeCft", topic_r, "id > 50 AND label = 'passes-filter'", [])
     check(cft is not None, "created ContentFilteredTopic")
     assert cft is not None
     cft_ready = threading.Event()
@@ -390,14 +437,15 @@ def main() -> int:
     check(cft_ready.wait(timeout=15.0), "CFT reader became reliable-ready")
 
     check(writer.write(BindingSmokeStatus(id=10, count=1, label="filtered-out"), 0) == DDS.RETCODE_OK, "write id=10")
+    check(writer.write(BindingSmokeStatus(id=98, count=2, label="wrong"), 0) == DDS.RETCODE_OK, "write id=98")
     check(writer.write(BindingSmokeStatus(id=99, count=2, label="passes-filter"), 0) == DDS.RETCODE_OK, "write id=99")
     check(cft_got.wait(timeout=10.0), "CFT matching sample arrived")
-    check(all(item.id > 50 for item in cft_items), f"CFT leaked non-matching sample: {cft_items!r}")
+    check(all(item.id > 50 and item.label == "passes-filter" for item in cft_items), f"CFT leaked non-matching sample: {cft_items!r}")
     check(any(item.id == 99 and item.label == "passes-filter" for item in cft_items),
           f"CFT missed id=99: {cft_items!r}")
 
     # Direct cft_match_sample check (including comparing two temporary strings)
-    check(runtime.cft_match_sample(cft, lambda f: 100 if f == "id" else None), "cft_match_sample(100) == True")
+    check(runtime.cft_match_sample(cft, {"id": 100, "label": "passes-filter"}.get), "cft_match_sample(100) == True")
     check(not runtime.cft_match_sample(cft, lambda f: 5 if f == "id" else None), "cft_match_sample(5) == False")
     cft_str = dp_r.create_contentfilteredtopic("PySmokeCftStr", topic_r, "a = b", [])
     check(cft_str is not None, "created string-compare CFT")

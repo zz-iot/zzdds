@@ -145,6 +145,7 @@ typedef struct py_ts_ctx {
     PyObject *hash_key_only_fn;
     PyObject *process_fn;
     PyObject *get_field_fn;
+    PyObject *get_fields_fn;
     PyObject *project_key_fn;
 } py_ts_ctx;
 
@@ -158,6 +159,7 @@ static void py_ts_ctx_release(py_ts_ctx *ctx) {
         Py_XDECREF(ctx->hash_key_only_fn);
         Py_XDECREF(ctx->process_fn);
         Py_XDECREF(ctx->get_field_fn);
+        Py_XDECREF(ctx->get_fields_fn);
         Py_XDECREF(ctx->project_key_fn);
         PyGILState_Release(gs);
     }
@@ -339,6 +341,39 @@ static bool py_ts_get_field(
     return ok;
 }
 
+static bool py_ts_get_fields(
+    void *raw, const uint8_t *payload, size_t payload_len,
+    zzdds_filter_field *fields, size_t count
+) {
+    py_ts_ctx *ctx = (py_ts_ctx *)raw;
+    if (!ctx || !ctx->get_fields_fn || !zidl_py_rt_can_enter()) return false;
+    PyGILState_STATE gs = PyGILState_Ensure();
+    bool ok = false;
+    PyObject *values = NULL;
+    PyObject *names = PyTuple_New((Py_ssize_t)count);
+    PyObject *data = PyBytes_FromStringAndSize(payload ? (const char *)payload : "", (Py_ssize_t)payload_len);
+    if (!data || !names) goto done;
+    for (size_t i = 0; i < count; ++i) {
+        PyObject *name = PyUnicode_FromStringAndSize(fields[i].name, (Py_ssize_t)fields[i].name_len);
+        if (!name || PyTuple_SetItem(names, (Py_ssize_t)i, name) < 0) goto done;
+    }
+    values = PyObject_CallFunctionObjArgs(ctx->get_fields_fn, data, names, NULL);
+    if (!values || !PyTuple_Check(values) || PyTuple_Size(values) != (Py_ssize_t)count) goto done;
+    for (size_t i = 0; i < count; ++i) {
+        // Unavailable values stay MISSING. Each string has its own scratch buffer.
+        zzdds_filter_field *f = &fields[i];
+        py_fill_filter_value(PyTuple_GetItem(values, (Py_ssize_t)i), &f->value, f->scratch, f->scratch_len);
+    }
+    ok = true;
+done:
+    Py_XDECREF(values);
+    Py_XDECREF(names);
+    Py_XDECREF(data);
+    if (!ok) PyErr_Clear();
+    PyGILState_Release(gs);
+    return ok;
+}
+
 typedef struct py_proj_ctx {
     PyObject *project_key_fn;
 } py_proj_ctx;
@@ -440,15 +475,18 @@ static PyObject *rt_register_type_support(PyObject *mod, PyObject *args) {
     ctx->hash_fn = get_optional_attr(type_cls, "compute_key_hash_from_cdr");
     ctx->hash_key_only_fn = get_optional_attr(type_cls, "compute_key_hash_from_cdr_key_only");
     ctx->get_field_fn = get_optional_attr(type_cls, "get_field_from_cdr");
+    ctx->get_fields_fn = get_optional_attr(type_cls, "get_fields_from_cdr");
+    bool batch = ctx->get_fields_fn && PyCallable_Check(ctx->get_fields_fn);
 
     int rc = 0;
     Py_BEGIN_ALLOW_THREADS
-    rc = zzdds_register_type_support_ctx(
+    rc = zzdds_register_type_support_ctx_batch(
         dp,
         type_name,
         ctx->hash_fn ? py_ts_compute_key_hash : NULL,
         ctx->hash_key_only_fn ? py_ts_compute_key_hash_key_only : NULL,
         ctx->get_field_fn ? py_ts_get_field : NULL,
+        batch ? py_ts_get_fields : NULL,
         ctx,
         py_ts_ctx_deinit
     );
@@ -512,15 +550,18 @@ static PyObject *rt_register_type_support_checked(PyObject *mod, PyObject *args)
     ctx->type_cls = type_cls;
     ctx->process_fn = process_fn;
     ctx->get_field_fn = get_optional_attr(type_cls, "get_field_from_cdr");
+    ctx->get_fields_fn = get_optional_attr(type_cls, "get_fields_from_cdr");
+    bool batch = ctx->get_fields_fn && PyCallable_Check(ctx->get_fields_fn);
 
     int rc = 0;
     Py_BEGIN_ALLOW_THREADS
-    rc = zzdds_register_type_support_checked_ctx(
+    rc = zzdds_register_type_support_checked_ctx_batch(
         dp,
         type_name,
         py_ts_process_sample,
         has_key ? 1 : 0,
         ctx->get_field_fn ? py_ts_get_field : NULL,
+        batch ? py_ts_get_fields : NULL,
         ctx,
         py_ts_ctx_deinit
     );

@@ -78,10 +78,12 @@ fn typePath(alloc: std.mem.Allocator, qname: []const u8, prefix: []const u8) ![]
     return path.items;
 }
 
-fn emitFields(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.StructDecl, selected: bool, out: *Buffer) !void {
+const ReadMode = enum { full, selected, batch };
+
+fn emitFields(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.StructDecl, mode: ReadMode, out: *Buffer) !void {
     if (s.base) |name| {
         if (req.type_table.getPtr(name)) |base| {
-            if (base.* == .struct_) try emitFields(alloc, req, &base.struct_, false, out);
+            if (base.* == .struct_) try emitFields(alloc, req, &base.struct_, .full, out);
         }
     }
     for (s.members, 0..) |m, index| {
@@ -97,7 +99,9 @@ fn emitFields(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Str
         };
         const attr = try escapeIdent(alloc, m.name);
         try out.print(alloc, "        if field_name == \"{s}\":\n", .{m.name});
-        if (selected) {
+        if (mode == .batch) {
+            try out.print(alloc, "            value = sample.{s}\n", .{attr});
+        } else if (mode == .selected) {
             // Use declaration positions, including fields the filter cannot expose.
             try out.print(alloc, "            value = cls.DATA_TYPE.deserialize_selected(zidl_cdr.CdrReader.from_bytes(payload), 1 << {d}).{s}\n", .{ index, attr });
         } else try out.print(alloc, "            value = cls.DATA_TYPE.from_cdr(payload).{s}\n", .{attr});
@@ -167,10 +171,33 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         "deserialize_selected(reader, cls.DATA_TYPE.KEY_FIELD_MASK)"
     else
         "deserialize(reader)" });
-    try emitFields(alloc, req, s, s.has_field_mask, out);
+    try emitFields(alloc, req, s, if (s.has_field_mask) .selected else .full, out);
+    try out.appendSlice(alloc, "        return None\n\n");
+    const mask = ir.filterableMask(req, s);
+    if (mask != 0) {
+        try out.print(alloc,
+            \\    @classmethod
+            \\    def get_fields_from_cdr(cls, payload: bytes | bytearray | memoryview, names: tuple[str, ...]) -> tuple[int | float | str | zidl_cdr.Float128 | None, ...]:
+            \\        # Respect existing subclasses that customize only individual lookups.
+            \\        if cls is not __class__ and getattr(cls.get_field_from_cdr, "__func__", None) is not __class__.get_field_from_cdr.__func__:
+            \\            return tuple(cls.get_field_from_cdr(payload, name) for name in names)
+            \\        mask = 0
+            \\        for name in names:
+            \\            index = cls.DATA_TYPE.field_index(name)
+            \\            if index >= 0:
+            \\                mask |= 1 << index
+            \\        mask &= 0x{x}
+            \\        sample = cls.DATA_TYPE.deserialize_selected(zidl_cdr.CdrReader.from_bytes(payload), mask)
+            \\        return tuple(cls._filter_value(sample, name) for name in names)
+            \\
+            \\    @staticmethod
+            \\    def _filter_value(sample: {s}, field_name: str) -> int | float | str | zidl_cdr.Float128 | None:
+            \\
+        , .{ mask, py_type });
+        try emitFields(alloc, req, s, .batch, out);
+        try out.appendSlice(alloc, "        return None\n\n");
+    }
     try out.print(alloc,
-        \\        return None
-        \\
         \\{[reg]s}
         \\class {[cn]s}DataWriter:
         \\    XCDR1: ClassVar[int] = 1

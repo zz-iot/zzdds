@@ -1561,6 +1561,9 @@ test "extensions: DDS_ReadCondition_as_DDS_QueryCondition recovers a real QueryC
     const qc_as_rc = qc.vtable.as_ReadCondition(qc.ptr);
     const qc_as_rc_boxed = qc_as_rc.vtable.get_c_abi_handle(qc_as_rc.ptr);
 
+    const qc_as_cond = qc_as_rc.vtable.as_Condition(qc_as_rc.ptr);
+    const cond_boxed = qc_as_cond.vtable.get_c_abi_handle(qc_as_cond.ptr);
+    try testing.expectEqual(qc_as_rc_boxed, extensions.DDS_Condition_as_DDS_ReadCondition(cond_boxed).?);
     const recovered_boxed = extensions.DDS_ReadCondition_as_DDS_QueryCondition(qc_as_rc_boxed);
     try testing.expect(recovered_boxed != null);
     try testing.expectEqual(qc_boxed, recovered_boxed.?);

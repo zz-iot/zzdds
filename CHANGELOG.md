@@ -8,6 +8,14 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-21
+
+- Generated Python type supports now use one payload copy and one selective
+  CDR read per batch of filter fields for eligible topics. This applies to
+  ContentFilteredTopic and QueryCondition with either registration mode.
+- Python readers now return a QueryCondition from `create_querycondition`,
+  so applications can access its query methods and delete it individually.
+
 ## 2026-12-20
 
 - Generated Rust type supports now decode multiple or repeated filter fields
