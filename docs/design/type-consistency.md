@@ -62,7 +62,9 @@ BuiltinEndpointSet and matched against peers' server endpoints as the server pai
   needs no continuation points, and a short dependency list costs only another round.
   `instanceName` names the participant, and the `SampleIdentity` is the client's own.
   An identifier already asked of a peer isn't asked again while that request waits.
-- **Replies.** The client keeps replies whose related `SampleIdentity` is its own.
+- **Replies.** The client keeps replies whose related `SampleIdentity` is its own and
+  that come from the participant asked. Large replies arrive fragmented: the reply
+  reader reassembles them, up to the cache's size.
 - **Checks before use.** Each TypeObject must match its identifier: the first 14 bytes
   of its MD5 (§7.3.4.9.2). A component's members are checked together, rebuilt with
   the component's hash zeroed and hashed as one TypeObjectSeq. What doesn't match is
@@ -86,7 +88,9 @@ BuiltinEndpointSet and matched against peers' server endpoints as the server pai
   supplied them. An entry is dropped when its last such participant is lost. Total size
   is capped, as the reply writer's depth is.
 - **Retries.** A request without a reply is resent with doubling backoff, `max_attempts`
-  times in all; then what waited on it from that peer is given up.
+  times in all; then what waited on it from that peer is given up. A resend is the same
+  request, with the same `SampleIdentity`, so a late reply to an earlier attempt still
+  answers it.
 - **Peers without a server.** A peer whose BuiltinEndpointSet lacks the server bits is
   never asked.
 

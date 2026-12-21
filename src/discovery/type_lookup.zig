@@ -86,7 +86,12 @@ pub const max_rounds = 16;
 
 /// What a request reader or reply reader received, processed with no lock
 /// held.
-const Inbound = struct { kind: enum { request, reply }, payload: []u8 };
+const Inbound = struct {
+    kind: enum { request, reply },
+    payload: []u8,
+    /// The participant whose writer sent it.
+    sender: GuidPrefix,
+};
 
 /// A remote type to fetch, and the local type to compare it with.
 const Want = struct {
@@ -250,6 +255,8 @@ pub const TypeLookupEndpoints = struct {
             true,
         );
         self.replies.reader.?.setTracer(self.tracer);
+        // A reply larger than the cache couldn't be kept anyway.
+        self.replies.reader.?.setReassemblyLimits(.{ .max_bytes = cache_size });
         self.replies.reader.?.setCallback(.{ .ctx = self, .on_data = onReply, .on_flush = onFlush });
     }
 
@@ -329,21 +336,21 @@ pub const TypeLookupEndpoints = struct {
     /// Under the request reader's lock: queue a copy for onFlush.
     fn onRequest(ctx: *anyopaque, change: *const history_mod.CacheChange) history_mod.Delivery {
         const self: *Self = @ptrCast(@alignCast(ctx));
-        return self.queue(.request, change.data);
+        return self.queue(.request, change.data, change.writer_guid.prefix);
     }
 
     /// Under the reply reader's lock: queue a copy for onFlush.
     fn onReply(ctx: *anyopaque, change: *const history_mod.CacheChange) history_mod.Delivery {
         const self: *Self = @ptrCast(@alignCast(ctx));
-        return self.queue(.reply, change.data);
+        return self.queue(.reply, change.data, change.writer_guid.prefix);
     }
 
-    fn queue(self: *Self, kind: @FieldType(Inbound, "kind"), data: []const u8) history_mod.Delivery {
+    fn queue(self: *Self, kind: @FieldType(Inbound, "kind"), data: []const u8, sender: GuidPrefix) history_mod.Delivery {
         const copy = self.alloc.dupe(u8, data) catch {
             log.xtypes.warn("type lookup: out of memory queueing a {s}; dropped", .{@tagName(kind)});
             return .dropped;
         };
-        self.deferred.push(self.alloc, .{ .kind = kind, .payload = copy }) catch {
+        self.deferred.push(self.alloc, .{ .kind = kind, .payload = copy, .sender = sender }) catch {
             self.alloc.free(copy);
             log.xtypes.warn("type lookup: out of memory queueing a {s}; dropped", .{@tagName(kind)});
             return .dropped;
@@ -362,7 +369,7 @@ pub const TypeLookupEndpoints = struct {
         defer self.alloc.free(in.payload);
         switch (in.kind) {
             .request => self.answer(in.payload) catch |err| log.xtypes.debug("type lookup: request not answered: {s}", .{@errorName(err)}),
-            .reply => self.takeReply(in.payload) catch |err| log.xtypes.debug("type lookup: reply dropped: {s}", .{@errorName(err)}),
+            .reply => self.takeReply(in.payload, in.sender) catch |err| log.xtypes.debug("type lookup: reply dropped: {s}", .{@errorName(err)}),
         }
     }
 
@@ -485,8 +492,9 @@ pub const TypeLookupEndpoints = struct {
                 continue;
             }
             if (p.attempts < max_attempts) {
-                if (self.encodeLocked(p.prefix, p.keys, sends)) |sequence| {
-                    p.sequence = sequence;
+                // The same request again, so a late reply to an earlier
+                // attempt still answers it.
+                if (self.encodeLocked(p.prefix, p.keys, p.sequence, sends)) {
                     p.attempts += 1;
                     p.due_ns = now_ns + (first_retry_ns << @intCast(p.attempts - 1));
                     i += 1;
@@ -576,10 +584,12 @@ pub const TypeLookupEndpoints = struct {
         if (ask.items.len == 0) return false;
         try self.pending.ensureUnusedCapacity(self.alloc, 1);
         const owned = try ask.toOwnedSlice(self.alloc);
-        const sequence = self.encodeLocked(prefix, owned, sends) orelse {
+        const sequence = self.next_sequence;
+        if (!self.encodeLocked(prefix, owned, sequence, sends)) {
             self.alloc.free(owned);
             return false;
-        };
+        }
+        self.next_sequence +%= 1;
         self.pending.appendAssumeCapacity(.{
             .prefix = prefix,
             .sequence = sequence,
@@ -590,24 +600,23 @@ pub const TypeLookupEndpoints = struct {
         return true;
     }
 
-    /// Encodes a request for `keys` to `prefix`'s server, queued in `sends`.
-    /// Returns its sequence number, or null when it couldn't be built.
-    fn encodeLocked(self: *Self, prefix: GuidPrefix, keys: []const TypeKey, sends: *std.ArrayList(Send)) ?u32 {
-        const sequence = self.next_sequence;
+    /// Encodes request `sequence` for `keys` to `prefix`'s server, queued in
+    /// `sends`. Returns whether it could be built.
+    fn encodeLocked(self: *Self, prefix: GuidPrefix, keys: []const TypeKey, sequence: u32, sends: *std.ArrayList(Send)) bool {
         const id: codec.SampleIdentity = .{
             .writer_guid = std.mem.toBytes(Guid{ .prefix = self.local_prefix, .entity_id = EntityIds.tl_svc_req_writer }),
             .sequence_high = 0,
             .sequence_low = sequence,
         };
-        sends.ensureUnusedCapacity(self.alloc, 1) catch return null;
-        const payload = codec.encodeRequest(self.alloc, id, prefix.bytes, keys) catch return null;
+        sends.ensureUnusedCapacity(self.alloc, 1) catch return false;
+        const payload = codec.encodeRequest(self.alloc, id, prefix.bytes, keys) catch return false;
         sends.appendAssumeCapacity(.{ .payload = payload });
-        self.next_sequence +%= 1;
-        return sequence;
+        return true;
     }
 
-    /// Takes a reply to one of this client's requests.
-    fn takeReply(self: *Self, payload: []const u8) !void {
+    /// Takes a reply to one of this client's requests, from the participant
+    /// it was asked of.
+    fn takeReply(self: *Self, payload: []const u8, sender: GuidPrefix) !void {
         const reply = (try codec.decodeReply(self.alloc, payload)) orelse return;
         defer reply.deinit(self.alloc);
         const ours = std.mem.toBytes(Guid{ .prefix = self.local_prefix, .entity_id = EntityIds.tl_svc_req_writer });
@@ -616,7 +625,7 @@ pub const TypeLookupEndpoints = struct {
             self.mu.lock();
             defer self.mu.unlock();
             const i = for (self.pending.items, 0..) |p, i| {
-                if (p.sequence == reply.related.sequence_low) break i;
+                if (p.sequence == reply.related.sequence_low and p.prefix.eql(sender)) break i;
             } else return;
             const p = self.pending.swapRemove(i);
             defer self.alloc.free(p.keys);
@@ -1027,6 +1036,7 @@ fn serveComplete(p: *TestPair, alloc: std.mem.Allocator, types: []const *const T
         w.patch(ret);
         var ch = std.mem.zeroes(history_mod.CacheChange);
         ch.data = w.buf.items;
+        ch.writer_guid.prefix = .{ .bytes = @splat(2) };
         _ = TypeLookupEndpoints.onReply(p.a, &ch);
         TypeLookupEndpoints.onFlush(p.a);
     }
@@ -1095,6 +1105,7 @@ fn relay(writer: *StatefulWriter, next: *i64, to: *TypeLookupEndpoints, on: *con
     while (writer.cache.getChange(next.*)) |c| : (next.* += 1) {
         var ch = std.mem.zeroes(history_mod.CacheChange);
         ch.data = c.data;
+        ch.writer_guid = c.writer_guid;
         _ = on(to, &ch);
     }
     TypeLookupEndpoints.onFlush(to);
@@ -1264,6 +1275,30 @@ test "a request without a reply is sent again, then given up" {
     try testing.expect(writer.cache.getChange(max_attempts + 2) == null);
 }
 
+test "a request sent again is the same request, so a late reply to it still answers it" {
+    const alloc = testing.allocator;
+    var p: TestPair = undefined;
+    try p.init(alloc);
+    defer p.deinit();
+    try testRegister(alloc, &p.reg_a, "T", &.{long});
+    try testRegister(alloc, &p.reg_b, "T", &.{ long, long });
+    p.want("T", true);
+    _ = p.a.step(0);
+    // The server answers the first attempt, but the reply is late.
+    relay(p.a.requests.writer.?, &p.sent_a, p.b, TypeLookupEndpoints.onRequest);
+    _ = p.a.step(first_retry_ns);
+    const writer = p.a.requests.writer.?;
+    const first = (try codec.decodeRequest(alloc, writer.cache.getChange(1).?.data)).?;
+    defer first.deinit(alloc);
+    const again = (try codec.decodeRequest(alloc, writer.cache.getChange(2).?.data)).?;
+    defer again.deinit(alloc);
+    try testing.expectEqual(first.id, again.id);
+    relay(p.b.replies.writer.?, &p.sent_b, p.a, TypeLookupEndpoints.onReply);
+    try testing.expectEqual(@as(usize, 0), p.a.pending.items.len);
+    _ = p.a.step(first_retry_ns);
+    try testing.expectEqualSlices(Judgement, &.{.assignable}, p.a.judged.items);
+}
+
 test "replies that aren't this client's, or whose types don't match, are dropped" {
     const alloc = testing.allocator;
     var p: TestPair = undefined;
@@ -1276,18 +1311,25 @@ test "replies that aren't this client's, or whose types don't match, are dropped
     relay(p.a.requests.writer.?, &p.sent_a, p.b, TypeLookupEndpoints.onRequest);
     const reply = p.b.replies.writer.?.cache.getChange(1).?.data;
 
-    // Another client's, and an unknown request's.
+    // Another client's, an unknown request's, and this one's from another
+    // participant than the one asked.
     const other = try alloc.dupe(u8, reply);
     defer alloc.free(other);
     other[4] ^= 1;
     var ch = std.mem.zeroes(history_mod.CacheChange);
     ch.data = other;
+    ch.writer_guid.prefix = .{ .bytes = @splat(2) };
     _ = TypeLookupEndpoints.onReply(p.a, &ch);
     @memcpy(other, reply);
     other[4 + 20] ^= 1;
     _ = TypeLookupEndpoints.onReply(p.a, &ch);
+    var elsewhere = ch;
+    elsewhere.data = reply;
+    elsewhere.writer_guid.prefix = .{ .bytes = @splat(3) };
+    _ = TypeLookupEndpoints.onReply(p.a, &elsewhere);
     TypeLookupEndpoints.onFlush(p.a);
     try testing.expectEqual(@as(usize, 1), p.a.pending.items.len);
+    try testing.expectEqual(@as(usize, 0), p.a.cache.entries.count());
 
     // A TypeObject altered on the way: dropped, and asked for again, up to
     // `max_rounds` times.

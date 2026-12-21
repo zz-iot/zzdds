@@ -160,6 +160,24 @@ pub const BuiltinPair = struct {
                 }
                 return true;
             },
+            // A fragment of a large sample (a TypeLookup reply with many
+            // TypeObjects, say), reassembled by the reader.
+            .data_frag => |df| {
+                if (!df.writer_entity_id.eql(self.writer_entity_id)) return false;
+                if (self.reader) |r| {
+                    const wguid = Guid{ .prefix = src_prefix, .entity_id = self.writer_entity_id };
+                    r.handleDataFrag(wguid, RtpsTimestamp.now(), df) catch {};
+                }
+                return true;
+            },
+            .heartbeat_frag => |hbf| {
+                if (!hbf.writer_entity_id.eql(self.writer_entity_id)) return false;
+                if (self.reader) |r| {
+                    const wguid = Guid{ .prefix = src_prefix, .entity_id = self.writer_entity_id };
+                    r.handleHeartbeatFrag(wguid, hbf.writer_sn, hbf.last_fragment_num, hbf.count);
+                }
+                return true;
+            },
             .heartbeat => |hb| {
                 if (!hb.writer_entity_id.eql(self.writer_entity_id)) return false;
                 if (self.reader) |r| {

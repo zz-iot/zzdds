@@ -1252,6 +1252,11 @@ pub const SedpEndpoints = struct {
                         if (self.wlp_try_handle_fn) |f| _ = f(self.wlp_ctx.?, sm, src_prefix);
                     }
                 },
+                // SEDP's own announcements aren't fragmented; what is goes
+                // to the endpoints sharing this listener (TypeLookup replies).
+                .data_frag, .heartbeat_frag => {
+                    if (self.wlp_try_handle_fn) |f| _ = f(self.wlp_ctx.?, sm, src_prefix);
+                },
                 else => {},
             }
         }

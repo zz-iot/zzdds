@@ -39,7 +39,7 @@ fn structMetadata(kinds: []const u8) !xtypes.metadata.TestMetadata {
         const me = try w.reserve(alloc);
         try w.u32_(alloc, @intCast(i));
         try w.bytes(alloc, &.{ 0, 0, k });
-        try w.bytes(alloc, &.{ @intCast(i), 7, 7, 7 });
+        try w.bytes(alloc, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(i)))); // name hash
         w.patch(me);
     }
     w.patch(seq);
@@ -50,7 +50,7 @@ fn structMetadata(kinds: []const u8) !xtypes.metadata.TestMetadata {
     h[0] = wire.EK_MINIMAL;
     h[1..].* = digest[0..14].*;
     return xtypes.metadata.TestMetadata.build(alloc, &.{.{ .key = .{ .hash = h }, .object = w.buf.items[4..] }}, &.{
-        .{ .key = xtypes.metadata.testHash(wire.EK_COMPLETE, @intCast(kinds.len)), .object = "complete" },
+        .{ .key = xtypes.metadata.testHash(wire.EK_COMPLETE, @truncate(kinds.len)), .object = "complete" },
     });
 }
 
@@ -90,13 +90,25 @@ const Side = struct {
 };
 
 test "each participant fetches the other's type and finds it consistent with its own" {
-    var a = try Side.init(70);
+    try fetchBothWays(70, 71, &.{ long, long });
+}
+
+test "a type whose reply is fragmented arrives whole" {
+    // Each member takes 16 bytes: a reply far past a 16 KiB fragment.
+    const many: [1500]u8 = @splat(long);
+    try fetchBothWays(72, 73, &many);
+}
+
+/// A reads T{long}; B writes T of `kinds_b`, which A's T can read. Each
+/// fetches the other's T and finds it consistent with its own.
+fn fetchBothWays(pid_a: u32, pid_b: u32, kinds_b: []const u8) !void {
+    var a = try Side.init(pid_a);
     defer a.deinit();
-    var b = try Side.init(71);
+    var b = try Side.init(pid_b);
     defer b.deinit();
     const md_a = try structMetadata(&.{long});
     defer md_a.deinit(alloc);
-    const md_b = try structMetadata(&.{ long, long });
+    const md_b = try structMetadata(kinds_b);
     defer md_b.deinit(alloc);
     try zzdds.registerTypeMetadata(a.dp, "T", md_a.type_information, md_a.type_objects);
     try zzdds.registerTypeMetadata(b.dp, "T", md_b.type_information, md_b.type_objects);
@@ -109,8 +121,8 @@ test "each participant fetches the other's type and finds it consistent with its
     const pub_b = b.dp.create_publisher(.{}, null, 0);
     _ = pub_b.create_datawriter(topic_b, .{}, null, 0);
 
-    // A's reader of T{long} reads B's writer of T{long, long}; B finds the
-    // same from its side: appendable, the reader lacks a member at the end.
+    // A's reader of T{long} reads B's writer of T{long, ...}; B finds the
+    // same from its side: appendable, the reader lacks members at the end.
     var ja: [4]Judgement = undefined;
     var jb: [4]Judgement = undefined;
     const deadline = time_mod.nanoTimestamp() + 20 * std.time.ns_per_s;
