@@ -91,7 +91,7 @@ design decisions with rationale.
 |---|---|---|
 | Type metadata registration | `zzdds_register_type_metadata` (C), `registerTypeMetadata` (Zig, Java), `register_type_metadata` (Python, Rust) | Takes zidl's generated TypeInformation and TypeObjects; each generated `TypeSupport` register call also makes it, for every type zidl generates them for |
 | `PID_TYPE_INFORMATION` in SEDP announcements | Writers and readers, when `-Dxtypes=true` and the type's metadata is registered | |
-| TypeLookup service | Server only: getTypes and getTypeDependencies, from registered metadata | No client: remote types are never fetched. Matching stays by type name; a differing remote minimal identifier is logged at info |
+| TypeLookup service | Server: getTypes and getTypeDependencies, from registered metadata. Client: getTypes for a remote endpoint's type when its minimal identifier differs from the local type's; TypeObjects checked against their identifiers and cached, minimal ones derived from complete ones when a server sends those; the types compared under 1.3 assignability and the result logged at info | Matching stays by type name. Big-endian replies are dropped; the client never sends getTypeDependencies |
 
 ## Language Bindings
 

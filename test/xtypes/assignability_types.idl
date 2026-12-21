@@ -161,3 +161,23 @@ module K {
   @mutable struct KeyU2 { @key @id(1) U::U2 un; };
   @mutable struct KeyU3 { @key @id(1) U::U3 un; };
 };
+
+// What complete TypeObjects carry and minimal ones leave out: annotations
+// and type details (§7.3.4.6). Their minimal TypeObjects are derived from
+// the complete ones as from a server that sends only those (§7.6.3.3.4.2).
+module D {
+  @verbatim(language="comment", text="levels")
+  enum Level { LOW, @default_literal HIGH };
+  @verbatim(language="comment", text="readings")
+  @appendable struct Reading {
+    @unit("m") @range(min=0, max=10) long distance;
+    @min(1) @max(5) short grade;
+    @hashid("heading_id") float heading;
+    Level severity;
+    long data[2][3];
+    map<string, Level> labels;
+  };
+  @mutable @autoid(HASH) struct Hashed { long a; string b; Reading r; };
+  typedef Reading ReadingAlias;
+  @mutable struct Aliased { @id(7) ReadingAlias r; };
+};

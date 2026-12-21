@@ -862,6 +862,10 @@ const DiscoveredWriter = struct {
     partition_names: []const []const u8, // owned
     unicast_locators: []const Locator, // owned
     multicast_locators: []const Locator, // owned
+    /// The announced TypeInformation, owned; empty when there was none, or
+    /// without XTypes. Kept to compare the type once a local one of its
+    /// name is registered (see recheckRemoteTypes).
+    type_information: []const u8,
 
     fn deinit(self: *DiscoveredWriter, alloc: std.mem.Allocator) void {
         alloc.free(self.topic_name);
@@ -870,6 +874,7 @@ const DiscoveredWriter = struct {
         self.qos.deinit(alloc);
         alloc.free(self.unicast_locators);
         alloc.free(self.multicast_locators);
+        alloc.free(self.type_information);
     }
 };
 
@@ -883,6 +888,7 @@ const DiscoveredReader = struct {
     partition_names: []const []const u8, // owned
     unicast_locators: []const Locator, // owned
     multicast_locators: []const Locator, // owned
+    type_information: []const u8, // owned; as DiscoveredWriter's
 
     fn deinit(self: *DiscoveredReader, alloc: std.mem.Allocator) void {
         alloc.free(self.topic_name);
@@ -891,6 +897,7 @@ const DiscoveredReader = struct {
         self.qos.deinit(alloc);
         alloc.free(self.unicast_locators);
         alloc.free(self.multicast_locators);
+        alloc.free(self.type_information);
     }
 };
 
@@ -2652,7 +2659,23 @@ pub const DomainParticipantImpl = struct {
     /// and does nothing.
     pub fn registerTypeMetadata(self: *Self, type_name: []const u8, type_information: []const u8, type_objects: []const u8) xtypes.metadata.RegisterError!void {
         if (!build_opts.xtypes) return;
-        return self.type_metadata.register(type_name, type_information, type_objects);
+        const new = self.type_metadata.minimalKey(type_name) == null;
+        try self.type_metadata.register(type_name, type_information, type_objects);
+        if (new) self.recheckRemoteTypes(type_name);
+    }
+
+    /// Compares the types of the remote endpoints of `type_name` discovered
+    /// before its local type was registered: discovery compared none of them
+    /// then (see noteRemoteTypeIdentity). Call with no lock held.
+    fn recheckRemoteTypes(self: *Self, type_name: []const u8) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (self.discovered_writers.values()) |*dw| {
+            if (std.mem.eql(u8, dw.type_name, type_name)) self.noteRemoteTypeIdentity("writer", dw.guid, dw.type_name, dw.type_information);
+        }
+        for (self.discovered_readers.values()) |*dr| {
+            if (std.mem.eql(u8, dr.type_name, type_name)) self.noteRemoteTypeIdentity("reader", dr.guid, dr.type_name, dr.type_information);
+        }
     }
 
     pub fn toEntity(self: *Self) DDS.Entity {
@@ -3166,11 +3189,13 @@ pub const DomainParticipantImpl = struct {
         return std.mem.zeroes([16]u8);
     }
 
-    /// Endpoints match by type name until zzdds can resolve and compare
-    /// types (DDS-XTypes 1.3 §7.6.3.4). Until then, a remote endpoint whose
-    /// minimal type identifier differs from the one registered here for its
-    /// type name is only logged: equal identifiers confirm the match, and a
-    /// difference may be an assignable change or a real mismatch.
+    /// Endpoints match by type name until zzdds compares types when
+    /// matching (DDS-XTypes 1.3 §7.6.3.4). Until then, a remote endpoint
+    /// whose minimal type identifier differs from the one registered here
+    /// for its type name is logged, and its type fetched and compared with
+    /// the local one, which logs the result: equal identifiers confirm the
+    /// match, and a difference may be an assignable change or a real
+    /// mismatch. Caller holds self.mu: discovery only queues the fetch.
     fn noteRemoteTypeIdentity(self: *Self, kind: []const u8, guid: Guid, type_name: []const u8, type_information: []const u8) void {
         if (!build_opts.xtypes or type_information.len == 0) return;
         const local = self.type_metadata.minimalKey(type_name) orelse return;
@@ -3178,6 +3203,12 @@ pub const DomainParticipantImpl = struct {
         if (local.eql(remote)) return;
         const guid_bytes: [16]u8 = std.mem.toBytes(guid);
         log_mod.dcps.info("remote {s} {x} of type '{s}' has minimal type identifier {f}, not {f}; matched by type name", .{ kind, &guid_bytes, type_name, remote, local });
+        self.discovery.requestTypes(&.{
+            .endpoint = guid,
+            .is_writer = std.mem.eql(u8, kind, "writer"),
+            .type_name = type_name,
+            .type_information = type_information,
+        });
     }
 
     /// Raises the incompatible-QoS notifications recorded on local readers or
@@ -4786,6 +4817,13 @@ pub const DomainParticipantImpl = struct {
         return alloc.dupe(Locator, locs) catch &.{};
     }
 
+    /// A copy of an announced TypeInformation, or empty without XTypes or
+    /// memory: the type is then not compared, as when none was announced.
+    fn dupeTypeInformation(alloc: std.mem.Allocator, type_information: []const u8) []const u8 {
+        if (!build_opts.xtypes) return &.{};
+        return alloc.dupe(u8, type_information) catch &.{};
+    }
+
     fn makeDiscoveredWriter(alloc: std.mem.Allocator, data: *const disc.WriterData) ?DiscoveredWriter {
         const tn = alloc.dupe(u8, data.topic_name) catch return null;
         const tt = alloc.dupe(u8, data.type_name) catch {
@@ -4806,6 +4844,7 @@ pub const DomainParticipantImpl = struct {
             .partition_names = pn,
             .unicast_locators = dupeLocators(alloc, data.unicast_locators),
             .multicast_locators = dupeLocators(alloc, data.multicast_locators),
+            .type_information = dupeTypeInformation(alloc, data.type_object),
         };
     }
 
@@ -4829,6 +4868,7 @@ pub const DomainParticipantImpl = struct {
             .partition_names = pn,
             .unicast_locators = dupeLocators(alloc, data.unicast_locators),
             .multicast_locators = dupeLocators(alloc, data.multicast_locators),
+            .type_information = dupeTypeInformation(alloc, data.type_object),
         };
     }
 

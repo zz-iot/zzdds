@@ -10,6 +10,17 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-21
 
+- A TypeLookup client (XTypes 1.3 §7.6.3.3). Participants add its request writer and
+  reply reader to their builtin endpoints. A remote writer or reader whose minimal
+  type identifier differs from the local type of its name has its type's TypeObjects
+  fetched from its participant with getTypes. Each TypeObject must match its
+  identifier's hash. A server may answer with complete TypeObjects instead, as
+  XTypes 1.3 §7.6.3.3.4.2 allows; the minimal ones are then derived from them,
+  fetching the complete TypeObjects they name. Fetched TypeObjects are cached while a
+  participant that sent them remains. The client then compares the remote type with
+  the local one under the 1.3 assignability rules and logs the result. Matching is
+  still by type name.
+
 - The installed Rust crate now uses the SDK version without the Zig toolchain
   suffix. Cargo consumers can require the matching release by version and path.
 
