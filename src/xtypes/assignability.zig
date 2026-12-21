@@ -899,3 +899,17 @@ test "equal keys need no TypeObject on either side" {
     }));
     try testing.expect(try isAssignable(testing.allocator, reader.source(), testKey(1), writer.source(), testKey(2), .{}));
 }
+
+test "a type missing from its side is unresolved" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var reader: Objects = .{};
+    var writer: Objects = .{};
+    try reader.add(a, testKey(1), try structObject(a, null, &.{.{ .id = 0, .ref = .{ .sequence_of = testKey(9) } }}));
+    try writer.add(a, testKey(2), try structObject(a, null, &.{.{ .id = 0, .ref = .{ .sequence_of = testKey(8) } }}));
+    // The element types differ and neither side has its own.
+    try testing.expectError(error.Unresolved, isAssignable(testing.allocator, reader.source(), testKey(1), writer.source(), testKey(2), .{}));
+    // Nor does either side have the other's top-level type.
+    try testing.expectError(error.Unresolved, isAssignable(testing.allocator, reader.source(), testKey(2), writer.source(), testKey(1), .{}));
+}
