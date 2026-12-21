@@ -1841,6 +1841,7 @@ pub const DomainParticipantImpl = struct {
             .max_remote_participants = self.config.discovery.max_remote_participants,
             .max_remote_endpoints = self.config.discovery.max_remote_endpoints,
             .type_metadata = &self.type_metadata,
+            .fragment_size = self.config.rtps.fragment_size,
         };
         try self.discovery.start(&ann, &self.disc_callbacks);
         {

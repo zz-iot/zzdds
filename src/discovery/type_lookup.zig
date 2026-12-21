@@ -217,7 +217,7 @@ pub const TypeLookupEndpoints = struct {
             .keep_last,
             reply_depth,
             EntityIds.tl_svc_reply_reader,
-            writer_sm_mod.DEFAULT_FRAG_SIZE,
+            local.fragment_size,
             false, // VOLATILE: a reply is for the requests already made
         );
         // No replay: a reply is dropped once acknowledged.
@@ -241,7 +241,7 @@ pub const TypeLookupEndpoints = struct {
             .keep_last,
             request_depth,
             EntityIds.tl_svc_req_reader,
-            writer_sm_mod.DEFAULT_FRAG_SIZE,
+            local.fragment_size,
             false, // VOLATILE: a request is for the servers there now
         );
         self.requests.writer.?.drop_acked = true;

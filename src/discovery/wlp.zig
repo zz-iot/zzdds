@@ -179,7 +179,7 @@ pub const WlpEndpoints = struct {
             .keep_last,
             1,
             EntityIds.p2p_builtin_participant_message_reader,
-            writer_sm_mod.DEFAULT_FRAG_SIZE,
+            local.fragment_size,
             true, // TRANSIENT_LOCAL (§8.4.13.3) -- replay to late joiners.
         );
         self.pair.writer.?.setTracer(self.tracer);

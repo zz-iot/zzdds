@@ -10,6 +10,20 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-21
 
+- UDP sends of up to 64 KiB now work with the default settings on macOS and the BSDs.
+  These platforms refuse a datagram larger than the socket's send buffer, which defaults
+  to 9216 bytes there. Previously, any sample or fragment above about 9 KB failed to
+  send on every attempt. A send buffer left at the OS default is now grown to 64 KiB if
+  smaller. The UDP transport reports the largest datagram it can send, and writers
+  shrink fragments to fit it. So an explicitly smaller `udp.send_buffer_size` on those
+  platforms still works.
+- Builtin endpoints (SEDP, WLP and TypeLookup) now fragment at `rtps.fragment_size`, as
+  user writers do, instead of a fixed 16 KiB. SEDP readers now reassemble fragmented
+  announcements, from zzdds or from peers that fragment them. Before this, an
+  announcement sent in fragments was dropped, and its endpoint never discovered. A
+  dispose or unregister is now sent whole while the path's largest message holds it,
+  whatever the fragment size: its status and origin version don't survive reassembly.
+
 - A TypeLookup client (XTypes 1.3 §7.6.3.3). Participants add its request writer and
   reply reader to their builtin endpoints. A remote writer or reader whose minimal
   type identifier differs from the local type of its name has its type's TypeObjects

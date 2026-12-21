@@ -165,6 +165,9 @@ pub const ParticipantAnnouncement = struct {
     max_remote_participants: u32 = 0,
     /// Optional cap on distinct remote endpoints retained by discovery (0 = unlimited).
     max_remote_endpoints: u32 = 0,
+    /// The participant's `rtps.fragment_size`: its builtin writers (SEDP,
+    /// WLP, TypeLookup) fragment what they send at it, as its own writers do.
+    fragment_size: u16 = @import("../rtps/writer_sm.zig").DEFAULT_FRAG_SIZE,
     /// The participant's registered type metadata, which a TypeLookup
     /// service answers from. Null serves none. Outlives the plugin's use of it.
     type_metadata: ?*xtypes.Registry = null,

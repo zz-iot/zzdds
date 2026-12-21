@@ -698,6 +698,10 @@ pub const UdpTransport = struct {
     owned_send_fd_v4: posix.socket_t,
     owned_send_fd_v6: posix.socket_t,
 
+    /// The largest datagram this transport sends (see datagramLimit), what
+    /// it answers `max_message` with: writers fragment to fit it.
+    datagram_limit: u32,
+
     /// Cached fd of the first bound unicast socket per address family, used by
     /// vtSend to give outgoing packets a stable source port.  INVALID_SOCKET = not yet set.
     ///
@@ -810,6 +814,7 @@ pub const UdpTransport = struct {
             .reserved_data_fd = null,
             .owned_send_fd_v4 = sv4,
             .owned_send_fd_v6 = sv6,
+            .datagram_limit = @min(datagramLimit(sv4), datagramLimit(sv6)),
             .send_fd_v4 = std.atomic.Value(posix.socket_t).init(sv4),
             .send_fd_v6 = std.atomic.Value(posix.socket_t).init(sv6),
             .mc_send_ifaces = null,
@@ -1348,6 +1353,14 @@ pub const UdpTransport = struct {
     }
 
     // ── Vtable implementations ────────────────────────────────────────────────
+
+    fn vtMaxMessage(ctx: *anyopaque, loc: *const Locator) usize {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        return switch (loc.*) {
+            .udp_v4, .udp_v6 => self.datagram_limit,
+            else => 0,
+        };
+    }
 
     fn vtCanReach(ctx: *anyopaque, loc: *const Locator) bool {
         const self: *Self = @ptrCast(@alignCast(ctx));
@@ -2171,6 +2184,7 @@ const udp_vtable = Transport.Vtable{
     .can_reach = UdpTransport.vtCanReach,
     .send = UdpTransport.vtSend,
     .send_gather = UdpTransport.vtSendGather,
+    .max_message = UdpTransport.vtMaxMessage,
     .notify_writable = UdpTransport.vtNotifyWritable,
     .cancel_writable = UdpTransport.vtCancelWritable,
     .send_on_channel = UdpTransport.vtSendOnChannel,
@@ -2265,9 +2279,31 @@ const BufferSizes = struct {
         var buf: [32]u8 = undefined;
         const what = if (port == 0) "udp: send socket" else std.fmt.bufPrint(&buf, "udp: port {d}", .{port}) catch "udp";
         sock.requestBufferSize(fd, .receive, self.recv, what);
-        sock.requestBufferSize(fd, .send, self.send, what);
+        if (self.send == 0)
+            sock.ensureBufferSize(fd, .send, min_send_buffer, what)
+        else
+            sock.requestBufferSize(fd, .send, self.send, what);
     }
 };
+
+/// The largest UDP payload over IPv4: 65535 bytes less the IP and UDP
+/// headers. IPv6 allows 20 bytes more; this one limit serves both.
+pub const max_datagram: u32 = 65507;
+
+/// The send buffer a socket left at the OS default is grown to, when its
+/// default is smaller: where a send buffer bounds the datagrams sent from
+/// it (see datagramLimit), the largest one then fits.
+pub const min_send_buffer: u32 = 65536;
+
+/// The largest datagram `fd` sends. On macOS and the BSDs, a datagram past
+/// the socket's send buffer is refused, and the default there is 9216
+/// bytes: the buffer granted is the limit. Elsewhere it is max_datagram.
+fn datagramLimit(fd: posix.socket_t) u32 {
+    if (fd == INVALID_SOCKET or !send_buffer_bounds_datagram) return max_datagram;
+    return @min(max_datagram, sock.bufferSize(fd, .send) orelse max_datagram);
+}
+
+const send_buffer_bounds_datagram = builtin.os.tag.isBSD();
 
 /// Whether this host has ::1 to bind: hosts without IPv6 have none, and
 /// many with IPv6 loopback have no other IPv6 address.
@@ -2877,6 +2913,70 @@ test "the configured buffer sizes reach the send sockets, a promoted reserved re
     const temporary = try udp.temporarySendSocket(posix.AF.INET);
     defer socketClose(temporary);
     try expectBufferSize(temporary, .send, 24576);
+}
+
+/// Sends one datagram of `len` bytes from `udp` to its own metatraffic
+/// port on 127.0.0.1.
+fn sendToSelf(udp: *UdpTransport, len: usize) !void {
+    const meta_port = schema.metatrafficUnicastPort(&udp.config, udp.domain_id, udp.participant_id);
+    const data = try std.testing.allocator.alloc(u8, len);
+    defer std.testing.allocator.free(data);
+    @memset(data, 0x5A);
+    try udp.transport().send(&Locator.udp4(.{ 127, 0, 0, 1 }, meta_port), data);
+}
+
+test "a datagram as large as the transport's limit is sent: the largest by default, and one the send buffer allows when it is set" {
+    const alloc = std.testing.allocator;
+    var hp_udp: rt_testing.HostedPoll = undefined;
+    try hp_udp.init(std.testing.allocator);
+    defer hp_udp.deinit();
+    const loc = Locator.udp4(.{ 127, 0, 0, 1 }, 7411);
+    var sentinel: u8 = 0;
+    const noop = ReceiveHandler{
+        .ctx = &sentinel,
+        .on_receive = struct {
+            fn f(_: *anyopaque, _: []const u8, _: Locator, _: Channel) void {}
+        }.f,
+    };
+
+    // A send buffer left at the OS default is grown to fit the largest
+    // datagram, from a default as small as some OSes have.
+    {
+        const fd = try socketCreate(posix.AF.INET, posix.SOCK.DGRAM);
+        defer socketClose(fd);
+        sock.requestBufferSize(fd, .send, 9216, "test");
+        (BufferSizes{}).request(fd, 0);
+        try std.testing.expect(sock.bufferSize(fd, .send).? >= min_send_buffer);
+    }
+    {
+        const udp = try UdpTransport.init(alloc, .{ .ipv6_enabled = false }, 0, null);
+        defer udp.deinit();
+        try udp.transport().attachBackend(hp_udp.backend());
+        try std.testing.expectEqual(@as(?usize, max_datagram), udp.transport().maxMessage(&loc));
+        try std.testing.expect(sock.bufferSize(udp.owned_send_fd_v4, .send).? >= min_send_buffer);
+        const meta = Locator.udp4(.{ 0, 0, 0, 0 }, schema.metatrafficUnicastPort(&udp.config, udp.domain_id, udp.participant_id));
+        try udp.transport().listen(&meta, noop);
+        defer udp.transport().unlisten(&meta, noop);
+        try sendToSelf(udp, max_datagram);
+    }
+
+    // A send buffer set smaller bounds the datagrams where it does so.
+    {
+        const udp = try UdpTransport.init(alloc, .{ .ipv6_enabled = false, .send_buffer_size = 8192 }, 0, null);
+        defer udp.deinit();
+        try udp.transport().attachBackend(hp_udp.backend());
+        const limit = udp.transport().maxMessage(&loc).?;
+        if (send_buffer_bounds_datagram) {
+            try std.testing.expectEqual(@as(usize, sock.bufferSize(udp.owned_send_fd_v4, .send).?), limit);
+        } else {
+            try std.testing.expectEqual(@as(usize, max_datagram), limit);
+        }
+        const meta = Locator.udp4(.{ 0, 0, 0, 0 }, schema.metatrafficUnicastPort(&udp.config, udp.domain_id, udp.participant_id));
+        try udp.transport().listen(&meta, noop);
+        defer udp.transport().unlisten(&meta, noop);
+        try sendToSelf(udp, limit);
+        if (send_buffer_bounds_datagram) try std.testing.expectError(error.SendFailed, sendToSelf(udp, limit + 1));
+    }
 }
 
 test "vtListen promotes reserved meta fd on first listen" {

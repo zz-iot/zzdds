@@ -417,6 +417,71 @@ test "unicast-only SPDP+SEDP (multicast_enabled = false on both peers) with long
     try testing.expectEqual(@as(u32, 32), disc_b.ingress_limit);
 }
 
+test "builtin endpoints fragment at the configured fragment size; a fragmented announcement is still discovered, and a deletion still removes" {
+    var mrt: manual_rt.ManualRuntime = undefined;
+    mrt.init();
+    defer mrt.deinit();
+
+    const bus = try zzdds.memory_transport.MemoryBus.init(testing.allocator);
+    defer bus.deinit();
+    const mt_a = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 0);
+    defer mt_a.deinit();
+    const mt_b = try zzdds.memory_transport.MemoryTransport.init(testing.allocator, bus, 1);
+    defer mt_b.deinit();
+    const disc_a = try zzdds.combined_discovery.SpdpSedpDiscovery.init(testing.allocator, mt_a.transport(), 0, 500);
+    defer disc_a.deinit();
+    const disc_b = try zzdds.combined_discovery.SpdpSedpDiscovery.init(testing.allocator, mt_b.transport(), 0, 500);
+    defer disc_b.deinit();
+
+    // Every SEDP announcement is larger than a fragment, and so is a
+    // deletion's key-only one.
+    var cfg = config_mod.Config{};
+    cfg.rtps.fragment_size = 16;
+    const fac_a = try zzdds.dcps.DomainParticipantFactoryImpl.init(testing.allocator, mt_a.transport(), disc_a.toDiscovery(), zzdds.noop_security.noop_security_plugins, .spec_random, cfg);
+    defer fac_a.deinit();
+    const fac_b = try zzdds.dcps.DomainParticipantFactoryImpl.init(testing.allocator, mt_b.transport(), disc_b.toDiscovery(), zzdds.noop_security.noop_security_plugins, .spec_random, cfg);
+    defer fac_b.deinit();
+    const dp_a = fac_a.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg, null) orelse return error.TestUnexpectedResult;
+    const dp_b = fac_b.createParticipantWithConfigOwned(0, &.{}, null, 0, cfg, null) orelse return error.TestUnexpectedResult;
+
+    for ([_]*zzdds.combined_discovery.SpdpSedpDiscovery{ disc_a, disc_b }) |d| {
+        try testing.expectEqual(@as(u16, 16), d.sedp.pub_writer.?.frag_size);
+        try testing.expectEqual(@as(u16, 16), d.sedp.sub_writer.?.frag_size);
+        try testing.expectEqual(@as(u16, 16), d.wlp.pair.writer.?.frag_size);
+        if (d.type_lookup.requests.writer) |w| try testing.expectEqual(@as(u16, 16), w.frag_size);
+        if (d.type_lookup.replies.writer) |w| try testing.expectEqual(@as(u16, 16), w.frag_size);
+    }
+
+    const topic_a = dp_a.toDDSParticipant().create_topic("FragmentedAnnouncementTopic", "FragmentedAnnouncementType", .{}, null, 0);
+    const topic_b = dp_b.toDDSParticipant().create_topic("FragmentedAnnouncementTopic", "FragmentedAnnouncementType", .{}, null, 0);
+    const pub_a = dp_a.toDDSParticipant().create_publisher(.{}, null, 0);
+    const writer_h = pub_a.create_datawriter(topic_a, .{}, null, 0);
+    const desc_b = @as(*zzdds.dcps.TopicImpl, @ptrCast(@alignCast(topic_b.ptr))).toTopicDescription();
+    const reader_h = dp_b.toDDSParticipant().create_subscriber(.{}, null, 0).create_datareader(desc_b, .{}, null, 0);
+
+    // Matched within a few steps; without reassembly, the dropped fragments
+    // are resent at every step, so fail soon rather than late.
+    var step: usize = 0;
+    while (true) : (step += 1) {
+        if (step == 10) return error.NeverMatched;
+        mrt.advance(100 * std.time.ns_per_ms);
+        var status: DDS.SubscriptionMatchedStatus = .{};
+        _ = reader_h.get_subscription_matched_status(&status);
+        if (status.current_count == 1) break;
+    }
+
+    // The writer's deletion reaches B as a disposal, which unmatches it.
+    try testing.expectEqual(DDS.RETCODE_OK, pub_a.delete_datawriter(writer_h));
+    step = 0;
+    while (true) : (step += 1) {
+        if (step == 10) return error.NeverUnmatched;
+        mrt.advance(100 * std.time.ns_per_ms);
+        var status: DDS.SubscriptionMatchedStatus = .{};
+        _ = reader_h.get_subscription_matched_status(&status);
+        if (status.current_count == 0) break;
+    }
+}
+
 test "max_remote_endpoints rejects over-limit remote endpoints before matching or topic growth" {
     var mrt: manual_rt.ManualRuntime = undefined;
     mrt.init();
