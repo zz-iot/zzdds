@@ -248,6 +248,18 @@ pub const FilterKind = enum {
     f128,
 };
 
+// Field indices include collections and other members we cannot expose.
+// Exclude them even if a short-circuited branch mentions one by name.
+pub fn filterableMask(req: *const Request, s: *const StructDecl) u64 {
+    if (!s.has_field_mask) return 0;
+    var bits: u64 = 0;
+    for (s.members, 0..) |m, i| {
+        if (m.dimensions.len != 0 or classifyFilterKind(m.resolved_type, &req.type_table) == .skip) continue;
+        bits |= @as(u64, 1) << @intCast(i);
+    }
+    return bits;
+}
+
 /// Classify a struct member's `resolved_type` for `zzdds` content-filter
 /// field extraction (`kind` 0..5).
 pub fn classifyFilterKind(tr: TypeRef, type_table: *const std.StringHashMapUnmanaged(TypeEntry)) FilterKind {

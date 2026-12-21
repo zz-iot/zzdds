@@ -148,7 +148,8 @@ test "field mask capability and declaration order in generated filter callbacks"
                 ,
                 flag,
                 \\ "members":[{"name":"data","type":{"kind":"sequence","element":{"kind":"base","name":"octet"}}},
-                \\ {"name":"id","type":{"kind":"base","name":"uint32"},"annotations":{"is_key":true}}]}],"type_table":{}}}
+                \\ {"name":"id","type":{"kind":"base","name":"uint32"},"annotations":{"is_key":true}},
+                \\ {"name":"label","type":{"kind":"string"},"annotations":{"is_optional":true}}]}],"type_table":{}}}
                 ,
             });
             const response = try processRequest(alloc, fixture);
@@ -157,13 +158,19 @@ test "field mask capability and declaration order in generated filter callbacks"
             if (std.mem.eql(u8, lang, "c") or std.mem.eql(u8, lang, "cpp")) {
                 try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "zzdds_register_type_support_batch") != null);
                 try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "Msg_get_fields_from_cdr") != null);
-                try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "_want &= UINT64_C(0x2)") != null);
+                try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "_want &= UINT64_C(0x6)") != null);
                 try std.testing.expectEqual(@as(usize, @intFromBool(selected)), std.mem.count(u8, response, "Msg_deserialize_selected(&_reader, _want, &_v)"));
                 continue;
             }
             try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "deserialize_selected") != null);
             try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "<< 1") != null);
             const is_python = std.mem.eql(u8, lang, "python");
+            if (!is_python) {
+                try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "const GET_FIELDS_FROM_CDR") != null);
+                try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "sample.label.take().map(") != null);
+                try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "mask &= 0x6u64") != null);
+                try std.testing.expectEqual(@as(usize, @intFromBool(selected)), std.mem.count(u8, response, "Self::deserialize_selected(&mut reader, mask)"));
+            }
             try std.testing.expectEqual(@as(usize, @intFromBool(selected)), std.mem.count(u8, response, "KEY_FIELD_MASK"));
             try std.testing.expectEqual(!selected, std.mem.indexOf(u8, response, if (is_python) "DATA_TYPE.from_cdr(payload)" else "Self::from_cdr(payload)") != null);
         }

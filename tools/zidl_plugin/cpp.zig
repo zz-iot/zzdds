@@ -33,7 +33,7 @@ pub fn generate(
         const name = try ir.prefixedCNameFromQualified(alloc, s.qualified_name, opts.type_prefix);
         const qname = try std.fmt.allocPrint(alloc, "::{s}{s}{s}", .{ ns, if (ns.len == 0) "" else "::", s.qualified_name });
         try h.print("extern \"C\" {s}{s}bool {s}_get_field_from_cdr(const uint8_t *, size_t, const char *, size_t, zzdds_filter_value *, uint8_t *, size_t);\n", .{ opts.export_macro, if (opts.export_macro.len == 0) "" else " ", name });
-        if (batch.mask(req, s) != 0) try h.print("extern \"C\" {s}{s}bool {s}_get_fields_from_cdr(void *, const uint8_t *, size_t, zzdds_filter_field *, size_t);\n", .{ opts.export_macro, if (opts.export_macro.len == 0) "" else " ", name });
+        if (ir.filterableMask(req, s) != 0) try h.print("extern \"C\" {s}{s}bool {s}_get_fields_from_cdr(void *, const uint8_t *, size_t, zzdds_filter_field *, size_t);\n", .{ opts.export_macro, if (opts.export_macro.len == 0) "" else " ", name });
         try h.emitStructZzddsWrapperDecls(s, qname);
         if (!s.has_key) try src.emitKeyless(s, name, qname);
         try src.emitStructZzddsWrappers(s, name, qname);
@@ -320,7 +320,7 @@ const Generator = struct {
         try self.emitFilterBranches(s, &first);
         if (!first) try self.writeI("}\n");
         try self.writeI("return _matched;\n}\n\n");
-        try batch.emit(self.alloc, &self.out, c_name, cpp_qname, batch.mask(self.req, s));
+        try batch.emit(self.alloc, &self.out, c_name, cpp_qname, ir.filterableMask(self.req, s));
 
         try self.print("bool {s}_get_field_from_cdr(const uint8_t *_payload, size_t _payload_len, const char *_field, size_t _field_len, zzdds_filter_value *_out, uint8_t *_scratch, size_t _scratch_len) {{\n", .{c_name});
         try self.writeI("bool _matched = false;\n");
@@ -677,7 +677,7 @@ const Generator = struct {
         try self.print("int {s}TypeSupport::register_type(DDS_DomainParticipant participant, const char *type_name) {{\n", .{class_name});
         // fallback type_name uses IDL-scoped name (e.g. "ovidds::Frame")
         try self.printI("const char *_name = type_name ? type_name : \"{s}\";\n", .{s.qualified_name});
-        if (batch.mask(self.req, s) != 0)
+        if (ir.filterableMask(self.req, s) != 0)
             try self.printI("int _rc = zzdds_register_type_support_batch(participant, _name, {0s}_compute_key_hash_from_cdr, {0s}_compute_key_hash_from_cdr_key_only, {0s}_get_field_from_cdr, {0s}_get_fields_from_cdr);\n", .{c_name})
         else
             try self.printI("int _rc = zzdds_register_type_support(participant, _name, {s}_compute_key_hash_from_cdr, {s}_compute_key_hash_from_cdr_key_only, {s}_get_field_from_cdr);\n", .{ c_name, c_name, c_name });

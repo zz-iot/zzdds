@@ -56,6 +56,23 @@ type ZzddsGetFieldFromCdrFn = unsafe extern "C" fn(
     scratch: *mut u8,
     scratch_len: usize,
 ) -> bool;
+#[repr(C)]
+struct ZzddsFilterField {
+    name: *const c_char,
+    name_len: usize,
+    scratch: *mut u8,
+    scratch_len: usize,
+    value: ZzddsFilterValue,
+}
+
+type ZzddsGetFieldsFromCdrFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    payload: *const u8,
+    payload_len: usize,
+    fields: *mut ZzddsFilterField,
+    count: usize,
+) -> bool;
+
 type ZzddsProcessSampleFn = unsafe extern "C" fn(
     payload: *const u8,
     payload_len: usize,
@@ -108,20 +125,22 @@ pub struct ZidlAllocator {
 }
 
 extern "C" {
-    fn zzdds_register_type_support(
+    fn zzdds_register_type_support_batch(
         participant: *mut c_void,
         type_name: *const c_char,
         compute_key_hash_fn: Option<ZzddsComputeKeyHashFn>,
         compute_key_hash_key_only_fn: Option<ZzddsComputeKeyHashFn>,
         get_field_fn: Option<ZzddsGetFieldFromCdrFn>,
+        get_fields_fn: Option<ZzddsGetFieldsFromCdrFn>,
     ) -> c_int;
 
-    fn zzdds_register_type_support_checked(
+    fn zzdds_register_type_support_checked_batch(
         participant: *mut c_void,
         type_name: *const c_char,
         process_sample_fn: Option<ZzddsProcessSampleFn>,
         has_key: c_int,
         get_field_fn: Option<ZzddsGetFieldFromCdrFn>,
+        get_fields_fn: Option<ZzddsGetFieldsFromCdrFn>,
     ) -> c_int;
 
     fn zzdds_register_type_metadata(
@@ -238,12 +257,24 @@ extern "C" {
 
 // ── TopicType trait & typed errors / samples ─────────────────────────────────
 
+/// One distinct field requested by the filter evaluator. An unavailable
+/// field keeps its None value so short-circuited branches can ignore it.
+pub struct FilterField<'a> {
+    pub name: &'a str,
+    pub value: Option<FilterFieldValue>,
+}
+
+/// A projection error discards all results and retries single-field lookups.
+pub type FieldProjection = fn(&[u8], &mut [FilterField<'_>]) -> zidl_cdr::Result<()>;
+
 /// Implemented automatically by `zidl -b rust --plugin zzdds` for
 /// every non-nested IDL topic struct.
 pub trait TopicType: Sized + Default + 'static {
     const TYPE_NAME: &'static str;
     const HAS_KEY: bool;
     const EXTENSIBILITY: Extensibility;
+    /// Opt in to eager reads of distinct fields, including skipped branches.
+    const GET_FIELDS_FROM_CDR: Option<FieldProjection> = None;
 
     fn serialize<O: CdrOutput>(&self, w: &mut CdrWriter<O>) -> zidl_cdr::Result<()>;
     fn deserialize(r: &mut CdrReader<'_>) -> zidl_cdr::Result<Self>;
@@ -568,6 +599,51 @@ unsafe extern "C" fn trampoline_get_field<T: TopicType>(
     res.unwrap_or(false)
 }
 
+fn batch_callback<T: TopicType>() -> Option<ZzddsGetFieldsFromCdrFn> {
+    T::GET_FIELDS_FROM_CDR.map(|_| trampoline_get_fields::<T> as ZzddsGetFieldsFromCdrFn)
+}
+
+// The C caller owns the payload, names, and disjoint scratch buffers for
+// this call. No Rust references or owned strings cross the ABI boundary.
+unsafe extern "C" fn trampoline_get_fields<T: TopicType>(
+    _: *mut c_void,
+    payload: *const u8,
+    payload_len: usize,
+    fields: *mut ZzddsFilterField,
+    count: usize,
+) -> bool {
+    // Match FieldPlan.capacity. A larger future plan can retry scalar reads.
+    const MAX_FIELDS: usize = 8;
+    if fields.is_null() || count > MAX_FIELDS || payload.is_null() {
+        return false;
+    }
+    ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+        let Some(project) = T::GET_FIELDS_FROM_CDR else { return false };
+        let payload = ::core::slice::from_raw_parts(payload, payload_len);
+        let slots = ::core::slice::from_raw_parts_mut(fields, count);
+        let mut batch = [const { FilterField { name: "", value: None } }; MAX_FIELDS];
+        let batch = &mut batch[..count];
+        for (field, slot) in batch.iter_mut().zip(slots.iter()) {
+            if slot.name.is_null() {
+                return false;
+            }
+            let bytes = ::core::slice::from_raw_parts(slot.name.cast::<u8>(), slot.name_len);
+            let Ok(name) = ::core::str::from_utf8(bytes) else { return false };
+            field.name = name;
+        }
+        if project(payload, batch).is_err() {
+            return false;
+        }
+        for (field, slot) in batch.iter_mut().zip(slots) {
+            // Slots start at MISSING. A string that does not fit stays missing.
+            if let Some(value) = field.value.take() {
+                write_filter_value_into_scratch(value, &mut slot.value, slot.scratch, slot.scratch_len);
+            }
+        }
+        true
+    })).unwrap_or(false)
+}
+
 /// Register TypeSupport (key hash, key projection, and CFT field extraction) for
 /// `T` on `participant` under `type_name`.
 pub fn register_type_support<T: TopicType>(
@@ -592,12 +668,13 @@ pub fn register_type_support<T: TopicType>(
         None
     };
     let rc = unsafe {
-        zzdds_register_type_support(
+        zzdds_register_type_support_batch(
             raw_dp,
             c_name.as_ptr(),
             kh_fn,
             kh_ko_fn,
             Some(trampoline_get_field::<T>),
+            batch_callback::<T>(),
         )
     };
     if rc == DDS::RETCODE_OK && T::HAS_KEY {
@@ -655,12 +732,13 @@ pub fn register_type_support_checked<T: TopicType>(
         return DDS::RETCODE_BAD_PARAMETER;
     };
     let rc = unsafe {
-        zzdds_register_type_support_checked(
+        zzdds_register_type_support_checked_batch(
             raw_dp,
             c_name.as_ptr(),
             Some(trampoline_process_sample::<T>),
             if T::HAS_KEY { 1 } else { 0 },
             Some(trampoline_get_field::<T>),
+            batch_callback::<T>(),
         )
     };
     if rc == DDS::RETCODE_OK && T::HAS_KEY {
