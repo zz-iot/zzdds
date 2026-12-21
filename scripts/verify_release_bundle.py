@@ -47,6 +47,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -779,6 +780,13 @@ def check_rust(prefix: Path, examples: Path, work: Path, skip_run: bool, domain:
     (cargo_dir / "src").mkdir(parents=True, exist_ok=True)
     zzdds_crate_path = (rs_root / "zzdds").resolve().as_posix()
     zidl_cdr_crate_path = (rs_root / "zidl-cdr").resolve().as_posix()
+    # A path alone accepts a stale crate version. Require Cargo to resolve
+    # the same release as the installed SDK, excluding the Zig toolchain tag.
+    pc = (prefix / "lib/pkgconfig/zzdds.pc").read_text(encoding="utf-8")
+    version = re.search(r"^Version:[ \t]*(\S+)", pc, re.MULTILINE)
+    if not version:
+        fail("missing SDK version in zzdds.pc")
+    crate_version = re.sub(r"-zig\.[0-9A-Za-z.]+(?=-dev$|$)", "", version.group(1))
     (cargo_dir / "Cargo.toml").write_text(
         '[package]\n'
         'name = "zzdds-bundle-cargo-smoke"\n'
@@ -787,7 +795,7 @@ def check_rust(prefix: Path, examples: Path, work: Path, skip_run: bool, domain:
         '\n'
         '[dependencies]\n'
         f'zidl-cdr = {{ path = "{zidl_cdr_crate_path}" }}\n'
-        f'zzdds = {{ path = "{zzdds_crate_path}" }}\n',
+        f'zzdds = {{ path = "{zzdds_crate_path}", version = "={crate_version}" }}\n',
         encoding="utf-8",
     )
     (cargo_dir / "src" / "main.rs").write_text(

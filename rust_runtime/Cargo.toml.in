@@ -1,6 +1,6 @@
 [package]
 name = "zzdds"
-version = "0.3.15"
+version = "@VERSION@"
 edition = "2021"
 description = "Rust language binding for Zenzen DDS (zzdds)"
 

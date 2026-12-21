@@ -1,11 +1,16 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Single source of truth for the package version. Everything that stamps a
-/// version (the installed `zzdds.pc` and `zzdds-config.cmake` below) reads it
-/// from here so it can never drift from the published package. `release.yml`
-/// bumps `.version` in `build.zig.zon` at tag time.
+/// Default SDK version. Release packaging overrides it before tagging.
 const zzdds_version = @import("build.zig.zon").version;
+
+/// Cargo reads "-zig.X.Y.Z" as a prerelease, which excludes the crate
+/// from stable dependency requirements. Keep actual prereleases and -dev.
+fn cargoVersion(b: *std.Build, version: []const u8) []const u8 {
+    const tag = std.mem.lastIndexOf(u8, version, "-zig.") orelse return version;
+    if (std.mem.endsWith(u8, version, "-dev")) return b.fmt("{s}-dev", .{version[0..tag]});
+    return version[0..tag];
+}
 
 /// Run a test binary, giving it a unique DDS domain via `ZZDDS_TEST_DOMAIN_BASE`.
 ///
@@ -2086,7 +2091,9 @@ pub fn build(b: *std.Build) void {
         gen_only_step.dependOn(&gen_zzdds_ext_rs.step);
 
         // Install Cargo crates → zig-out/rust/zzdds/ and zig-out/rust/zidl-cdr/
-        const install_rs_cargo = b.addInstallFileWithDir(b.path("rust_runtime/Cargo.toml"), .{ .custom = "rust/zzdds" }, "Cargo.toml");
+        const manifest = std.mem.replaceOwned(u8, b.allocator, @embedFile("rust_runtime/Cargo.toml.in"), "@VERSION@", cargoVersion(b, package_version)) catch @panic("OOM");
+        const cargo_file = b.addWriteFiles().add("Cargo.toml", manifest);
+        const install_rs_cargo = b.addInstallFileWithDir(cargo_file, .{ .custom = "rust/zzdds" }, "Cargo.toml");
         const install_rs_build = b.addInstallFileWithDir(b.path("rust_runtime/build.rs"), .{ .custom = "rust/zzdds" }, "build.rs");
         const install_rs_lib = b.addInstallFileWithDir(b.path("rust_runtime/src/lib.rs"), .{ .custom = "rust/zzdds/src" }, "lib.rs");
         const install_rs_rt = b.addInstallFileWithDir(b.path("rust_runtime/src/runtime.rs"), .{ .custom = "rust/zzdds/src" }, "runtime.rs");
