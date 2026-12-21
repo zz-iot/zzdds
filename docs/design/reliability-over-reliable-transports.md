@@ -183,7 +183,10 @@ HEARTBEAT keeps going to that reader.
 
 The fragment size becomes the proxy's, set with its locators:
 
-- **UDP:** `rtps.fragment_size`, as today.
+- **UDP:** `rtps.fragment_size`, as today, or less to fit the largest datagram
+  the transport sends: on macOS and the BSDs a datagram can't exceed the
+  socket's send buffer. Any path whose `max_message` leaves less room than
+  `rtps.fragment_size` is sent fragments that fit it.
 - **TCP:** a sample of up to 1 MiB, less 1 KiB for the message's headers and
   inline QoS, goes as one DATA. A larger one goes as DATA_FRAGs of 64,512
   bytes (64 KiB less the same 1 KiB), so that a DATA_FRAG's 16-bit length

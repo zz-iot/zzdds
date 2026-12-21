@@ -228,7 +228,7 @@ announcement_period_ms = 3000
 guid_strategy = "GUID_SPEC_RANDOM"  # "GUID_SPEC_RANDOM" | "GUID_HOST_BASED" | "GUID_FULLY_RANDOM"
 
 [rtps]
-fragment_size = 16384       # max RTPS message size before DATA_FRAG splitting (bytes)
+fragment_size = 16384       # max RTPS message size before DATA_FRAG splitting (bytes); builtin endpoints too
 reassembly_max_samples = 16         # per matched writer: fragmented samples reassembled at once
 reassembly_max_bytes = 268435456    # per matched writer: bytes they declare; 0 = no bound
 
@@ -261,7 +261,7 @@ multicast_ttl = 1
 bind_wildcard = false
 
 recv_buffer_size = 0          # bytes; 0 = OS default. A refused size is asked for at half.
-send_buffer_size = 0          # bytes; 0 = OS default
+send_buffer_size = 0          # bytes; 0 = OS default, grown to 64 KiB if smaller
 interface_poll_interval_ms = 5000
 
 [transport.tcp]

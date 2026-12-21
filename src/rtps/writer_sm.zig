@@ -1763,25 +1763,34 @@ pub const StatefulWriter = struct {
     const MAX_PATH_FRAGMENT: usize = 64 * 1024 - MESSAGE_HEADROOM;
 
     /// Sets what `rp`'s locators decide: whether its path reports its losses,
-    /// and so the sizes it is sent samples at. A loss-reporting path takes
-    /// samples whole up to its transport's largest message; one that also
-    /// holds back what it has no room for (ReaderProxy.bursts) takes
-    /// fragments of up to MAX_PATH_FRAGMENT. Never less than the writer's
-    /// `frag_size` (docs/design/reliability-over-reliable-transports.md,
-    /// Fragments).
+    /// and so the sizes it is sent samples at. A path whose transport's
+    /// largest message leaves less room than the writer's `frag_size` (a
+    /// UDP socket's send buffer, on some OSes) is sent fragments that fit
+    /// it. Otherwise, a loss-reporting path takes samples whole up to that
+    /// largest message; one that also holds back what it has no room for
+    /// (ReaderProxy.bursts) takes fragments of up to MAX_PATH_FRAGMENT.
+    /// Never less than the writer's `frag_size` but to fit
+    /// (docs/design/reliability-over-reliable-transports.md, Fragments).
     fn setPathLocked(self: *Self, rp: *ReaderProxy) void {
         rp.reports_loss = self.reportsLossLocked(rp);
         rp.whole_max = null;
         rp.frag_size = null;
-        rp.bursts = false;
-        if (!rp.reports_loss) return;
-        rp.bursts = for (rp.effectiveLocators()) |*loc| {
+        rp.bursts = rp.reports_loss and for (rp.effectiveLocators()) |*loc| {
             if (!self.transport.blocksWhenFull(loc)) break false;
         } else true;
         var limit: usize = std.math.maxInt(usize);
-        for (rp.effectiveLocators()) |*loc| limit = @min(limit, self.transport.maxMessage(loc) orelse return);
+        const bounded = for (rp.effectiveLocators()) |*loc| {
+            limit = @min(limit, self.transport.maxMessage(loc) orelse break false);
+        } else rp.effectiveLocators().len != 0;
+        if (!bounded) return;
         const room = limit -| MESSAGE_HEADROOM;
-        if (room <= self.frag_size) return;
+        if (room == 0) return;
+        if (room < self.frag_size) {
+            rp.whole_max = room;
+            rp.frag_size = @intCast(room);
+            return;
+        }
+        if (!rp.reports_loss or room == self.frag_size) return;
         rp.whole_max = room;
         // A path that drops what it has no room for keeps the writer's
         // fragments: a lane holds few larger ones, and each NACK_FRAG repairs
@@ -4151,6 +4160,8 @@ test "ReaderProxy primaryLocator" {
 const Capture = struct {
     alloc: std.mem.Allocator,
     outcome: iface.SendOutcome = .completed,
+    /// The largest UDP datagram, as a UDP transport answers; 0 is none.
+    udp_max: usize = 0,
     /// Per send: the locator and the message's bytes.
     sends: std.ArrayListUnmanaged(struct { loc: Locator, bytes: []u8 }) = .empty,
 
@@ -4186,8 +4197,6 @@ const Capture = struct {
             else => false,
         };
     }
-    /// As the real transports answer: a shared-memory lane's record limit,
-    /// TCP's max_message, none of its own for UDP.
     /// As TCP answers: a full connection blocks.
     fn blocksWhenFull(_: *anyopaque, loc: *const Locator) bool {
         return switch (loc.*) {
@@ -4195,10 +4204,14 @@ const Capture = struct {
             else => false,
         };
     }
-    fn maxMessage(_: *anyopaque, loc: *const Locator) usize {
+    /// As the real transports answer: a shared-memory lane's record limit,
+    /// TCP's max_message, and `udp_max` for UDP.
+    fn maxMessage(ctx: *anyopaque, loc: *const Locator) usize {
+        const self: *Capture = @ptrCast(@alignCast(ctx));
         return switch (loc.*) {
             .shmem => 64 * 1024,
             .tcp_v4, .tcp_v6 => 1024 * 1024,
+            .udp_v4, .udp_v6 => self.udp_max,
             else => 0,
         };
     }
@@ -4412,6 +4425,38 @@ test "StatefulWriter: each reader's path sets whether a sample goes whole or in 
     try testing.expectEqual(before.heartbeats + 1, cap.countTo(tcp).heartbeats);
     _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "and after");
     try testing.expectEqual(before.heartbeats + 1, cap.countTo(tcp).heartbeats);
+}
+
+test "StatefulWriter: a path whose datagrams can't hold the writer's fragments is sent fragments that fit" {
+    var cap: Capture = .{ .alloc = testing.allocator, .udp_max = 8192 };
+    defer cap.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0x02), cap.transport(), .keep_last, 16, guid_mod.EntityIds.unknown, 16384, false);
+    defer w.deinit();
+    const udp = Locator.udp4(.{ 10, 0, 0, 3 }, 7411);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, makeGuid(3, 0x07), &.{udp}, &.{}, false, true));
+    const room: u16 = 8192 - 1024;
+
+    const big: [10_000]u8 = @splat(0x5A);
+    // Whole up to the room a datagram leaves, in fragments that fit past it;
+    // every message within the limit.
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, big[0..room]);
+    try testing.expectEqual(@as(usize, 1), cap.countTo(udp).data);
+    try testing.expectEqual(@as(usize, room), cap.countTo(udp).largest_data);
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, big[0 .. room + 1]);
+    try testing.expectEqual(@as(usize, 1), cap.countTo(udp).data);
+    try testing.expect(cap.countTo(udp).frags >= 1);
+    try testing.expectEqual(room, cap.countTo(udp).frag_size);
+    for (cap.sends.items) |sent| try testing.expect(sent.bytes.len <= cap.udp_max);
+
+    // A datagram roomier than the writer's fragments changes nothing.
+    var roomy: Capture = .{ .alloc = testing.allocator, .udp_max = 65507 };
+    defer roomy.deinit();
+    const w2 = try StatefulWriter.init(testing.allocator, makeGuid(1, 0x03), roomy.transport(), .keep_last, 16, guid_mod.EntityIds.unknown, 16384, false);
+    defer w2.deinit();
+    try w2.addMatchedReader(try ReaderProxy.init(testing.allocator, makeGuid(3, 0x08), &.{udp}, &.{}, false, true));
+    _ = try w2.write(.alive, ZERO_TS, NIL_IH, NIL_KH, &big);
+    try testing.expectEqual(@as(usize, 1), roomy.countTo(udp).data);
+    try testing.expectEqual(@as(usize, 10_000), roomy.countTo(udp).largest_data);
 }
 
 test "StatefulWriter: a writer without resource limits asks a loss-reporting reader once it has been sent ACK_SOLICIT_BYTES unasked" {

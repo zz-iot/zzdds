@@ -236,6 +236,13 @@ pub fn requestBufferSize(fd: posix.socket_t, buffer: Buffer, requested: u32, wha
     });
 }
 
+/// Grows `fd`'s `buffer` to at least `min` bytes; one already that large
+/// is kept. As requestBufferSize, logs at debug.
+pub fn ensureBufferSize(fd: posix.socket_t, buffer: Buffer, min: u32, what: []const u8) void {
+    if ((bufferSize(fd, buffer) orelse 0) >= min) return;
+    requestBufferSize(fd, buffer, min, what);
+}
+
 /// The size `accepts` takes: `requested`, or, each time it refuses, half
 /// as much, while that still exceeds `current`. Null when it takes none.
 fn negotiateSize(ctx: anytype, comptime accepts: fn (@TypeOf(ctx), u32) bool, requested: u32, current: u32) ?u32 {
@@ -278,6 +285,17 @@ test "a requested buffer size is applied, and 0 keeps the default" {
     requestBufferSize(fd, .receive, 8192, "test");
     const got = bufferSize(fd, .receive).?;
     try std.testing.expect(got == 8192 or got == 16384);
+}
+
+test "a buffer is grown to a minimum, and a larger one kept" {
+    const fd = try open(posix.AF.INET, posix.SOCK.DGRAM);
+    defer close(fd);
+    requestBufferSize(fd, .send, 8192, "test");
+    ensureBufferSize(fd, .send, 65536, "test");
+    const grown = bufferSize(fd, .send).?;
+    try std.testing.expect(grown >= 65536);
+    ensureBufferSize(fd, .send, 16384, "test");
+    try std.testing.expectEqual(grown, bufferSize(fd, .send).?);
 }
 
 test "a buffer size past the OS's limit leaves a buffer no smaller than the default" {

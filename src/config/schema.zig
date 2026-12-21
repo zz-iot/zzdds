@@ -130,6 +130,8 @@ pub const RtpsConfig = struct {
     /// UDP datagram.  Set to (MTU − IP − UDP − RTPS − security header overhead)
     /// to avoid IP-level fragmentation; MTU-aware auto-calculation is a future
     /// feature.  Valid range: 1..65535 (fragment_size field is u16 in the spec).
+    /// Builtin endpoints (SEDP, WLP, TypeLookup) fragment at it too. A path
+    /// whose transport sends smaller messages gets fragments that fit.
     fragment_size: u16 = 16384,
     /// Per matched writer, at each reader: the fragmented samples it
     /// reassembles at once, and the bytes they declare together (see
@@ -314,8 +316,11 @@ pub const UdpConfig = struct {
     // ── Misc ──────────────────────────────────────────────────────────────────
 
     /// Socket buffer sizes to request (bytes), for every socket the
-    /// transport opens. 0 = OS default. An OS that refuses a size is asked
-    /// for less; one that grants less logs it, at debug.
+    /// transport opens. 0 = OS default; a default send buffer smaller than
+    /// 64 KiB is grown to it, since on macOS and the BSDs a datagram can't
+    /// exceed the send buffer. An OS that refuses a size is asked for less;
+    /// one that grants less logs it, at debug. On those OSes, a send buffer
+    /// set smaller bounds the datagrams sent, and writers fragment to fit.
     recv_buffer_size: u32 = 0,
     send_buffer_size: u32 = 0,
 

@@ -61,9 +61,7 @@ const Side = struct {
     dp: DDS.DomainParticipant,
 
     fn init(pid: u32) !Side {
-        // A send buffer that holds a whole fragment: some platforms' default
-        // caps a datagram below the 16 KiB a reply is fragmented to.
-        const udp = try UdpTransport.init(alloc, .{ .participant_id = pid, .send_buffer_size = 64 * 1024 }, test_domain.get(), null);
+        const udp = try UdpTransport.init(alloc, .{ .participant_id = pid }, test_domain.get(), null);
         errdefer udp.deinit();
         const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), test_domain.get(), 200);
         errdefer disc.deinit();

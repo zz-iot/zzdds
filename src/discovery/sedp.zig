@@ -927,7 +927,7 @@ pub const SedpEndpoints = struct {
             .keep_last,
             1,
             EntityIds.sedp_builtin_publications_reader,
-            writer_sm_mod.DEFAULT_FRAG_SIZE,
+            local.fragment_size,
             true, // SEDP always replays to late-joining participants
         );
         self.pub_writer.?.setTracer(self.tracer);
@@ -950,7 +950,7 @@ pub const SedpEndpoints = struct {
             .keep_last,
             1,
             EntityIds.sedp_builtin_subscriptions_reader,
-            writer_sm_mod.DEFAULT_FRAG_SIZE,
+            local.fragment_size,
             true, // SEDP always replays to late-joining participants
         );
         self.sub_writer.?.setTracer(self.tracer);
@@ -1252,10 +1252,13 @@ pub const SedpEndpoints = struct {
                         if (self.wlp_try_handle_fn) |f| _ = f(self.wlp_ctx.?, sm, src_prefix);
                     }
                 },
-                // SEDP's own announcements aren't fragmented; what is goes
-                // to the endpoints sharing this listener (TypeLookup replies).
+                // An announcement past a fragment, its own or a peer's, is
+                // reassembled by its reader; what isn't SEDP's goes to the
+                // endpoints sharing this listener (TypeLookup replies).
                 .data_frag, .heartbeat_frag => {
-                    if (self.wlp_try_handle_fn) |f| _ = f(self.wlp_ctx.?, sm, src_prefix);
+                    if (pub_pair.tryHandle(sm, src_prefix) or sub_pair.tryHandle(sm, src_prefix)) {
+                        if (self.sedp_seen_fn) |f| f(self.sedp_seen_ctx.?, src_prefix);
+                    } else if (self.wlp_try_handle_fn) |f| _ = f(self.wlp_ctx.?, sm, src_prefix);
                 },
                 else => {},
             }
