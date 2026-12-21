@@ -20,7 +20,9 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 - Builtin endpoints (SEDP, WLP and TypeLookup) now fragment at `rtps.fragment_size`, as
   user writers do, instead of a fixed 16 KiB. SEDP readers now reassemble fragmented
   announcements, from zzdds or from peers that fragment them. Before this, an
-  announcement sent in fragments was dropped, and its endpoint never discovered.
+  announcement sent in fragments was dropped, and its endpoint never discovered. A
+  dispose or unregister is now sent whole while the path's largest message holds it,
+  whatever the fragment size: its status and origin version don't survive reassembly.
 
 - A TypeLookup client (XTypes 1.3 §7.6.3.3). Participants add its request writer and
   reply reader to their builtin endpoints. A remote writer or reader whose minimal

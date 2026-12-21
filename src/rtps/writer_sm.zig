@@ -117,6 +117,11 @@ pub const MatchResult = enum { added, refreshed, superseded };
 /// Default fragment size used when no explicit value is provided.
 pub const DEFAULT_FRAG_SIZE: u16 = 16384;
 
+/// The largest payload a message holds on a path whose transport gives no
+/// limit of its own: Transport.sendGather's, less room for the message's
+/// headers and inline QoS (StatefulWriter.MESSAGE_HEADROOM).
+const max_path_room: usize = iface.Transport.max_send_bytes - 1024;
+
 /// Sends one message given as a gather list. A send that would block is a
 /// lost datagram, counted by the transport; reliable endpoints repair it as
 /// any other (docs/design/concurrency/transport-adapters.md#output-submission).
@@ -592,6 +597,9 @@ pub const ReaderProxy = struct {
     /// writer's `frag_size` for both, as over UDP.
     whole_max: ?usize = null,
     frag_size: ?u16 = null,
+    /// The largest payload its path's messages hold (setPathLocked): a
+    /// dispose or unregister goes whole up to it (fragmentsFor).
+    path_room: usize = max_path_room,
     /// Its path reports its losses and holds back what it has no room for
     /// yet (TCP: Transport.blocksWhenFull): it is sent every fragment of a
     /// sample at once, and no HEARTBEAT_FRAG. Over a path that drops what it
@@ -1761,6 +1769,7 @@ pub const StatefulWriter = struct {
     /// The largest fragment on a loss-reporting path: a DATA_FRAG's length,
     /// 16 bits, still holds it with its header and inline QoS.
     const MAX_PATH_FRAGMENT: usize = 64 * 1024 - MESSAGE_HEADROOM;
+    const MAX_PATH_ROOM = max_path_room;
 
     /// Sets what `rp`'s locators decide: whether its path reports its losses,
     /// and so the sizes it is sent samples at. A path whose transport's
@@ -1775,6 +1784,7 @@ pub const StatefulWriter = struct {
         rp.reports_loss = self.reportsLossLocked(rp);
         rp.whole_max = null;
         rp.frag_size = null;
+        rp.path_room = MAX_PATH_ROOM;
         rp.bursts = rp.reports_loss and for (rp.effectiveLocators()) |*loc| {
             if (!self.transport.blocksWhenFull(loc)) break false;
         } else true;
@@ -1785,6 +1795,7 @@ pub const StatefulWriter = struct {
         if (!bounded) return;
         const room = limit -| MESSAGE_HEADROOM;
         if (room == 0) return;
+        rp.path_room = @min(room, MAX_PATH_ROOM);
         if (room < self.frag_size) {
             rp.whole_max = room;
             rp.frag_size = @intCast(room);
@@ -1796,6 +1807,15 @@ pub const StatefulWriter = struct {
         // fragments: a lane holds few larger ones, and each NACK_FRAG repairs
         // only what it holds.
         if (rp.bursts) rp.frag_size = @intCast(@min(room, MAX_PATH_FRAGMENT));
+    }
+
+    /// Whether `ch` goes to `rp` in DATA_FRAGs: an alive change past
+    /// wholeMaxOf. A dispose or unregister goes whole while `rp`'s path
+    /// holds it: a reassembled change keeps no PID_STATUS_INFO (or origin
+    /// version), and its key-only payload is small.
+    fn fragmentsFor(self: *const Self, rp: *const ReaderProxy, ch: *const CacheChange) bool {
+        if (ch.data.len <= self.wholeMaxOf(rp)) return false;
+        return ch.kind == .alive or ch.data.len > rp.path_room;
     }
 
     /// The largest payload `rp` is sent as one DATA.
@@ -1993,7 +2013,7 @@ pub const StatefulWriter = struct {
             var scratch: [SCRATCH_SIZE]u8 = undefined;
             for (self.cache.changes.items) |*ch| {
                 // A bursting path is repaired with every fragment.
-                if (rp.bursts or ch.data.len <= self.wholeMaxOf(rp) or self.byReferenceLocked(rp)) continue;
+                if (rp.bursts or !self.fragmentsFor(rp, ch) or self.byReferenceLocked(rp)) continue;
                 self.hb_count += 1;
                 _ = self.sendFrag1ToProxyLocked(rp, ch, self.hb_count, &scratch);
                 break; // only the first fragmented change needs priming
@@ -2029,7 +2049,7 @@ pub const StatefulWriter = struct {
             } });
             if (self.lendLocked(rp, ch)) |ref| {
                 _ = self.sendRefToProxyLocked(rp, ch, ref, &scratch);
-            } else if (ch.data.len > self.wholeMaxOf(rp)) {
+            } else if (self.fragmentsFor(rp, ch)) {
                 self.hb_count += 1;
                 _ = self.sendFragsToProxyLocked(rp, ch, self.hb_count, &scratch, 1);
             } else {
@@ -2102,7 +2122,7 @@ pub const StatefulWriter = struct {
             var scratch: [SCRATCH_SIZE]u8 = undefined;
             for (self.cache.changes.items) |*ch| {
                 // A bursting path is repaired with every fragment.
-                if (rp.bursts or ch.data.len <= self.wholeMaxOf(rp) or self.byReferenceLocked(rp)) continue;
+                if (rp.bursts or !self.fragmentsFor(rp, ch) or self.byReferenceLocked(rp)) continue;
                 self.hb_count += 1;
                 _ = self.sendFrag1ToProxyLocked(rp, ch, self.hb_count, &scratch);
                 break; // only the first fragmented change needs priming
@@ -2259,7 +2279,7 @@ pub const StatefulWriter = struct {
                 break;
             }
             const ref = self.lendLocked(rp, ch);
-            if (ref == null and ch.data.len > self.wholeMaxOf(rp)) {
+            if (ref == null and self.fragmentsFor(rp, ch)) {
                 if (changes.items.len > 0) {
                     stopped = true;
                     break;
@@ -2999,7 +3019,7 @@ pub const StatefulWriter = struct {
                         _ = w.sendRefToProxyLocked(proxy, ch, ref, s);
                         return;
                     }
-                    if (ch.data.len > w.wholeMaxOf(proxy)) {
+                    if (w.fragmentsFor(proxy, ch)) {
                         const frag_size = w.fragSizeOf(proxy);
                         const num_frags: u32 = @intCast((ch.data.len + frag_size - 1) / frag_size);
                         if (proxy.bursts) {
@@ -3186,7 +3206,7 @@ pub const StatefulWriter = struct {
         var any_fragmented = false;
         var any_whole = false;
         for (self.reader_proxies.items) |*rp| {
-            if (ch.data.len > self.wholeMaxOf(rp)) any_fragmented = true else any_whole = true;
+            if (self.fragmentsFor(rp, ch)) any_fragmented = true else any_whole = true;
         }
         if (any_fragmented) {
             // Increment once; all proxies share the same HEARTBEAT_FRAG count for
@@ -3198,7 +3218,7 @@ pub const StatefulWriter = struct {
         if (any_fragmented) {
             var scratch: [SCRATCH_SIZE]u8 = undefined;
             for (self.reader_proxies.items) |*rp| {
-                if (ch.data.len <= self.wholeMaxOf(rp)) continue;
+                if (!self.fragmentsFor(rp, ch)) continue;
                 // A held proxy gets this from its resume, in SN order.
                 if (rp.suppress_live_data or rp.unsent_from_sn != null) continue;
                 if (deferToSenderLocked(rp, ch.sequence_number)) continue;
@@ -3295,7 +3315,7 @@ pub const StatefulWriter = struct {
             var n_snaps: usize = 0;
 
             for (self.reader_proxies.items) |*rp| {
-                if (ch.data.len > self.wholeMaxOf(rp)) continue;
+                if (self.fragmentsFor(rp, ch)) continue;
                 if (rp.suppress_live_data or rp.unsent_from_sn != null) continue;
                 if (deferToSenderLocked(rp, ch.sequence_number)) continue;
                 const locs = rp.effectiveLocators();
@@ -3630,7 +3650,7 @@ pub const StatefulWriter = struct {
             if (!rp.guid.eql(reader_guid)) continue;
             // Fragmented for this reader's path, at its fragment size.
             const frag_size: usize = self.fragSizeOf(rp);
-            if (ch.data.len <= self.wholeMaxOf(rp)) return;
+            if (!self.fragmentsFor(rp, ch)) return;
 
             // Stale NACK_FRAG suppression (§8.3.8.12): ignore if count is not
             // strictly greater than the last accepted count from this reader.
@@ -4425,6 +4445,30 @@ test "StatefulWriter: each reader's path sets whether a sample goes whole or in 
     try testing.expectEqual(before.heartbeats + 1, cap.countTo(tcp).heartbeats);
     _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "and after");
     try testing.expectEqual(before.heartbeats + 1, cap.countTo(tcp).heartbeats);
+}
+
+test "StatefulWriter: a dispose or unregister goes whole past the writer's fragment size, while its path holds it" {
+    var cap: Capture = .{ .alloc = testing.allocator, .udp_max = 8192 };
+    defer cap.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0x02), cap.transport(), .keep_last, 16, guid_mod.EntityIds.unknown, 16, false);
+    defer w.deinit();
+    const udp = Locator.udp4(.{ 10, 0, 0, 3 }, 7411);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, makeGuid(3, 0x07), &.{udp}, &.{}, false, true));
+
+    const key_only: [28]u8 = @splat(0x11);
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, &key_only);
+    try testing.expectEqual(@as(usize, 0), cap.countTo(udp).data);
+    try testing.expect(cap.countTo(udp).frags >= 1);
+    for ([_]ChangeKind{ .not_alive_disposed, .not_alive_unregistered, .not_alive_disposed_unregistered }, 1..) |kind, n| {
+        _ = try w.write(kind, ZERO_TS, NIL_IH, NIL_KH, &key_only);
+        try testing.expectEqual(n, cap.countTo(udp).data);
+    }
+    // Past what the path holds, it is fragmented still.
+    const frags = cap.countTo(udp).frags;
+    const big: [8192]u8 = @splat(0x11);
+    _ = try w.write(.not_alive_disposed, ZERO_TS, NIL_IH, NIL_KH, &big);
+    try testing.expectEqual(@as(usize, 3), cap.countTo(udp).data);
+    try testing.expect(cap.countTo(udp).frags > frags);
 }
 
 test "StatefulWriter: a path whose datagrams can't hold the writer's fragments is sent fragments that fit" {
