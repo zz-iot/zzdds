@@ -47,7 +47,8 @@ from it.
 | `-Dipv6` | true | Exclude IPv6 UDP transport |
 | `-Dinterface-monitor` | true | Enumerate NICs once at startup |
 | `-Dwire-trace` | false | `Tracer` is zero-size; all trace calls are dead-code eliminated. When true, each participant's `[trace]` config chooses what is traced and where (see Wire Trace) |
-| `-Dxtypes` | true | When false: suppress `PID_TYPE_INFORMATION` in SEDP announcements and leave out the TypeLookup server and client, so remote types are never fetched. |
+| `-Dxtypes` | true | The group flag over DDS-XTypes. When false: leave `DataRepresentationQosPolicy` out of the QoS structs (endpoints use XCDR1), register no type metadata, send and read neither `PID_TYPE_INFORMATION` nor `PID_TYPE_CONSISTENCY`, run no TypeLookup service, and match endpoints on type names. Implies `-Dtype-lookup=false`. |
+| `-Dtype-lookup` | `-Dxtypes` | When false: leave out the TypeLookup server and client (XTypes 1.3 §7.6.3.3); endpoints whose type identifiers differ match on their type names. When true, each participant's `[xtypes]` config can still turn the service off. True with `-Dxtypes=false` is a build error. |
 | `-Dcontent-subscription-profile` | true | When false: disable the ContentFilteredTopic/QueryCondition SQL parser and evaluator (DDS v1.4 Annex A). MultiTopic is not implemented. |
 
 Usage in source: `const opts = @import("build_options"); if (opts.wire_trace) { ... }`
@@ -313,6 +314,9 @@ reliability_kind = "BEST_EFFORT_RELIABILITY_QOS"  # or "RELIABLE_RELIABILITY_QOS
 durability_kind = "VOLATILE_DURABILITY_QOS"       # or "TRANSIENT_LOCAL_DURABILITY_QOS" | "TRANSIENT_DURABILITY_QOS" | "PERSISTENT_DURABILITY_QOS"
 history_kind = "KEEP_LAST_HISTORY_QOS"            # or "KEEP_ALL_HISTORY_QOS"
 history_depth = 1
+
+[xtypes]
+# type_lookup_enabled = true  # unset: the -Dtype-lookup setting; true without it fails creation
 
 [trace]                  # used only in a -Dwire-trace build; see Wire Trace
 sink = "none"            # "none" | "stderr" | "stdout" | a file path

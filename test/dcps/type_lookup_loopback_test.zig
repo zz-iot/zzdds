@@ -2,7 +2,8 @@
 //! participants register different types, and each fetches the other's with
 //! TypeLookup (§7.6.3.3) and compares it with its own. Their endpoints match
 //! once the reader's type is found assignable from the writer's, and don't
-//! when it isn't, which each Topic counts as INCONSISTENT_TOPIC.
+//! when it isn't, which each Topic counts as INCONSISTENT_TOPIC. A
+//! participant configured without the service matches them on type names.
 
 const std = @import("std");
 const test_domain = @import("test_domain");
@@ -63,6 +64,10 @@ const Side = struct {
     dp: DDS.DomainParticipant,
 
     fn init(pid: u32) !Side {
+        return initWith(pid, .{});
+    }
+
+    fn initWith(pid: u32, config: zzdds.config.Config) !Side {
         const udp = try UdpTransport.init(alloc, .{ .participant_id = pid }, test_domain.get(), null);
         errdefer udp.deinit();
         // Use the default SPDP period. Frequent announcements compete with
@@ -70,7 +75,7 @@ const Side = struct {
         const period_ms = (zzdds.config.ParticipantConfig{}).announcement_period_ms;
         const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), test_domain.get(), period_ms);
         errdefer disc.deinit();
-        const factory = try DomainParticipantFactoryImpl.init(alloc, udp.transport(), disc.toDiscovery(), noop_security, .spec_random, .{});
+        const factory = try DomainParticipantFactoryImpl.init(alloc, udp.transport(), disc.toDiscovery(), noop_security, .spec_random, config);
         errdefer factory.deinit();
         const dp = factory.toDDSFactory().create_participant(test_domain.get(), .{}, null, 0);
         return .{ .udp = udp, .disc = disc, .factory = factory, .dp = dp };
@@ -191,6 +196,42 @@ test "assignable types of different names match" {
     }
     try testing.expectEqual(@as(i32, 0), inconsistentCount(ends.topic_a));
     try testing.expectEqual(@as(i32, 0), inconsistentCount(ends.topic_b));
+}
+
+test "a participant without the TypeLookup service advertises none, and matches differing identifiers on type names; its peer's pair waits" {
+    var a = try Side.init(80);
+    defer a.deinit();
+    var b = try Side.initWith(81, .{ .xtypes = .{ .type_lookup_enabled = false } });
+    defer b.deinit();
+    const md_a = try structMetadata(&.{short});
+    defer md_a.deinit(alloc);
+    const md_b = try structMetadata(&.{long});
+    defer md_b.deinit(alloc);
+    try zzdds.registerTypeMetadata(a.dp, "T", md_a.type_information, md_a.type_objects);
+    try zzdds.registerTypeMetadata(b.dp, "T", md_b.type_information, md_b.type_objects);
+    const ends = endpoints(&a, &b, "T", "T");
+
+    // B can't compare the types, so their equal names decide: its writer
+    // matches. A's client finds B serves no types, so A's reader waits.
+    const deadline = time_mod.nanoTimestamp() + 20 * std.time.ns_per_s;
+    var ja: [4]Judgement = undefined;
+    while (publicationsMatched(ends.dw) != 1 or a.judged(&ja) == 0) {
+        if (time_mod.nanoTimestamp() > deadline) return error.NeverDecided;
+        time_mod.sleepNs(20 * std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(usize, 1), a.judged(&ja));
+    try testing.expectEqual(Judgement.unresolved, ja[0]);
+    var jb: [4]Judgement = undefined;
+    try testing.expectEqual(@as(usize, 0), b.judged(&jb));
+    try testing.expectEqual(@as(i32, 0), subscriptionsMatched(ends.dr));
+    try testing.expectEqual(@as(i32, 0), inconsistentCount(ends.topic_a));
+    try testing.expectEqual(@as(i32, 0), inconsistentCount(ends.topic_b));
+    {
+        const tl = a.disc.type_lookup;
+        tl.mu.lock();
+        defer tl.mu.unlock();
+        try testing.expectEqual(@as(usize, 0), tl.servers.items.len);
+    }
 }
 
 const Endpoints = struct { topic_a: DDS.Topic, dr: DDS.DataReader, topic_b: DDS.Topic, dw: DDS.DataWriter };

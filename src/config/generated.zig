@@ -64,6 +64,7 @@ pub fn toRuntimeConfig(allocator: std.mem.Allocator, cfg: *const ext.DomainParti
         .history_depth = cfg.qos.history_depth,
     };
     runtime.trace = try toTraceConfig(allocator, &cfg.trace);
+    runtime.xtypes.type_lookup_enabled = cfg.xtypes.type_lookup_enabled;
     _ = runtime.resolveDiscovery() catch return error.InvalidValue;
     return runtime;
 }
@@ -497,6 +498,7 @@ test "generated DomainParticipantConfig adapter maps the discovery overrides and
     generated.discovery.broker.view = .BROKER_VIEW_TOPIC_PARTITION_CANDIDATES;
     generated.discovery.broker.startup = .BROKER_REQUIRE_READY;
     generated.discovery.broker.bootstrap.attempt_timeout_ms = 500;
+    generated.xtypes.type_lookup_enabled = false;
     var runtime = try toRuntimeConfig(std.testing.allocator, &generated);
     defer deinitRuntimeConfig(std.testing.allocator, &runtime);
     const d = &runtime.discovery;
@@ -504,6 +506,7 @@ test "generated DomainParticipantConfig adapter maps the discovery overrides and
     try std.testing.expectEqual(@as(?bool, true), d.peer_discovery_enabled);
     try std.testing.expectEqual(@as(?bool, false), d.multicast_enabled);
     try std.testing.expectEqual(@as(?bool, null), d.broker.enabled);
+    try std.testing.expectEqual(@as(?bool, false), runtime.xtypes.type_lookup_enabled);
     try std.testing.expectEqual(@as(usize, 2), d.broker.addresses.len);
     try std.testing.expectEqual(schema.BrokerTransport.tcp, d.broker.addresses[0].transport);
     try std.testing.expectEqual(schema.BrokerTransport.udp, d.broker.addresses[1].transport);

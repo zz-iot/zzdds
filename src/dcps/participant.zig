@@ -1236,6 +1236,10 @@ pub const DomainParticipantImpl = struct {
     /// endpoints (PID_TYPE_INFORMATION) and served by the TypeLookup
     /// service. Populated by registerTypeMetadata().
     type_metadata: xtypes.Registry,
+    /// Whether this participant runs the TypeLookup service (config
+    /// `xtypes.type_lookup_enabled`, within `-Dtype-lookup`). Without it,
+    /// endpoints whose type identifiers differ match on their type names.
+    type_lookup: bool,
 
     /// Maps type_name → TypeSupport callbacks.
     /// Populated by registerTypeSupport(); consulted when a received change has no inline key_hash.
@@ -1478,6 +1482,8 @@ pub const DomainParticipantImpl = struct {
             ),
             .builtin_sub = null,
             .type_metadata = xtypes.Registry.init(alloc),
+            // The factory refuses a config asking for a service the library lacks.
+            .type_lookup = config.xtypes.typeLookup() catch false,
             .type_support_registry = .empty,
             .key_projection_owners = .empty,
             .default_pub_qos = .{ .value = .{} },
@@ -1877,6 +1883,7 @@ pub const DomainParticipantImpl = struct {
             .max_remote_participants = self.config.discovery.max_remote_participants,
             .max_remote_endpoints = self.config.discovery.max_remote_endpoints,
             .type_metadata = &self.type_metadata,
+            .type_lookup = self.type_lookup,
             .fragment_size = self.config.rtps.fragment_size,
         };
         try self.discovery.start(&ann, &self.disc_callbacks);
@@ -3302,7 +3309,8 @@ pub const DomainParticipantImpl = struct {
     /// the writer's, or equivalent to it if the reader disallows coercion;
     /// type names aren't compared. Differing identifiers wait for the remote
     /// type to be fetched and compared (`rejudge` decides again once it is),
-    /// and wait for good if it can't be. Otherwise the type names must be
+    /// and wait for good if it can't be; without the TypeLookup service
+    /// (`type_lookup`), their type names decide. Otherwise the type names must be
     /// equal, unless the reader forces type validation. A local reader
     /// takes the 1.3 defaults; a remote reader that sent no policy, too,
     /// when it sent type information (`TypeConsistency.ofAbsent`). Without
@@ -3322,6 +3330,8 @@ pub const DomainParticipantImpl = struct {
         if (local.?.eql(remote_key.?)) return .consistent;
         // Equivalent minimal types have one identifier.
         if (!policy.allow_type_coercion) return .inconsistent;
+        // Nothing to compare them with: as without type information.
+        if (!build_opts.type_lookup or !self.type_lookup) return if (same_name) .consistent else .inconsistent;
         const j = self.discovery.typeJudgement(&.{
             .endpoint = remote.guid,
             .is_writer = remote.is_writer,

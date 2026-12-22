@@ -183,7 +183,19 @@ invalid past either, so a peer's types can't exhaust the stack or the CPU.
   wait aren't counted.
 - **In-process discovery** has no TypeLookup client, so pairs of differing identifiers
   wait there.
-- **`-Dxtypes=false`** keeps today's type-name matching.
+- **Without the TypeLookup service**, a participant can't compare types, so a pair whose
+  identifiers differ is decided by type names, as if neither side had type information.
+  Equal identifiers still match, and a reader that disallows coercion still refuses
+  differing identifiers, since neither needs a fetch. The service is left out with
+  `-Dtype-lookup=false`, or turned off for a participant with `xtypes.type_lookup_enabled
+  = false`; turning it on in a library without it fails participant creation. A
+  participant without the service doesn't advertise one in SPDP, so its peers find it
+  serves no types, and their own pairs with it wait. This covers peers that announce
+  TypeInformation whose identifiers differ from other implementations' and don't answer
+  TypeLookup requests: the interop lanes run with the service off, where they check RTPS
+  behaviour, not type evolution.
+- **`-Dxtypes=false`** is the group flag: no type metadata, no TypeLookup service, and
+  type-name matching.
 
 ### Phasing
 

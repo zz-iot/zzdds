@@ -171,6 +171,11 @@ pub const ParticipantAnnouncement = struct {
     /// The participant's registered type metadata, which a TypeLookup
     /// service answers from. Null serves none. Outlives the plugin's use of it.
     type_metadata: ?*xtypes.Registry = null,
+    /// Whether the participant runs the TypeLookup service, in a library
+    /// built with it (config `xtypes.type_lookup_enabled`). Without it, the
+    /// service is neither advertised nor run, and `typeJudgement` has no
+    /// answers.
+    type_lookup: bool = true,
 };
 
 /// Injected capability letting discovery (SPDP/SEDP, always UDP) ask whether a

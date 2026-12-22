@@ -547,7 +547,9 @@ pub fn build(b: *std.Build) void {
     const interface_monitor = b.option(bool, "interface-monitor", "Include interface change monitoring; if false, interfaces are enumerated once at startup (default: true on hosted, false on freestanding)") orelse !freestanding;
     const wire_trace = b.option(bool, "wire-trace", "Include the RTPS wire trace; each participant's config chooses what is traced and where (default: false)") orelse false;
 
-    const xtypes = b.option(bool, "xtypes", "Include partial DDS-XTypes support: DataRepresentationQosPolicy, PID_TYPE_INFORMATION in SEDP, a TypeLookup server and client, and matching on types (default: true)") orelse true;
+    const xtypes = b.option(bool, "xtypes", "Include partial DDS-XTypes support: DataRepresentationQosPolicy, PID_TYPE_INFORMATION and PID_TYPE_CONSISTENCY in SEDP, matching on types, and the TypeLookup service unless -Dtype-lookup=false (default: true)") orelse true;
+    const type_lookup = b.option(bool, "type-lookup", "Include the DDS-XTypes TypeLookup service, server and client, and matching on types it fetches; each participant's config can still turn it off. Requires -Dxtypes (default: the -Dxtypes setting)") orelse xtypes;
+    if (type_lookup and !xtypes) @panic("-Dtype-lookup needs -Dxtypes");
     const content_subscription_profile = b.option(bool, "content-subscription-profile", "Enable Content-Subscription profile parser/evaluator for ContentFilteredTopic and QueryCondition; MultiTopic not implemented (DDS v1.4 Annex A, default: true)") orelse true;
 
     // `build_options_lib` is `build_options` for libzzdds itself, which alone
@@ -565,6 +567,7 @@ pub fn build(b: *std.Build) void {
         opts.addOption(bool, "interface_monitor", interface_monitor);
         opts.addOption(bool, "wire_trace", wire_trace);
         opts.addOption(bool, "xtypes", xtypes);
+        opts.addOption(bool, "type_lookup", type_lookup);
         opts.addOption(bool, "content_subscription_profile", content_subscription_profile);
         opts.addOption(bool, "debug_allocator", debug_allocator);
         opts.addOption(bool, "debug_allocator_stack_traces", debug_allocator_stack_traces);
@@ -2616,7 +2619,7 @@ pub fn build(b: *std.Build) void {
     };
     const resource_test_step = b.step("test-resource-construction", "Test programmatic resource resolution and construction (requires -Dresource-construction=true)");
     for (dcps_test_files) |src| {
-        if (!xtypes and std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) continue;
+        if (!type_lookup and std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) continue;
         const t = b.addTest(.{
             .name = std.fs.path.stem(src),
             .root_module = b.createModule(.{
@@ -3161,7 +3164,7 @@ pub fn build(b: *std.Build) void {
     });
 
     for (dcps_test_files) |src| {
-        if (!xtypes and std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) continue;
+        if (!type_lookup and std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) continue;
         const t = b.addTest(.{
             .name = std.fs.path.stem(src),
             .use_llvm = true,
@@ -3377,7 +3380,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "zzdds", .module = zzdds_mod_tsan }},
     });
     for (dcps_test_files) |src| {
-        if (!xtypes and std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) continue;
+        if (!type_lookup and std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) continue;
         const t = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(src),
             .target = target,

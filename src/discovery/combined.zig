@@ -345,7 +345,7 @@ pub const SpdpSedpDiscovery = struct {
 
     /// Asks only while discovery runs.
     fn vtTypeJudgement(ctx: *anyopaque, query: *const iface.TypeQuery) ?iface.TypeJudgement {
-        if (!build_opts.xtypes) return .unresolved;
+        if (!build_opts.type_lookup) return .unresolved;
         const self: *Self = @ptrCast(@alignCast(ctx));
         {
             self.mu.lock();
@@ -460,7 +460,8 @@ pub const SpdpSedpDiscovery = struct {
         // The type metadata of this participant's topic types is announced
         // on its endpoints (PID_TYPE_INFORMATION) and served; peers' types
         // are fetched.
-        if (build_opts.xtypes) try self.type_lookup.start(local, up);
+        const type_lookup = build_opts.type_lookup and local.type_lookup;
+        if (type_lookup) try self.type_lookup.start(local, up);
         try self.sedp.start(local, up);
 
         // SPDP deliberately never "discovers" this participant itself (see
@@ -518,7 +519,7 @@ pub const SpdpSedpDiscovery = struct {
         // Peers learn of the TypeLookup service from SPDP. This participant's
         // own endpoints don't use it, so the self-match above leaves it out.
         var announced = local.*;
-        if (build_opts.xtypes) announced.builtin_endpoint_set |= type_lookup_mod.advertised_endpoints;
+        if (type_lookup) announced.builtin_endpoint_set |= type_lookup_mod.advertised_endpoints;
         try self.spdp.start(&announced, up);
     }
 

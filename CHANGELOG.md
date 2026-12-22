@@ -28,6 +28,11 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   - INCONSISTENT_TOPIC now counts each discovered endpoint whose type is inconsistent with
     the Topic's under these rules, instead of each one with another type name.
   - In-process discovery fetches no types: its pairs with differing identifiers wait.
+- The TypeLookup service can be left out of a build with `-Dtype-lookup=false` (it
+  defaults to the `-Dxtypes` setting), or turned off for a participant with `[xtypes]
+  type_lookup_enabled = false`. Turning it on in a library without it fails participant
+  creation. Without the service, a participant doesn't advertise one, and its pairs whose
+  type identifiers differ match on type names.
 
 ## 2026-12-21
 

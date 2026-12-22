@@ -231,6 +231,26 @@ test "resolveParticipantConfigFrom: reads a [trace] section" {
     try std.testing.expectEqual(@as(u32, 1), cfg.trace.filter_participants._length);
 }
 
+test "resolveProcessConfigFrom: an [xtypes] section of the default participant config turns the TypeLookup service off" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const path = "zzdds_resolve_xtypes_test.toml";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data =
+        \\[default_participant_config.xtypes]
+        \\type_lookup_enabled = false
+        \\
+    });
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    var cfg = try resolveProcessConfigFrom(arena.allocator(), path);
+    defer cfg.deinit(arena.allocator());
+    try std.testing.expectEqual(@as(?bool, false), cfg.default_participant_config.xtypes.type_lookup_enabled);
+    var unset = try resolveParticipantConfig(arena.allocator());
+    defer unset.deinit(arena.allocator());
+    try std.testing.expectEqual(@as(?bool, null), unset.xtypes.type_lookup_enabled);
+}
+
 test "resolveParticipantConfigFrom: reads discovery overrides and a [discovery.broker] section" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

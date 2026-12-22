@@ -572,6 +572,14 @@ ones, and matching decides each pair under the assignability rules
 TypeConsistencyEnforcementQosPolicy in DataReaderQos, so applications can choose a
 policy other than 1.3's defaults. The client is also the clean long-term fix for the
 keyed-instance-NIL gap above.
+
+**XTypes feature flags.** `-Dxtypes` is the group flag over all of it, and `-Dtype-lookup`
+(with `xtypes.type_lookup_enabled` per participant) leaves out or turns off the TypeLookup
+service. Constrained projects may also want to leave out other parts: XCDR1 or XCDR2
+alone, DynamicTypes and DynamicData, and loading types from files (as XTypes interop
+tests need). Each would be a flag under `-Dxtypes`, defaulting to its setting, and where
+possible would change behaviour rather than the public API, so code builds either way.
+Not designed yet.
 Plan and phasing: `design/type-consistency.md`.
 `design/thread-model.md`.
 

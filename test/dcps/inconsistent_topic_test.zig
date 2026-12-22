@@ -34,6 +34,11 @@ const Fixture = struct {
     dp_b: DDS.DomainParticipant,
 
     fn init(alloc: std.mem.Allocator, b_qos: DDS.DomainParticipantQos) !Fixture {
+        return initWith(alloc, b_qos, .{});
+    }
+
+    /// `dp_b`'s factory takes `b_config`.
+    fn initWith(alloc: std.mem.Allocator, b_qos: DDS.DomainParticipantQos, b_config: zzdds.config.Config) !Fixture {
         const mr = try std.heap.page_allocator.create(ManualRuntime);
         errdefer std.heap.page_allocator.destroy(mr);
         mr.init();
@@ -53,7 +58,7 @@ const Fixture = struct {
         errdefer t_b.deinit();
         const d_b = try delivery.newDiscovery();
         errdefer d_b.deinit();
-        const factory_b = try DomainParticipantFactoryImpl.init(alloc, t_b.transport(), d_b.toDiscovery(), noop_security, .spec_random, .{});
+        const factory_b = try DomainParticipantFactoryImpl.init(alloc, t_b.transport(), d_b.toDiscovery(), noop_security, .spec_random, b_config);
         errdefer factory_b.deinit();
         const dp_b = factory_b.toDDSFactory().create_participant(test_domain.get(), b_qos, null, 0);
         mr.settle();
@@ -258,6 +263,8 @@ test "a Topic deleted from its own on_inconsistent_topic is freed once the callb
 }
 
 test "endpoints whose TypeInformation names other minimal types wait, with no TypeLookup service to compare them" {
+    // A library without the service matches them on type names.
+    if (!((zzdds.config.XTypesConfig{}).typeLookup() catch unreachable)) return error.SkipZigTest;
     var fx = try Fixture.init(testing.allocator, .{});
     defer fx.deinit();
     const md = zzdds.xtypes.metadata;
@@ -312,7 +319,21 @@ test "endpoints of differently named types with one identifier match, and aren't
 }
 
 test "a remote reader's type consistency policy, or its absence, decides its match" {
-    var fx = try Fixture.init(testing.allocator, .{});
+    try checkPolicies(true);
+}
+
+test "without the TypeLookup service, type names decide what differing identifiers would wait for" {
+    try checkPolicies(false);
+}
+
+/// A remote reader of each policy case against `dp_b`'s writer, with
+/// `dp_b` running the TypeLookup service or not. In-process discovery
+/// fetches no types, so with the service a pair that needs its types
+/// compared waits.
+fn checkPolicies(type_lookup: bool) !void {
+    const xt: zzdds.config.XTypesConfig = .{ .type_lookup_enabled = type_lookup };
+    _ = xt.typeLookup() catch return error.SkipZigTest; // -Dtype-lookup=false
+    var fx = try Fixture.initWith(testing.allocator, .{}, .{ .xtypes = xt });
     defer fx.deinit();
     const md = zzdds.xtypes.metadata;
     const wire = zzdds.xtypes.wire;
@@ -328,21 +349,24 @@ test "a remote reader's type consistency policy, or its absence, decides its mat
 
     const TC = zzdds.discovery.TypeConsistency;
     const disallow = TC.decode(&.{ 0, 0 }, true);
-    const Case = struct { type_name: []const u8, info: []const u8, policy: ?TC, matches: bool, inconsistent: bool };
+    const Outcome = enum { matches, waits, inconsistent };
+    const Case = struct { type_name: []const u8, info: []const u8, policy: ?TC, with: Outcome, without: Outcome };
     const cases = [_]Case{
-        // Differing identifiers: DISALLOW needs them equal.
-        .{ .type_name = "TypeB", .info = other.type_information, .policy = disallow, .matches = false, .inconsistent = true },
-        .{ .type_name = "Other", .info = other.type_information, .policy = disallow, .matches = false, .inconsistent = true },
+        // Differing identifiers: DISALLOW needs them equal, with or without
+        // the service.
+        .{ .type_name = "TypeB", .info = other.type_information, .policy = disallow, .with = .inconsistent, .without = .inconsistent },
+        .{ .type_name = "Other", .info = other.type_information, .policy = disallow, .with = .inconsistent, .without = .inconsistent },
         // No policy, with TypeInformation: 1.3's default, ALLOW, which waits
-        // for the types to be compared (in-process discovery compares none).
-        .{ .type_name = "TypeB", .info = other.type_information, .policy = null, .matches = false, .inconsistent = false },
+        // for the types to be compared; without the service, names decide.
+        .{ .type_name = "TypeB", .info = other.type_information, .policy = null, .with = .waits, .without = .matches },
+        .{ .type_name = "Other", .info = other.type_information, .policy = null, .with = .waits, .without = .inconsistent },
         // Equal identifiers match, whatever the policy and names.
-        .{ .type_name = "Other", .info = ours.type_information, .policy = disallow, .matches = true, .inconsistent = false },
+        .{ .type_name = "Other", .info = ours.type_information, .policy = disallow, .with = .matches, .without = .matches },
         // No type information: type names decide...
-        .{ .type_name = "TypeB", .info = &.{}, .policy = null, .matches = true, .inconsistent = false },
-        .{ .type_name = "Other", .info = &.{}, .policy = null, .matches = false, .inconsistent = true },
+        .{ .type_name = "TypeB", .info = &.{}, .policy = null, .with = .matches, .without = .matches },
+        .{ .type_name = "Other", .info = &.{}, .policy = null, .with = .inconsistent, .without = .inconsistent },
         // ...unless the reader forces type validation.
-        .{ .type_name = "TypeB", .info = &.{}, .policy = .{ .force_type_validation = true }, .matches = false, .inconsistent = true },
+        .{ .type_name = "TypeB", .info = &.{}, .policy = .{ .force_type_validation = true }, .with = .inconsistent, .without = .inconsistent },
     };
     const p: *zzdds.dcps.DomainParticipantImpl = @ptrCast(@alignCast(fx.dp_b.ptr));
     var matched: i32 = 0;
@@ -350,8 +374,11 @@ test "a remote reader's type consistency policy, or its absence, decides its mat
     for (cases, 0..) |c, i| {
         fireRemoteReader(p, @intCast(i), c.type_name, c.info, c.policy);
         fx.mr.settle();
-        if (c.matches) matched += 1;
-        if (c.inconsistent) inconsistent += 1;
+        switch (if (type_lookup) c.with else c.without) {
+            .matches => matched += 1,
+            .waits => {},
+            .inconsistent => inconsistent += 1,
+        }
         errdefer std.debug.print("case {d}: matched {d}, inconsistent {d}\n", .{ i, publicationsMatched(dw_b), statusOf(topic_b).total_count });
         try testing.expectEqual(matched, publicationsMatched(dw_b));
         try testing.expectEqual(inconsistent, statusOf(topic_b).total_count);

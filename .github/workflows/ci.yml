@@ -1547,12 +1547,24 @@ jobs:
       - name: Make binary executable
         run: chmod +x bins/zzdds_shape_main_linux
 
+      - name: Turn off the TypeLookup service
+        # dds-rtps checks RTPS and QoS behaviour, not type evolution: with the
+        # service off, endpoints whose type identifiers differ match on type
+        # names (docs/design/type-consistency.md). Each factory reads
+        # ./zzdds.toml for its participants' defaults.
+        working-directory: dds-rtps
+        run: |
+          cat > zzdds.toml <<'TOML'
+          [default_participant_config.xtypes]
+          type_lookup_enabled = false
+          TOML
+
       - name: Enable shared memory
         if: ${{ matrix.lane.shmem }}
         # Each factory reads ./zzdds.toml for its participants' defaults.
         working-directory: dds-rtps
         run: |
-          cat > zzdds.toml <<'TOML'
+          cat >> zzdds.toml <<'TOML'
           [default_participant_config.transport.shmem]
           enabled = true
           payloads = true
@@ -1648,6 +1660,18 @@ jobs:
 
       - name: Make binaries executable
         run: chmod +x bins/zzdds_shape_main_linux bins/${{ matrix.vendor.binary }}
+
+      - name: Turn off the TypeLookup service
+        # dds-rtps checks RTPS and QoS behaviour, not type evolution: with the
+        # service off, endpoints whose type identifiers differ match on type
+        # names (docs/design/type-consistency.md). Each factory reads
+        # ./zzdds.toml for its participants' defaults.
+        working-directory: dds-rtps
+        run: |
+          cat > zzdds.toml <<'TOML'
+          [default_participant_config.xtypes]
+          type_lookup_enabled = false
+          TOML
 
       - name: Run interop (${{ matrix.direction }})
         working-directory: dds-rtps
@@ -1753,6 +1777,18 @@ jobs:
             echo "::warning::Packet capture did not start; a failure will have no packets"
             cat /tmp/tcpdump.log || true
           fi
+
+      - name: Turn off the TypeLookup service
+        # dds-rtps checks RTPS and QoS behaviour, not type evolution: with the
+        # service off, endpoints whose type identifiers differ match on type
+        # names (docs/design/type-consistency.md). Each factory reads
+        # ./zzdds.toml for its participants' defaults.
+        working-directory: dds-rtps
+        run: |
+          cat > zzdds.toml <<'TOML'
+          [default_participant_config.xtypes]
+          type_lookup_enabled = false
+          TOML
 
       - name: Run interop TSan (${{ matrix.direction }})
         working-directory: dds-rtps
@@ -1867,6 +1903,18 @@ jobs:
 
       - name: Make binaries executable
         run: chmod +x bins/zzdds_shape_main_linux bins/${{ matrix.vendor.binary }}
+
+      - name: Turn off the TypeLookup service
+        # dds-rtps checks RTPS and QoS behaviour, not type evolution: with the
+        # service off, endpoints whose type identifiers differ match on type
+        # names (docs/design/type-consistency.md). Each factory reads
+        # ./zzdds.toml for its participants' defaults.
+        working-directory: dds-rtps
+        run: |
+          cat > zzdds.toml <<'TOML'
+          [default_participant_config.xtypes]
+          type_lookup_enabled = false
+          TOML
 
       - name: Run interop DebugAllocator (${{ matrix.direction }})
         working-directory: dds-rtps
