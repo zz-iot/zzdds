@@ -556,16 +556,16 @@ or an optimisation on an already-improved path):
   stuck stacks" markers before killing a process, when `ZZDDS_TEST_LOG_STUCK_STACKS=1` and
   the caller's own `wait()` ran out of time (a deliberate stop of a long-running process
   is not a hang). It uses gdb, lldb on macOS (`ZZDDS_TEST_DEBUGGER` overrides), or
-  `jstack` for Java, bounded to 60 s. CI sets the variable for both tiers and, on Linux,
+  `jstack` for Java, bounded to 60 s. The TSAN example runner also dumps stacks on either
+  publisher or subscriber timeout. CI enables dumps for these jobs and, on Linux,
   installs gdb and sets `kernel.yama.ptrace_scope=0` (the debugger is not the target's
   parent). Modelled on ACE's Perl test framework, used by OpenDDS:
   `PerlACE/Process_Unix.pm`'s `WaitKill` with `ACE_TEST_LOG_STUCK_STACKS`, plus
   `ACE_TEST_GENERATE_CORE_FILE` (save a core with `gcore`) and backtraces from crashed
   processes' core files. Remaining: Windows (`cdb` or `procdump`); core files and crash
-  backtraces; the other bounded-wait sites (`examples/scripts/run_tsan_pubsub_pair.py`,
-  `scripts/verify_release_bundle.py`); `dds-rtps`'s pexpect harness; and a dump at the
-  moment a process reports failure, since the integration discovery failures above end
-  with the processes exiting on their own match timeout, which this hook does not see.
+  backtraces; bounded waits in `scripts/verify_release_bundle.py`; `dds-rtps`'s pexpect
+  harness; and a dump when a process reports failure. The integration discovery
+  failures above exit on their own match timeout, which this hook does not see.
 - **Non-goal (recorded, not planned):** a spec-conformance harness, network simulation
   (ns-3 / CORE), and formal verification / safety certification (DO-178C, IEC 61508, ISO
   26262) — long-term concerns, not built. `design/testing-strategy.md`.

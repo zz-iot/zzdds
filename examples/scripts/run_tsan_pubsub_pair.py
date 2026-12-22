@@ -7,12 +7,8 @@ Used by zzdds's ci.yml `examples-tsan` job. Shared here instead of
 duplicated per CI step (~15-20 lines of bash each, one per example/language)
 as the TSAN example matrix grows.
 
-Python, not bash: this repo already hit a 40+ minute bash hang from a
-similar background-subscriber / foreground-publisher-with-timeout pattern
-(see the hello_world CI scripts migration in this repo's history) --
-subprocess.run's own timeout plus an explicit kill on expiry avoids that
-class of bug outright, rather than relying on bash's own `timeout`/`wait`
-(which has no forceful-kill escalation of its own).
+Both waits are bounded. Set ZZDDS_TEST_LOG_STUCK_STACKS=1 to print the
+overdue process's thread stacks before killing it.
 
 Usage:
   run_tsan_pubsub_pair.py \\
@@ -31,7 +27,12 @@ import platform
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _common
 
 
 def disable_aslr(cmd: list[str]) -> list[str]:
@@ -54,6 +55,24 @@ def disable_aslr(cmd: list[str]) -> list[str]:
     return ["setarch", platform.machine(), "-R", *cmd]
 
 
+def kill_if_running(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def wait_for_exit(proc: subprocess.Popen, role: str, timeout: float) -> int:
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print(f"FAIL: {role} did not exit within {timeout}s", file=sys.stderr)
+        if _common.stuck_stacks_enabled() and proc.poll() is None:
+            _common.dump_stacks(proc.pid, proc.args)
+        return 1
+    finally:
+        kill_if_running(proc)
+
+
 def run_pair(
     sub_cmd: list[str],
     pub_cmd: list[str],
@@ -70,36 +89,18 @@ def run_pair(
         sub_proc = subprocess.Popen(sub_cmd, stdout=sub_out, stderr=subprocess.STDOUT, env=env)
 
     try:
-        import time
-
         time.sleep(startup_delay)
 
         print(f"==> pub: {' '.join(pub_cmd)}", flush=True)
         with open(pub_log, "wb") as pub_out:
-            try:
-                pub_rc = subprocess.run(
-                    pub_cmd, stdout=pub_out, stderr=subprocess.STDOUT, env=env, timeout=timeout
-                ).returncode
-            except subprocess.TimeoutExpired:
-                print(f"FAIL: publisher did not exit within {timeout}s", file=sys.stderr)
-                pub_rc = 1
+            # subprocess.run(timeout=...) kills the child before we can inspect it.
+            pub_proc = subprocess.Popen(pub_cmd, stdout=pub_out, stderr=subprocess.STDOUT, env=env)
+            pub_rc = wait_for_exit(pub_proc, "publisher", timeout)
 
-        try:
-            sub_rc = sub_proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            print(
-                f"FAIL: subscriber did not exit within {timeout}s after publisher finished -- killing",
-                file=sys.stderr,
-            )
-            sub_proc.kill()
-            sub_proc.wait(timeout=10)
-            sub_rc = 1
+        sub_rc = wait_for_exit(sub_proc, "subscriber", timeout)
     finally:
-        # Belt-and-suspenders: never leave a subscriber process running past
-        # this function, regardless of which branch above returned early.
-        if sub_proc.poll() is None:
-            sub_proc.kill()
-            sub_proc.wait(timeout=10)
+        # Also clean up if the publisher could not start or its debugger failed.
+        kill_if_running(sub_proc)
 
     sub_text = sub_log.read_text(errors="replace")
     pub_text = pub_log.read_text(errors="replace")
