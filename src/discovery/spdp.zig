@@ -1826,6 +1826,119 @@ test "each participant sample built takes the next origin version; only a zzdds 
     try std.testing.expectError(error.InvalidOriginVersion, decodeSpdpParticipant(alloc, prefix, 7, zero, header_mod.VENDOR_ID));
 }
 
+test "filterKnownParticipantLocators propagates remote metatraffic decision to loopback-only default data locators" {
+    const StubTransport = struct {
+        local_locs: []const Locator,
+
+        fn send(_: *anyopaque, _: *const Locator, _: []const u8) anyerror!void {}
+        fn listen(_: *anyopaque, _: *const Locator, _: tr_iface.ReceiveHandler) anyerror!void {}
+        fn unlisten(_: *anyopaque, _: *const Locator, _: tr_iface.ReceiveHandler) void {}
+        fn joinMulticast(_: *anyopaque, _: *const Locator) anyerror!void {}
+        fn leaveMulticast(_: *anyopaque, _: *const Locator) void {}
+        fn canReach(_: *anyopaque, loc: *const Locator) bool {
+            return loc.* == .udp_v4;
+        }
+        fn unicastLocators(ctx: *anyopaque, out: *std.ArrayListUnmanaged(Locator), alloc: std.mem.Allocator) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try out.appendSlice(alloc, self.local_locs);
+        }
+        fn setLocatorChangeHandler(_: *anyopaque, _: ?tr_iface.LocatorChangeHandler) void {}
+        fn close(_: *anyopaque) void {}
+
+        const vtable: Transport.Vtable = .{
+            .capabilities = .{},
+            .send = send,
+            .listen = listen,
+            .unlisten = unlisten,
+            .join_multicast = joinMulticast,
+            .leave_multicast = leaveMulticast,
+            .can_reach = canReach,
+            .unicast_locators = unicastLocators,
+            .set_locator_change_handler = setLocatorChangeHandler,
+            .close = close,
+        };
+
+        fn asTransport(self: *@This()) Transport {
+            return .{ .ctx = self, .vtable = &vtable };
+        }
+    };
+    const ReachTcp = struct {
+        fn canReach(_: *anyopaque, loc: *const Locator) bool {
+            return loc.* == .tcp_v4;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const local_lan = Locator.udp4(.{ 192, 168, 8, 181 }, 53410);
+    const remote_lan = Locator.udp4(.{ 192, 168, 8, 101 }, 53410);
+    const lo_udp = Locator.udp4(.{ 127, 0, 0, 1 }, 53410);
+    const lo_tcp = Locator.tcp4(.{ 127, 0, 0, 1 }, 40000);
+
+    var stub: StubTransport = .{ .local_locs = &.{ local_lan, lo_udp } };
+    var dummy: u8 = 0;
+    const spdp = try SpdpEndpoints.init(alloc, stub.asTransport(), 0, 3_000);
+    defer spdp.deinit();
+    spdp.data_reachable = .{ .ctx = &dummy, .can_reach = ReachTcp.canReach };
+
+    // Remote metatraffic locators prove the peer is on another host, so even a
+    // loopback-only default data list must have loopback stripped (both for
+    // discovery transport and for data_reachable).
+    var remote_kp: KnownParticipant = .{
+        .alloc = alloc,
+        .data = .{
+            .guid = .{ .prefix = .{ .bytes = @splat(0x31) }, .entity_id = EntityIds.participant },
+            .domain_id = 0,
+            .name = "",
+            .vendor_id = header_mod.VENDOR_ID,
+            .metatraffic_unicast_locators = try alloc.dupe(Locator, &.{ remote_lan, lo_udp }),
+            .metatraffic_multicast_locators = &.{},
+            .default_unicast_locators = try alloc.dupe(Locator, &.{ lo_udp, lo_tcp }),
+            .default_multicast_locators = &.{},
+            .lease_duration_ms = 10_000,
+            .builtin_endpoint_set = 0,
+        },
+        .expires_ns = 0,
+        .last_seen_ns = 0,
+        .observed_interval_ns = 0,
+        .probe_active = false,
+        .last_writer_sn = 0,
+        .sedp_seen = false,
+    };
+    defer remote_kp.deinit();
+    spdp.filterKnownParticipantLocators(&remote_kp);
+    try std.testing.expectEqualSlices(Locator, &.{remote_lan}, remote_kp.data.metatraffic_unicast_locators);
+    try std.testing.expectEqual(@as(usize, 0), remote_kp.data.default_unicast_locators.len);
+    try std.testing.expectEqual(@as(usize, 0), remote_kp.data.default_unicast_locators_for_data.len);
+
+    // Same-host metatraffic locators keep loopback in both metatraffic and data_reachable lists.
+    var local_kp: KnownParticipant = .{
+        .alloc = alloc,
+        .data = .{
+            .guid = .{ .prefix = .{ .bytes = @splat(0x32) }, .entity_id = EntityIds.participant },
+            .domain_id = 0,
+            .name = "",
+            .vendor_id = header_mod.VENDOR_ID,
+            .metatraffic_unicast_locators = try alloc.dupe(Locator, &.{ local_lan, lo_udp }),
+            .metatraffic_multicast_locators = &.{},
+            .default_unicast_locators = try alloc.dupe(Locator, &.{ lo_udp, lo_tcp }),
+            .default_multicast_locators = &.{},
+            .lease_duration_ms = 10_000,
+            .builtin_endpoint_set = 0,
+        },
+        .expires_ns = 0,
+        .last_seen_ns = 0,
+        .observed_interval_ns = 0,
+        .probe_active = false,
+        .last_writer_sn = 0,
+        .sedp_seen = false,
+    };
+    defer local_kp.deinit();
+    spdp.filterKnownParticipantLocators(&local_kp);
+    try std.testing.expectEqualSlices(Locator, &.{ local_lan, lo_udp }, local_kp.data.metatraffic_unicast_locators);
+    try std.testing.expectEqualSlices(Locator, &.{lo_udp}, local_kp.data.default_unicast_locators);
+    try std.testing.expectEqualSlices(Locator, &.{lo_tcp}, local_kp.data.default_unicast_locators_for_data);
+}
+
 test "a participant's locators of zzdds's vendor-specific kinds are its transports only from zzdds" {
     const alloc = std.testing.allocator;
     const prefix: GuidPrefix = .{ .bytes = @splat(0x26) };

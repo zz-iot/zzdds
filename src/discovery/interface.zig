@@ -852,9 +852,15 @@ fn sameIpAddr(a: Locator, b: Locator) bool {
 /// ranks `.loopback` above `.private`/`.public`) to discard the peer's LAN IP
 /// and send traffic to our own loopback interface instead.
 ///
-/// Loopback locators are stripped only when both `peer_locators` and
-/// `local_locators` contain at least one non-loopback IP address and none of
-/// them match (meaning the peer is on a different host or network namespace).
+/// Loopback locators are retained only when:
+///   - `peer_locators` has no non-loopback IP locators (loopback-only peer),
+///   - `local_locators` has no non-loopback IP locators (e.g. loopback-only
+///     host or mock/test transport), or
+///   - every non-loopback IP address in `peer_locators` also appears in
+///     `local_locators` (ignoring port and UDP/TCP kind). Requiring all peer
+///     non-loopback IPs to match prevents two different hosts that happen to
+///     share a common virtual/bridge address (e.g. Docker's `172.17.0.1`) from
+///     mistaking each other for the same host.
 pub fn allowsPeerLoopback(peer_locators: []const Locator, local_locators: []const Locator) bool {
     var peer_has_non_loopback = false;
     for (peer_locators) |loc| {
@@ -876,12 +882,17 @@ pub fn allowsPeerLoopback(peer_locators: []const Locator, local_locators: []cons
 
     for (peer_locators) |peer_loc| {
         if (!isNonLoopbackIp(peer_loc)) continue;
+        var matched_local = false;
         for (local_locators) |local_loc| {
             if (!isNonLoopbackIp(local_loc)) continue;
-            if (sameIpAddr(peer_loc, local_loc)) return true;
+            if (sameIpAddr(peer_loc, local_loc)) {
+                matched_local = true;
+                break;
+            }
         }
+        if (!matched_local) return false;
     }
-    return false;
+    return true;
 }
 
 /// Filter a locator slice to those reachable by tr, allocating a new slice.
@@ -1052,6 +1063,18 @@ test "allowsPeerLoopback distinguishes same-host, remote-host, and loopback-only
     try std.testing.expect(!allowsPeerLoopback(&.{ remote_v6, lo6 }, &.{ local_v6, lo6 }));
     // Remote IPv6-only peer vs IPv4-only local host -> strip loopback so we do not talk to ourselves.
     try std.testing.expect(!allowsPeerLoopback(&.{ remote_v6, lo4 }, &.{ local_lan, lo4 }));
+    // Two different hosts sharing a common bridge IP (e.g. Docker 172.17.0.1) ->
+    // remote host's non-shared LAN IP proves it is not this host, so strip loopback.
+    const docker_bridge = Locator.udp4(.{ 172, 17, 0, 1 }, 53410);
+    try std.testing.expect(!allowsPeerLoopback(
+        &.{ remote_lan, docker_bridge, lo4 },
+        &.{ local_lan, docker_bridge, lo4 },
+    ));
+    // Same host where both peers advertise the exact same LAN + bridge set -> keep loopback.
+    try std.testing.expect(allowsPeerLoopback(
+        &.{ local_lan, docker_bridge, lo4 },
+        &.{ local_lan, docker_bridge, lo4 },
+    ));
 }
 
 test "filterReachableLocators strips foreign loopback locators while preserving same-host loopback and shmem" {
