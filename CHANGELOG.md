@@ -48,6 +48,10 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 - Python readers now return a QueryCondition from `create_querycondition`,
   so applications can access its query methods and delete it individually.
 
+- Updated zidl to 0.6.2 for Zig 0.17.1. The Zig generator now preserves
+  unnamed bitset fields and checks wide string defaults in UTF-16 code units.
+  The Java generator reports name collisions with generated fields.
+
 ## 2026-12-20
 
 - Generated Rust type supports now decode multiple or repeated filter fields

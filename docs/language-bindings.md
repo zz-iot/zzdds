@@ -58,7 +58,7 @@ For a topic named `Reading`, import the data class from `readings` and the
 wrappers from `readings_zzdds`. Register with `ReadingTypeSupport.register`
 so the runtime receives the plugin's content-filter callback.
 
-With zidl 0.6.1, Python and Rust wrappers decode only the requested
+With zidl 0.6.1 or later, Python and Rust wrappers decode only the requested
 filter fields. When `get_key_value` receives a full sample, it
 decodes the key fields and leaves the holder's other fields untouched.
 Both optimizations require a 64-bit field mask. Older plugin requests and
