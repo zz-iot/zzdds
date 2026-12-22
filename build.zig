@@ -3504,6 +3504,7 @@ pub fn build(b: *std.Build) void {
     fs_opts.addOption(bool, "interface_monitor", false);
     fs_opts.addOption(bool, "wire_trace", false);
     fs_opts.addOption(bool, "xtypes", xtypes);
+    fs_opts.addOption(bool, "type_lookup", type_lookup);
     fs_opts.addOption(bool, "content_subscription_profile", false);
     fs_opts.addOption(bool, "debug_allocator", false);
     fs_opts.addOption(bool, "debug_allocator_stack_traces", false);
