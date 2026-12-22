@@ -76,9 +76,9 @@ Forward-looking only: known gaps, planned features, and open design questions.
   MANUAL_BY_PARTICIPANT (and idle best-effort AUTOMATIC) writers' liveliness is not
   asserted to readers here, nor ours to theirs; a later, shorter SPDP
   participant lease does not shorten an existing registration's origin lease.
-- **MTU-aware fragment sizing** — `rtps.fragment_size` is a static config value. Add an
-  interface-MTU / path-MTU aware default (accounting for IP / UDP / RTPS / future security
-  overhead) while keeping the explicit override for deterministic tests.
+- **Path MTU discovery** — account for IP, UDP, RTPS and security overhead when
+  selecting a fragment size. Keep the explicit `rtps.fragment_size` override.
+  The UDP transport already limits datagrams to what its local socket can send.
 - **GUID generation platform coverage** — the fallback paths only keep unsupported targets
   building. For each supported OS, provide real entropy, PID, and monotonic-clock
   implementations.
@@ -97,15 +97,11 @@ Forward-looking only: known gaps, planned features, and open design questions.
   `BEST_EFFORT_PARTICIPANT_MESSAGE_DATA_READER` in `builtinEndpointQos`, is not implemented.
   (AUTOMATIC's `lease/3`-floored-at-100ms send period is a deliberate simplification, not a
   gap.)
-- **SPDP's single downstream slot** — SPDP's single `sedp_ctx` slot is fanned out to SEDP +
-  WLP via a shim (`combined.zig`'s `DiscoveredFanout`). Still current. WLP itself sharing
-  SEDP's metatraffic unicast listener rather than opening its own is *not* a transport
-  limitation, though — `vtListen` has supported a second `listen()` call sharing one
-  `PortEntry` via `addHandler` since the initial commit (see
-  `docs/design/rtps-submessage-routing.md` §6; `participant.zig`'s `userDataOnReceive`
-  does exactly this for the same port as of 2026-09-16). WLP is a reasonable candidate to
-  migrate onto a plain second `listen()` call, decoupling it from SEDP's internals — small,
-  low-risk, not yet done.
+- **Discovery dispatch** — [`DiscoveredFanout`](../src/discovery/combined.zig)
+  forwards participant discovery and loss from SPDP to SEDP, WLP and TypeLookup.
+  WLP and TypeLookup also share SEDP's receive path. Consider separate listener
+  registrations alongside the routing work below. The transport already allows
+  several handlers on a port.
 - **Entity-ID-based RTPS submessage routing** — today, every handler registered on a port
   independently re-parses the full raw message and filters for entity IDs it owns
   (`sedp.zig`'s `onReceive`, `participant.zig`'s `userDataOnReceive`). A single shared
@@ -136,23 +132,21 @@ Forward-looking only: known gaps, planned features, and open design questions.
   load: a per-writer send budget or rate, an asynchronous publish mode, and delayed, batched
   repair (see `nack_response_delay` under LocatorSelector above). All of it is the sender's
   own; none needs a protocol change.
-- **Default socket buffer sizes** — `transport.udp` and `transport.tcp` request no buffer
-  size by default (0, the OS default), so a UDP socket on Linux holds about 208 KiB. Larger
-  defaults for UDP, such as 1 MiB to receive and 256 KiB to send, would absorb bursts like
-  the one above. Pick them with the zzest performance work and per target: an embedded
-  transport has its own config and its own memory to size them from. TCP stays at the OS
-  default, which grows with each connection's needs.
-
-  Smaller, independent improvements to the best-effort replay:
+- **Default socket buffer sizes** — measure the effect of larger UDP buffers on
+  burst loss and memory use with zzest, including on constrained targets. A zero
+  setting leaves receive buffers and TCP send buffers at OS defaults. UDP requests
+  at least 64 KiB for a default send buffer so a full datagram fits on platforms
+  where the buffer limits datagram size. See [UDP](../src/transport/udp.zig).
+- **Best-effort history replay**
   - Send in fixed-size batches, so its copy is bounded by the batch rather than the history.
   - After an allocation failure, resume where it stopped rather than from the start.
 - **`orderedRemove` / `swapRemove` audit** — several hot paths do O(N) middle-of-list
   removal (O(N²) in loops). Sweep all call sites before scaling; `commitCoherentPendingLocked`
   in `reader.zig` (`coherent_committed.orderedRemove(0)`) should become a head-index or ring
   buffer.
-- **Setup-path spin-polls** (`wait_for_historical_data`, any fixed-interval
-  sleep-then-recheck loop) should convert to `Mutex` + `Condvar` blocking; extend
-  `ManualClock` tests to cover the condvar path.
+- **Setup waits** — audit remaining fixed-interval sleep loops for opportunities
+  to wake on progress. Cover deadline and cancellation behavior with a manual clock.
+  [History waits](implementation_status.md#dcps) already wake on progress.
 - **`zzdds_register_instance_raw` is a pure function** (FNV1a of the key hash). A full
   implementation would pre-allocate the instance's history-cache entry, pre-warm SEDP
   discovery state, and add a `zzdds_write_raw_kind_w_handle` variant that takes a
@@ -171,13 +165,6 @@ Forward-looking only: known gaps, planned features, and open design questions.
   so it waits on a "TCP for discovery too" mode (above) or the discovery broker; do it
   after the shared runtime's channel ownership exists
   ([channel integration requirements](design/concurrency/runtime.md#channel-integration-requirements)).
-- **Transport scatter-gather (`sendmsg`)** — done for UDP and TCP: the
-  `Transport` vtable's `send_gather` takes `MessageBuilder`'s iovec list, which UDP
-  passes to `sendmsg` (`WSASendTo` on Windows), and TCP too behind its length prefix (on
-  a backend, `WSASend` on Windows; on its own threads it writes each piece in turn). The
-  in-process transports still flatten it into a `[65536]u8` stack buffer (`Transport.sendGather` does that for
-  a transport without `send_gather`). See `design/rtps-message-builder.md` and
-  [output submission](design/concurrency/transport-adapters.md#output-submission).
 - **A writer resumes when a full send buffer drains** — done for UDP and TCP, on the
   shared runtime, as the
   [output contract](design/concurrency/runtime.md#output-submission-and-completion)
@@ -276,56 +263,26 @@ Forward-looking only: known gaps, planned features, and open design questions.
   memory, with target, optimization and binding/linkage held constant. Measure individual
   switches and a combined minimal configuration; savings are currently unmeasured.
 
-- **Keyed-instance handle without a wire key-hash** — without an inline `PID_KEY_HASH` or a
-  registered `TypeSupport.compute_key_hash`, keyed samples all collapse to the NIL instance
-  handle, so per-instance QoS (OWNERSHIP arbitration, KEEP_LAST-per-instance eviction,
-  instance-state tracking) degrades to treating the topic as single-instance. The clean
-  long-term fix is XTypes TypeLookup (below); a nearer-term option is to require
-  `registerTypeSupport` for keyed topics and error rather than silently degrade. See
-  `implementation_status.md` "Known Limitations" and `design/history-cache.md`.
-  - *Mitigated for zzdds→zzdds:* a writer whose `TypeSupport.has_key` is set now emits an
-    inline `PID_KEY_HASH` on **every** sample (RTPS §8.7.9), including a zero-valued key —
-    previously suppressed as all-zeros — so the subscriber routes by the wire hash and
-    never reconstructs one from the payload. `resolveKeyHash` also now honours a *present*
-    all-zero `PID_KEY_HASH` instead of treating it as "recompute".
-  - *Fixed for a non-zzdds peer omitting the inline hash* (2026-09-14, zidl pin →
-    `v0.3.17`): `resolveKeyHash` now dispatches on change kind — `TypeSupport.compute_key_hash`
-    (zidl's `computeKeyHashFromCdr`, `deserializeSelected(KEY_FIELD_MASK)`-based, reads a
-    non-leading `@key` correctly) for ALIVE, `TypeSupport.compute_key_hash_key_only` (zidl's
-    `computeKeyHashFromCdrKeyOnly`) for DISPOSE/UNREGISTER's genuine key-only payload. Wired
-    end to end: the C-ABI surface every binding registers through
-    (`zzdds_register_type_support`/`_ctx`) carries the new function pointer, the C/C++ zidl
-    backends' generated registration wrapper passes it, Java's JNI bridge resolves it by
-    reflection, and every one of zzdds's own `examples/`/`stress-tests/` registrations
-    passes it — see `CHANGELOG.md` 2026-09-14. Closed; not a gap anymore.
+- **Keyed samples without a key hash** — decide how to handle a missing wire
+  hash when the application has not registered the corresponding key extractor.
+  Options include requiring type support for keyed topics or deriving the key layout
+  from type metadata. See [current fallback behavior](implementation_status.md#known-limitations).
 
-### Selective CDR parse (`deserialize_selected`) — deferred follow-ups
+### Filter expressions and selective decoding
 
-zidl v0.3.12 adds a mask-driven selective parser (`deserialize_selected(want)` /
-`KEY_FIELD_MASK` / `field_index`, `skipPrimitives` fast path) across all four backends, and
-rewires `get_key_value` and `get_field_from_cdr` onto it. Three refinements
-were deliberately left out of that change; none is a regression (each is a new capability
-or an optimisation on an already-improved path):
+- **Nested field paths and subscripts** — [the parser](../src/dcps/filter.zig)
+  already accepts dotted names. Generated accessors handle supported top-level
+  fields. Extend field lookup to nested members and add parser and evaluator
+  support for array subscripts. Cover missing members, invalid indices and
+  short-circuit evaluation. An unknown field that reaches evaluation currently
+  passes the sample through.
+- **Python payload ownership** — the Python bridge copies the payload into
+  one `bytes` object per batch. Before exposing borrowed storage, define what
+  happens if the callback retains it. See [filter field access](implementation_status.md#filter-field-access)
+  for the existing single-pass path and its limits.
 
-- **Batched one-pass multi-field filter reads** — a CFT/QueryCondition referencing N fields
-  currently does N `deserialize_selected` walks (one per field reference). Resolve the
-  filter AST's whole referenced-field set to one `FieldMask` at condition-creation and do a
-  single walk per sample. Needs a `filter_mod` `FieldAccessor` API change (pull API → cache
-  the parse, or pre-resolve fields in `eval`). Impact of deferring: a redundant struct walk
-  per extra referenced field per sample — pure CPU, proportional to filter complexity × rate.
-- **Nested field paths (`a.b.c`) in filter expressions** — the DDS filter grammar (DDS 1.4
-  Annex A) allows dotted member navigation and `[n]` subscripts; zzdds only supports
-  top-level simple members (always has — `get_field_from_cdr` / `classifyFilterFieldKind`).
-  Needs grammar/parser/AST/evaluator changes in `filter_mod` plus a `Spec`-tree form of
-  `deserialize_selected` for selective descent (the `u64` mask primitive was built to
-  accept this later without rework). ~1 day with full-decode of wanted nested structs,
-  ~2 days fully selective. Impact of deferring: a nested field reference silently never
-  matches (unknown field → `eval` passes the sample) — a pre-existing gap.
-- **`SampleInfo` `sample_rank` / `generation_rank` / `absolute_generation_rank`** stay at
-  their defaults.
-- **`wait_for_historical_data` on a BEST_EFFORT reader** has no guaranteed history wait.
-- **Loan-mode `read/take_*_w_condition` retrofit** — `max_len == 0` loan-vs-copy signalling
-  for the `_w_condition` family is a separate, not-yet-done retrofit (`idl/dcps.idl:1114`).
+### Other DCPS gaps
+
 - **`@standalone` interface annotation is inert** — placed so a future validation pass has
   something to check; no codegen reads it (`idl/dcps.idl:283`).
 - **`dds-rtps` `CoherentSets_10/11/12/19/20/21`: remaining failure modes.** Most failures
@@ -362,15 +319,6 @@ or an optimisation on an already-improved path):
 
 ### Bindings
 
-- **C++ application code still reaches raw C handles through `native_handle()`.** zidl's
-  generated `{T}TypeSupport::register_type` and typed `{T}DataReader`/`{T}DataWriter`
-  constructors take C-ABI handles (zidl roadmap, *C++ backend*), so the C++ examples
-  (waitset, registry, raw-loan, discovery, shape) call `register_type(dp->native_handle())`
-  and build typed readers/writers from `dr->native_handle()` / `dw->native_handle()`. Once
-  zidl accepts the C++ entity objects, migrate the examples and narrow `native_handle()` to
-  an explicit interop accessor. The exported `DDS_*` C ABI itself stays: it is the C
-  binding's public API, the layer the C++ and Java bindings are built on, and what
-  `rmw_zzdds` deliberately uses.
 - **Zig: `dcps/root.zig` publicly re-exports implementation types.** Zig has no
   package-private visibility, so `DomainParticipantFactoryImpl`, `DomainParticipantImpl`,
   `PublisherImpl`, `SubscriberImpl`, `SubscriberParticipantCbs`, `DataWriterImpl`,
@@ -391,19 +339,17 @@ or an optimisation on an already-improved path):
   tests migrated to it. Keep public `TypeSupport`, `filter` (`FilterValue`/`CdrFieldGetter`,
   used by generated `getFieldFromCdr`) and the `nil_*`/`NIL_PTR` sentinels. Verify with
   `zig build test`, the strict examples suite and a `dds-rtps` rebuild.
-- **Java: a few DCPS ops taking a bare `sequence<T>` parameter** (not inside a struct) throw
-  `UnsupportedOperationException` (`get_datareaders`, some batch ops). `zzdds.idl`
-  vendor-extension / cross-file type refs in zidl's Java backend may be partly stale versus
-  later CFT / cross-file fixes — verify.
-- **JNI: no stale-handle detection** — `zzdds_java_require_instance_of` accepts a
-  correctly-typed wrapper whose native entity was already destroyed (a use-after-free
-  class). Would need a live-handle registry, which no binding has.
+- **Java listener methods** — distinguish JNI upcalls to application listeners
+  from direct calls on generated listener implementations. Some methods on
+  `SubscriberListenerImpl` and `DataWriterListenerImpl` still throw
+  `UnsupportedOperationException`. Verify which direct calls applications need.
+- **JNI handle lifetime** — generated wrappers observe native handle retirement.
+  [Java smoke tests](../test/bindings/smoke/JavaSmoke.java) cover deleted readers
+  and cascading deletion. Audit handwritten JNI entry points separately.
+  `zzdds_java_require_instance_of` checks the wrapper class but cannot establish
+  that the native handle is still live.
 - **zidl Java `@optional` scalar JNI marshaling fix is `.scalar`-only** — `@optional`
   string / nested-struct / sequence members would need the same treatment.
-- **CFT filtering is not spec-compliant across all bindings yet** — the runtime `cft_filter`
-  machinery works, but backends do not all generate a real `get_field_from_cdr` callback,
-  so CFT/QueryCondition without a registered `TypeSupport.get_field` accessor passes all
-  samples through (`raw_ops.zig:637`; see `decisions.md`).
 - **`--runtime-version <N>`** zidl flag for API-tier pinning is not implemented, and
   deliberately stays that way pre-1.0 — there is no stable API tier to pin and declaring one
   is not a near-term goal (`decisions.md` → Versioning / Releases). Consumers pin an exact
@@ -431,7 +377,8 @@ or an optimisation on an already-improved path):
     `NO_DATA` does. Check whether its error set should include `ALREADY_DELETED`.
 
   Compare each binding's examples with the others, then each backend's typed API with the
-  IDL language mapping and the DDS return codes. Fixes to the generated API belong in zidl.
+  IDL language mapping and the DDS return codes. Fix typed wrappers in
+  [the zzdds plugin](../tools/zidl_plugin/). Core interface generation belongs in zidl.
 
 ### Allocator strategy (`design/allocator-strategy.md` is source of truth)
 
@@ -517,14 +464,14 @@ or an optimisation on an already-improved path):
   in `src/c_abi/extensions.zig` to participant stack construction. They currently
   cover cloning the default configuration and converting both default and explicit
   configurations before the stack is built.
-- **`nil.zig` is at 12% test coverage** (repetitive nil-singleton vtable wiring; low
-  priority).
+- **Nil entity tests** — prioritize observable behavior such as listener release
+  and return codes. [Codecov](../.codecov.yml) excludes `src/dcps/nil.zig`, so
+  the coverage report cannot measure this gap.
 - **Loan use-after-free safety is enforced only by source-comment discipline**, not by a
   test — worth revisiting if this project ever gets an ASan test step.
 - **No `zig build test-fuzz-bin` step** — runnable libFuzzer executables must be built
-  manually (deliberate). Future fuzz targets: `fuzz_cdr_payload.zig` (low priority until
-  typed binding layers exist), and the authentication / crypto layers as DDS Security is
-  built.
+  manually (deliberate). Future fuzz targets: `fuzz_cdr_payload.zig` for typed
+  bindings and the authentication and crypto layers as DDS Security is built.
 - **Reference-app "deliberately out of scope" items** (each documented in
   `examples/docs/design/`): `run.py`-style cross-binding pass/fail harnesses (discovery,
   participant-config); `assert_liveliness()` + AUTOMATIC/MANUAL_BY_PARTICIPANT +
@@ -841,15 +788,9 @@ model:
   proving both that subsequent samples are genuinely re-filtered against the new parameter
   and that already-dropped samples (seq=3,4, both `>=` the *new* threshold) are never
   retroactively delivered — CFT filtering is a one-time decision at receive time, not
-  replayed against history. Found a real Zig-native-binding gotcha (not a zzdds core bug):
-  the raw `zzdds.registerTypeSupport()` call Zig-native apps use directly (bypassing the
-  generated `TypeSupport.register()` wrapper C/C++/Java go through) doesn't wire up
-  `TypeSupport.get_field` automatically — without it, a CFT reader silently receives
-  everything unfiltered, no error anywhere. Every zidl-generated Zig type provides a
-  matching `getFieldFromCdr` for exactly this; must be passed explicitly. Found because
-  C/C++/Java all worked immediately while the Zig port's filtered reader passed everything
-  through unfiltered on the first run. Also bumped `MATCH_TIMEOUT_MS` (40s, not this
-  tier's usual 20s) and the subscriber's matching `WITNESS_TIMEOUT_MS` (45s): this
+  replayed against history. Generated Zig `TypeSupport.register` installs field
+  accessors. Callers registering type support manually must provide `get_field`
+  for filtering. The C test allows 40 s for matching and 45 s for the witness. This
   scenario waits for two readers to match (witness + filtered), and showed intermittent
   timeouts specifically as the first Java pair run right after a from-scratch 4-binding
   rebuild (JVM cold-start contending with residual build-tail CPU/IO load) — reproduced
@@ -940,30 +881,12 @@ model:
 
 Harness is Python, reusing the examples' `_common.py` pattern.
 
-### Language bindings — Python / .NET / Rust
+### Language bindings — .NET
 
-Distribution model in [`language-bindings.md`](language-bindings.md). The zidl backends that
-generate these don't exist yet — see `zidl/docs/roadmap.md`.
-
-- **Python** — **Implemented** ([design doc](design/python-bindings-plan.md)):
-  pure-Python shared CDR runtime (`zidl-cdr-python`) + generated Python topic traversal
-  (no C/Zig compiler for user IDL), paired with a generated `Py_LIMITED_API` (`abi3`)
-  C extension (`-Dpython-binding=true`, `zzdds._zzdds_py`) for the DDS/`zzdds` C-ABI layer,
-  GIL-free C-level handle retirement, and `Py_IsFinalizing()` callback safety. Includes
-  Python ports of all 10 multi-binding examples (`examples/python/`) and all 9 cross-binding
-  integration scenarios (`integration-tests/python/`), passing `run_all.py --strict`
-  across Python↔Zig/C/C++/Java pairs.
-- **.NET** — inline CDR; C-ABI layer via P/Invoke.
-- **Rust** — **Implemented** ([design doc](design/rust-bindings-plan.md)):
-  pure-Rust zero-dependency `#![forbid(unsafe_code)]` `zidl-cdr` crate (`zidl/packages/zidl-cdr-rust/`)
-  + generated owned Rust topic codecs and `--plugin zzdds`, paired with generated
-  C-ABI FFI + safe wrappers over `libzzdds` (`-Drust-binding=true`, `rust_runtime/`, panic-safe
-  listeners, handle retirement, borrow-checked `RawLoanGuard`/`WriterLoanGuard`, zero-copy
-  `CdrReader`/`FixedOutput` over DDS loans, WaitSet leased attachments, and `ZidlAllocator`
-  injection on stable Rust). Includes compiled C-vs-Rust layout probe + smoke test
-  (`test-bindings`), all 10 multi-binding examples (`examples/rust/`), and all 9 cross-binding
-  integration scenarios (`integration-tests/rust/`), passing `run_all.py --strict` across
-  Rust↔Zig/C/C++/Java/Python pairs.
+The proposed .NET binding would use inline CDR and P/Invoke for the C ABI.
+For the six existing bindings, including Python and Rust, see
+[implementation status](implementation_status.md#language-bindings) and the
+[distribution model](language-bindings.md).
 
 ### dds-rtps interop suite — upstream coverage gaps
 
@@ -1175,155 +1098,54 @@ the CDR allocator to per-participant (a zidl API change), constraining entity al
 always equal the process-wide CDR one, or splitting "scratch/temp" from "owned sample field
 storage". Output: a design doc.
 
-### zidl plugin architecture
+### C++ entity implementation selection
 
-zzdds owning a set of zidl binding plugins that supply "which concrete class implements
-interface X", instead of `build.zig` hand-listing `--cpp-impl-override` flags. Feasibility
-and shape are open — see `zidl/docs/roadmap.md` "Plugin architecture".
+The [zzdds plugin](../tools/zidl_plugin/main.zig) generates typed wrappers for
+application IDL. The C++ core binding still selects concrete entity classes through
+`cpp_impl_override_args` in [build.zig](../build.zig). If that selection moves into
+a plugin, both the DDS and zzdds extension passes must construct the same wrapper
+for a given entity, including when a listener receives it.
 
 ### Internal (same-participant) notification mechanism
 
-Found 2026-09-22 via a packet-capture investigation into flaky match-timeout integration
-tests: `combined.zig`'s `self_data` bootstrap (needed so a participant's own SEDP builtin
-writer gets a matched-reader-proxy for its own SEDP builtin reader — otherwise same-process
-publication/subscription discovery never transmits at all, see its comment) feeds the local
-participant's own announcement through `builtin_endpoint.zig`'s `matchRemote`, the exact
-path used for genuinely remote peers. That proxy is safe to construct — a participant
-legitimately needs a matched-reader-proxy pointing back at itself — but it's addressed and
-driven exactly like a remote one: real UDP sends, the same `HB_INTERVAL_MS`-cadenced
-keepalive heartbeat thread, the same ACKNACK retry protocol. A `WriterProxy`/`ReaderProxy.
-is_local` flag (set in `matchRemote` when `remote.guid.prefix` equals the local participant's
-own prefix) closes the worst of it for now — self-matched proxies are excluded from the
-periodic heartbeat thread, from liveness probing, and from the one-shot match-time AckNack —
-but this is a narrow, contained fix, not a real solution: DATA delivery to these proxies
-(and, most likely, to other same-process consumers of builtin discovery topic samples more
-generally — SPDP/SEDP participant/publication/subscription data is itself just a stream of
-notifications an in-process reader happens to also be interested in) still goes through the
-same lossy-media-oriented RTPS reliable-writer machinery underneath: CDR encoding, real
-socket sends over loopback, and (per this same investigation) real, measurable loss under
-CPU contention with second-scale recovery latency — for data that never needed to leave the
-process.
+Same-participant discovery uses the RTPS built-in endpoint machinery.
+[`BuiltinPair.matchRemote`](../src/discovery/builtin_endpoint.zig) marks local
+proxies so the reader can skip the initial ACKNACK and the writer can skip
+liveness probes and idle heartbeats. A writer with unacknowledged data can
+still send heartbeats. Local delivery can still incur serialization, socket
+traffic and repair work under contention.
 
-RTPS's HEARTBEAT/ACKNACK/NACK_FRAG retry protocol exists to recover from loss on a genuinely
-lossy transport. A same-participant match can't lose anything that way, so reusing that
-machinery for it is architecturally the wrong tool — same-process delivery should be a
-lossless, direct notification, not a reliable-transport retry loop pointed at itself.
+Before introducing a direct notification path, measure the cost of local
+discovery traffic and document the required ordering and delivery guarantees.
+Decide whether to include user topics alongside built-in endpoints. Account for
+TRANSIENT_LOCAL history, coherent sets and mixed local and remote readers.
+Switching to `MemoryTransport` alone retains the RTPS state machines. Plan a
+phased migration that can verify each path independently.
 
-Before implementing a replacement, this needs a real requirements pass, not just a mechanism
-swap:
+### Discovery bootstrap latency
 
-- **Scope**: which internal update paths are actually "internal" in this sense? Builtin
-  discovery data (SPDP/SEDP samples reaching a participant's own builtin readers) is the
-  case this was found from; same-participant *user*-topic matching (a writer and reader on
-  the same participant/topic) is architecturally identical and likely belongs in scope too.
-- **Ordering/delivery guarantees** a notification mechanism must provide to stay
-  behaviorally equivalent to what the RTPS path gives "for free" today — in particular
-  history/TRANSIENT_LOCAL replay and coherent-set semantics, which the current design gets
-  from the shared writer_sm/reader_sm state machine rather than anything bespoke.
-  `MemoryTransport`/`IntraProcessDelivery` (used by zzdds's own conformance-testing harness)
-  is *not* this mechanism as it stands — it substitutes the transport but still drives the
-  full reliable-writer state machine (heartbeat threads, ACKNACK) on top, so it doesn't
-  eliminate the keepalive/retry traffic this task is about.
-- **Migration path**: how existing call sites (builtin discovery matching today) port onto
-  it once it exists, without a flag day that has to touch every QoS/fragmentation/
-  coherent-set code path at once.
+A September 2026 loopback capture of two `liveliness-lost` processes showed
+initial SPDP announcements within 4–9 ms of startup, but SEDP traffic between
+peers only after about 1.5 s. An October capture discussed under [Testing](#testing)
+showed discovery completing within milliseconds. Measure how often each case
+occurs and what delays the slower matches.
 
-Output: a design doc (performance/requirements first, then shape), followed by a phased
-port of the internal call sites identified above once it lands.
+[SPDP](../src/discovery/spdp.zig) announces immediately after setting up reception.
+The default period is 3 s. Discovering a new participant temporarily halves the
+period. A peer that joins multicast after the initial send may therefore wait for
+a later announcement. The captures alone do not prove that this caused the delay.
 
-### Discovery bootstrap latency: a structural ~1.5s tax, not just contention
+Use zzest to measure startup to first match, varying participant count, startup
+stagger, packet loss and CPU load. Record multicast join, first SPDP receipt, SEDP
+exchange and matching separately. Compare retry intervals against packet counts,
+CPU time and tail latency before changing defaults or shortening integration test
+deadlines. Frequent announcements can compete with other discovery work, as seen
+in the [TypeLookup loopback test](../test/dcps/type_lookup_loopback_test.zig)
+under Valgrind.
 
-Found 2026-09-22, same pcap investigation as the self-match fix above (see
-[[project-self-match-notification-fix]] in agent memory for the session narrative), but this
-is a **separate, more fundamental** finding than that one. The self-match fix and the
-CPU-contention flake explanation both concerned *worse-than-baseline* behavior — heavier
-traffic, or real UDP loss under induced load. This finding is about the *baseline itself*:
-on a completely idle system, with two freshly-started `liveliness-lost` zig↔zig processes and
-nothing else running, full cross-process discovery + match still consistently took **~1.5
-seconds** — for literally 2 processes and 4 user-level entities on loopback. That is far
-slower than it has any right to be, and the mechanism turned out to be structural, not
-incidental.
-
-**What's confirmed** (via direct pcap byte-level decode — `rtps_pcap.py`'s own conversation
-grouping is not reliable enough alone here, see the gotcha below):
-
-- Both participants send their first SPDP announcement within single-digit milliseconds of
-  process start (observed: +4-9ms in multiple runs), whether processes are launched with an
-  artificial stagger or back-to-back (tested both — the effect reproduces either way, so it
-  is *not* a test-harness launch-order artifact).
-- Neither side's real cross-process SEDP proxy (confirmed via matching on **both** sender
-  prefix and `INFO_DST`, not just the generic builtin `readerId`/`writerId` — see gotcha
-  below) reacts to the other's writer at all until the *second* SPDP fast-announce cycle,
-  observed consistently in the 1507-1612ms range across runs.
-- `announcement_period_ms` defaults to 3000ms (`src/config/schema.zig:46`); SPDP's
-  fast-announce mode (`src/discovery/spdp.zig`, `fast_announce_until_ns`, active for the
-  first `2 * announcement_period_ms` after start) halves that to a **1500ms** resend
-  interval. The observed ~1.5s stall lines up with this exactly, every time.
-- There is no faster recovery path once a first announcement is missed. The one accelerant
-  that exists — `spdp.zig`'s "SEDP-traffic-seen heuristic" (unicast retransmit directly to a
-  peer that keeps re-announcing over SPDP but has never sent real SEDP traffic) — is itself
-  gated on waiting for the peer's *next* periodic/fast-announce cycle to fire before it can
-  trigger. So the floor recovery time from a missed first announcement is the fast-announce
-  half-period (1.5s), regardless of how small the timing skew that caused the miss actually
-  was.
-
-**Working theory** (not yet proven at the code level — next investigator should verify this
-directly, e.g. with targeted logging around `transport.listen()`/`joinMulticast()` completion
-vs. the immediate-announcement send in `spdp.zig`'s `start()`): each participant's own
-"join multicast, then send immediate announcement" sequence completes at a slightly different
-wall-clock moment (ordinary OS/scheduling variance between two independently-starting
-processes, on the order of single-digit milliseconds). If participant B's multicast join
-hasn't completed yet at the exact instant A's first announcement goes out, B misses it — and
-because A won't try again for another 1.5s (fast-announce half-period), B is stuck waiting
-that whole interval even though the actual race window that caused the miss was only a few
-milliseconds wide. If true, the fix is straightforward in shape (though needs real
-measurement to size correctly): a much shorter *initial* retry cadence during the discovery
-bootstrap window — e.g. resend every 100-250ms for the first second or two, then back off to
-the steady-state fast-announce/normal rate — would let two participants catch each other's
-presence almost immediately in the common case, instead of eating a near-fixed 1.5s tax on
-nearly every fresh two-participant discovery.
-
-**Why this matters beyond "it'd be nice if it were faster"**: this baseline cost stacks with
-whatever additional delay real contention/loss adds on top of it (see the self-match fix
-memory entry's flake investigation), and is very likely a meaningful fraction of why
-`cft-reconfigure`/`liveliness-lost` need `MATCH_TIMEOUT_MS=40000` at all — a budget sized to
-absorb worst-case contention-driven retries *on top of* a baseline that's already ~1.5s+ just
-from this bootstrap gap, before any loss has happened. The user explicitly does not want the
-current large timeouts shortened until this gets fixed — see that memory entry's "can we
-shorten the timeouts" follow-up, empirically answered "no" for the same reason.
-
-**Scope for the future work this item requests**: a proper discovery-timing test suite,
-covering at minimum:
-- Wall-clock time from process start to full match, idle system, at 2-participant baseline
-  scale and stepped up to whatever participant count is realistic for real deployments —
-  confirm whether the ~1.5s tax is roughly constant regardless of scale, or gets worse as
-  more simultaneously-starting participants compete for the same race window.
-- The same measurement under induced CPU contention (methodology from this session: N busy
-  `while true; do :; done` loops pinned to available cores, watch `/proc/loadavg`), to
-  separate the *baseline* structural cost measured here from the *additional* contention-driven
-  cost investigated separately.
-- A/B comparison of the current 1.5s initial retry interval against candidate shorter
-  intervals, checking both the actual latency improvement and any steady-state multicast
-  traffic-volume cost of resending more aggressively during the bootstrap window.
-- Once a fix lands and is validated by this suite: revisit `MATCH_TIMEOUT_MS` in
-  `integration-tests/{c,cpp,java,zig}/{cft-reconfigure,liveliness-lost}` — very likely
-  shortenable at that point, per the user's explicit preference.
-
-**Investigation tooling notes for whoever picks this up**:
-- `dds-rtps/rtps_pcap.py` (`list`/`show`/`compare` CLI) is the right tool, but its
-  conversation grouping keys on the generic builtin `readerId`/`writerId` (identical across
-  *every* participant for builtin endpoints) plus `INFO_DST` when present — for a message
-  with `INFO_DST` absent (its own `no_info_dst`/`[*]` marker), it cannot always disambiguate
-  which of several plausible real participants a packet belongs to, since it discards raw
-  IP:port in `_strip_link` (`rtps_pcap.py:489-511`). When precision matters (as it did for
-  this finding), decode the relevant frames directly with `dpkt`, matching on **both** the
-  RTPS message header's own source prefix **and** the `INFO_DST` submessage's payload, not
-  submessage-level entity IDs alone.
-- `dumpcap`'s captured link-layer type is **not consistent** across invocations on this
-  system's `lo` interface — observed both `DLT_LINUX_SLL` (113) and plain `DLT_EN10MB` (1)
-  across different capture sessions of the identical `dumpcap -i lo` command. Always check
-  `dpkt.pcapng.Reader.datalink()` before writing a raw parser; `rtps_pcap.py` itself already
-  dispatches on this correctly, a hand-rolled verification script must too.
+When reading a capture, correlate the sender's GUID prefix with `INFO_DST` when
+present. Built-in entity IDs repeat across participants. Check the link-layer
+format before parsing loopback captures.
 
 ---
 
@@ -1347,33 +1169,14 @@ release notes).
   — `zig build test-bindings -Dc-binding -Dcpp-binding` runs on all `test-other` /
   `release.yml` `test` platforms (Java added on Linux ARM64 + macOS; Windows Java/JNI
   enabled after the Winsock socket-cleanup fix, 2026-09-25).
-- **Prebuilt library bundles** (2026-08-28) — `release.yml`'s new `package-libs` job builds
-  the C/C++ install tree (dynamic `libzzdds` + static `libzidl_cdr` + headers + pkgconfig +
-  CMake package files) on each of the four release platforms, verifies completeness, and
-  uploads a per-platform tarball that `publish` attaches to the GitHub release. Functional
-  coverage of the bundled libraries is the `test` job's `test-bindings` step.
-- **Prebuilt-bundle consume check** (2026-09-02) — `package-libs` now also extracts the
-  finished tarball into an unrelated directory and drives a real downstream consume of it via
-  `scripts/verify_release_bundle.py`: `find_package(ZZDDS)` + pkg-config resolve from the
-  *relocated* prefix, the bundled `bin/zidl` runs, and `examples/{c,cpp}/hello_world` + a
-  minimal consumer compile, link and (Linux) exchange samples against it. Catches broken
-  CMake package files / pkg-config relocatability / rpath|install-name that the in-tree
-  `test-bindings` step (CMAKE_PREFIX_PATH pointed straight at the live `zig-out`) can't see.
-  Linux runs the full path; macOS skips only the live-UDP hello_world pair run
-  (`--skip-example-run`). Windows runs the full path too (2026-10-30), consumers built
-  with MSVC — see "Windows bundle consume check" below.
-- **Windows bundle consume check; ReleaseSafe bundles** (2026-10-30) — the generated
-  `zzdds-config.cmake` points `ZZDDS_ZIDL_EXECUTABLE` at the installed zidl's real name
-  (`bin/zidl.exe` on Windows); its `IMPORTED_IMPLIB` handling was already in place.
-  `verify_release_bundle.py` accepts `lib/zidl_cdr.lib`, finds Visual Studio
-  generator outputs under `Debug/` and puts the bundle's `bin/` on PATH for the DLL,
-  and `package-libs` now runs it on Windows. Bundles on all platforms are built
-  `-Doptimize=ReleaseSafe` (previously Zig's default, Debug), and `release.yml`'s
-  `test` job gained a ReleaseSafe run of the suite. A Debug `zzdds.dll` overflowed an
-  MSVC consumer's default 1 MiB main stack in `zzdds_create_factory()`: Zig 0.17's
-  Debug-mode Windows file-open path (`wToPrefixedFileW` and callers, reached by the
-  `./zzdds.toml` probe) needs ~1.3 MiB of frames; ~260 KiB optimized, still worth
-  knowing for consumers calling from small-stack threads.
+- **Prebuilt SDKs** — the [release workflow](../.github/workflows/release.yml)
+  packages ReleaseSafe bundles for Linux, macOS and Windows on x86_64 and ARM64.
+  Windows uses ZIP archives. Linux and macOS use compressed tar archives.
+  `libzzdds` exports the CDR C API. The
+  [bundle verifier](../scripts/verify_release_bundle.py) rejects a second static
+  CDR library, checks the relocated install, and runs the bundled `zidl` with
+  `zidl-gen-zzdds`. It checks CMake consumers, pkg-config where available, Java,
+  the Python wheel and the Rust SDK. macOS skips the live example run.
 - **musl / static Linux target lane** (2026-09-02) — `zig build test -Dtarget=x86_64-linux-musl`
   now runs in `run_deterministic_matrix.py` (so `ci.yml`'s `test-linux-matrix` covers it) and
   `release.yml`'s `test` job (Linux x86_64 only). A `-linux-musl` binary is statically linked
@@ -1383,15 +1186,9 @@ release notes).
   builds the GitHub-release body from the curated, date-headed `CHANGELOG.md` sections
   written since the previous release tag (`scripts/extract_changelog.py`), falling back to
   raw commit subjects only if that yields nothing, and always appending a `compare` link.
-- **macOS bundle links with the Apple toolchain** (2026-09-03) — the prebuilt-bundle consume
-  check building `examples/{c,cpp}/hello_world` with Apple clang/clang++ shook out two macOS
-  packaging defects, both worked around in `build.zig` (details in `CHANGELOG.md`): the
-  static `libzidl_cdr.a` re-packed with `zig ar --format=darwin` for `ld64` 8-byte
-  alignment (ziglang/zig#1981), and `libzzdds.dylib`'s export trie post-processed to drop a
-  spuriously-exported `___dso_handle` that broke Apple ld-prime C++ consumers
-  (`scripts/fix_macos_dylib_exports.sh`; ziglang/zig#24370). macOS builds also default to a
-  13.0 deployment floor instead of the build host's OS version. **Both workarounds are
-  upstream Zig bugs — revisit deleting them at a Zig bump.**
+- **macOS linking** — [build.zig](../build.zig) uses
+  [an export fix](../scripts/fix_macos_dylib_exports.sh) for `___dso_handle`
+  in `libzzdds.dylib` (ziglang/zig#24370). Recheck the workaround at Zig upgrades.
 - **`ReleaseSmall` lane** — runs the normal `zig build test -Doptimize=ReleaseSmall`
   command in the deterministic matrix and across the release platform matrix.
   The Zig 0.16 LLVM workaround was removed after the full 1,230-test suite passed
@@ -1518,32 +1315,11 @@ release notes).
   APIs (`take_raw`/`read_raw`/`loan_raw` — the application serializes directly into, or
   reads directly out of, an internal CDR buffer) stay and are the supported "avoid a copy"
   path.
-- **SHMEM transport** — not in v1; UDP covers current use cases. Possible later, alongside
-  UDP/TCP. Using SHMEM for the RTPS History Cache *storage* (with RTPS/UDP scaffolding, as
-  Connext does) is also possible future work; neither implies zero serialization. Locator
-  kinds and protocol-interface hooks exist as scaffolding
-  (`src/transport/interface.zig`, `src/protocol/interface.zig`).
-  Accepted design (RTPS over shared-memory inboxes with payloads by reference, plus
-  zidl-generated loaned view types): [`design/shmem-zero-copy.md`](design/shmem-zero-copy.md).
-  Its phase 4, the inbox transport with payloads still copied, is designed in
-  [`design/shmem-inbox-transport.md`](design/shmem-inbox-transport.md) and implemented
-  (`src/transport/shmem/`): a participant with `transport.shmem.enabled` sends user data
-  to same-host participants through their inboxes, beside UDP or TCP. Its phase 5,
-  payloads by reference, is designed in
-  [`design/shmem-payload-segments.md`](design/shmem-payload-segments.md) and implemented
-  (`segment.zig`, `payloads.zig`): each participant lends payloads of
-  `transport.shmem.inline_below` (4 KiB) and more from its own segment, and a same-host
-  reader's DATA carries a reference (`PID_ZZDDS_PAYLOAD_REF`) instead of the bytes.
-  Shared memory stays opt-in (the inbox design's decision 3): making it the default
-  waits for real-world use and performance measurements.
-- **Reliability traffic on reliable transports (SHMEM, TCP)** — the RTPS state machines
-  didn't know their transport: over TCP and the SHMEM inboxes they sent a HEARTBEAT and
-  ACKNACK per sample and every 200 ms, and fragmented at the writer's `frag_size` (16 KB
-  by default), paying for reliability twice. Designed in
-  `docs/design/reliability-over-reliable-transports.md` and implemented: the writer
-  sends such a reader HEARTBEATs only while it owes an acknowledgment or the writer needs
-  one, and sizes fragments for the transport. Over UDP nothing changes. The first
-  measurements of either transport are in the design.
+- **Shared memory by default** — measure the opt-in transport under real workloads
+  before changing the default. Same-host participants can already exchange RTPS
+  messages through [inboxes](design/shmem-inbox-transport.md) and lend larger
+  payloads through [shared segments](design/shmem-payload-segments.md).
+  See the [zero-copy design](design/shmem-zero-copy.md) for the role of loaned views.
 - **Blocking `loan_raw`** — wait up to `max_blocking_time` for a free buffer instead of
   failing with `OUT_OF_RESOURCES`. Deferred until a producer needs it: with per-reader
   quotas and a growable SHMEM segment, exhaustion means a cap is too small, and RELIABLE
