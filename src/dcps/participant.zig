@@ -4581,9 +4581,12 @@ pub const DomainParticipantImpl = struct {
                 if (can_unmatch) unmatchWriterLocked(ar, data.guid, &removed);
                 continue;
             }
-            // Nothing passes between them until their types are compared.
+            // Nothing passes between them until their types are compared:
+            // what the writer sends meanwhile is held for the reader
+            // (holdIfUnmatchedLocked), even if it was settled before.
             if (verdict == .waiting) {
                 waiting = true;
+                _ = self.settled_writers.remove(data.guid);
                 if (can_unmatch) unmatchWriterLocked(ar, data.guid, &removed);
                 continue;
             }

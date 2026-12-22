@@ -242,6 +242,16 @@ fn delivered(r: *DataReaderImpl) usize {
     return r.pending.items.len;
 }
 
+/// `delivered`, without the NOT_ALIVE_NO_WRITERS samples a writer's unmatch
+/// leaves.
+fn deliveredData(r: *DataReaderImpl) usize {
+    r.mu.lock();
+    defer r.mu.unlock();
+    var n: usize = 0;
+    for (r.pending.items) |p| n += @intFromBool(p.info.valid_data);
+    return n;
+}
+
 fn writerGuid(seed: u8, key: u8) Guid {
     return .{ .prefix = .{ .bytes = @splat(seed) }, .entity_id = .{ .entity_key = .{ 0, 0, key }, .entity_kind = 0x02 } };
 }
@@ -416,6 +426,43 @@ test "a reader that starts waiting on a writer's type holds what the writer send
     h.dp_impl.disc_callbacks.on_types_judged.?(h.dp_impl.disc_callbacks.ctx, w.prefix);
     h.settle();
     try testing.expectEqual(@as(usize, 1), delivered(r));
+    try testing.expectEqual(@as(usize, 0), h.held());
+}
+
+test "a writer matched by type name, whose pair then waits on a type registered, is held for again until their types are found assignable" {
+    if (!((zzdds.config.XTypesConfig{}).typeLookup() catch unreachable)) return error.SkipZigTest;
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    CapturingDisc.answer = null;
+    defer CapturingDisc.answer = null;
+    const md = zzdds.xtypes.metadata;
+    const wire = zzdds.xtypes.wire;
+    const theirs = try md.TestMetadata.build(testing.allocator, &.{.{ .key = md.testHash(wire.EK_MINIMAL, 1), .object = "theirs" }}, &.{.{ .key = md.testHash(wire.EK_COMPLETE, 1), .object = "theirs complete" }});
+    defer theirs.deinit(testing.allocator);
+    const ours = try md.TestMetadata.build(testing.allocator, &.{.{ .key = md.testHash(wire.EK_MINIMAL, 2), .object = "ours" }}, &.{.{ .key = md.testHash(wire.EK_COMPLETE, 2), .object = "ours complete" }});
+    defer ours.deinit(testing.allocator);
+
+    // No type of ours to compare: matched by type name, and settled.
+    const r = h.reader("Held", .BEST_EFFORT_RELIABILITY_QOS);
+    const w = writerGuid(0x59, 1);
+    h.announceWriterWith(w, "Held", 0, theirs.type_information);
+    try h.inject(w, ANY_READER, &.{1});
+    try testing.expectEqual(@as(usize, 1), deliveredData(r));
+    try testing.expectEqual(@as(usize, 0), h.held());
+
+    // Registered, their pair waits, unmatched: what the writer sends
+    // meanwhile is held for the reader.
+    try zzdds.registerTypeMetadata(h.dp, "T", ours.type_information, ours.type_objects);
+    h.settle();
+    try h.inject(w, ANY_READER, &.{2});
+    try testing.expectEqual(PAYLOAD.len, h.held());
+    try testing.expectEqual(@as(usize, 1), deliveredData(r));
+
+    CapturingDisc.answer = .assignable;
+    h.dp_impl.disc_callbacks.on_types_judged.?(h.dp_impl.disc_callbacks.ctx, w.prefix);
+    h.settle();
+    try testing.expectEqual(@as(usize, 2), deliveredData(r));
     try testing.expectEqual(@as(usize, 0), h.held());
 }
 
