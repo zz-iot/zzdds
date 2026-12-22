@@ -1524,10 +1524,20 @@ pub const SedpEndpoints = struct {
         pl_uc: ?[]const Locator,
         pl_mc: ?[]const Locator,
     ) EffectiveLocators {
-        var uc = if (self.data_reachable) |dr|
-            iface.filterReachableLocatorsForData(self.alloc, ep_uc_raw, dr)
-        else
-            self.filterReachableLocators(ep_uc_raw, "endpoint unicast");
+        var uc = if (self.data_reachable) |dr| blk: {
+            var allow_loopback = true;
+            for (ep_uc_raw) |loc| {
+                if (iface.isIpLoopback(loc)) {
+                    var local_locs: std.ArrayListUnmanaged(Locator) = .empty;
+                    defer local_locs.deinit(self.alloc);
+                    if (self.transport.unicastLocators(&local_locs, self.alloc)) |_| {
+                        allow_loopback = iface.allowsPeerLoopback(ep_uc_raw, local_locs.items);
+                    } else |_| {}
+                    break;
+                }
+            }
+            break :blk iface.filterReachableLocatorsForDataWithLoopback(self.alloc, ep_uc_raw, dr, allow_loopback);
+        } else self.filterReachableLocators(ep_uc_raw, "endpoint unicast");
         var mc = if (self.data_reachable) |dr|
             iface.filterReachableLocatorsForData(self.alloc, ep_mc_raw, dr)
         else
@@ -2323,4 +2333,39 @@ test "a queued endpoint announcement is read as its announcing participant's" {
         try std.testing.expectEqual(tcp, self.unsupported_locator_kinds.contains(LocatorKind.tcp_v4));
     }
     try std.testing.expectEqual(@as(u32, 2), count.writers);
+}
+
+test "effectiveLocators strips foreign TCP loopback from explicit endpoint locators via data_reachable" {
+    const ReachTcp = struct {
+        fn canReach(_: *anyopaque, loc: *const Locator) bool {
+            return loc.* == .tcp_v4;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const local_lan = Locator.udp4(.{ 192, 168, 8, 181 }, 53410);
+    const lo_udp = Locator.udp4(.{ 127, 0, 0, 1 }, 53410);
+    const remote_tcp = Locator.tcp4(.{ 192, 168, 8, 101 }, 40000);
+    const local_tcp = Locator.tcp4(.{ 192, 168, 8, 181 }, 40000);
+    const lo_tcp = Locator.tcp4(.{ 127, 0, 0, 1 }, 40000);
+
+    var stub: iface.TestUnicastTransport = .{ .local_locs = &.{ local_lan, lo_udp }, .allow_v6 = false };
+    var dummy: u8 = 0;
+    const self = try SedpEndpoints.init(alloc, stub.asTransport());
+    defer self.deinit();
+    self.data_reachable = .{ .ctx = &dummy, .can_reach = ReachTcp.canReach };
+
+    // Remote endpoint advertising TCP LAN + TCP loopback -> foreign loopback stripped.
+    const remote_eff = self.effectiveLocators(&.{ remote_tcp, lo_tcp }, &.{}, null, null);
+    defer alloc.free(remote_eff.uc);
+    defer alloc.free(remote_eff.mc);
+    try std.testing.expect(remote_eff.reachable);
+    try std.testing.expectEqualSlices(Locator, &.{remote_tcp}, remote_eff.uc);
+
+    // Same-host endpoint advertising matching TCP LAN + TCP loopback -> loopback retained.
+    const local_eff = self.effectiveLocators(&.{ local_tcp, lo_tcp }, &.{}, null, null);
+    defer alloc.free(local_eff.uc);
+    defer alloc.free(local_eff.mc);
+    try std.testing.expect(local_eff.reachable);
+    try std.testing.expectEqualSlices(Locator, &.{ local_tcp, lo_tcp }, local_eff.uc);
 }
