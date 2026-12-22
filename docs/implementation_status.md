@@ -37,7 +37,7 @@ design decisions with rationale.
 | `StatefulWriter` / `StatefulReader` (reliable) | Complete | `src/rtps/writer_sm.zig`, `reader_sm.zig` |
 | `StatelessWriter` / `StatelessReader` (best-effort) | Complete | Same files |
 | HEARTBEAT / ACKNACK / GAP | Complete | To a reader reached only over shared memory or TCP, which report their losses: no HEARTBEAT per sample, and the periodic one only while it owes an acknowledgment (`docs/design/reliability-over-reliable-transports.md`) |
-| DATA_FRAG fragmentation + reassembly | Complete | `StatefulWriter` splits, `StatefulReader` reassembles. Sizes per reader's path: `rtps.fragment_size` over UDP; whole up to 63 KiB over shared memory and up to 1 MiB over TCP, past which TCP takes 64,512-byte fragments all sent at once |
+| DATA_FRAG fragmentation + reassembly | Implemented | Writers size fragments per reader path. Over UDP, the datagram limit can reduce the configured `rtps.fragment_size`. SEDP, WLP and TypeLookup writers also use this setting. See [transport limits](design/reliability-over-reliable-transports.md#fragments). |
 | HEARTBEAT_FRAG / NACK_FRAG | Complete | Fragment ACK/retransmit; per-proxy stale-count suppression (§8.3.8.12–13) |
 | `PID_COHERENT_SET` (0x0056) inline QoS | Complete | Emitted on coherent-set members; sets end on an end marker, a sample of another set or one outside any set; incomplete sets are discarded (RTPS 2.5 §8.7.6) |
 | `PID_GROUP_SEQ_NUM` (0x0064) inline QoS | Complete | Emitted by Publisher on every write under ordered/coherent access; used to sort on `begin_access` |
@@ -49,33 +49,58 @@ design decisions with rationale.
 
 | Component | Status | Notes |
 |---|---|---|
-| `DomainParticipantFactory` | Complete | Not a singleton |
+| `DomainParticipantFactory` | Implemented | `get_instance()` returns the process-wide factory until `delete_instance()`. Applications can also create independent factories. See `src/c_abi/extensions.zig`. |
 | `DomainParticipant` | Complete | |
 | `Publisher` / `Subscriber` | Complete | `begin_coherent_changes`, `end_coherent_changes`, `suspend_publications`, `resume_publications` all implemented; `begin_access` / `end_access` implement ordered INSTANCE/TOPIC/GROUP sort; `suspend_publications` + `begin/end_coherent_changes` interplay is correct (suspension window re-armed atomically after each coherent flush) |
 | `DataWriter` / `DataReader` | Complete | |
 | `Topic` | Complete | |
-| `ContentFilteredTopic` lifecycle + parser/evaluator | Complete | API, parser, evaluator, and delivery-time filtering all wired; types must register `TypeSupport.get_field` for field-level filtering. zzdds extension `set_filter_expression` changes the expression in place |
+| `ContentFilteredTopic` | Implemented | Filters incoming samples. The zzdds extension `set_filter_expression` replaces the expression in place. See [field access](#filter-field-access). |
 | `WaitSet` | Complete | |
 | `ReadCondition` | Complete | |
-| `QueryCondition` | Complete | State-mask + SQL expression evaluated at read/take time via `filter.zig`; requires `TypeSupport.get_field` for field access; without it all samples pass through |
+| `QueryCondition` | Implemented | Combines state masks with a filter expression during read and take. See [field access](#filter-field-access). |
 | `StatusCondition` | Complete | |
 | `GuardCondition` | Complete | |
 | All 22 QoS policies represented + matched | Mostly complete | Runtime enforcement is broad, but keyed-instance behavior still has gaps; see known limitations |
 | OWNERSHIP QoS enforcement | Partial | Per-instance when inline `PID_KEY_HASH` or registered `TypeSupport.compute_key_hash` is available; otherwise keyed samples collapse to the NIL instance handle |
-| `on_publication_matched` / `on_subscription_matched` | Complete | `src/dcps/writer.zig:230-254`, `reader.zig:673-703` |
+| `on_publication_matched` / `on_subscription_matched` | Complete | `src/dcps/writer.zig`, `src/dcps/reader.zig` |
 | `SampleLostStatus` / `on_sample_lost` | Complete | GAP-derived loss counting in `reader_sm.zig`; callback thread via `DataCallback.on_sample_lost` |
 | `LivelinessChangedStatus` / `on_liveliness_changed` | Complete | Per-writer lease tracking in `DataReaderImpl`; expiry detected in `checkTimersFn` |
 | `initial_peers` config wiring | Complete | `transport.udp` and `discovery` lists merged: `src/dcps/participant.zig`, `spdp.zig` |
 | Instance lifecycle (ALIVE / DISPOSED / UNREGISTERED) | Complete | |
 | `read()` / `take()` with all state filters | Complete | |
-| `SampleInfo` core fields | Mostly complete | Sample/view/instance state, source timestamp, instance/publication handles, and `valid_data` are populated; sample/generation rank fields currently remain at defaults |
+| `SampleInfo` core fields | Implemented | Includes state, source timestamp, handles and `valid_data`. For copied and pinned batches, `src/dcps/reader.zig` computes `sample_rank`, `generation_rank` and `absolute_generation_rank` per instance. |
 | `get_builtin_subscriber` / built-in topics | Complete | Built-in Subscriber/DataReaders exist; participant/publication/subscription/topic samples are pushed; `DCPSTopic` populated from `vtCreateTopic` and SEDP callbacks |
 | `ignore_participant` | Complete | Removes from discovered list; adds to ignore list; subsequent SPDP announcements from that prefix are dropped |
 | `ignore_topic` / `ignore_publication` / `ignore_subscription` | Complete | Filters future discovery callbacks; publication/subscription ignores do not retroactively remove already-matched proxies |
-| `wait_for_historical_data` (TRANSIENT_LOCAL) | Complete | RELIABLE matched writers use a history floor from first HEARTBEAT; 1 ms poll with deadline; BEST_EFFORT has no guaranteed history wait |
+| `wait_for_historical_data` | Implemented | Waits for history owed by writers matched when the call begins. Later matches do not extend the wait. Volatile and best-effort readers return immediately. See `vtWaitForHistorical` in `src/dcps/reader.zig`. |
 | `get_discovered_participants` / `get_discovered_participant_data` | Complete | `participant.zig` |
 | `get_discovered_topics` / `get_discovered_topic_data` | Complete | Populated from SEDP writer/reader callbacks; deduplicated by (topic_name, type_name); QoS subset from wire data |
 | `contains_entity` | Complete | Checks participant, publishers, subscribers, topics, writers, readers |
+
+### Filter field access
+
+`ContentFilteredTopic` and `QueryCondition` share the evaluator in
+[`src/dcps/filter.zig`](../src/dcps/filter.zig). The parser records up to eight distinct
+field names. For multiple references, including repeats of one name, the evaluator
+tries `TypeSupport.get_fields` once per evaluation. Generated wrappers for all six
+languages can read those fields in one pass on types with a field mask. A single
+reference, more than eight names, a missing batch callback or a failed batch uses
+individual lookups.
+
+Register the generated type support or provide `get_field` for field filtering.
+Without it, [creating a query condition](../test/dcps/reader_vtable_test.zig)
+with a non-empty expression returns nil. An empty expression still works as a
+state filter. A [content-filtered reader](../test/dcps/get_field_refresh_test.zig)
+without a getter skips the expression until a getter is registered. During
+evaluation, errors such as an unknown field pass the sample through.
+See [language bindings](language-bindings.md) for callback contracts and copy costs.
+
+### Raw read and take loans
+
+The [raw reader operations](../idl/dcps.idl) accept a read or query condition
+in both copy and loan modes. A condition supplies the state masks in place of
+the explicit masks. A zero `_maximum` on the payload sequence requests a loan.
+Return the loan through the reader with `return_loan_raw`.
 
 ## Security
 
@@ -95,18 +120,27 @@ design decisions with rationale.
 
 ## Language Bindings
 
+For application IDL, `zidl --plugin zzdds` runs
+[`zidl-gen-zzdds`](../tools/zidl_plugin/main.zig) to generate typed writers, readers
+and type support for Zig, C, C++, Java, Python and Rust. zzdds installs both tools
+together. See [language bindings](language-bindings.md) for generation and registration.
+
 | Component | Status | Notes |
 |---|---|---|
 | C ABI (`zzdds_c.h` + `libzzdds`) | Complete | Opaque handle + free-function surface; DDS API header from `zidl -b c --generate-interfaces`; C export wrappers from `zidl -b zig --zig-generate-c-api` |
-| TypeSupport C-ABI shim | Complete | `zzdds_register_type_support` in `src/c_abi/typesupport.zig`; bridges C `compute_key_hash_from_cdr` function pointer to Zig `TypeSupport` vtable |
+| TypeSupport C-ABI shim | Implemented | `src/c_abi/typesupport.zig` bridges key hashing and field access. The `_batch` registration variants add an optional multi-field callback. |
 | Build artifacts | Complete | `libzzdds` (which exports zidl-cdr's C API; no separate archive), `zzdds.pc`, `zzdds-config.cmake` (with `find_library` for cross-platform) installed by `zig build install` |
-| C++ binding (`dcps.hpp` + `dcps_impl.hpp/cpp`) | Complete | Generated by `zidl -b cpp --generate-interfaces --cpp-generate-impl`; typed DataWriter/DataReader wrappers, listener base classes, CDR, out-param QoS adaptation all done. The 11 `get_listener`/incompatible-QoS-status/WaitSet/`get_datareaders` stubs that once remained were fixed upstream in zidl; generated `dcps_impl.cpp` has zero `TODO` markers |
-| Java binding | Majority complete | Generated by `zidl -b java --generate-interfaces --plugin zzdds`; real entity JNI bridge (`dcps_jni.c`), full QoS/status struct marshaling, and listener JNI upcalls all done; `zzdds.idl`'s vendor extensions (`io.zzdds.ext`, incl. `DataWriterListenerEx`/`on_reliable_reader_ready`) are now generated and reachable from Java too, via zidl's cross-file Java type support; verified end-to-end with two separate JVM processes discovering, matching, and exchanging data over real UDP RTPS (`zzdds-java-example/`) plus an in-process smoke test gated on the RELIABLE protocol-ready handshake (`zig build -Djava-binding=true test-bindings`); a handful of DCPS operations taking a bare `sequence<T>` param directly (not inside a struct) throw `UnsupportedOperationException` |
-| Python binding | Complete | Generated by `zidl -b python --no-typesupport --generate-interfaces` (`dcps.py` + `zzdds.py` + `dcps_py.c` + `zzdds_py.c`) paired with `python_runtime/` (`_zzdds_py` Python 3.11+ `abi3` C extension, `py.typed`, `_zzdds_py.pyi`) and `zidl-cdr-python` (`zidl_cdr`); built via `-Dpython-binding=true`; packaged in release bundles and self-contained `cp311-abi3` wheels (`scripts/build_python_wheel.py`) with relocated verification (`scripts/verify_release_bundle.py`); includes end-to-end binding smoke test (`test-bindings`), all 10 multi-binding examples (`examples/python/`), and all 9 cross-binding integration scenarios (`integration-tests/python/`) verified across Python↔Zig/C/C++/Java |
+| Zig binding | Implemented | Native DDS interfaces and generated typed wrappers. `TypeSupport.register` installs the generated field accessors. See [Zig generator](../tools/zidl_plugin/zig.zig). |
+| C++ binding | Implemented | Generated entity implementations and listener bridges. Typed readers, writers and type registration accept shared pointers to DDS entities. See [C++ generator](../tools/zidl_plugin/cpp.zig). |
+| Java binding | Implemented with limitations | JNI bridges entity operations including `get_datareaders`, QoS and status marshaling, listener callbacks and `io.zzdds.ext` extensions. Some generated listener implementation methods still throw `UnsupportedOperationException`. See [Java smoke tests](../test/bindings/smoke/JavaSmoke.java). |
+| Python binding | Implemented | Generated interfaces, the `python_runtime/` C extension and pure-Python `zidl_cdr` runtime. Build with `-Dpython-binding=true`. Release bundles and `cp311-abi3` wheels include the binding. See the [Python design](design/python-bindings-plan.md). |
 | .NET binding | Not implemented | Planned; inline CDR + C-ABI layer via P/Invoke |
-| Rust binding | Complete | Generated by `zidl -b rust --no-typesupport --generate-interfaces` (`dcps.rs` + `ext_gen.rs`) paired with `rust_runtime/` (`TopicType`, zero-copy `TypedDataWriter`/`TypedDataReader`, borrow-checked `RawLoanGuard`/`WriterLoanGuard`, WaitSet leased attachments, CFT matching, extension narrowing, `ZidlAllocator`) and pure-Rust `zidl-cdr-rust` (`zidl_cdr`); built via `-Drust-binding=true` and installed under `rust/`; includes compiled C-vs-Rust `dcps.h`/`zzdds.h`/`zidl_allocator.h` layout probe + end-to-end binding smoke test (`test-bindings`), relocated verification (`scripts/verify_release_bundle.py --with-rust`), all 10 multi-binding examples (`examples/rust/`), and all 9 cross-binding integration scenarios (`integration-tests/rust/`) verified across Rust↔Zig/C/C++/Java/Python |
+| Rust binding | Implemented | Generated FFI, safe wrappers in `rust_runtime/` and the pure-Rust `zidl_cdr` crate. Build with `-Drust-binding=true`. The SDK installs both crates under `rust/`. See the [Rust design](design/rust-bindings-plan.md). |
 
 ## Wire Interop Verified
+
+The counts below record individual verification runs. For the active vendor and
+platform matrix, see the [CI workflow](../.github/workflows/ci.yml).
 
 | Peer | Status | Scenarios |
 |---|---|---|
@@ -125,34 +159,27 @@ See `docs/testing.md` for how to run the full suite.
 
 ## Known Limitations
 
-**Generated key extraction for keyed topics.** `TypeSupport` registration is implemented
-(`participant.registerTypeSupport()`). The receive path calls the registered `compute_key_hash`
-when a sample arrives without an inline-QoS key hash. Applications must call
-`registerTypeSupport` with their type's hash function (zidl-generated types expose this as
-`MyType.computeKeyHash`); without it, keyed samples collapse to the same instance handle.
+**Keyed instances without a usable key hash.** `resolveKeyHash` in
+[`src/dcps/participant.zig`](../src/dcps/participant.zig) honors an inline
+`PID_KEY_HASH`, including an all-zero hash. If absent, it calls the registered
+`compute_key_hash` for a live sample or `compute_key_hash_key_only` for a key-only
+dispose or unregister. Without the appropriate callback, samples share the zero
+fallback hash. This can combine distinct instances for ownership, time-based
+filtering, history and instance state. TypeLookup does not supply these callbacks.
 
-**Keyed-instance fallback for per-instance QoS/history.** `TIME_BASED_FILTER`, ownership,
-SampleInfo state, and `KEEP_LAST` all operate per resolved instance handle. Key hash
-resolution on the receive path follows: inline `PID_KEY_HASH` QoS (standard behavior of
-real DDS peers) → registered `TypeSupport` fallback, picked by change kind (`compute_key_hash`
-for a complete ALIVE sample, `compute_key_hash_key_only` for DISPOSE/UNREGISTER's genuine
-key-only payload — see `resolveKeyHash` in `src/dcps/participant.zig`) → all-zeros (NIL) if
-that kind's function wasn't registered. If neither wire key-hash nor TypeSupport is
-available, keyed samples collapse to one fallback instance. The clean long-term answer for
-that fallback is XTypes TypeLookup, which would allow key field layout to be discovered
-from wire metadata without pre-registration.
-
-**Transport scatter-gather not fully zero-copy.** The iovec list is assembled without
-copying but is flattened to a `[65536]u8` stack buffer at the `Transport.send()` boundary.
-The `Transport` vtable has no vectored-send method. See `docs/design/rtps-message-builder.md`.
+**Scatter-gather fallback.** UDP, TCP and shared memory implement
+`send_gather`. For transports without that hook,
+[`Transport.sendGather`](../src/transport/interface.zig) forwards
+one buffer directly and flattens multiple buffers on the stack up to
+`max_flattened_send`. Larger lists fail with `MessageTooLarge`.
 
 **`encode_payload` allocates on the noop path.** The `Cryptographic.encode_payload`
 interface writes into an `ArrayListUnmanaged` even in the noop case. A tagged-union return
 would eliminate this allocation. Deferred until a real Cryptographic implementation is begun.
 
-**MTU-aware fragment sizing.** `rtps.fragment_size` is static. There is no interface-MTU or
-path-MTU based auto-calculation, so deployments must configure a conservative value manually
-when they need to avoid IP-level fragmentation.
+**Path MTU.** UDP reports the largest datagram it can send locally. That limit
+does not account for the network path. Configure `rtps.fragment_size` conservatively
+when avoiding IP fragmentation matters.
 
 **GUID generation platform fallbacks.** `.random` uses OS entropy on Linux, BSD, and Apple
 platforms, but unsupported OS tags fall back to a clock/counter-seeded CSPRNG. `.host_based`
@@ -207,29 +234,25 @@ intermittently in the multi-topic CoherentSets tests. Leaving out the marker for
 reader isn't possible on its own, because the marker's sequence number belongs to the
 writer and is shared by every reader.
 
-**SPDP liveness probe fires directed HBs on SEDP reliable channels.** When SPDP silence
-exceeds `min(3 × observed_interval, 5 s)`, the SPDP layer triggers a directed non-final
-HEARTBEAT to the peer's SEDP reader proxies. If no ACKNACK arrives before the probe deadline
-(~1 s), the participant is evicted and `on_participant_lost` fires. This path is tested and
-works correctly, but sets `probe_active` on the `KnownParticipant` record, which prevents a
-second probe from firing before the first resolves. A participant that goes silent while a
-probe is in flight will be evicted on the first probe deadline — there is no probe retry.
-Losing a participant drops its SEDP and WLP built-in proxies, so if it returns its endpoints
-are announced and matched again.
+**SPDP liveness probes.** After silence for three observed announcement intervals
+(capped at five seconds, also the fallback before an interval is known), SPDP can
+probe the peer through SEDP heartbeats. Each attempt has a one-second deadline.
+A successful probe refreshes the lease. Three failed attempts or earlier lease
+expiry remove the peer. See [SPDP](../src/discovery/spdp.zig) and the
+[lease tests](../test/discovery/spdp_lease_test.zig).
 
 ### Experimental typesupport library management
 
-The opt-in `-Dtypesupport-library=true` option uses pinned zidl v0.3.22 and exposes
-the native Zig loader, export inspection/selection, immutable participant registration and
-generation replacement/retirement. Readers retain providers through physical
-teardown, and complete samples use checked provider processing before protocol
-admission. Linux has native validation; macOS/Windows backends are implemented and
-cross-compiled but still await native qualification. The API uses the restricted
-experimental zidl wire ABI;
-it does not provide TypeLookup, general assignability or live schema migration.
+The opt-in `-Dtypesupport-library=true` build uses the zidl dependency pinned in
+[`build.zig.zon`](../build.zig.zon). It supports native Zig loading, export selection,
+immutable participant registration, generation replacement and retirement.
+Readers retain providers through physical teardown. Complete samples use checked
+provider processing before protocol admission. The API uses the restricted
+experimental zidl wire ABI. TypeLookup, general assignability and live schema
+migration are outside this API.
 See [typesupport libraries](typesupport-libraries.md) for ownership, build flags,
 validation coverage and the exact supported scope. A runnable two-provider
 example checks separate-process UDP delivery and independent Fast DDS reception
 for keyed and keyless types using explicit XCDR1 QoS. Static provider registration
-can be built without OS dynamic loading. CI's `resources-typesupport` job runs native platform checks on every PR
-against the pinned release, with C ABI, retirement and UDP checks.
+can be built without OS dynamic loading. The `resources-typesupport` CI job runs
+native checks on Linux, macOS and Windows.
