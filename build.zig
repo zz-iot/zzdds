@@ -547,7 +547,7 @@ pub fn build(b: *std.Build) void {
     const interface_monitor = b.option(bool, "interface-monitor", "Include interface change monitoring; if false, interfaces are enumerated once at startup (default: true on hosted, false on freestanding)") orelse !freestanding;
     const wire_trace = b.option(bool, "wire-trace", "Include the RTPS wire trace; each participant's config chooses what is traced and where (default: false)") orelse false;
 
-    const xtypes = b.option(bool, "xtypes", "Include partial DDS-XTypes support: DataRepresentationQosPolicy, PID_TYPE_INFORMATION in SEDP and a TypeLookup server (default: true)") orelse true;
+    const xtypes = b.option(bool, "xtypes", "Include partial DDS-XTypes support: DataRepresentationQosPolicy, PID_TYPE_INFORMATION in SEDP, a TypeLookup server and client, and matching on types (default: true)") orelse true;
     const content_subscription_profile = b.option(bool, "content-subscription-profile", "Enable Content-Subscription profile parser/evaluator for ContentFilteredTopic and QueryCondition; MultiTopic not implemented (DDS v1.4 Annex A, default: true)") orelse true;
 
     // `build_options_lib` is `build_options` for libzzdds itself, which alone

@@ -567,9 +567,11 @@ TypeObject / TypeIdentifier / TypeMapping, for type-safe cross-vendor type disco
 Generated type supports register their type's metadata, which is announced in
 `PID_TYPE_INFORMATION` on writers and readers and served by a TypeLookup server (getTypes,
 getTypeDependencies). A TypeLookup client fetches remote types that differ from local
-ones, and compares them under the assignability rules (`src/xtypes/assignability.zig`),
-logging the result. Left: matching on type identity and assignability rather than type
-name. The client is also the clean long-term fix for the keyed-instance-NIL gap above.
+ones, and matching decides each pair under the assignability rules
+(`src/xtypes/assignability.zig`) rather than by type name. Left:
+TypeConsistencyEnforcementQosPolicy in DataReaderQos, so applications can choose a
+policy other than 1.3's defaults. The client is also the clean long-term fix for the
+keyed-instance-NIL gap above.
 Plan and phasing: `design/type-consistency.md`.
 `design/thread-model.md`.
 
@@ -577,7 +579,8 @@ Its Topic rules replace two of DDS 1.4's, which zzdds follows until then:
 
 - **INCONSISTENT_TOPIC** is counted per DataWriter and DataReader pair that fails type
   consistency enforcement (§7.6.3.4.2), on both their Topics. zzdds counts each discovered
-  endpoint with a local Topic's name and another type name, in `recordInconsistentLocked`.
+  endpoint once, on the local Topic of its name, when it fails type consistency
+  enforcement against that Topic's type, in `recordInconsistentLocked`.
 - **Topics of one name**: a participant may have several, provided their types are subsets
   of one network topic and their QoS consistent (§7.6.4.1), and `lookup_topicdescription`
   takes an index (§7.6.4.2). zzdds refuses a name already taken.

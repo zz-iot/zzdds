@@ -1,5 +1,6 @@
 //! INCONSISTENT_TOPIC (DDS 1.4 §2.2.4.1): a Topic counts each discovered
-//! DataWriter and DataReader with its name and another type, and reports
+//! DataWriter and DataReader with its name and a type inconsistent with its
+//! own (DDS-XTypes 1.3 §7.6.3.4.2), and reports
 //! it through its StatusCondition and `on_inconsistent_topic`, else the
 //! participant's (§2.2.4.1.5).
 
@@ -256,7 +257,7 @@ test "a Topic deleted from its own on_inconsistent_topic is freed once the callb
     try testing.expectEqual(@as(usize, 0), p.topics.items.len);
 }
 
-test "endpoints whose TypeInformation names other minimal types still match by type name" {
+test "endpoints whose TypeInformation names other minimal types wait, with no TypeLookup service to compare them" {
     var fx = try Fixture.init(testing.allocator, .{});
     defer fx.deinit();
     const md = zzdds.xtypes.metadata;
@@ -268,23 +269,126 @@ test "endpoints whose TypeInformation names other minimal types still match by t
     try zzdds.registerTypeMetadata(fx.dp_a, "TypeB", a.type_information, a.type_objects);
     try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", b.type_information, b.type_objects);
 
-    const topic_b = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    var seen = Seen{};
+    const topic_b = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, topicListener(&seen), DDS.INCONSISTENT_TOPIC_STATUS);
     const pub_b = fx.dp_b.create_publisher(.{}, null, 0);
     const dw_b = pub_b.create_datawriter(topic_b, .{}, null, 0);
     const sub_b = fx.dp_b.create_subscriber(.{}, null, 0);
     const dr_b = sub_b.create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic_b.ptr))).toTopicDescription(), .{}, null, 0);
-    fx.mr.settle();
-    var pm: DDS.PublicationMatchedStatus = .{};
-    var sm: DDS.SubscriptionMatchedStatus = .{};
-    try testing.expectEqual(DDS.RETCODE_OK, dw_b.vtable.get_publication_matched_status(dw_b.ptr, &pm));
-    try testing.expectEqual(DDS.RETCODE_OK, dr_b.vtable.get_subscription_matched_status(dr_b.ptr, &sm));
-    try testing.expectEqual(@as(i32, 0), pm.current_count);
-    try testing.expectEqual(@as(i32, 0), sm.current_count);
 
-    // dp_a's writer and reader, announcing the other identifiers, match.
+    // dp_a's writer and reader announce the other identifiers, under the
+    // same type name. In-process discovery fetches no types: the pairs wait,
+    // unmatched, and aren't inconsistent.
     _ = fx.endpointsOfType("TypeB");
-    try testing.expectEqual(DDS.RETCODE_OK, dw_b.vtable.get_publication_matched_status(dw_b.ptr, &pm));
-    try testing.expectEqual(DDS.RETCODE_OK, dr_b.vtable.get_subscription_matched_status(dr_b.ptr, &sm));
-    try testing.expectEqual(@as(i32, 1), pm.current_count);
-    try testing.expectEqual(@as(i32, 1), sm.current_count);
+    try testing.expectEqual(@as(i32, 0), publicationsMatched(dw_b));
+    try testing.expectEqual(@as(i32, 0), subscriptionsMatched(dr_b));
+    try testing.expectEqual(@as(u32, 0), seen.calls);
+}
+
+test "endpoints of differently named types with one identifier match, and aren't inconsistent" {
+    var fx = try Fixture.init(testing.allocator, .{});
+    defer fx.deinit();
+    const md = zzdds.xtypes.metadata;
+    const wire = zzdds.xtypes.wire;
+    const one = try md.TestMetadata.build(testing.allocator, &.{.{ .key = md.testHash(wire.EK_MINIMAL, 1), .object = "a" }}, &.{.{ .key = md.testHash(wire.EK_COMPLETE, 1), .object = "a complete" }});
+    defer one.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeA", one.type_information, one.type_objects);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", one.type_information, one.type_objects);
+
+    var seen = Seen{};
+    const topic_b = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, topicListener(&seen), DDS.INCONSISTENT_TOPIC_STATUS);
+    const pub_b = fx.dp_b.create_publisher(.{}, null, 0);
+    const dw_b = pub_b.create_datawriter(topic_b, .{}, null, 0);
+    const sub_b = fx.dp_b.create_subscriber(.{}, null, 0);
+    const dr_b = sub_b.create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic_b.ptr))).toTopicDescription(), .{}, null, 0);
+
+    // DDS-XTypes 1.3 §7.6.3.4.2: with type information on both sides, type
+    // names aren't compared.
+    _ = fx.endpointsOfType("TypeA");
+    try testing.expectEqual(@as(i32, 1), publicationsMatched(dw_b));
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(dr_b));
+    try testing.expectEqual(@as(u32, 0), seen.calls);
+    try testing.expectEqual(@as(i32, 0), statusOf(topic_b).total_count);
+}
+
+test "a remote reader's type consistency policy, or its absence, decides its match" {
+    var fx = try Fixture.init(testing.allocator, .{});
+    defer fx.deinit();
+    const md = zzdds.xtypes.metadata;
+    const wire = zzdds.xtypes.wire;
+    const ours = try md.TestMetadata.build(testing.allocator, &.{.{ .key = md.testHash(wire.EK_MINIMAL, 1), .object = "a" }}, &.{.{ .key = md.testHash(wire.EK_COMPLETE, 1), .object = "a complete" }});
+    defer ours.deinit(testing.allocator);
+    const other = try md.TestMetadata.build(testing.allocator, &.{.{ .key = md.testHash(wire.EK_MINIMAL, 2), .object = "b" }}, &.{.{ .key = md.testHash(wire.EK_COMPLETE, 2), .object = "b complete" }});
+    defer other.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", ours.type_information, ours.type_objects);
+    const topic_b = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    const pub_b = fx.dp_b.create_publisher(.{}, null, 0);
+    const dw_b = pub_b.create_datawriter(topic_b, .{}, null, 0);
+    fx.mr.settle();
+
+    const TC = zzdds.discovery.TypeConsistency;
+    const disallow = TC.decode(&.{ 0, 0 }, true);
+    const Case = struct { type_name: []const u8, info: []const u8, policy: ?TC, matches: bool, inconsistent: bool };
+    const cases = [_]Case{
+        // Differing identifiers: DISALLOW needs them equal.
+        .{ .type_name = "TypeB", .info = other.type_information, .policy = disallow, .matches = false, .inconsistent = true },
+        .{ .type_name = "Other", .info = other.type_information, .policy = disallow, .matches = false, .inconsistent = true },
+        // No policy, with TypeInformation: 1.3's default, ALLOW, which waits
+        // for the types to be compared (in-process discovery compares none).
+        .{ .type_name = "TypeB", .info = other.type_information, .policy = null, .matches = false, .inconsistent = false },
+        // Equal identifiers match, whatever the policy and names.
+        .{ .type_name = "Other", .info = ours.type_information, .policy = disallow, .matches = true, .inconsistent = false },
+        // No type information: type names decide...
+        .{ .type_name = "TypeB", .info = &.{}, .policy = null, .matches = true, .inconsistent = false },
+        .{ .type_name = "Other", .info = &.{}, .policy = null, .matches = false, .inconsistent = true },
+        // ...unless the reader forces type validation.
+        .{ .type_name = "TypeB", .info = &.{}, .policy = .{ .force_type_validation = true }, .matches = false, .inconsistent = true },
+    };
+    const p: *zzdds.dcps.DomainParticipantImpl = @ptrCast(@alignCast(fx.dp_b.ptr));
+    var matched: i32 = 0;
+    var inconsistent: i32 = 0;
+    for (cases, 0..) |c, i| {
+        fireRemoteReader(p, @intCast(i), c.type_name, c.info, c.policy);
+        fx.mr.settle();
+        if (c.matches) matched += 1;
+        if (c.inconsistent) inconsistent += 1;
+        errdefer std.debug.print("case {d}: matched {d}, inconsistent {d}\n", .{ i, publicationsMatched(dw_b), statusOf(topic_b).total_count });
+        try testing.expectEqual(matched, publicationsMatched(dw_b));
+        try testing.expectEqual(inconsistent, statusOf(topic_b).total_count);
+    }
+}
+
+/// A remote reader on TOPIC, discovered by `p`.
+fn fireRemoteReader(p: *zzdds.dcps.DomainParticipantImpl, n: u8, type_name: []const u8, type_information: []const u8, policy: ?zzdds.discovery.TypeConsistency) void {
+    const iface = zzdds.discovery;
+    const pfx = zzdds.rtps.GuidPrefix{ .bytes = .{ 0xCC, 0xDD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } };
+    var repr = [_]i16{2};
+    var q = iface.DiscoveredReaderData{
+        .reliability = .{ .kind = 1, .max_blocking_time = .{} }, // best effort
+        .dataRepresentation = .{ ._maximum = 1, ._length = 1, ._buffer = &repr, ._release = false },
+    };
+    const data = iface.ReaderData{
+        .guid = .{ .prefix = pfx, .entity_id = .{ .entity_key = .{ 0, n, 4 }, .entity_kind = 0x07 } },
+        .participant_guid = .{ .prefix = pfx, .entity_id = zzdds.rtps.EntityIds.participant },
+        .topic_name = TOPIC,
+        .type_name = type_name,
+        .qos = &q,
+        .unicast_locators = &.{},
+        .multicast_locators = &.{},
+        .type_object = type_information,
+        .type_consistency = policy,
+    };
+    p.disc_callbacks.on_reader_discovered(p.disc_callbacks.ctx, &data);
+}
+
+fn publicationsMatched(dw: DDS.DataWriter) i32 {
+    var pm: DDS.PublicationMatchedStatus = .{};
+    std.debug.assert(dw.vtable.get_publication_matched_status(dw.ptr, &pm) == DDS.RETCODE_OK);
+    return pm.current_count;
+}
+
+fn subscriptionsMatched(dr: DDS.DataReader) i32 {
+    var sm: DDS.SubscriptionMatchedStatus = .{};
+    std.debug.assert(dr.vtable.get_subscription_matched_status(dr.ptr, &sm) == DDS.RETCODE_OK);
+    return sm.current_count;
 }

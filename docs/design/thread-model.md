@@ -64,12 +64,15 @@ XTypes support covers announcing and serving a type's metadata:
   queues each request; the reader's on_flush answers them, with no reader lock held,
   writing to the reply writer. A request whose instance name names another participant is
   ignored.
-- On first discovering a remote endpoint, the participant compares its minimal type
-  identifier with the local one and logs a difference at info level. Matching stays by
-  type name: there is no TypeLookup client and no assignability check.
+- Matching decides each pair's types under `participant.mu` (`typeVerdictLocked`). When
+  the identifiers differ, it asks the TypeLookup client (`Discovery.typeJudgement`),
+  which takes discovery's lock and then the client's own, and only queues a fetch. The
+  client fetches and compares on the runtime, in its timer. With its lock released, it
+  tells `on_types_judged` through the source gate's lock, and the participant decides
+  that participant's endpoints again. It copies their records under `participant.mu`,
+  then runs the discovery handlers on the copies, as for an announcement.
 
 Zig-native `TypeSupport` registration is separate from TypeInformation advertisement:
 `participant.registerTypeSupport()` can provide `compute_key_hash` for keyed-instance
 handling and optional `get_field` access for ContentFilteredTopic/QueryCondition
-expressions. Remaining TypeSupport work is a TypeLookup client and matching on type
-identity.
+expressions.

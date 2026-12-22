@@ -1,7 +1,8 @@
-//! TypeLookup client and server over loopback UDP (DDS-XTypes 1.3
-//! §7.6.3.3): two participants register different types under one type
-//! name, and each fetches the other's from it and compares it with its own.
-//! Matching is by type name still, so the endpoints match meanwhile.
+//! Matching on types over loopback UDP (DDS-XTypes 1.3 §7.6.3.4.2): two
+//! participants register different types, and each fetches the other's with
+//! TypeLookup (§7.6.3.3) and compares it with its own. Their endpoints match
+//! once the reader's type is found assignable from the writer's, and don't
+//! when it isn't, which each Topic counts as INCONSISTENT_TOPIC.
 
 const std = @import("std");
 const test_domain = @import("test_domain");
@@ -22,6 +23,7 @@ const testing = std.testing;
 const alloc = testing.allocator;
 
 const long: u8 = 0x04;
+const short: u8 = 0x03;
 
 /// TypeInformation and TypeObjects of a minimal appendable struct whose
 /// members are primitives of `kinds`, identified by its hash.
@@ -81,17 +83,6 @@ const Side = struct {
         self.udp.deinit();
     }
 
-    /// Whether its participant has discovered a remote writer.
-    fn discoveredWriter(self: *Side) bool {
-        const impl: *zzdds.dcps.DomainParticipantImpl = @ptrCast(@alignCast(self.dp.ptr));
-        impl.mu.lock();
-        defer impl.mu.unlock();
-        for (impl.discovered_writers.keys()) |g| {
-            if (!g.prefix.eql(impl.guid.prefix)) return true;
-        }
-        return false;
-    }
-
     /// The comparisons its TypeLookup client has made.
     fn judged(self: *Side, out: []Judgement) usize {
         const tl = self.disc.type_lookup;
@@ -113,7 +104,7 @@ test "a type whose reply is fragmented arrives whole" {
     try fetchBothWays(72, 73, &many);
 }
 
-test "a type registered after its remote endpoints were discovered is still compared" {
+test "a type registered after its endpoints matched by type name is compared, and they stay matched" {
     var a = try Side.init(74);
     defer a.deinit();
     var b = try Side.init(75);
@@ -127,14 +118,17 @@ test "a type registered after its remote endpoints were discovered is still comp
     const pub_b = b.dp.create_publisher(.{}, null, 0);
     _ = pub_b.create_datawriter(topic_b, .{}, null, 0);
 
-    // A knows B's writer before it has a T of its own to compare it with.
+    // A's reader has no type information yet: its pair with B's writer is
+    // decided by type name.
+    const topic_a = a.dp.create_topic("TypeLookupTopic", "T", .{}, null, 0);
+    const sub_a = a.dp.create_subscriber(.{}, null, 0);
+    const dr = sub_a.create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic_a.ptr))).toTopicDescription(), .{}, null, 0);
     const deadline = time_mod.nanoTimestamp() + 20 * std.time.ns_per_s;
+    try waitMatched(dr, 1, deadline);
     var ja: [4]Judgement = undefined;
-    while (!a.discoveredWriter()) {
-        if (time_mod.nanoTimestamp() > deadline) return error.NeverDiscovered;
-        time_mod.sleepNs(20 * std.time.ns_per_ms);
-    }
     try testing.expectEqual(@as(usize, 0), a.judged(&ja));
+
+    // Registered, A's T is compared with B's: the reader still reads it.
     try zzdds.registerTypeMetadata(a.dp, "T", md_a.type_information, md_a.type_objects);
     while (a.judged(&ja) == 0) {
         if (time_mod.nanoTimestamp() > deadline) return error.NeverCompared;
@@ -142,6 +136,99 @@ test "a type registered after its remote endpoints were discovered is still comp
     }
     try testing.expectEqual(@as(usize, 1), a.judged(&ja));
     try testing.expectEqual(Judgement.assignable, ja[0]);
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(dr));
+}
+
+test "types that aren't assignable don't match, and each Topic counts the other's endpoint" {
+    var a = try Side.init(76);
+    defer a.deinit();
+    var b = try Side.init(77);
+    defer b.deinit();
+    const md_a = try structMetadata(&.{short});
+    defer md_a.deinit(alloc);
+    const md_b = try structMetadata(&.{long});
+    defer md_b.deinit(alloc);
+    try zzdds.registerTypeMetadata(a.dp, "T", md_a.type_information, md_a.type_objects);
+    try zzdds.registerTypeMetadata(b.dp, "T", md_b.type_information, md_b.type_objects);
+    const ends = endpoints(&a, &b, "T", "T");
+
+    // T{short} can't read T{long}, from either side.
+    var ja: [4]Judgement = undefined;
+    var jb: [4]Judgement = undefined;
+    const deadline = time_mod.nanoTimestamp() + 20 * std.time.ns_per_s;
+    while (inconsistentCount(ends.topic_a) == 0 or inconsistentCount(ends.topic_b) == 0) {
+        if (time_mod.nanoTimestamp() > deadline) return error.NeverInconsistent;
+        time_mod.sleepNs(20 * std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(usize, 1), a.judged(&ja));
+    try testing.expectEqual(Judgement.not_assignable, ja[0]);
+    try testing.expectEqual(@as(usize, 1), b.judged(&jb));
+    try testing.expectEqual(Judgement.not_assignable, jb[0]);
+    try testing.expectEqual(@as(i32, 1), inconsistentCount(ends.topic_a));
+    try testing.expectEqual(@as(i32, 1), inconsistentCount(ends.topic_b));
+    try testing.expectEqual(@as(i32, 0), subscriptionsMatched(ends.dr));
+    try testing.expectEqual(@as(i32, 0), publicationsMatched(ends.dw));
+}
+
+test "assignable types of different names match" {
+    var a = try Side.init(78);
+    defer a.deinit();
+    var b = try Side.init(79);
+    defer b.deinit();
+    const md_a = try structMetadata(&.{long});
+    defer md_a.deinit(alloc);
+    const md_b = try structMetadata(&.{ long, long });
+    defer md_b.deinit(alloc);
+    try zzdds.registerTypeMetadata(a.dp, "T", md_a.type_information, md_a.type_objects);
+    try zzdds.registerTypeMetadata(b.dp, "U", md_b.type_information, md_b.type_objects);
+    const ends = endpoints(&a, &b, "T", "U");
+
+    const deadline = time_mod.nanoTimestamp() + 20 * std.time.ns_per_s;
+    try waitMatched(ends.dr, 1, deadline);
+    while (publicationsMatched(ends.dw) != 1) {
+        if (time_mod.nanoTimestamp() > deadline) return error.NeverMatched;
+        time_mod.sleepNs(20 * std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(i32, 0), inconsistentCount(ends.topic_a));
+    try testing.expectEqual(@as(i32, 0), inconsistentCount(ends.topic_b));
+}
+
+const Endpoints = struct { topic_a: DDS.Topic, dr: DDS.DataReader, topic_b: DDS.Topic, dw: DDS.DataWriter };
+
+/// A reader on A's Topic of `type_a`, a writer on B's of `type_b`.
+fn endpoints(a: *Side, b: *Side, type_a: [:0]const u8, type_b: [:0]const u8) Endpoints {
+    const topic_a = a.dp.create_topic("TypeLookupTopic", type_a, .{}, null, 0);
+    const sub_a = a.dp.create_subscriber(.{}, null, 0);
+    const dr = sub_a.create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic_a.ptr))).toTopicDescription(), .{}, null, 0);
+    const topic_b = b.dp.create_topic("TypeLookupTopic", type_b, .{}, null, 0);
+    const pub_b = b.dp.create_publisher(.{}, null, 0);
+    const dw = pub_b.create_datawriter(topic_b, .{}, null, 0);
+    return .{ .topic_a = topic_a, .dr = dr, .topic_b = topic_b, .dw = dw };
+}
+
+fn subscriptionsMatched(dr: DDS.DataReader) i32 {
+    var sm: DDS.SubscriptionMatchedStatus = .{};
+    std.debug.assert(dr.vtable.get_subscription_matched_status(dr.ptr, &sm) == DDS.RETCODE_OK);
+    return sm.current_count;
+}
+
+fn publicationsMatched(dw: DDS.DataWriter) i32 {
+    var pm: DDS.PublicationMatchedStatus = .{};
+    std.debug.assert(dw.vtable.get_publication_matched_status(dw.ptr, &pm) == DDS.RETCODE_OK);
+    return pm.current_count;
+}
+
+fn inconsistentCount(topic: DDS.Topic) i32 {
+    var st: DDS.InconsistentTopicStatus = .{};
+    std.debug.assert(topic.vtable.get_inconsistent_topic_status(topic.ptr, &st) == DDS.RETCODE_OK);
+    return st.total_count;
+}
+
+fn waitMatched(dr: DDS.DataReader, n: i32, deadline: i64) !void {
+    while (subscriptionsMatched(dr) != n) {
+        if (time_mod.nanoTimestamp() > deadline) return error.NeverMatched;
+        time_mod.sleepNs(20 * std.time.ns_per_ms);
+    }
 }
 
 /// A reads T{long}; B writes T of `kinds_b`, which A's T can read. Each
@@ -180,12 +267,7 @@ fn fetchBothWays(pid_a: u32, pid_b: u32, kinds_b: []const u8) !void {
     try testing.expectEqual(@as(usize, 1), b.judged(&jb));
     try testing.expectEqual(Judgement.assignable, jb[0]);
 
-    // Matching is still by type name.
-    var sm: DDS.SubscriptionMatchedStatus = .{};
-    while (true) {
-        try testing.expectEqual(DDS.RETCODE_OK, dr.vtable.get_subscription_matched_status(dr.ptr, &sm));
-        if (sm.current_count == 1) break;
-        if (time_mod.nanoTimestamp() > deadline) return error.NeverMatched;
-        time_mod.sleepNs(20 * std.time.ns_per_ms);
-    }
+    // So they match.
+    try waitMatched(dr, 1, deadline);
+    try testing.expectEqual(@as(i32, 0), inconsistentCount(topic_a));
 }

@@ -1,7 +1,7 @@
 # Type consistency: TypeLookup client and matching on type identity
 
-Status: accepted 2026-12-20; phase 1 done (assignability), phase 2 in progress. Targets DDS-XTypes 1.3; section
-numbers below are 1.3's.
+Status: accepted 2026-12-20; phases 1 (assignability) and 2 (TypeLookup client) done, phase 3
+(matching) in progress. Targets DDS-XTypes 1.3; section numbers below are 1.3's.
 
 ## Where things stand
 
@@ -9,16 +9,13 @@ numbers below are 1.3's.
   TypeObjects it lists) in the participant's registry (`src/xtypes/metadata.zig`).
 - SEDP announces it as `PID_TYPE_INFORMATION` on writers and readers, and keeps a remote
   endpoint's blob (`type_info_cdr`).
-- The TypeLookup server (`src/discovery/type_lookup.zig`, `src/xtypes/type_lookup.zig`)
-  answers getTypes and getTypeDependencies from the registry.
-- The assignability engine (`src/xtypes/assignability.zig`) is in, unused by matching.
-- Matching is by topic name and type name. `noteRemoteTypeIdentity` logs a remote
-  endpoint whose minimal identifier differs from the local one, and, from phase 2, has
-  its type fetched and compared, logging the result.
-- `INCONSISTENT_TOPIC` counts every discovered endpoint that has a local Topic's name and
-  another type name (`recordInconsistentLocked`).
-- zzdds neither sends nor reads `PID_TYPE_CONSISTENCY` (0x0074). DataReaderQos has no
-  TypeConsistencyEnforcementQosPolicy.
+- The TypeLookup server and client (`src/discovery/type_lookup.zig`,
+  `src/xtypes/type_lookup.zig`) answer peers' getTypes and getTypeDependencies from the
+  registry, and fetch peers' types.
+- Matching decides each writer and reader pair on their types (section 3), and counts
+  INCONSISTENT_TOPIC from that.
+- DataReaderQos has no TypeConsistencyEnforcementQosPolicy: local readers use 1.3's
+  defaults.
 
 ## What 1.3 asks for
 
@@ -51,8 +48,9 @@ remote ones are fetched with TypeLookup (§7.6.3.3.4).
 A participant adds the request writer and the reply reader. They are advertised in its
 BuiltinEndpointSet and matched against peers' server endpoints as the server pair is.
 
-- **Requests.** When a remote endpoint's minimal identifier differs from the local type
-  of its name, the client asks that endpoint's participant with getTypes:
+- **Requests.** When matching asks about a remote endpoint whose minimal identifier
+  differs from the local endpoint's (section 3), the client asks the remote endpoint's
+  participant with getTypes:
   - first for the type and the dependencies its TypeInformation lists;
   - then for whatever the TypeObjects received name that neither the registry nor the
     cache has, a component as a whole;
@@ -63,8 +61,7 @@ BuiltinEndpointSet and matched against peers' server endpoints as the server pai
   `instanceName` names the participant, and the `SampleIdentity` is the client's own.
   An identifier already asked of a peer isn't asked again while that request waits.
   The participant keeps each discovered endpoint's TypeInformation, so endpoints
-  discovered before the local type of their name was registered are compared once it
-  is.
+  discovered before their Topic's local type was registered are compared once it is.
 - **Replies.** The client keeps replies whose related `SampleIdentity` is its own and
   that come from the participant asked. Large replies arrive fragmented: the reply
   reader reassembles them, up to the cache's size.
@@ -90,12 +87,12 @@ BuiltinEndpointSet and matched against peers' server endpoints as the server pai
 - **Cache.** Remote TypeObjects are kept per identifier, with the participants that
   supplied them. An entry is dropped when its last such participant is lost. Total size
   is capped, as the reply writer's depth is.
-- **Retries.** A request without a reply is resent with doubling backoff, `max_attempts`
-  times in all; then what waited on it from that peer is given up. A resend is the same
-  request, with the same `SampleIdentity`, so a late reply to an earlier attempt still
-  answers it.
+- **Retries.** A request without a reply is resent with doubling backoff, up to 16 s
+  between attempts, while its peer remains: matching waits on it (section 3). A resend
+  is the same request, with the same `SampleIdentity`, so a late reply to an earlier
+  attempt still answers it.
 - **Peers without a server.** A peer whose BuiltinEndpointSet lacks the server bits is
-  never asked.
+  never asked: its types are unresolved.
 
 ### 2. Assignability
 
@@ -130,29 +127,63 @@ invalid past either, so a peer's types can't exhaust the stack or the CPU.
 
 ### 3. Matching
 
-- **Readers announce `PID_TYPE_CONSISTENCY`**, at the 1.3 defaults: ALLOW_TYPE_COERCION,
-  `ignore_sequence_bounds` and `ignore_string_bounds` true, everything else false. Remote
-  readers' values are parsed, absent meaning DISALLOW_TYPE_COERCION.
+- **Readers announce `PID_TYPE_CONSISTENCY`** (0x0074) with XTypes, at the 1.3 defaults:
+  ALLOW_TYPE_COERCION, `ignore_sequence_bounds` and `ignore_string_bounds` true,
+  everything else false. Its value is a short kind and the five booleans, 8 bytes with
+  padding. Remote readers' values are parsed: a value with only the kind takes that
+  kind's defaults, and an unknown kind is taken as DISALLOW_TYPE_COERCION, the stricter.
+- **A remote reader without `PID_TYPE_CONSISTENCY`** is taken as DISALLOW_TYPE_COERCION
+  when it announces no TypeInformation, and at the 1.3 defaults when it does. This departs
+  from §7.6.3.4.1, which says DISALLOW_TYPE_COERCION for any endpoint that announces no
+  policy, so that a conformant participant and one without XTypes agree. A reader that
+  announces no TypeInformation is matched by type name (step 2), so for it the two
+  readings agree. A reader that announces TypeInformation supports XTypes, and some
+  implementations that send it leave the policy out at their default, ALLOW_TYPE_COERCION,
+  as most PL_CDR parameters are left out at their defaults. Others read a missing policy
+  as ALLOW_TYPE_COERCION. Following §7.6.3.4.1 to the letter, zzdds would
+  refuse a pair of assignable types that its peer matches, so the peer's reader would wait
+  for data the zzdds writer never sends.
 - **The type step** runs before the QoS check, wherever discovery matches a writer with a
-  reader today: on remote writer and reader discovery, and when a local endpoint is
-  enabled.
-  - Step 1 applies when both sides have metadata (a local type with none falls to step 2).
-  - Equal identifiers match at once.
-  - Otherwise the pair waits for the remote TypeObjects, and is decided when they arrive.
+  reader: on remote writer and reader discovery, when a local endpoint is announced, and
+  when a QoS change is checked against discovered endpoints. A local endpoint's type is
+  its Topic's.
+  - Step 1 applies when both sides have type information: the local type's registered
+    metadata and the remote endpoint's `PID_TYPE_INFORMATION`. Equal minimal identifiers
+    match at once. Otherwise, a reader that disallows coercion doesn't match, as
+    equivalent minimal types share an identifier. Otherwise the TypeLookup client is
+    asked (`Discovery.typeJudgement`). An answer it has decides. Without one, the pair
+    waits while the remote type is fetched and compared.
   - Type names are not compared when step 1 applies, so differently named types that are
     assignable match, as 1.3 says.
-- **A waiting pair is not matched.** A writer's data is held as `settleWriterLocked`
-  holds it while its matches are made. If the types never resolve, the pair never
-  matches.
-- **INCONSISTENT_TOPIC** is counted per writer and reader pair that fails step 1 or 2,
-  replacing the type-name comparison in `recordInconsistentLocked`.
+  - Otherwise (step 2), the type names must be equal, unless the reader forces type
+    validation.
+- **A waiting pair is not matched.** Data from a remote writer whose pair waits is held, as
+  `settleWriterLocked` holds it while a writer's matches are made, until the pair is
+  decided or the data expires. When the client has judged types of a participant it tells
+  discovery's `on_types_judged`. The participant then decides that participant's
+  endpoints again, as their discovery did, from copies of their records (`rejudge`). It
+  does the same for the endpoints on a Topic's name when the Topic's type is registered
+  later.
+- **Answers are kept** per remote type, local type, direction and reader policy, while the
+  remote participant remains, at most `max_decided` of them. A request without a reply is
+  sent again while the participant remains, with backoff up to 16 s. A remote type that
+  can't be had is unresolved: its participant serves none, or it doesn't fit the cache,
+  or it is still incomplete after `max_rounds` requests. Its pairs wait and never match.
+  Malformed TypeObjects, or types beyond the engine's limits, make the comparison invalid,
+  which fails step 1.
+- **INCONSISTENT_TOPIC** counts each remote endpoint once on the local Topic of its name,
+  when the type step finds it inconsistent with the Topic's type. This replaces the
+  type-name comparison in `recordInconsistentLocked`. A remote writer is judged as a
+  local reader of the Topic would judge it, and a remote reader with its own policy
+  against a local writer of the Topic. The local endpoints of a Topic share its type, and
+  its readers share one policy, so every pair a remote endpoint forms on the Topic gets
+  the same verdict. Counting each endpoint once, not each pair, follows DDS 1.4 §2.2.4.1,
+  which counts the inconsistent Topics discovered. zzdds discovers endpoints, not Topics,
+  as before. A Topic created later counts the endpoints discovered already. Pairs that
+  wait aren't counted.
+- **In-process discovery** has no TypeLookup client, so pairs of differing identifiers
+  wait there.
 - **`-Dxtypes=false`** keeps today's type-name matching.
-- **Interop risk.** Phase 2 checked one implementation's ROS 2 participant. Its
-  identifiers for a type with nested sequences equal zidl's, so such pairs match at
-  once. But its readers leave out `PID_TYPE_CONSISTENCY` at their default,
-  ALLOW_TYPE_COERCION, and 1.3 reads that as DISALLOW_TYPE_COERCION: a zzdds writer
-  whose type's identifier differs from such a reader's would then need equivalent
-  types, which differing identifiers aren't. Phase 3 decides how to handle this.
 
 ### Phasing
 

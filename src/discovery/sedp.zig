@@ -67,6 +67,7 @@ const WriterAnnouncement = iface.WriterAnnouncement;
 const ReaderAnnouncement = iface.ReaderAnnouncement;
 const WriterData = iface.WriterData;
 const ReaderData = iface.ReaderData;
+const TypeConsistency = iface.TypeConsistency;
 const PidTable = pid_mod.PidTable;
 const BuiltinEndpointSet = pid_mod.BuiltinEndpointSet;
 const BuiltinPair = builtin_endpoint_mod.BuiltinPair;
@@ -176,11 +177,19 @@ pub fn encodeReaderData(alloc: std.mem.Allocator, ann: *const ReaderAnnouncement
         };
     }
 
-    // PID_TYPE_INFORMATION, as for writers.
-    var uparams: [2]zidl_cdr.RawParam = undefined;
+    // PID_TYPE_INFORMATION, as for writers. With XTypes, the reader checks
+    // types when matching, at the 1.3 defaults (PID_TYPE_CONSISTENCY):
+    // DataReaderQos has no TypeConsistencyEnforcementQosPolicy yet.
+    var uparams: [3]zidl_cdr.RawParam = undefined;
     var un: usize = 0;
     if (build_opts.xtypes and ann.type_info_cdr.len > 0) {
         uparams[un] = .{ .pid = 0x0075, .bytes = @constCast(ann.type_info_cdr) };
+        un += 1;
+    }
+    var consistency: [8]u8 = undefined;
+    if (build_opts.xtypes) {
+        consistency = TypeConsistency.encode(.{}, true);
+        uparams[un] = .{ .pid = TypeConsistency.pid, .bytes = &consistency };
         un += 1;
     }
     var version: [origin.value_len]u8 = undefined;
@@ -321,6 +330,16 @@ fn typeInfoBlob(unknown: []const zidl_cdr.RawParam) []const u8 {
         if (rp.pid == 0x0075) return rp.bytes;
     }
     return &.{};
+}
+
+/// The PID_TYPE_CONSISTENCY (0x0074) value out of `unknown_params`; null when
+/// absent, or without XTypes.
+fn typeConsistencyOf(unknown: []const zidl_cdr.RawParam, little_endian: bool) ?TypeConsistency {
+    if (!build_opts.xtypes) return null;
+    for (unknown) |rp| {
+        if (rp.pid == TypeConsistency.pid) return TypeConsistency.decode(rp.bytes, little_endian);
+    }
+    return null;
 }
 
 // ── SedpEndpoints ─────────────────────────────────────────────────────────────
@@ -1437,6 +1456,7 @@ pub const SedpEndpoints = struct {
                 .unicast_locators = eff.uc,
                 .multicast_locators = eff.mc,
                 .type_object = typeInfoBlob(ep.data.unknown_params),
+                .type_consistency = typeConsistencyOf(ep.data.unknown_params, ep.little_endian),
                 .origin = version,
                 .raw_parameter_list = payload,
             };
@@ -1858,6 +1878,39 @@ test "decodeEndpointT / typeInfoBlob: a decoded PID_TYPE_INFORMATION blob round-
     var ep = try decodeEndpointT(Disc.DiscoveredWriterData, a, w.bytes(), true);
     defer ep.deinit();
     try testing.expectEqualSlices(u8, &blob, typeInfoBlob(ep.data.unknown_params));
+}
+
+test "a reader announces PID_TYPE_CONSISTENCY at the 1.3 defaults, and a received one is read in its byte order" {
+    const a = testing.allocator;
+    const r = try encodeReaderData(a, &.{
+        .guid = .{ .prefix = .{ .bytes = @splat(0x44) }, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x07 } },
+        .participant_guid = .{ .prefix = .{ .bytes = @splat(0x44) }, .entity_id = EntityIds.participant },
+        .topic_name = "T",
+        .type_name = "Ty",
+        .qos = .{},
+        .type_info_cdr = &.{},
+    });
+    defer a.free(r);
+    var ep = try decodeEndpointT(Disc.DiscoveredReaderData, a, r, true);
+    defer ep.deinit();
+    try testing.expectEqual(@as(?TypeConsistency, .{}), typeConsistencyOf(ep.data.unknown_params, ep.little_endian));
+
+    // Big-endian, DISALLOW; absent, none.
+    var storage: [128]u8 = undefined;
+    var w = zidl_cdr.RuntimeWriter.initFixed(&storage, .xcdr1, .big);
+    try w.writePlEncapHeader();
+    {
+        const h = try w.reservePlParam(PidTable.ENDPOINT_GUID);
+        for (0..16) |_| try w.writeU8(0x33);
+        try w.patchPlParam(h);
+    }
+    try w.writeRawParam(TypeConsistency.pid, &TypeConsistency.encode(TypeConsistency.ofAbsent(false), false));
+    try w.writePlSentinel();
+    var be = try decodeEndpointT(Disc.DiscoveredReaderData, a, w.bytes(), true);
+    defer be.deinit();
+    try testing.expect(!be.little_endian);
+    try testing.expectEqual(@as(?TypeConsistency, TypeConsistency.ofAbsent(false)), typeConsistencyOf(be.data.unknown_params, be.little_endian));
+    try testing.expectEqual(@as(?TypeConsistency, null), typeConsistencyOf(&.{}, true));
 }
 
 test "handleEndpointChange: a too-short payload is dropped, not delivered to the callback" {

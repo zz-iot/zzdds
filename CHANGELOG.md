@@ -8,6 +8,27 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-22
+
+- Writers and readers now match on their types (XTypes 1.3 §7.6.3.4.2), not their type
+  names, when both have type information.
+  - Equal minimal type identifiers match at once.
+  - Otherwise the remote type is fetched with TypeLookup. The pair matches if the reader's
+    type is assignable from the writer's, so differently named types can match.
+  - While the remote type is fetched, the pair waits, unmatched, and a remote writer's
+    data is held for it. A type that can't be fetched leaves the pair waiting, with no
+    fallback to type names. Requests are resent while the participant remains.
+  - Without type information on both sides, type names decide, as before.
+  - Readers announce `PID_TYPE_CONSISTENCY` at the 1.3 defaults (ALLOW_TYPE_COERCION,
+    sequence and string bounds ignored), and remote readers' policies are honored.
+  - A remote reader that announces no policy is taken at those defaults when it announces
+    TypeInformation, and as DISALLOW_TYPE_COERCION otherwise. XTypes 1.3 §7.6.3.4.1 says
+    DISALLOW_TYPE_COERCION in both cases; `docs/design/type-consistency.md` explains the
+    deviation.
+  - INCONSISTENT_TOPIC now counts each discovered endpoint whose type is inconsistent with
+    the Topic's under these rules, instead of each one with another type name.
+  - In-process discovery fetches no types: its pairs with differing identifiers wait.
+
 ## 2026-12-21
 
 - UDP sends of up to 64 KiB now work with the default settings on macOS and the BSDs.
@@ -32,8 +53,8 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   XTypes 1.3 §7.6.3.3.4.2 allows; the minimal ones are then derived from them,
   fetching the complete TypeObjects they name. Fetched TypeObjects are cached while a
   participant that sent them remains. The client then compares the remote type with
-  the local one under the 1.3 assignability rules and logs the result. Matching is
-  still by type name.
+  the local one under the 1.3 assignability rules and logs the result. Matching was
+  still by type name; it is by type from 2026-12-22.
 
 - The installed Rust crate now uses the SDK version without the Zig toolchain
   suffix. Cargo consumers can require the matching release by version and path.
