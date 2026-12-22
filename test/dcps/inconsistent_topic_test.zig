@@ -39,6 +39,16 @@ const Fixture = struct {
 
     /// `dp_b`'s factory takes `b_config`.
     fn initWith(alloc: std.mem.Allocator, b_qos: DDS.DomainParticipantQos, b_config: zzdds.config.Config) !Fixture {
+        return initAs(alloc, b_qos, b_config, false);
+    }
+
+    /// Type checks are answered by `Judge`, as a TypeLookup service would.
+    fn initJudged(alloc: std.mem.Allocator) !Fixture {
+        Judge.reset();
+        return initAs(alloc, .{}, .{}, true);
+    }
+
+    fn initAs(alloc: std.mem.Allocator, b_qos: DDS.DomainParticipantQos, b_config: zzdds.config.Config, with_judge: bool) !Fixture {
         const mr = try std.heap.page_allocator.create(ManualRuntime);
         errdefer std.heap.page_allocator.destroy(mr);
         mr.init();
@@ -50,7 +60,8 @@ const Fixture = struct {
         errdefer t_a.deinit();
         const d_a = try delivery.newDiscovery();
         errdefer d_a.deinit();
-        const factory_a = try DomainParticipantFactoryImpl.init(alloc, t_a.transport(), d_a.toDiscovery(), noop_security, .spec_random, .{});
+        if (with_judge) Judge.a = d_a;
+        const factory_a = try DomainParticipantFactoryImpl.init(alloc, t_a.transport(), Judge.discovery(d_a, with_judge), noop_security, .spec_random, .{});
         errdefer factory_a.deinit();
         const dp_a = factory_a.toDDSFactory().create_participant(test_domain.get(), .{}, null, 0);
 
@@ -58,7 +69,7 @@ const Fixture = struct {
         errdefer t_b.deinit();
         const d_b = try delivery.newDiscovery();
         errdefer d_b.deinit();
-        const factory_b = try DomainParticipantFactoryImpl.init(alloc, t_b.transport(), d_b.toDiscovery(), noop_security, .spec_random, b_config);
+        const factory_b = try DomainParticipantFactoryImpl.init(alloc, t_b.transport(), Judge.discovery(d_b, with_judge), noop_security, .spec_random, b_config);
         errdefer factory_b.deinit();
         const dp_b = factory_b.toDDSFactory().create_participant(test_domain.get(), b_qos, null, 0);
         mr.settle();
@@ -93,6 +104,29 @@ const Fixture = struct {
         std.heap.page_allocator.destroy(self.mr);
     }
 
+    /// `p` hears that the types of `dp_a`'s endpoints were judged: it
+    /// decides their pairs again.
+    fn judged(self: *Fixture, p: DDS.DomainParticipant) void {
+        const a: *zzdds.dcps.DomainParticipantImpl = @ptrCast(@alignCast(self.dp_a.ptr));
+        const impl: *zzdds.dcps.DomainParticipantImpl = @ptrCast(@alignCast(p.ptr));
+        impl.disc_callbacks.on_types_judged.?(impl.disc_callbacks.ctx, a.guid.prefix);
+        self.mr.settle();
+    }
+
+    /// A DataWriter and a DataReader of the reliability kinds given on
+    /// `dp`'s Topic of `type_name`.
+    fn endpointsOn(self: *Fixture, dp: DDS.DomainParticipant, type_name: [:0]const u8, writer: DDS.ReliabilityQosPolicyKind, reader: DDS.ReliabilityQosPolicyKind) BEndpoints {
+        const topic = dp.create_topic(TOPIC, type_name, .{}, null, 0);
+        var wq = DDS.DataWriterQos{};
+        wq.reliability.kind = writer;
+        const dw = dp.create_publisher(.{}, null, 0).create_datawriter(topic, wq, null, 0);
+        var rq = DDS.DataReaderQos{};
+        rq.reliability.kind = reader;
+        const dr = dp.create_subscriber(.{}, null, 0).create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic.ptr))).toTopicDescription(), rq, null, 0);
+        self.mr.settle();
+        return .{ .topic = topic, .dw = dw, .dr = dr };
+    }
+
     /// A DataWriter and a DataReader on `dp_a`'s Topic of `type_name`.
     fn endpointsOfType(self: *Fixture, type_name: [:0]const u8) DDS.Topic {
         const topic = self.dp_a.create_topic(TOPIC, type_name, .{}, null, 0);
@@ -102,6 +136,39 @@ const Fixture = struct {
         _ = sub_.create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic.ptr))).toTopicDescription(), .{}, null, 0);
         self.mr.settle();
         return topic;
+    }
+};
+
+/// Answers the type checks of a Fixture's participants, in place of a
+/// TypeLookup service, which in-process discovery doesn't have: null waits.
+const Judge = struct {
+    const Judgement = zzdds.discovery.TypeJudgement;
+    var a: ?*zzdds.intraprocess.DirectDiscovery = null;
+    var answer_a: ?Judgement = null;
+    var answer_b: ?Judgement = null;
+    /// How often `dp_b` asked.
+    var asked_b: u32 = 0;
+    var vtable: zzdds.discovery.Discovery.Vtable = undefined;
+
+    fn reset() void {
+        a = null;
+        answer_a = null;
+        answer_b = null;
+        asked_b = 0;
+    }
+
+    fn discovery(d: *zzdds.intraprocess.DirectDiscovery, with_judge: bool) zzdds.discovery.Discovery {
+        const plain = d.toDiscovery();
+        if (!with_judge) return plain;
+        vtable = plain.vtable.*;
+        vtable.type_judgement = judgement;
+        return .{ .ctx = plain.ctx, .vtable = &vtable };
+    }
+
+    fn judgement(ctx: *anyopaque, _: *const zzdds.discovery.TypeQuery) ?Judgement {
+        if (a != null and ctx == @as(*anyopaque, @ptrCast(a.?))) return answer_a;
+        asked_b += 1;
+        return answer_b;
     }
 };
 
@@ -383,6 +450,169 @@ fn checkPolicies(type_lookup: bool) !void {
         try testing.expectEqual(matched, publicationsMatched(dw_b));
         try testing.expectEqual(inconsistent, statusOf(topic_b).total_count);
     }
+}
+
+/// Whether the library matches on types fetched with TypeLookup, which the
+/// Judge stands in for.
+fn typeLookupBuilt() bool {
+    return (zzdds.config.XTypesConfig{}).typeLookup() catch unreachable;
+}
+
+test "a pair matched by type name waits, unmatched, once a type registered gives it identifiers to compare, and matches again once they're found assignable" {
+    if (!typeLookupBuilt()) return error.SkipZigTest;
+    var fx = try Fixture.initJudged(testing.allocator);
+    defer fx.deinit();
+    const one = try metadata(1);
+    defer one.deinit(testing.allocator);
+    const two = try metadata(2);
+    defer two.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeB", one.type_information, one.type_objects);
+    const b = fx.endpointsOn(fx.dp_b, "TypeB", .BEST_EFFORT_RELIABILITY_QOS, .BEST_EFFORT_RELIABILITY_QOS);
+    _ = fx.endpointsOfType("TypeB");
+    // dp_b has no type information of its own: type names decide.
+    try testing.expectEqual(@as(i32, 1), publicationsMatched(b.dw));
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(b.dr));
+
+    // Its own now differs from dp_a's: both pairs wait, and nothing passes.
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", two.type_information, two.type_objects);
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 0), publicationsMatched(b.dw));
+    try testing.expectEqual(@as(i32, 0), subscriptionsMatched(b.dr));
+
+    Judge.answer_b = .assignable;
+    fx.judged(fx.dp_b);
+    try testing.expectEqual(@as(i32, 1), publicationsMatched(b.dw));
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(b.dr));
+    try testing.expectEqual(@as(i32, 0), statusOf(b.topic).total_count);
+}
+
+test "a waiting pair's incompatible QoS counts while it waits, and not again once its types are found assignable" {
+    try checkWaitingQos(.remote_first);
+    try checkWaitingQos(.local_first);
+}
+
+/// dp_b's best-effort writer and reliable reader against dp_a's, of types
+/// to compare, discovered before dp_b's endpoints or after them.
+fn checkWaitingQos(order: enum { remote_first, local_first }) !void {
+    if (!typeLookupBuilt()) return error.SkipZigTest;
+    var fx = try Fixture.initJudged(testing.allocator);
+    defer fx.deinit();
+    const one = try metadata(1);
+    defer one.deinit(testing.allocator);
+    const two = try metadata(2);
+    defer two.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeB", one.type_information, one.type_objects);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", two.type_information, two.type_objects);
+    var b: BEndpoints = undefined;
+    if (order == .local_first) b = fx.endpointsOn(fx.dp_b, "TypeB", .BEST_EFFORT_RELIABILITY_QOS, .RELIABLE_RELIABILITY_QOS);
+    _ = fx.endpointsOn(fx.dp_a, "TypeB", .BEST_EFFORT_RELIABILITY_QOS, .RELIABLE_RELIABILITY_QOS);
+    if (order == .remote_first) b = fx.endpointsOn(fx.dp_b, "TypeB", .BEST_EFFORT_RELIABILITY_QOS, .RELIABLE_RELIABILITY_QOS);
+    errdefer std.debug.print("{s}\n", .{@tagName(order)});
+    try testing.expectEqual(@as(i32, 1), try offeredIncompatibleCount(b.dw));
+    try testing.expectEqual(@as(i32, 1), try requestedIncompatibleCount(b.dr));
+
+    Judge.answer_b = .assignable;
+    fx.judged(fx.dp_b);
+    try testing.expectEqual(@as(i32, 1), try offeredIncompatibleCount(b.dw));
+    try testing.expectEqual(@as(i32, 1), try requestedIncompatibleCount(b.dr));
+    try testing.expectEqual(@as(i32, 0), publicationsMatched(b.dw));
+    try testing.expectEqual(@as(i32, 0), subscriptionsMatched(b.dr));
+}
+
+test "a pair of differently named types counts its incompatible QoS once a type registered makes it consistent" {
+    if (!typeLookupBuilt()) return error.SkipZigTest;
+    var fx = try Fixture.initJudged(testing.allocator);
+    defer fx.deinit();
+    const one = try metadata(1);
+    defer one.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeA", one.type_information, one.type_objects);
+    const b = fx.endpointsOn(fx.dp_b, "TypeB", .BEST_EFFORT_RELIABILITY_QOS, .RELIABLE_RELIABILITY_QOS);
+    _ = fx.endpointsOn(fx.dp_a, "TypeA", .BEST_EFFORT_RELIABILITY_QOS, .RELIABLE_RELIABILITY_QOS);
+    // Inconsistent, by type name: their QoS isn't checked.
+    try testing.expectEqual(@as(i32, 2), statusOf(b.topic).total_count);
+    try testing.expectEqual(@as(i32, 0), try offeredIncompatibleCount(b.dw));
+    try testing.expectEqual(@as(i32, 0), try requestedIncompatibleCount(b.dr));
+
+    // One identifier: consistent, and their QoS is checked.
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", one.type_information, one.type_objects);
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 1), try offeredIncompatibleCount(b.dw));
+    try testing.expectEqual(@as(i32, 1), try requestedIncompatibleCount(b.dr));
+}
+
+test "a type check's answer is kept with the endpoint's record, and not asked for again" {
+    if (!typeLookupBuilt()) return error.SkipZigTest;
+    var fx = try Fixture.initJudged(testing.allocator);
+    defer fx.deinit();
+    const one = try metadata(1);
+    defer one.deinit(testing.allocator);
+    const two = try metadata(2);
+    defer two.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeB", one.type_information, one.type_objects);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", two.type_information, two.type_objects);
+    Judge.answer_b = .assignable;
+    const b = fx.endpointsOn(fx.dp_b, "TypeB", .BEST_EFFORT_RELIABILITY_QOS, .BEST_EFFORT_RELIABILITY_QOS);
+    _ = fx.endpointsOfType("TypeB");
+    try testing.expectEqual(@as(i32, 1), publicationsMatched(b.dw));
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(b.dr));
+    const asked = Judge.asked_b;
+
+    // The service no longer has the answer (it keeps a bounded number):
+    // decided again, the pairs keep theirs.
+    Judge.answer_b = null;
+    fx.judged(fx.dp_b);
+    try testing.expectEqual(asked, Judge.asked_b);
+    try testing.expectEqual(@as(i32, 1), publicationsMatched(b.dw));
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(b.dr));
+}
+
+test "a Topic created again counts what its predecessor counted, once found inconsistent with it" {
+    if (!typeLookupBuilt()) return error.SkipZigTest;
+    var fx = try Fixture.initJudged(testing.allocator);
+    defer fx.deinit();
+    const one = try metadata(1);
+    defer one.deinit(testing.allocator);
+    const two = try metadata(2);
+    defer two.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeA", one.type_information, one.type_objects);
+    _ = fx.endpointsOfType("TypeA");
+    const first = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 2), statusOf(first).total_count);
+    try testing.expectEqual(DDS.RETCODE_OK, fx.dp_b.vtable.delete_topic(fx.dp_b.ptr, first));
+
+    // Of their type name, with no type information of its own: consistent.
+    const again = fx.dp_b.create_topic(TOPIC, "TypeA", .{}, null, 0);
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 0), statusOf(again).total_count);
+    // Its type registered, compared with theirs, isn't assignable.
+    Judge.answer_b = .not_assignable;
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeA", two.type_information, two.type_objects);
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 2), statusOf(again).total_count);
+}
+
+/// Metadata whose minimal identifier is the `n`th test hash.
+fn metadata(n: u8) !zzdds.xtypes.metadata.TestMetadata {
+    const md = zzdds.xtypes.metadata;
+    const wire = zzdds.xtypes.wire;
+    return md.TestMetadata.build(testing.allocator, &.{.{ .key = md.testHash(wire.EK_MINIMAL, n), .object = "minimal" }}, &.{.{ .key = md.testHash(wire.EK_COMPLETE, n), .object = "complete" }});
+}
+
+const BEndpoints = struct { topic: DDS.Topic, dw: DDS.DataWriter, dr: DDS.DataReader };
+
+fn offeredIncompatibleCount(dw: DDS.DataWriter) !i32 {
+    var st: DDS.OfferedIncompatibleQosStatus = .{};
+    defer st.policies.deinit(testing.allocator);
+    try testing.expectEqual(DDS.RETCODE_OK, dw.vtable.get_offered_incompatible_qos_status(dw.ptr, &st));
+    return st.total_count;
+}
+
+fn requestedIncompatibleCount(dr: DDS.DataReader) !i32 {
+    var st: DDS.RequestedIncompatibleQosStatus = .{};
+    defer st.policies.deinit(testing.allocator);
+    try testing.expectEqual(DDS.RETCODE_OK, dr.vtable.get_requested_incompatible_qos_status(dr.ptr, &st));
+    return st.total_count;
 }
 
 /// A remote reader on TOPIC, discovered by `p`.

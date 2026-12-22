@@ -54,7 +54,15 @@ const CapturingDisc = struct {
         .retract_reader = noopGuid,
         .deinit = noop,
         .wlp_tick = noopWlpTick,
+        .type_judgement = judgement,
     };
+
+    /// Each type check's answer, in place of a TypeLookup service: null
+    /// waits.
+    var answer: ?iface.TypeJudgement = null;
+    fn judgement(_: *anyopaque, _: *const iface.TypeQuery) ?iface.TypeJudgement {
+        return answer;
+    }
 
     fn start(_: *anyopaque, _: *const iface.ParticipantAnnouncement, _: *const Callbacks) anyerror!void {}
     fn noop(_: *anyopaque) void {}
@@ -197,11 +205,12 @@ const Harness = struct {
     }
 
     fn announceWriter(h: *Harness, writer: Guid, topic_name: []const u8) void {
-        h.announceWriterWith(writer, topic_name, 0);
+        h.announceWriterWith(writer, topic_name, 0, &.{});
     }
 
-    /// durability_kind: 0 = VOLATILE, 1 = TRANSIENT_LOCAL.
-    fn announceWriterWith(h: *Harness, writer: Guid, topic_name: []const u8, durability_kind: u8) void {
+    /// durability_kind: 0 = VOLATILE, 1 = TRANSIENT_LOCAL. Its type, "T",
+    /// has `type_information`, if not empty.
+    fn announceWriterWith(h: *Harness, writer: Guid, topic_name: []const u8, durability_kind: u8, type_information: []const u8) void {
         var repr = [_]i16{2};
         var q = iface.DiscoveredWriterData{
             .reliability = .{ .kind = 2, .max_blocking_time = .{} },
@@ -217,7 +226,7 @@ const Harness = struct {
             .qos = &q,
             .unicast_locators = &.{},
             .multicast_locators = &.{},
-            .type_object = &.{},
+            .type_object = type_information,
         };
         h.dp_impl.disc_callbacks.on_writer_discovered(h.dp_impl.disc_callbacks.ctx, &data);
     }
@@ -357,7 +366,7 @@ test "a historical-data wait satisfied by history held before the match finds it
     try h.inject(w, eidBytes(r.guid.entity_id), &.{ 1, 2, 3 });
     try testing.expectEqual(3 * PAYLOAD.len, h.held());
 
-    h.announceWriterWith(w, "Held", 1);
+    h.announceWriterWith(w, "Held", 1, &.{});
     // No HEARTBEAT yet: the reader doesn't know how much history there is.
     try testing.expectEqual(DDS.RETCODE_TIMEOUT, dr.vtable.wait_for_historical_data(dr.ptr, &.{ .sec = 0, .nanosec = 0 }));
 
@@ -375,6 +384,38 @@ test "nothing is held from a writer once discovery has matched it, whether or no
     const w = writerGuid(0x52, 1);
     h.announceWriter(w, "Elsewhere");
     try h.inject(w, ANY_READER, &.{1});
+    try testing.expectEqual(@as(usize, 0), h.held());
+}
+
+test "a reader that starts waiting on a writer's type holds what the writer sends meanwhile, and takes it once their types are found assignable" {
+    if (!((zzdds.config.XTypesConfig{}).typeLookup() catch unreachable)) return error.SkipZigTest;
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    CapturingDisc.answer = null;
+    defer CapturingDisc.answer = null;
+    const md = zzdds.xtypes.metadata;
+    const wire = zzdds.xtypes.wire;
+    const theirs = try md.TestMetadata.build(testing.allocator, &.{.{ .key = md.testHash(wire.EK_MINIMAL, 1), .object = "theirs" }}, &.{.{ .key = md.testHash(wire.EK_COMPLETE, 1), .object = "theirs complete" }});
+    defer theirs.deinit(testing.allocator);
+    const ours = try md.TestMetadata.build(testing.allocator, &.{.{ .key = md.testHash(wire.EK_MINIMAL, 2), .object = "ours" }}, &.{.{ .key = md.testHash(wire.EK_COMPLETE, 2), .object = "ours complete" }});
+    defer ours.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(h.dp, "T", ours.type_information, ours.type_objects);
+
+    // Discovered before any reader, the writer is settled.
+    const w = writerGuid(0x58, 1);
+    h.announceWriterWith(w, "Held", 0, theirs.type_information);
+    // A reader that waits for their types to be compared: what the writer
+    // sends meanwhile is held for it.
+    const r = h.reader("Held", .BEST_EFFORT_RELIABILITY_QOS);
+    try h.inject(w, ANY_READER, &.{1});
+    try testing.expectEqual(PAYLOAD.len, h.held());
+    try testing.expectEqual(@as(usize, 0), delivered(r));
+
+    CapturingDisc.answer = .assignable;
+    h.dp_impl.disc_callbacks.on_types_judged.?(h.dp_impl.disc_callbacks.ctx, w.prefix);
+    h.settle();
+    try testing.expectEqual(@as(usize, 1), delivered(r));
     try testing.expectEqual(@as(usize, 0), h.held());
 }
 

@@ -20,9 +20,12 @@
 //! the cache has. Fetched TypeObjects are checked against their identifiers
 //! and cached (`xtypes.remote_types`) while a participant that sent them
 //! remains. A request without a reply is sent again, with backoff, while the
-//! participant remains. Once the remote type is whole, it is compared with
-//! the local one, the answer kept while the participant remains, and the
-//! participant's `on_types_judged` told. A peer that doesn't announce a
+//! participant remains; so that one that never answers can't hold up the
+//! others, few of a participant's types wait at once (`max_wants_per_peer`),
+//! and a type refused for want of room is asked for again once there is
+//! some. Once the remote type is whole, it is compared with the local one,
+//! the answer kept while the participant remains, and the participant's
+//! `on_types_judged` told. A peer that doesn't announce a
 //! server is never asked: its types are unresolved.
 //!
 //! Builtin-endpoint matching and dispatch reuse BuiltinPair; the endpoints
@@ -78,6 +81,9 @@ pub const request_depth = 64;
 pub const cache_size: usize = 4 << 20;
 /// The most remote types waiting to be fetched.
 pub const max_wants = 256;
+/// The most of them from one participant, so that one which never answers
+/// can't keep the others' types from being fetched.
+pub const max_wants_per_peer = 16;
 /// The wait for a reply before the first resend; it doubles each time, up
 /// to `max_retry_ns`.
 pub const first_retry_ns: i64 = std.time.ns_per_s;
@@ -186,8 +192,12 @@ pub const TypeLookupEndpoints = struct {
     wants: std.ArrayList(Want) = .empty,
     /// Answers, oldest first.
     decided: std.ArrayList(Decided) = .empty,
-    /// The participants whose types were judged since `step` last told.
+    /// The participants whose types were judged since `step` last told,
+    /// and those refused for want of room since room was made.
     judged_peers: std.ArrayList(GuidPrefix) = .empty,
+    /// Participants with a type not fetched for want of room: told, as if
+    /// judged, once a wanted type leaves, so that it is asked for again.
+    refused: std.ArrayList(GuidPrefix) = .empty,
     /// The participant's, from `start`: told of judged types.
     callbacks: ?*const iface.Callbacks = null,
     pending: std.ArrayList(Pending) = .empty,
@@ -218,6 +228,7 @@ pub const TypeLookupEndpoints = struct {
         self.wants.deinit(self.alloc);
         self.decided.deinit(self.alloc);
         self.judged_peers.deinit(self.alloc);
+        self.refused.deinit(self.alloc);
         for (self.pending.items) |p| self.alloc.free(p.keys);
         self.pending.deinit(self.alloc);
         self.servers.deinit(self.alloc);
@@ -326,7 +337,15 @@ pub const TypeLookupEndpoints = struct {
         self.requests.unmatchRemote(prefix);
         self.replies.unmatchRemote(prefix);
         self.mu.lock();
-        defer self.mu.unlock();
+        const tell = self.forgetLocked(prefix);
+        self.mu.unlock();
+        if (tell) self.kick();
+    }
+
+    /// Forgets what the client knows of `prefix`'s types. Returns whether a
+    /// refused participant is now to be told (see `refused`).
+    fn forgetLocked(self: *Self, prefix: GuidPrefix) bool {
+        const wanted = self.wants.items.len;
         if (self.serverIndexLocked(prefix)) |i| _ = self.servers.swapRemove(i);
         var i: usize = 0;
         while (i < self.pending.items.len) {
@@ -349,6 +368,31 @@ pub const TypeLookupEndpoints = struct {
             if (self.decided.items[i].prefix.eql(prefix)) _ = self.decided.orderedRemove(i) else i += 1;
         }
         self.cache.dropSupplier(prefix.bytes);
+        removePrefix(&self.refused, prefix);
+        return self.makeRoomLocked(wanted);
+    }
+
+    /// Tells the participants refused for want of room, once `wanted` types
+    /// were wanted and fewer are. Returns whether there were any.
+    fn makeRoomLocked(self: *Self, wanted: usize) bool {
+        if (self.wants.items.len >= wanted or self.refused.items.len == 0) return false;
+        for (self.refused.items) |p| self.noteJudgedLocked(p);
+        self.refused.clearRetainingCapacity();
+        return true;
+    }
+
+    fn noteJudgedLocked(self: *Self, prefix: GuidPrefix) void {
+        for (self.judged_peers.items) |p| {
+            if (p.eql(prefix)) return;
+        }
+        self.judged_peers.append(self.alloc, prefix) catch {};
+    }
+
+    fn removePrefix(list: *std.ArrayList(GuidPrefix), prefix: GuidPrefix) void {
+        for (list.items, 0..) |p, i| if (p.eql(prefix)) {
+            _ = list.swapRemove(i);
+            return;
+        };
     }
 
     fn serverIndexLocked(self: *Self, prefix: GuidPrefix) ?usize {
@@ -448,8 +492,15 @@ pub const TypeLookupEndpoints = struct {
             for (self.wants.items) |w| {
                 if (w.prefix.eql(prefix) and w.root.eql(root) and w.local.eql(q.local) and w.is_writer == q.is_writer and std.meta.eql(w.consistency, q.consistency)) return null;
             }
-            if (self.wants.items.len == max_wants) {
+            var of_peer: usize = 0;
+            for (self.wants.items) |w| {
+                if (w.prefix.eql(prefix)) of_peer += 1;
+            }
+            if (self.wants.items.len == max_wants or of_peer == max_wants_per_peer) {
                 log.xtypes.info("type lookup: too many types waiting; type '{s}' of remote {s} not fetched yet", .{ q.type_name, kindName(q.is_writer) });
+                for (self.refused.items) |p| {
+                    if (p.eql(prefix)) break;
+                } else self.refused.append(self.alloc, prefix) catch {};
                 return null;
             }
             const listed = (xtypes.metadata.minimalDependencies(self.alloc, q.type_information) catch null) orelse &.{};
@@ -553,6 +604,8 @@ pub const TypeLookupEndpoints = struct {
     /// Compares each wanted type that is whole, and asks for what the others
     /// miss that isn't already asked for.
     fn advanceLocked(self: *Self, now_ns: i64, sends: *std.ArrayList(Send)) void {
+        const wanted = self.wants.items.len;
+        defer _ = self.makeRoomLocked(wanted);
         const registry = self.registry orelse return;
         const chain: remote_types.Chain = .{ .sources = &.{ self.cache.source(), registry.source() } };
         var missing: std.ArrayList(TypeKey) = .empty;
@@ -727,9 +780,7 @@ pub const TypeLookupEndpoints = struct {
             .consistency = w.consistency,
             .judgement = j,
         }) catch {};
-        for (self.judged_peers.items) |p| {
-            if (p.eql(w.prefix)) break;
-        } else self.judged_peers.append(self.alloc, w.prefix) catch {};
+        self.noteJudgedLocked(w.prefix);
     }
 
     fn kindName(is_writer: bool) []const u8 {
@@ -1176,14 +1227,15 @@ const TestPair = struct {
     b: *TypeLookupEndpoints,
     sent_a: i64 = 1,
     sent_b: i64 = 1,
-    /// `a`'s callbacks, and how often it told of judged types.
+    /// `a`'s callbacks, and how often it told of judged types: `b`'s, and
+    /// other participants'.
     told: iface.Callbacks = undefined,
     judged_told: usize = 0,
+    others_told: usize = 0,
 
     fn onTypesJudged(ctx: *anyopaque, prefix: GuidPrefix) void {
         const self: *TestPair = @ptrCast(@alignCast(ctx));
-        std.debug.assert(prefix.eql(.{ .bytes = @splat(2) }));
-        self.judged_told += 1;
+        if (prefix.eql(.{ .bytes = @splat(2) })) self.judged_told += 1 else self.others_told += 1;
     }
 
     /// `a`, the client, and `b`, the server, have discovered each other.
@@ -1231,8 +1283,13 @@ const TestPair = struct {
     }
 
     fn ask(self: *TestPair, name: []const u8, is_writer: bool, type_information: []const u8, consistency: iface.TypeConsistency) ?Judgement {
+        return self.askOf(2, name, is_writer, type_information, consistency);
+    }
+
+    /// As `ask`, for an endpoint of participant `peer`.
+    fn askOf(self: *TestPair, peer: u8, name: []const u8, is_writer: bool, type_information: []const u8, consistency: iface.TypeConsistency) ?Judgement {
         return self.a.judgement(&.{
-            .endpoint = .{ .prefix = .{ .bytes = @splat(2) }, .entity_id = EntityIds.tl_svc_req_writer },
+            .endpoint = .{ .prefix = .{ .bytes = @splat(peer) }, .entity_id = EntityIds.tl_svc_req_writer },
             .is_writer = is_writer,
             .type_name = name,
             .type_information = type_information,
@@ -1311,6 +1368,50 @@ test "a client fetches a peer's type and compares it with the local one" {
     TypeLookupEndpoints.onParticipantLost(p.a, .{ .bytes = @splat(2) });
     try testing.expectEqual(@as(usize, 0), p.a.cache.entries.count());
     try testing.expectEqual(@as(usize, 0), p.a.decided.items.len);
+}
+
+/// The `n`th of distinct policies: each is a comparison of its own.
+fn testPolicy(n: usize) iface.TypeConsistency {
+    return .{
+        .ignore_sequence_bounds = n & 1 != 0,
+        .ignore_string_bounds = n & 2 != 0,
+        .ignore_member_names = n & 4 != 0,
+        .prevent_type_widening = n & 8 != 0,
+        .force_type_validation = n & 16 != 0,
+    };
+}
+
+test "few of one participant's types wait at once, and one refused for want of room is asked for again once there is some" {
+    const alloc = testing.allocator;
+    var p: TestPair = undefined;
+    try p.init(alloc);
+    defer p.deinit();
+    try testRegister(alloc, &p.reg_a, "T", &.{long});
+    try testRegister(alloc, &p.reg_b, "T", &.{ long, long });
+    const info = p.reg_b.typeInformation("T").?;
+
+    // Participant 3, which never answers, can't take every place.
+    for (0..max_wants_per_peer + 1) |n| try testing.expectEqual(@as(?Judgement, null), p.askOf(3, "T", true, info, testPolicy(n)));
+    try testing.expectEqual(@as(usize, max_wants_per_peer), p.a.wants.items.len);
+    p.want("T", true);
+    try testing.expectEqual(@as(usize, max_wants_per_peer + 1), p.a.wants.items.len);
+
+    // The others take the rest; `b`'s next type waits for room.
+    var peer: u8 = 4;
+    while (p.a.wants.items.len < max_wants) : (peer += 1) {
+        for (0..max_wants_per_peer) |n| _ = p.askOf(peer, "T", true, info, testPolicy(n));
+    }
+    try testing.expectEqual(@as(?Judgement, null), p.ask("T", true, info, testPolicy(1)));
+    try testing.expectEqual(@as(usize, max_wants), p.a.wants.items.len);
+
+    // Theirs leave, unresolved: they serve none. `b` is told, as if judged,
+    // before its first type is, so that its next is asked for again.
+    p.exchange(0);
+    try testing.expectEqual(@as(usize, 1), p.a.wants.items.len);
+    try testing.expectEqual(@as(usize, 1), p.judged_told);
+    try testing.expectEqual(@as(usize, 0), p.a.refused.items.len);
+    try testing.expectEqual(@as(?Judgement, null), p.ask("T", true, info, testPolicy(1)));
+    try testing.expectEqual(@as(usize, 2), p.a.wants.items.len);
 }
 
 test "a request without a reply is sent again, with backoff, while its peer remains" {

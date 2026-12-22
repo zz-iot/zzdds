@@ -91,6 +91,10 @@ BuiltinEndpointSet and matched against peers' server endpoints as the server pai
   between attempts, while its peer remains: matching waits on it (section 3). A resend
   is the same request, with the same `SampleIdentity`, so a late reply to an earlier
   attempt still answers it.
+- **Room.** At most `max_wants` remote types wait to be fetched, and at most
+  `max_wants_per_peer` of one participant's, so a peer that never answers can't hold up
+  the others. A participant with a type refused for want of room is told, as if its types
+  were judged, once a waiting type leaves, so its pairs ask again.
 - **Peers without a server.** A peer whose BuiltinEndpointSet lacks the server bits is
   never asked: its types are unresolved.
 
@@ -157,15 +161,20 @@ invalid past either, so a peer's types can't exhaust the stack or the CPU.
     assignable match, as 1.3 says.
   - Otherwise (step 2), the type names must be equal, unless the reader forces type
     validation.
-- **A waiting pair is not matched.** Data from a remote writer whose pair waits is held, as
-  `settleWriterLocked` holds it while a writer's matches are made, until the pair is
-  decided or the data expires. When the client has judged types of a participant it tells
+- **A waiting pair is not matched.** A pair matched by type name until the local type was
+  registered is unmatched while it waits. Its QoS and partitions are still checked, so
+  incompatible QoS is reported while it waits, and only once. Data from a remote writer
+  whose pair waits is held, as `settleWriterLocked` holds it while a writer's matches are
+  made, until the pair is decided or the data expires. That holds for a reader created
+  after the writer was discovered too. When the client has judged types of a participant it tells
   discovery's `on_types_judged`. The participant then decides that participant's
   endpoints again, as their discovery did, from copies of their records (`rejudge`). It
   does the same for the endpoints on a Topic's name when the Topic's type is registered
   later.
 - **Answers are kept** per remote type, local type, direction and reader policy, while the
-  remote participant remains, at most `max_decided` of them. A request without a reply is
+  remote participant remains, at most `max_decided` of them. Each remote endpoint's record
+  keeps its own pairs' answer too (`TypeAnswer`), so an answer the client dropped isn't
+  fetched again, and deciding a pair again doesn't unmatch it. A request without a reply is
   sent again while the participant remains, with backoff up to 16 s. A remote type that
   can't be had is unresolved: its participant serves none, or it doesn't fit the cache,
   or it is still incomplete after `max_rounds` requests. Its pairs wait and never match.
@@ -179,8 +188,8 @@ invalid past either, so a peer's types can't exhaust the stack or the CPU.
   its readers share one policy, so every pair a remote endpoint forms on the Topic gets
   the same verdict. Counting each endpoint once, not each pair, follows DDS 1.4 §2.2.4.1,
   which counts the inconsistent Topics discovered. zzdds discovers endpoints, not Topics,
-  as before. A Topic created later counts the endpoints discovered already. Pairs that
-  wait aren't counted.
+  as before. A Topic created later counts the endpoints discovered already, whatever a
+  deleted Topic of its name counted. Pairs that wait aren't counted.
 - **In-process discovery** has no TypeLookup client, so pairs of differing identifiers
   wait there.
 - **Without the TypeLookup service**, a participant can't compare types, so a pair whose

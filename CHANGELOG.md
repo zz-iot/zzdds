@@ -16,8 +16,10 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   - Otherwise the remote type is fetched with TypeLookup. The pair matches if the reader's
     type is assignable from the writer's, so differently named types can match.
   - While the remote type is fetched, the pair waits, unmatched, and a remote writer's
-    data is held for it. A type that can't be fetched leaves the pair waiting, with no
-    fallback to type names. Requests are resent while the participant remains.
+    data is held for it. Incompatible QoS is still reported. A type that can't be fetched
+    leaves the pair waiting, with no fallback to type names. Requests are resent while
+    the participant remains, and a participant that never answers can't hold up the
+    fetching of others' types.
   - Without type information on both sides, type names decide, as before.
   - Readers announce `PID_TYPE_CONSISTENCY` at the 1.3 defaults (ALLOW_TYPE_COERCION,
     sequence and string bounds ignored), and remote readers' policies are honored.

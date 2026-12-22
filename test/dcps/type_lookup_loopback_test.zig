@@ -109,7 +109,7 @@ test "a type whose reply is fragmented arrives whole" {
     try fetchBothWays(72, 73, &many);
 }
 
-test "a type registered after its endpoints matched by type name is compared, and they stay matched" {
+test "a type registered after its endpoints matched by type name is compared: they're unmatched meanwhile, and match again" {
     var a = try Side.init(74);
     defer a.deinit();
     var b = try Side.init(75);
@@ -133,15 +133,13 @@ test "a type registered after its endpoints matched by type name is compared, an
     var ja: [4]Judgement = undefined;
     try testing.expectEqual(@as(usize, 0), a.judged(&ja));
 
-    // Registered, A's T is compared with B's: the reader still reads it.
+    // Registered, A's T differs from B's: nothing passes until it is
+    // compared with it. The reader reads it, and matches it again.
     try zzdds.registerTypeMetadata(a.dp, "T", md_a.type_information, md_a.type_objects);
-    while (a.judged(&ja) == 0) {
-        if (time_mod.nanoTimestamp() > deadline) return error.NeverCompared;
-        time_mod.sleepNs(20 * std.time.ns_per_ms);
-    }
+    try testing.expectEqual(@as(i32, 0), subscriptionsMatched(dr));
+    try waitMatchedTimes(dr, 1, 2, deadline);
     try testing.expectEqual(@as(usize, 1), a.judged(&ja));
     try testing.expectEqual(Judgement.assignable, ja[0]);
-    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(dr));
 }
 
 test "types that aren't assignable don't match, and each Topic counts the other's endpoint" {
@@ -266,7 +264,15 @@ fn inconsistentCount(topic: DDS.Topic) i32 {
 }
 
 fn waitMatched(dr: DDS.DataReader, n: i32, deadline: i64) !void {
-    while (subscriptionsMatched(dr) != n) {
+    return waitMatchedTimes(dr, n, null, deadline);
+}
+
+/// Until `dr` matches `n` writers, having matched `total` in all, if given.
+fn waitMatchedTimes(dr: DDS.DataReader, n: i32, total: ?i32, deadline: i64) !void {
+    while (true) {
+        var sm: DDS.SubscriptionMatchedStatus = .{};
+        std.debug.assert(dr.vtable.get_subscription_matched_status(dr.ptr, &sm) == DDS.RETCODE_OK);
+        if (sm.current_count == n and (total == null or sm.total_count == total.?)) return;
         if (time_mod.nanoTimestamp() > deadline) return error.NeverMatched;
         time_mod.sleepNs(20 * std.time.ns_per_ms);
     }
