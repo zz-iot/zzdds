@@ -1524,10 +1524,20 @@ pub const SedpEndpoints = struct {
         pl_uc: ?[]const Locator,
         pl_mc: ?[]const Locator,
     ) EffectiveLocators {
-        var uc = if (self.data_reachable) |dr|
-            iface.filterReachableLocatorsForData(self.alloc, ep_uc_raw, dr)
-        else
-            self.filterReachableLocators(ep_uc_raw, "endpoint unicast");
+        var uc = if (self.data_reachable) |dr| blk: {
+            var allow_loopback = true;
+            for (ep_uc_raw) |loc| {
+                if (iface.isIpLoopback(loc)) {
+                    var local_locs: std.ArrayListUnmanaged(Locator) = .empty;
+                    defer local_locs.deinit(self.alloc);
+                    if (self.transport.unicastLocators(&local_locs, self.alloc)) |_| {
+                        allow_loopback = iface.allowsPeerLoopback(ep_uc_raw, local_locs.items);
+                    } else |_| {}
+                    break;
+                }
+            }
+            break :blk iface.filterReachableLocatorsForDataWithLoopback(self.alloc, ep_uc_raw, dr, allow_loopback);
+        } else self.filterReachableLocators(ep_uc_raw, "endpoint unicast");
         var mc = if (self.data_reachable) |dr|
             iface.filterReachableLocatorsForData(self.alloc, ep_mc_raw, dr)
         else

@@ -1062,13 +1062,7 @@ pub const SpdpEndpoints = struct {
 
     fn filterKnownParticipantLocators(self: *Self, kp: *KnownParticipant) void {
         const old_meta_uc = kp.data.metatraffic_unicast_locators;
-        kp.data.metatraffic_unicast_locators = self.filterReachableLocators(old_meta_uc, "metatraffic unicast");
-        self.alloc.free(old_meta_uc);
-
         const old_meta_mc = kp.data.metatraffic_multicast_locators;
-        kp.data.metatraffic_multicast_locators = self.filterReachableLocators(old_meta_mc, "metatraffic multicast");
-        self.alloc.free(old_meta_mc);
-
         // Capture the raw (not yet discovery-filtered) default locators before
         // either filter pass runs. The data-transport pass needs to see locator
         // kinds discovery itself can't reach (e.g. TCP) — the discovery filter
@@ -1086,12 +1080,55 @@ pub const SpdpEndpoints = struct {
         const old_data_uc_for_data = kp.data.default_unicast_locators_for_data;
         const old_data_mc_for_data = kp.data.default_multicast_locators_for_data;
 
+        var allow_meta_loopback = true;
+        var allow_data_loopback = true;
+        const any_ip_loopback = blk: {
+            for (old_meta_uc) |loc| if (iface.isIpLoopback(loc)) break :blk true;
+            for (old_data_uc) |loc| if (iface.isIpLoopback(loc)) break :blk true;
+            break :blk false;
+        };
+        if (any_ip_loopback) {
+            var local_locs: std.ArrayListUnmanaged(Locator) = .empty;
+            defer local_locs.deinit(self.alloc);
+            if (self.transport.unicastLocators(&local_locs, self.alloc)) |_| {
+                allow_meta_loopback = iface.allowsPeerLoopback(old_meta_uc, local_locs.items);
+                // A participant known to be on a remote host from its metatraffic
+                // locators cannot be reached over loopback for user data either.
+                allow_data_loopback = allow_meta_loopback and iface.allowsPeerLoopback(old_data_uc, local_locs.items);
+            } else |_| {}
+        }
+
+        kp.data.metatraffic_unicast_locators = iface.filterReachableLocatorsWithLoopback(
+            self.alloc,
+            old_meta_uc,
+            self.transport,
+            "metatraffic unicast",
+            self,
+            allow_meta_loopback,
+        );
+        self.alloc.free(old_meta_uc);
+
+        kp.data.metatraffic_multicast_locators = self.filterReachableLocators(old_meta_mc, "metatraffic multicast");
+        self.alloc.free(old_meta_mc);
+
         if (self.data_reachable) |dr| {
-            kp.data.default_unicast_locators_for_data = iface.filterReachableLocatorsForData(self.alloc, old_data_uc, dr);
+            kp.data.default_unicast_locators_for_data = iface.filterReachableLocatorsForDataWithLoopback(
+                self.alloc,
+                old_data_uc,
+                dr,
+                allow_data_loopback,
+            );
             kp.data.default_multicast_locators_for_data = iface.filterReachableLocatorsForData(self.alloc, old_data_mc, dr);
         }
 
-        kp.data.default_unicast_locators = self.filterReachableLocators(old_data_uc, "default unicast");
+        kp.data.default_unicast_locators = iface.filterReachableLocatorsWithLoopback(
+            self.alloc,
+            old_data_uc,
+            self.transport,
+            "default unicast",
+            self,
+            allow_data_loopback,
+        );
         kp.data.default_multicast_locators = self.filterReachableLocators(old_data_mc, "default multicast");
 
         if (self.data_reachable == null) {
