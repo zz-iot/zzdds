@@ -806,10 +806,18 @@ pub fn isIpLoopback(loc: Locator) bool {
     };
 }
 
-/// Whether `loc` is a unicast, non-loopback IPv4/IPv6 locator (UDP or TCP).
-fn isNonLoopbackIp(loc: Locator) bool {
+/// Whether `loc` is a unicast, non-loopback IPv4 locator (UDP or TCP).
+fn isNonLoopbackV4(loc: Locator) bool {
     return switch (loc) {
-        .udp_v4, .tcp_v4, .udp_v6, .tcp_v6 => !isIpLoopback(loc) and !loc.isMulticast() and !loc.isInvalidOrReserved(),
+        .udp_v4, .tcp_v4 => !isIpLoopback(loc) and !loc.isMulticast() and !loc.isInvalidOrReserved(),
+        else => false,
+    };
+}
+
+/// Whether `loc` is a unicast, non-loopback IPv6 locator (UDP or TCP).
+fn isNonLoopbackV6(loc: Locator) bool {
+    return switch (loc) {
+        .udp_v6, .tcp_v6 => !isIpLoopback(loc) and !loc.isMulticast() and !loc.isInvalidOrReserved(),
         else => false,
     };
 }
@@ -856,41 +864,62 @@ fn sameIpAddr(a: Locator, b: Locator) bool {
 ///   - `peer_locators` has no non-loopback IP locators (loopback-only peer),
 ///   - `local_locators` has no non-loopback IP locators (e.g. loopback-only
 ///     host or mock/test transport), or
-///   - every non-loopback IP address in `peer_locators` also appears in
-///     `local_locators` (ignoring port and UDP/TCP kind). Requiring all peer
-///     non-loopback IPs to match prevents two different hosts that happen to
-///     share a common virtual/bridge address (e.g. Docker's `172.17.0.1`) from
+///   - there is at least one shared address family (IPv4 and/or IPv6) with
+///     non-loopback addresses on both sides, and within every shared family
+///     every non-loopback IP address in `peer_locators` also appears in
+///     `local_locators` (ignoring port and UDP/TCP kind). Comparing per shared
+///     family preserves same-host IPv4-only vs dual-stack peers while requiring
+///     all addresses in a shared family to match prevents two different hosts
+///     sharing a common bridge address (e.g. Docker's `172.17.0.1`) from
 ///     mistaking each other for the same host.
 pub fn allowsPeerLoopback(peer_locators: []const Locator, local_locators: []const Locator) bool {
-    var peer_has_non_loopback = false;
+    var peer_has_v4 = false;
+    var peer_has_v6 = false;
     for (peer_locators) |loc| {
-        if (isNonLoopbackIp(loc)) {
-            peer_has_non_loopback = true;
-            break;
-        }
+        if (isNonLoopbackV4(loc)) peer_has_v4 = true;
+        if (isNonLoopbackV6(loc)) peer_has_v6 = true;
     }
-    if (!peer_has_non_loopback) return true;
+    if (!peer_has_v4 and !peer_has_v6) return true;
 
-    var local_has_non_loopback = false;
+    var local_has_v4 = false;
+    var local_has_v6 = false;
     for (local_locators) |loc| {
-        if (isNonLoopbackIp(loc)) {
-            local_has_non_loopback = true;
-            break;
+        if (isNonLoopbackV4(loc)) local_has_v4 = true;
+        if (isNonLoopbackV6(loc)) local_has_v6 = true;
+    }
+    if (!local_has_v4 and !local_has_v6) return true;
+
+    const shared_v4 = peer_has_v4 and local_has_v4;
+    const shared_v6 = peer_has_v6 and local_has_v6;
+    if (!shared_v4 and !shared_v6) return false;
+
+    if (shared_v4) {
+        for (peer_locators) |peer_loc| {
+            if (!isNonLoopbackV4(peer_loc)) continue;
+            var matched_local = false;
+            for (local_locators) |local_loc| {
+                if (!isNonLoopbackV4(local_loc)) continue;
+                if (sameIpAddr(peer_loc, local_loc)) {
+                    matched_local = true;
+                    break;
+                }
+            }
+            if (!matched_local) return false;
         }
     }
-    if (!local_has_non_loopback) return true;
-
-    for (peer_locators) |peer_loc| {
-        if (!isNonLoopbackIp(peer_loc)) continue;
-        var matched_local = false;
-        for (local_locators) |local_loc| {
-            if (!isNonLoopbackIp(local_loc)) continue;
-            if (sameIpAddr(peer_loc, local_loc)) {
-                matched_local = true;
-                break;
+    if (shared_v6) {
+        for (peer_locators) |peer_loc| {
+            if (!isNonLoopbackV6(peer_loc)) continue;
+            var matched_local = false;
+            for (local_locators) |local_loc| {
+                if (!isNonLoopbackV6(local_loc)) continue;
+                if (sameIpAddr(peer_loc, local_loc)) {
+                    matched_local = true;
+                    break;
+                }
             }
+            if (!matched_local) return false;
         }
-        if (!matched_local) return false;
     }
     return true;
 }
@@ -1073,6 +1102,22 @@ test "allowsPeerLoopback distinguishes same-host, remote-host, and loopback-only
     // Same host where both peers advertise the exact same LAN + bridge set -> keep loopback.
     try std.testing.expect(allowsPeerLoopback(
         &.{ local_lan, docker_bridge, lo4 },
+        &.{ local_lan, docker_bridge, lo4 },
+    ));
+    // Same host: IPv4-only participant vs dual-stack participant -> shared IPv4 family
+    // matches completely, so loopback (including TCP-on-127.0.0.1) is preserved.
+    try std.testing.expect(allowsPeerLoopback(
+        &.{ local_lan, local_v6, lo4 },
+        &.{ local_lan, lo4 },
+    ));
+    try std.testing.expect(allowsPeerLoopback(
+        &.{ local_lan, lo4 },
+        &.{ local_lan, local_v6, lo4 },
+    ));
+    // Different hosts: IPv4-only local + dual-stack remote with shared bridge IP ->
+    // remote IPv4 LAN address still fails the shared IPv4 check -> strip loopback.
+    try std.testing.expect(!allowsPeerLoopback(
+        &.{ remote_lan, docker_bridge, remote_v6, lo4 },
         &.{ local_lan, docker_bridge, lo4 },
     ));
 }
