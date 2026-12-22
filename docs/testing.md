@@ -134,6 +134,11 @@ harness's `wait()` has run out of time gets every thread's stack printed to stde
 lldb on macOS or `ZZDDS_TEST_DEBUGGER`, `jstack` for Java) before it is killed. On Linux
 the debugger needs `kernel.yama.ptrace_scope=0`.
 
+The TSAN examples job enables the same stack dumps in
+`examples/scripts/run_tsan_pubsub_pair.py`. Each process gets its own timeout.
+The subscriber wait starts after the publisher finishes. A debugger can take up
+to 60 additional seconds per timeout. Look for `Begin stuck stacks` in the job log.
+
 `scripts/ci_net_diagnostics.py start|stop <dir>` records network snapshots, an
 `ip -ts monitor` change log and (with tcpdump and passwordless sudo) a UDP packet capture
 around a run. CI does both for the examples and integration jobs and uploads the results

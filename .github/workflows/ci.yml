@@ -745,6 +745,9 @@ jobs:
     # plus custom-allocator's own up-to-~40s-per-side internal poll timeout.
     timeout-minutes: 35
 
+    env:
+      ZZDDS_TEST_LOG_STUCK_STACKS: "1"
+
     steps:
       - name: Check out zzdds
         uses: actions/checkout@v7
@@ -773,6 +776,12 @@ jobs:
       # cover (e.g. cmake's own build-time compiler probes).
       - name: Reduce ASLR entropy for TSan
         run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      # Allow the sibling debugger to attach to an overdue example.
+      - name: Prepare timeout diagnostics
+        run: |
+          command -v gdb >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gdb || true; }
+          echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope || true
 
       - name: Build zzdds (C + C++ bindings, ThreadSanitizer)
         run: zig build -Dc-binding=true -Dcpp-binding=true -Dsanitize-thread=true install

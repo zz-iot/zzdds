@@ -1,5 +1,8 @@
 """Shared harness helpers (python -m unittest discover -s examples -p test_common.py)."""
+import contextlib
+import io
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -9,6 +12,7 @@ from unittest.mock import patch
 
 import _common
 from _common import LiveProcess, executable_path
+from scripts import run_tsan_pubsub_pair as tsan
 
 
 class ExecutablePathTests(unittest.TestCase):
@@ -118,6 +122,47 @@ class StuckStackTests(unittest.TestCase):
             proc.wait(30)
             proc.stop()
             self.assertEqual(dump.call_count, 0)
+
+
+class TsanPairTests(unittest.TestCase):
+    def run_pair(self, sub, pub, timeout, enabled=True):
+        children = {}
+        popen = subprocess.Popen
+        dumps = []
+
+        def start(cmd, **kwargs):
+            proc = popen(cmd, **kwargs)
+            children[proc.pid] = proc
+            return proc
+
+        def capture(pid, cmd):
+            self.assertIsNone(children[pid].poll())
+            self.assertEqual(cmd, children[pid].args)
+            dumps.append(cmd)
+
+        env = {_common.STUCK_STACKS_ENV: "1" if enabled else "0"}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env), \
+                patch("subprocess.Popen", side_effect=start), patch("_common.dump_stacks", capture), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = tsan.run_pair(sub, pub, Path(tmp) / "sub", Path(tmp) / "pub",
+                               "received", "sent", 0, timeout, dict(os.environ))
+        self.assertEqual(len(children), 2)
+        for proc in children.values():
+            self.assertIsNotNone(proc.returncode)
+        return rc, dumps
+
+    def test_both_timeouts_dump_live_processes_in_wait_order(self):
+        sub, pub = SLEEPER + ["sub"], SLEEPER + ["pub"]
+        self.assertEqual(self.run_pair(sub, pub, 0.1), (1, [pub, sub]))
+
+    def test_disabled_timeouts_still_reap_both_children(self):
+        self.assertEqual(self.run_pair(SLEEPER, SLEEPER, 0.1, enabled=False), (1, []))
+
+    def test_completed_pair_needs_both_markers_and_no_dump(self):
+        sub = [sys.executable, "-c", "print('received')"]
+        pub = [sys.executable, "-c", "print('sent')"]
+        self.assertEqual(self.run_pair(sub, pub, 30), (0, []))
+        self.assertEqual(self.run_pair(sub, sub, 30), (1, []))
 
 
 class OverdueTests(unittest.TestCase):
