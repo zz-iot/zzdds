@@ -133,10 +133,10 @@ test "a type registered after its endpoints matched by type name is compared: th
     var ja: [4]Judgement = undefined;
     try testing.expectEqual(@as(usize, 0), a.judged(&ja));
 
-    // Registered, A's T differs from B's: nothing passes until it is
-    // compared with it. The reader reads it, and matches it again.
+    // Registered, A's T differs from B's: the pair is unmatched until it is
+    // compared, which may already be done. The reader reads it, and matches
+    // it again: a second match.
     try zzdds.registerTypeMetadata(a.dp, "T", md_a.type_information, md_a.type_objects);
-    try testing.expectEqual(@as(i32, 0), subscriptionsMatched(dr));
     try waitMatchedTimes(dr, 1, 2, deadline);
     try testing.expectEqual(@as(usize, 1), a.judged(&ja));
     try testing.expectEqual(Judgement.assignable, ja[0]);
