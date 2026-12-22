@@ -107,6 +107,10 @@ const FactoryOwner = struct {
     /// config at construction (see createFactory), independently overridable
     /// per-factory via set_default_participant_config from there on.
     default_config: ZZDDS.DomainParticipantConfig = .{},
+    // Zig treats error logs as test failures. Capture expected configuration
+    // failures only for the factory under test.
+    test_config_error: if (builtin.is_test) ?*?anyerror else void = if (builtin.is_test) null else {},
+
     /// One box for the whole object, shared across both interface views
     /// (ZZDDS.DomainParticipantFactory via `factory_vtable`,
     /// DDS.DomainParticipantFactory via `dds_factory_vtable`) — see `views`
@@ -238,6 +242,15 @@ const FactoryOwner = struct {
         const r = self.selected_runtime orelse return null;
         r.runtime().retainOwner();
         return r.runtime();
+    }
+
+    fn configFailure(self: *FactoryOwner, comptime message: []const u8, err: anyerror) DDS.DomainParticipant {
+        if (builtin.is_test) if (self.test_config_error) |out| {
+            out.* = err;
+            return nil.nil_participant;
+        };
+        std.log.err(message ++ ": {}", .{err});
+        return nil.nil_participant;
     }
 
     fn destroy(ctx: *anyopaque) void {
@@ -1701,8 +1714,7 @@ fn factoryCreateParticipant(
     owner.mu.lock();
     var cfg_snap = owner.default_config.clone(owner.alloc) catch |err| {
         owner.mu.unlock();
-        std.log.err("create_participant: default_config clone failed: {}", .{err});
-        return nil.nil_participant;
+        return owner.configFailure("create_participant: default_config clone failed", err);
     };
     owner.mu.unlock();
     // toRuntimeConfig dupes whatever it needs into its own runtime_config; this
@@ -1710,8 +1722,7 @@ fn factoryCreateParticipant(
     defer cfg_snap.deinit(owner.alloc);
 
     const runtime_config = config_generated.toRuntimeConfig(owner.alloc, &cfg_snap) catch |err| {
-        std.log.err("create_participant: config conversion failed: {}", .{err});
-        return nil.nil_participant;
+        return owner.configFailure("create_participant: config conversion failed", err);
     };
     listener_given = false;
     return owner.createParticipant(domain_id, qos, a_listener, mask, runtime_config, owner.alloc) catch |err| {
@@ -1739,8 +1750,7 @@ fn factoryCreateParticipantEx(
     defer owner.lifetime.release(owner, FactoryOwner.destroy);
 
     const runtime_config = config_generated.toRuntimeConfig(owner.alloc, config) catch |err| {
-        std.log.err("create_participant_ex: config conversion failed: {}", .{err});
-        return nil.nil_participant;
+        return owner.configFailure("create_participant_ex: config conversion failed", err);
     };
     listener_given = false;
     return owner.createParticipant(domain_id, qos, a_listener, mask, runtime_config, owner.alloc) catch |err| {
@@ -2076,6 +2086,62 @@ test "zzdds extension factory creates participant with generated default config"
 
     const dds_factory = factory.vtable.as_DomainParticipantFactory(factory.ptr);
     try std.testing.expectEqual(DDS.RETCODE_OK, dds_factory.delete_participant(dp));
+}
+
+test "participant config allocation failures release the listener and leave the factory intact" {
+    const testing = std.testing;
+    const Release = struct {
+        fn count(data: ?*anyopaque) callconv(.c) void {
+            const n: *usize = @ptrCast(@alignCast(data.?));
+            n.* += 1;
+        }
+    };
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const factory = try createFactoryWith(failing.allocator());
+    defer factory.vtable.deinit(factory.ptr);
+    const owner: *FactoryOwner = @ptrCast(@alignCast(factory.ptr));
+    const dds = factory.vtable.as_DomainParticipantFactory(factory.ptr);
+    var cfg = ZZDDS.DomainParticipantConfig.default();
+    cfg.domain.tag = "oom";
+    cfg.participant.name = "participant";
+    try testing.expectEqual(DDS.RETCODE_OK, factory.vtable.set_default_participant_config(factory.ptr, &cfg));
+
+    // Measure the two stages so we fail every allocation up to, but never
+    // inside, participant stack construction. Only the DDS path clones.
+    const before = failing.alloc_index;
+    var snapshot = try owner.default_config.clone(owner.alloc);
+    const clones = failing.alloc_index - before;
+    snapshot.deinit(owner.alloc);
+    var runtime = try config_generated.toRuntimeConfig(owner.alloc, &cfg);
+    const conversions = failing.alloc_index - before - clones;
+    config_generated.deinitRuntimeConfig(owner.alloc, &runtime);
+    try testing.expect(clones > 0 and conversions > 0);
+
+    var config_error: ?anyerror = null;
+    owner.test_config_error = &config_error;
+    defer owner.test_config_error = null;
+    for ([_]bool{ false, true }) |explicit| {
+        const count = if (explicit) conversions else clones + conversions;
+        for (0..count) |i| {
+            var releases: usize = 0;
+            const listener = DDS.DomainParticipantListener{ .listener_data = &releases, .release_listener_data = Release.count };
+            const live = failing.allocated_bytes - failing.freed_bytes;
+            config_error = null;
+            failing.fail_index = failing.alloc_index + i;
+            failing.has_induced_failure = false;
+            const dp = if (explicit)
+                factory.vtable.create_participant_ex(factory.ptr, 203, &.{}, &listener, 0, &cfg)
+            else
+                dds.vtable.create_participant(dds.ptr, 203, &.{}, &listener, 0);
+            failing.fail_index = std.math.maxInt(usize);
+            try testing.expect(failing.has_induced_failure);
+            try testing.expectEqual(error.OutOfMemory, config_error.?);
+            try testing.expect(nil.isNil(dp));
+            try testing.expectEqual(@as(usize, 1), releases);
+            try testing.expectEqual(@as(usize, 0), owner.stacks.items.len);
+            try testing.expectEqual(live, failing.allocated_bytes - failing.freed_bytes);
+        }
+    }
 }
 
 test "the public factory refuses BROKER_REQUIRE_READY for a participant it would create disabled before building its stack" {

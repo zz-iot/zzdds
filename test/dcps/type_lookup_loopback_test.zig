@@ -63,7 +63,10 @@ const Side = struct {
     fn init(pid: u32) !Side {
         const udp = try UdpTransport.init(alloc, .{ .participant_id = pid }, test_domain.get(), null);
         errdefer udp.deinit();
-        const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), test_domain.get(), 200);
+        // Use the default SPDP period. Frequent announcements compete with
+        // TypeLookup for processing time under Valgrind.
+        const period_ms = (zzdds.config.ParticipantConfig{}).announcement_period_ms;
+        const disc = try SpdpSedpDiscovery.init(alloc, udp.transport(), test_domain.get(), period_ms);
         errdefer disc.deinit();
         const factory = try DomainParticipantFactoryImpl.init(alloc, udp.transport(), disc.toDiscovery(), noop_security, .spec_random, .{});
         errdefer factory.deinit();

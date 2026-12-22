@@ -513,9 +513,10 @@ or an optimisation on an already-improved path):
 
 ### Testing
 
-- **`src/c_abi/extensions.zig` OOM / allocation-failure error paths are untested** (e.g.
-  `factoryCreateParticipant`'s `toRuntimeConfig` catch branches) — a `testing.FailingAllocator`
-  follow-up.
+- **Participant creation under allocation failure** — extend the C ABI factory tests
+  in `src/c_abi/extensions.zig` to participant stack construction. They currently
+  cover cloning the default configuration and converting both default and explicit
+  configurations before the stack is built.
 - **`nil.zig` is at 12% test coverage** (repetitive nil-singleton vtable wiring; low
   priority).
 - **Loan use-after-free safety is enforced only by source-comment discipline**, not by a
