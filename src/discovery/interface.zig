@@ -822,33 +822,22 @@ fn isNonLoopbackV6(loc: Locator) bool {
     };
 }
 
-/// Whether two IP locators carry the same IPv4 or IPv6 address (ignoring port
-/// and UDP vs TCP transport kind).
-fn sameIpAddr(a: Locator, b: Locator) bool {
-    const a4: ?[4]u8 = switch (a) {
+/// Extract the IPv4 address from a UDP or TCP IPv4 locator.
+fn v4Addr(loc: Locator) ?[4]u8 {
+    return switch (loc) {
         .udp_v4 => |u| u.addr,
         .tcp_v4 => |t| t.addr,
         else => null,
     };
-    const b4: ?[4]u8 = switch (b) {
-        .udp_v4 => |u| u.addr,
-        .tcp_v4 => |t| t.addr,
-        else => null,
-    };
-    if (a4 != null and b4 != null) return std.mem.eql(u8, &a4.?, &b4.?);
+}
 
-    const a6: ?[16]u8 = switch (a) {
+/// Extract the IPv6 address from a UDP or TCP IPv6 locator.
+fn v6Addr(loc: Locator) ?[16]u8 {
+    return switch (loc) {
         .udp_v6 => |u| u.addr,
         .tcp_v6 => |t| t.addr,
         else => null,
     };
-    const b6: ?[16]u8 = switch (b) {
-        .udp_v6 => |u| u.addr,
-        .tcp_v6 => |t| t.addr,
-        else => null,
-    };
-    if (a6 != null and b6 != null) return std.mem.eql(u8, &a6.?, &b6.?);
-    return false;
 }
 
 /// Whether IP loopback locators (`127.0.0.0/8`, `::1`) advertised by a remote
@@ -896,10 +885,11 @@ pub fn allowsPeerLoopback(peer_locators: []const Locator, local_locators: []cons
     if (shared_v4) {
         for (peer_locators) |peer_loc| {
             if (!isNonLoopbackV4(peer_loc)) continue;
+            const peer_ip = v4Addr(peer_loc).?;
             var matched_local = false;
             for (local_locators) |local_loc| {
                 if (!isNonLoopbackV4(local_loc)) continue;
-                if (sameIpAddr(peer_loc, local_loc)) {
+                if (std.mem.eql(u8, &peer_ip, &v4Addr(local_loc).?)) {
                     matched_local = true;
                     break;
                 }
@@ -910,10 +900,11 @@ pub fn allowsPeerLoopback(peer_locators: []const Locator, local_locators: []cons
     if (shared_v6) {
         for (peer_locators) |peer_loc| {
             if (!isNonLoopbackV6(peer_loc)) continue;
+            const peer_ip = v6Addr(peer_loc).?;
             var matched_local = false;
             for (local_locators) |local_loc| {
                 if (!isNonLoopbackV6(local_loc)) continue;
-                if (sameIpAddr(peer_loc, local_loc)) {
+                if (std.mem.eql(u8, &peer_ip, &v6Addr(local_loc).?)) {
                     matched_local = true;
                     break;
                 }
@@ -1084,9 +1075,16 @@ test "allowsPeerLoopback distinguishes same-host, remote-host, and loopback-only
     // Local transport with no non-loopback IPs (e.g. mock or loopback-only) -> keep loopback.
     try std.testing.expect(allowsPeerLoopback(&.{ remote_lan, lo4 }, &.{}));
     try std.testing.expect(allowsPeerLoopback(&.{ remote_lan, lo4 }, &.{lo4}));
-    // Cross-transport IP comparison (TCP data locator vs UDP discovery locator).
+    // Cross-transport IP comparison (TCP data locator vs UDP discovery locator, IPv4 and IPv6).
+    const local_tcp6 = Locator.tcp6(v6_local_addr, 40000);
+    const remote_tcp6 = Locator.tcp6(v6_remote_addr, 40000);
+    const lo6_tcp = Locator.tcp6(v6_lo_addr, 40000);
+    try std.testing.expect(isIpLoopback(lo6_tcp));
     try std.testing.expect(allowsPeerLoopback(&.{ local_tcp, lo4_tcp }, &.{ local_lan, lo4 }));
+    try std.testing.expect(allowsPeerLoopback(&.{ local_lan, lo4 }, &.{ local_tcp, lo4_tcp }));
     try std.testing.expect(!allowsPeerLoopback(&.{ remote_tcp, lo4_tcp }, &.{ local_lan, lo4 }));
+    try std.testing.expect(allowsPeerLoopback(&.{ local_tcp6, lo6_tcp }, &.{ local_tcp6, lo6_tcp }));
+    try std.testing.expect(!allowsPeerLoopback(&.{ remote_tcp6, lo6_tcp }, &.{ local_tcp6, lo6_tcp }));
     // IPv6 loopback and non-loopback matching / mismatching.
     try std.testing.expect(allowsPeerLoopback(&.{ local_v6, lo6 }, &.{ local_v6, lo6 }));
     try std.testing.expect(!allowsPeerLoopback(&.{ remote_v6, lo6 }, &.{ local_v6, lo6 }));
@@ -1122,48 +1120,50 @@ test "allowsPeerLoopback distinguishes same-host, remote-host, and loopback-only
     ));
 }
 
-test "filterReachableLocators strips foreign loopback locators while preserving same-host loopback and shmem" {
-    const StubTransport = struct {
-        local_locs: []const Locator,
-        allow_v6: bool = true,
+/// Test-only stub transport exposing a fixed local unicast locator list.
+pub const TestUnicastTransport = struct {
+    local_locs: []const Locator,
+    allow_v6: bool = true,
 
-        fn send(_: *anyopaque, _: *const Locator, _: []const u8) anyerror!void {}
-        fn listen(_: *anyopaque, _: *const Locator, _: transport.ReceiveHandler) anyerror!void {}
-        fn unlisten(_: *anyopaque, _: *const Locator, _: transport.ReceiveHandler) void {}
-        fn joinMulticast(_: *anyopaque, _: *const Locator) anyerror!void {}
-        fn leaveMulticast(_: *anyopaque, _: *const Locator) void {}
-        fn canReach(ctx: *anyopaque, loc: *const Locator) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            return switch (loc.*) {
-                .udp_v4, .shmem => true,
-                .udp_v6 => self.allow_v6,
-                else => false,
-            };
-        }
-        fn unicastLocators(ctx: *anyopaque, out: *std.ArrayListUnmanaged(Locator), alloc: std.mem.Allocator) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            try out.appendSlice(alloc, self.local_locs);
-        }
-        fn setLocatorChangeHandler(_: *anyopaque, _: ?transport.LocatorChangeHandler) void {}
-        fn close(_: *anyopaque) void {}
-
-        const vtable: Transport.Vtable = .{
-            .capabilities = .{},
-            .send = send,
-            .listen = listen,
-            .unlisten = unlisten,
-            .join_multicast = joinMulticast,
-            .leave_multicast = leaveMulticast,
-            .can_reach = canReach,
-            .unicast_locators = unicastLocators,
-            .set_locator_change_handler = setLocatorChangeHandler,
-            .close = close,
+    fn send(_: *anyopaque, _: *const Locator, _: []const u8) anyerror!void {}
+    fn listen(_: *anyopaque, _: *const Locator, _: transport.ReceiveHandler) anyerror!void {}
+    fn unlisten(_: *anyopaque, _: *const Locator, _: transport.ReceiveHandler) void {}
+    fn joinMulticast(_: *anyopaque, _: *const Locator) anyerror!void {}
+    fn leaveMulticast(_: *anyopaque, _: *const Locator) void {}
+    fn canReach(ctx: *anyopaque, loc: *const Locator) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return switch (loc.*) {
+            .udp_v4, .shmem => true,
+            .udp_v6 => self.allow_v6,
+            else => false,
         };
+    }
+    fn unicastLocators(ctx: *anyopaque, out: *std.ArrayListUnmanaged(Locator), alloc: std.mem.Allocator) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        try out.appendSlice(alloc, self.local_locs);
+    }
+    fn setLocatorChangeHandler(_: *anyopaque, _: ?transport.LocatorChangeHandler) void {}
+    fn close(_: *anyopaque) void {}
 
-        fn asTransport(self: *@This()) Transport {
-            return .{ .ctx = self, .vtable = &vtable };
-        }
+    const vtable: Transport.Vtable = .{
+        .capabilities = .{},
+        .send = send,
+        .listen = listen,
+        .unlisten = unlisten,
+        .join_multicast = joinMulticast,
+        .leave_multicast = leaveMulticast,
+        .can_reach = canReach,
+        .unicast_locators = unicastLocators,
+        .set_locator_change_handler = setLocatorChangeHandler,
+        .close = close,
     };
+
+    pub fn asTransport(self: *@This()) Transport {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+};
+
+test "filterReachableLocators strips foreign loopback locators while preserving same-host loopback and shmem" {
     const Warnings = struct {
         n: usize = 0,
         pub fn warnUnsupportedLocatorOnce(self: *@This(), _: Locator, _: []const u8) void {
@@ -1181,7 +1181,7 @@ test "filterReachableLocators strips foreign loopback locators while preserving 
     v6_remote_addr[15] = 2;
     const remote_v6 = Locator.udp6(v6_remote_addr, 53410);
 
-    var stub: StubTransport = .{ .local_locs = &.{ local_lan, lo4 }, .allow_v6 = false };
+    var stub: TestUnicastTransport = .{ .local_locs = &.{ local_lan, lo4 }, .allow_v6 = false };
     var warnings: Warnings = .{};
 
     // Remote peer: foreign 127.0.0.1 is dropped, remote LAN IP is kept.

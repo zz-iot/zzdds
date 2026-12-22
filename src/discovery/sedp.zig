@@ -2336,41 +2336,6 @@ test "a queued endpoint announcement is read as its announcing participant's" {
 }
 
 test "effectiveLocators strips foreign TCP loopback from explicit endpoint locators via data_reachable" {
-    const StubTransport = struct {
-        local_locs: []const Locator,
-
-        fn send(_: *anyopaque, _: *const Locator, _: []const u8) anyerror!void {}
-        fn listen(_: *anyopaque, _: *const Locator, _: tr_iface.ReceiveHandler) anyerror!void {}
-        fn unlisten(_: *anyopaque, _: *const Locator, _: tr_iface.ReceiveHandler) void {}
-        fn joinMulticast(_: *anyopaque, _: *const Locator) anyerror!void {}
-        fn leaveMulticast(_: *anyopaque, _: *const Locator) void {}
-        fn canReach(_: *anyopaque, loc: *const Locator) bool {
-            return loc.* == .udp_v4;
-        }
-        fn unicastLocators(ctx: *anyopaque, out: *std.ArrayListUnmanaged(Locator), alloc: std.mem.Allocator) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            try out.appendSlice(alloc, self.local_locs);
-        }
-        fn setLocatorChangeHandler(_: *anyopaque, _: ?tr_iface.LocatorChangeHandler) void {}
-        fn close(_: *anyopaque) void {}
-
-        const vtable: Transport.Vtable = .{
-            .capabilities = .{},
-            .send = send,
-            .listen = listen,
-            .unlisten = unlisten,
-            .join_multicast = joinMulticast,
-            .leave_multicast = leaveMulticast,
-            .can_reach = canReach,
-            .unicast_locators = unicastLocators,
-            .set_locator_change_handler = setLocatorChangeHandler,
-            .close = close,
-        };
-
-        fn asTransport(self: *@This()) Transport {
-            return .{ .ctx = self, .vtable = &vtable };
-        }
-    };
     const ReachTcp = struct {
         fn canReach(_: *anyopaque, loc: *const Locator) bool {
             return loc.* == .tcp_v4;
@@ -2384,7 +2349,7 @@ test "effectiveLocators strips foreign TCP loopback from explicit endpoint locat
     const local_tcp = Locator.tcp4(.{ 192, 168, 8, 181 }, 40000);
     const lo_tcp = Locator.tcp4(.{ 127, 0, 0, 1 }, 40000);
 
-    var stub: StubTransport = .{ .local_locs = &.{ local_lan, lo_udp } };
+    var stub: iface.TestUnicastTransport = .{ .local_locs = &.{ local_lan, lo_udp }, .allow_v6 = false };
     var dummy: u8 = 0;
     const self = try SedpEndpoints.init(alloc, stub.asTransport());
     defer self.deinit();
