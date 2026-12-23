@@ -146,8 +146,9 @@ const Judge = struct {
     var a: ?*zzdds.intraprocess.DirectDiscovery = null;
     var answer_a: ?Judgement = null;
     var answer_b: ?Judgement = null;
-    /// How often `dp_b` asked.
+    /// How often `dp_b` asked: in all, and of pairs in encoding version 1.
     var asked_b: u32 = 0;
+    var asked_b_v1: u32 = 0;
     var vtable: zzdds.discovery.Discovery.Vtable = undefined;
 
     fn reset() void {
@@ -155,6 +156,7 @@ const Judge = struct {
         answer_a = null;
         answer_b = null;
         asked_b = 0;
+        asked_b_v1 = 0;
     }
 
     fn discovery(d: *zzdds.intraprocess.DirectDiscovery, with_judge: bool) zzdds.discovery.Discovery {
@@ -165,9 +167,10 @@ const Judge = struct {
         return .{ .ctx = plain.ctx, .vtable = &vtable };
     }
 
-    fn judgement(ctx: *anyopaque, _: *const zzdds.discovery.TypeQuery) ?Judgement {
+    fn judgement(ctx: *anyopaque, q: *const zzdds.discovery.TypeQuery) ?Judgement {
         if (a != null and ctx == @as(*anyopaque, @ptrCast(a.?))) return answer_a;
         asked_b += 1;
+        if (!q.encoding_version_2) asked_b_v1 += 1;
         return answer_b;
     }
 };
@@ -564,6 +567,48 @@ test "a type check's answer is kept with the endpoint's record, and not asked fo
     try testing.expectEqual(asked, Judge.asked_b);
     try testing.expectEqual(@as(i32, 1), publicationsMatched(b.dw));
     try testing.expectEqual(@as(i32, 1), subscriptionsMatched(b.dr));
+}
+
+test "a pair in XCDR1 is compared in encoding version 1, and one in XCDR2 in version 2" {
+    if (!typeLookupBuilt()) return error.SkipZigTest;
+    var fx = try Fixture.initJudged(testing.allocator);
+    defer fx.deinit();
+    const one = try metadata(1);
+    defer one.deinit(testing.allocator);
+    const two = try metadata(2);
+    defer two.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeB", one.type_information, one.type_objects);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", two.type_information, two.type_objects);
+    Judge.answer_b = .assignable;
+    var xcdr1 = [_]i16{DDS.XCDR_DATA_REPRESENTATION};
+    const repr: DDS.DataRepresentationIdSeq = .{ ._maximum = 1, ._length = 1, ._buffer = &xcdr1, ._release = false };
+
+    // A's XCDR1 writer and reader: B compares each pair in version 1.
+    const topic_a = fx.dp_a.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    var wq = DDS.DataWriterQos{};
+    wq.data_representation.value = repr;
+    _ = fx.dp_a.create_publisher(.{}, null, 0).create_datawriter(topic_a, wq, null, 0);
+    var rq = DDS.DataReaderQos{};
+    rq.data_representation.value = repr;
+    _ = fx.dp_a.create_subscriber(.{}, null, 0).create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic_a.ptr))).toTopicDescription(), rq, null, 0);
+    fx.mr.settle();
+    const topic_b = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    const dw = fx.dp_b.create_publisher(.{}, null, 0).create_datawriter(topic_b, wq, null, 0);
+    const dr = fx.dp_b.create_subscriber(.{}, null, 0).create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic_b.ptr))).toTopicDescription(), rq, null, 0);
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 1), publicationsMatched(dw));
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(dr));
+    try testing.expect(Judge.asked_b > 0);
+    try testing.expectEqual(Judge.asked_b, Judge.asked_b_v1);
+
+    // A's XCDR2 writer and reader, of the default representation: B
+    // compares each pair in version 2.
+    const asked = Judge.asked_b;
+    _ = fx.dp_a.create_publisher(.{}, null, 0).create_datawriter(topic_a, .{}, null, 0);
+    _ = fx.dp_a.create_subscriber(.{}, null, 0).create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic_a.ptr))).toTopicDescription(), .{}, null, 0);
+    fx.mr.settle();
+    try testing.expect(Judge.asked_b > asked);
+    try testing.expectEqual(asked, Judge.asked_b_v1);
 }
 
 test "a Topic created again counts what its predecessor counted, once found inconsistent with it" {

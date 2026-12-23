@@ -848,10 +848,11 @@ const TypeAnswer = struct {
     local: xtypes.TypeKey,
     remote: xtypes.TypeKey,
     consistency: disc.TypeConsistency,
+    encoding_version_2: bool,
     judgement: disc.TypeJudgement,
 
-    fn answers(self: TypeAnswer, local: xtypes.TypeKey, remote: xtypes.TypeKey, consistency: disc.TypeConsistency) bool {
-        return self.local.eql(local) and self.remote.eql(remote) and std.meta.eql(self.consistency, consistency);
+    fn answers(self: TypeAnswer, local: xtypes.TypeKey, remote: xtypes.TypeKey, consistency: disc.TypeConsistency, encoding_version_2: bool) bool {
+        return self.local.eql(local) and self.remote.eql(remote) and std.meta.eql(self.consistency, consistency) and self.encoding_version_2 == encoding_version_2;
     }
 };
 
@@ -3315,16 +3316,25 @@ pub const DomainParticipantImpl = struct {
         type_information: []const u8,
         /// A remote reader's PID_TYPE_CONSISTENCY; null when it sent none.
         consistency: ?disc.TypeConsistency = null,
+        /// Whether its data representation, which a match requires the
+        /// local endpoint's to equal, is encoding version 2: anything but
+        /// XCDR1, which an endpoint that announces none uses. Appendable
+        /// types are delimited only in version 2 (DDS-XTypes 1.3 §7.2.4.2).
+        encoding_version_2: bool,
         /// Where a TypeLookup answer is kept before its record is made, at
         /// its first announcement (see `typeAnswerLocked`).
         unrecorded: ?*?TypeAnswer = null,
 
         fn ofWriter(data: *const disc.WriterData) RemoteType {
-            return .{ .guid = data.guid, .is_writer = true, .type_name = data.type_name, .type_information = data.type_object };
+            return .{ .guid = data.guid, .is_writer = true, .type_name = data.type_name, .type_information = data.type_object, .encoding_version_2 = encodingVersion2(data.qos.dataRepresentation) };
         }
 
         fn ofReader(data: *const disc.ReaderData) RemoteType {
-            return .{ .guid = data.guid, .is_writer = false, .type_name = data.type_name, .type_information = data.type_object, .consistency = data.type_consistency };
+            return .{ .guid = data.guid, .is_writer = false, .type_name = data.type_name, .type_information = data.type_object, .consistency = data.type_consistency, .encoding_version_2 = encodingVersion2(data.qos.dataRepresentation) };
+        }
+
+        fn encodingVersion2(representation: anytype) bool {
+            return qm_mod.firstRepr(representation) != DDS.XCDR_DATA_REPRESENTATION;
         }
     };
 
@@ -3333,7 +3343,8 @@ pub const DomainParticipantImpl = struct {
     /// Whether a local endpoint of type `local_type_name` and the remote
     /// endpoint `remote` may communicate (DDS-XTypes 1.3 §7.6.3.4.2). When
     /// both have type information, the reader's type must be assignable from
-    /// the writer's, or equivalent to it if the reader disallows coercion;
+    /// the writer's, or equivalent to it if the reader disallows coercion,
+    /// in the pair's encoding version (`RemoteType.encoding_version_2`);
     /// type names aren't compared. Differing identifiers wait for the remote
     /// type to be fetched and compared (`rejudge` decides again once it is),
     /// and wait for good if it can't be; the answer is kept with the remote
@@ -3362,7 +3373,7 @@ pub const DomainParticipantImpl = struct {
         if (!build_opts.type_lookup or !self.type_lookup) return if (same_name) .consistent else .inconsistent;
         const kept = self.typeAnswerLocked(remote.guid, remote.is_writer) orelse remote.unrecorded;
         const j = known: {
-            if (kept) |k| if (k.*) |a| if (a.answers(local.?, remote_key.?, policy)) break :known a.judgement;
+            if (kept) |k| if (k.*) |a| if (a.answers(local.?, remote_key.?, policy, remote.encoding_version_2)) break :known a.judgement;
             const j = self.discovery.typeJudgement(&.{
                 .endpoint = remote.guid,
                 .is_writer = remote.is_writer,
@@ -3370,8 +3381,9 @@ pub const DomainParticipantImpl = struct {
                 .type_information = remote.type_information,
                 .local = local.?,
                 .consistency = policy,
+                .encoding_version_2 = remote.encoding_version_2,
             }) orelse return .waiting;
-            if (kept) |k| k.* = .{ .local = local.?, .remote = remote_key.?, .consistency = policy, .judgement = j };
+            if (kept) |k| k.* = .{ .local = local.?, .remote = remote_key.?, .consistency = policy, .encoding_version_2 = remote.encoding_version_2, .judgement = j };
             break :known j;
         };
         return switch (j) {

@@ -24,7 +24,8 @@
 //! others, few of a participant's types wait at once (`max_wants_per_peer`),
 //! and a type refused for want of room is asked for again once there is
 //! some. Once the remote type is whole, it is compared with the local one,
-//! the answer kept while the participant remains, and the participant's
+//! under the reader's policy and the pair's encoding version, the answer
+//! kept while the participant remains, and the participant's
 //! `on_types_judged` told. A peer that doesn't announce a
 //! server is never asked: its types are unresolved.
 //!
@@ -116,6 +117,7 @@ const Want = struct {
     root: TypeKey,
     local: TypeKey,
     consistency: iface.TypeConsistency,
+    encoding_version_2: bool,
     /// What its TypeInformation lists, asked for with it.
     listed: []const TypeKey,
     /// Requests made for it.
@@ -134,10 +136,12 @@ const Decided = struct {
     local: TypeKey,
     is_writer: bool,
     consistency: iface.TypeConsistency,
+    encoding_version_2: bool,
     judgement: Judgement,
 
-    fn answers(self: Decided, prefix: GuidPrefix, root: TypeKey, local: TypeKey, is_writer: bool, consistency: iface.TypeConsistency) bool {
-        return self.prefix.eql(prefix) and self.root.eql(root) and self.local.eql(local) and self.is_writer == is_writer and std.meta.eql(self.consistency, consistency);
+    fn answers(self: Decided, prefix: GuidPrefix, root: TypeKey, q: *const iface.TypeQuery) bool {
+        return self.prefix.eql(prefix) and self.root.eql(root) and self.local.eql(q.local) and self.is_writer == q.is_writer and
+            std.meta.eql(self.consistency, q.consistency) and self.encoding_version_2 == q.encoding_version_2;
     }
 };
 
@@ -486,11 +490,13 @@ pub const TypeLookupEndpoints = struct {
             defer self.mu.unlock();
             if (self.stopping) return null;
             for (self.decided.items) |d| {
-                if (d.answers(prefix, root, q.local, q.is_writer, q.consistency)) return d.judgement;
+                if (d.answers(prefix, root, q)) return d.judgement;
             }
-            // One comparison per remote type, local type, direction and policy.
+            // One comparison per remote type, local type, direction, policy
+            // and encoding.
             for (self.wants.items) |w| {
-                if (w.prefix.eql(prefix) and w.root.eql(root) and w.local.eql(q.local) and w.is_writer == q.is_writer and std.meta.eql(w.consistency, q.consistency)) return null;
+                if (w.prefix.eql(prefix) and w.root.eql(root) and w.local.eql(q.local) and w.is_writer == q.is_writer and
+                    std.meta.eql(w.consistency, q.consistency) and w.encoding_version_2 == q.encoding_version_2) return null;
             }
             var of_peer: usize = 0;
             for (self.wants.items) |w| {
@@ -516,6 +522,7 @@ pub const TypeLookupEndpoints = struct {
                 .root = root,
                 .local = q.local,
                 .consistency = q.consistency,
+                .encoding_version_2 = q.encoding_version_2,
                 .listed = listed,
             }) catch {
                 self.alloc.free(type_name);
@@ -745,6 +752,7 @@ pub const TypeLookupEndpoints = struct {
             .ignore_string_bounds = w.consistency.ignore_string_bounds,
             .ignore_member_names = w.consistency.ignore_member_names,
             .prevent_type_widening = w.consistency.prevent_type_widening,
+            .encoding_version_2 = w.encoding_version_2,
         };
         const result = if (w.is_writer)
             xtypes.assignability.isAssignable(self.alloc, local, w.local, remote, w.root, options)
@@ -778,6 +786,7 @@ pub const TypeLookupEndpoints = struct {
             .local = w.local,
             .is_writer = w.is_writer,
             .consistency = w.consistency,
+            .encoding_version_2 = w.encoding_version_2,
             .judgement = j,
         }) catch {};
         self.noteJudgedLocked(w.prefix);
@@ -952,6 +961,50 @@ test "a request is answered from on_flush, not on_data, with the registered Type
     try testing.expectEqual(@as(usize, reply_depth), writer.cache.len());
     try testing.expect(writer.cache.getChange(2) == null);
     try testing.expect(writer.cache.getChange(reply_depth + 2) != null);
+}
+
+/// Registers `outer`, which names `inner`, as `name` in `reg`.
+fn testRegisterNested(alloc: std.mem.Allocator, reg: *xtypes.Registry, name: []const u8, outer: *const TestBoth, inner: *const TestBoth) !void {
+    const md = try xtypes.metadata.TestMetadata.build(alloc, &.{
+        .{ .key = outer.minimal.key, .object = outer.minimal.body },
+        .{ .key = inner.minimal.key, .object = inner.minimal.body },
+    }, &.{
+        .{ .key = outer.complete.key, .object = outer.complete.body },
+        .{ .key = inner.complete.key, .object = inner.complete.body },
+    });
+    defer md.deinit(alloc);
+    try reg.register(name, md.type_information, md.type_objects);
+}
+
+test "a pair is compared in its encoding version: an appendable member is delimited only in version 2, and each version's answer is kept apart" {
+    const alloc = testing.allocator;
+    var p: TestPair = undefined;
+    try p.init(alloc);
+    defer p.deinit();
+    // The local reader's T{x, Inner{a}}; the remote writer's T{x, Inner{a, b}}.
+    const inner_a = try testBoth(alloc, "M::Inner", &.{.{ .name = "a", .ref = .{ .primitive = long } }});
+    defer inner_a.deinit(alloc);
+    const outer_a = try testBoth(alloc, "M::Outer", &.{ .{ .name = "x", .ref = .{ .primitive = long } }, .{ .name = "i", .ref = .{ .nested = &inner_a } } });
+    defer outer_a.deinit(alloc);
+    const inner_b = try testBoth(alloc, "M::Inner", &.{ .{ .name = "a", .ref = .{ .primitive = long } }, .{ .name = "b", .ref = .{ .primitive = long } } });
+    defer inner_b.deinit(alloc);
+    const outer_b = try testBoth(alloc, "M::Outer", &.{ .{ .name = "x", .ref = .{ .primitive = long } }, .{ .name = "i", .ref = .{ .nested = &inner_b } } });
+    defer outer_b.deinit(alloc);
+    try testRegisterNested(alloc, &p.reg_a, "T", &outer_a, &inner_a);
+    try testRegisterNested(alloc, &p.reg_b, "T", &outer_b, &inner_b);
+
+    const info = p.reg_b.typeInformation("T").?;
+    try testing.expectEqual(@as(?Judgement, null), p.askIn(2, "T", true, info, .{}, true));
+    try testing.expectEqual(@as(?Judgement, null), p.askIn(2, "T", true, info, .{}, false));
+    try testing.expectEqual(@as(usize, 2), p.a.wants.items.len);
+    p.exchange(0);
+    _ = p.a.step(0);
+    // In XCDR2, Inner{a} reads Inner{a, b}, which a DHEADER delimits; in
+    // XCDR1, nothing marks where Inner{a, b} ends.
+    try testing.expectEqualSlices(Judgement, &.{ .assignable, .not_assignable }, p.a.judged.items);
+    try testing.expectEqual(@as(?Judgement, .assignable), p.askIn(2, "T", true, info, .{}, true));
+    try testing.expectEqual(@as(?Judgement, .not_assignable), p.askIn(2, "T", true, info, .{}, false));
+    try testing.expectEqual(@as(usize, 0), p.a.wants.items.len);
 }
 
 test "a server that answers with complete TypeObjects has minimal ones derived from them" {
@@ -1288,6 +1341,11 @@ const TestPair = struct {
 
     /// As `ask`, for an endpoint of participant `peer`.
     fn askOf(self: *TestPair, peer: u8, name: []const u8, is_writer: bool, type_information: []const u8, consistency: iface.TypeConsistency) ?Judgement {
+        return self.askIn(peer, name, is_writer, type_information, consistency, true);
+    }
+
+    /// As `askOf`, for a pair in encoding version 2 or not.
+    fn askIn(self: *TestPair, peer: u8, name: []const u8, is_writer: bool, type_information: []const u8, consistency: iface.TypeConsistency, encoding_version_2: bool) ?Judgement {
         return self.a.judgement(&.{
             .endpoint = .{ .prefix = .{ .bytes = @splat(peer) }, .entity_id = EntityIds.tl_svc_req_writer },
             .is_writer = is_writer,
@@ -1295,6 +1353,7 @@ const TestPair = struct {
             .type_information = type_information,
             .local = self.reg_a.minimalKey(name).?,
             .consistency = consistency,
+            .encoding_version_2 = encoding_version_2,
         });
     }
 

@@ -529,10 +529,16 @@ pub const TypeConsistency = struct {
 
     /// A received value. One with only the kind takes the kind's defaults
     /// (1.3 §7.6.3.4.1); an unknown kind is taken as DISALLOW, the stricter.
+    /// DISALLOW sets the assignability options, but not
+    /// force_type_validation, which applies with either kind (§7.6.3.4.2).
     pub fn decode(bytes: []const u8, little_endian: bool) TypeConsistency {
         if (bytes.len < 2) return disallowed;
         const kind = std.mem.readInt(u16, bytes[0..2], if (little_endian) .little else .big);
-        if (kind != 1) return disallowed;
+        if (kind != 1) {
+            var d = disallowed;
+            if (bytes.len >= 7) d.force_type_validation = bytes[6] != 0;
+            return d;
+        }
         if (bytes.len < 7) return .{};
         return .{
             .ignore_sequence_bounds = bytes[2] != 0,
@@ -559,6 +565,10 @@ pub const TypeQuery = struct {
     /// The reader's policy: the remote's for a remote reader, the local's
     /// for a remote writer.
     consistency: TypeConsistency,
+    /// Whether the pair's data representation is encoding version 2: the
+    /// remote endpoint's, which a match requires the local one's to equal.
+    /// Appendable types are delimited only in version 2 (§7.2.4.2).
+    encoding_version_2: bool,
 };
 
 /// A TypeQuery's answer once the remote type is fetched and compared.
@@ -1325,10 +1335,14 @@ test "PID_TYPE_CONSISTENCY: the 1.3 defaults round-trip, and a short or unknown 
     }
     try testing.expectEqualSlices(u8, &.{ 1, 0, 1, 1, 0, 0, 0, 0 }, &TypeConsistency.encode(.{}, true));
     try testing.expectEqualSlices(u8, &.{ 0, 1, 1, 1, 0, 0, 0, 0 }, &TypeConsistency.encode(.{}, false));
-    // DISALLOW: its options don't apply (§7.6.3.4.1).
+    // DISALLOW: its assignability options don't apply (§7.6.3.4.1), but
+    // force_type_validation does (§7.6.3.4.2).
     const disallow = TypeConsistency.decode(&.{ 0, 0, 1, 1, 1, 0, 1, 0 }, true);
     try testing.expect(!disallow.allow_type_coercion);
-    try testing.expect(disallow.prevent_type_widening and !disallow.ignore_sequence_bounds and !disallow.ignore_string_bounds);
+    try testing.expect(disallow.prevent_type_widening and !disallow.ignore_sequence_bounds and !disallow.ignore_string_bounds and !disallow.ignore_member_names);
+    try testing.expect(disallow.force_type_validation);
+    try testing.expect(!TypeConsistency.decode(&.{ 0, 0, 1, 1, 1, 0, 0, 0 }, true).force_type_validation);
+    try testing.expect(TypeConsistency.decode(&.{ 2, 0, 1, 1, 0, 0, 1, 0 }, true).force_type_validation);
     // The kind alone takes its defaults; an unknown kind, or none, is DISALLOW.
     try testing.expectEqual(TypeConsistency{}, TypeConsistency.decode(&.{ 1, 0 }, true));
     try testing.expect(!TypeConsistency.decode(&.{ 2, 0, 1, 1, 0, 0, 0, 0 }, true).allow_type_coercion);

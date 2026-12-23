@@ -14,7 +14,8 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   names, when both have type information.
   - Equal minimal type identifiers match at once.
   - Otherwise the remote type is fetched with TypeLookup. The pair matches if the reader's
-    type is assignable from the writer's, so differently named types can match.
+    type is assignable from the writer's, so differently named types can match. A pair in
+    XCDR1 is compared as such: appendable types inside it aren't delimited there.
   - While the remote type is fetched, the pair waits, unmatched, and a remote writer's
     data is held for it. Incompatible QoS is still reported. A type that can't be fetched
     leaves the pair waiting, with no fallback to type names. Requests are resent while
@@ -22,7 +23,8 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
     fetching of others' types.
   - Without type information on both sides, type names decide, as before.
   - Readers announce `PID_TYPE_CONSISTENCY` at the 1.3 defaults (ALLOW_TYPE_COERCION,
-    sequence and string bounds ignored), and remote readers' policies are honored.
+    sequence and string bounds ignored), and remote readers' policies are honored,
+    including `force_type_validation` with DISALLOW_TYPE_COERCION.
   - A remote reader that announces no policy is taken at those defaults when it announces
     TypeInformation, and as DISALLOW_TYPE_COERCION otherwise. XTypes 1.3 §7.6.3.4.1 says
     DISALLOW_TYPE_COERCION in both cases; `docs/design/type-consistency.md` explains the
