@@ -1,14 +1,75 @@
 #include "binding_smoke_zzdds.hpp"
 #include "zidl_cdr.h"
+#include "zzdds_c.h"
 
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
 
 static void check(int rc) {
     assert(rc == ZIDL_CDR_OK);
+}
+
+// The domain build.zig gives this binary, or 99 run directly.
+static uint32_t test_domain() {
+    const char *base = std::getenv("ZZDDS_TEST_DOMAIN_BASE");
+    return base != nullptr ? static_cast<uint32_t>(std::strtoul(base, nullptr, 10)) : 99u;
+}
+
+// The key a writer's instance keeps, as get_key_value decodes it.
+static size_t kept(DDS_DataWriter dw, DDS_InstanceHandle_t h, uint8_t *buf, size_t cap, int *key_only) {
+    size_t len = 0;
+    assert(zzdds_get_key_value_writer(dw, h, buf, cap, &len, key_only) == DDS_RETCODE_OK);
+    return len;
+}
+
+// Mutable topics through the wrappers: XCDR1 encodes them as PL_CDR, XCDR2 as
+// PL_CDR2 (XTypes 1.3 §7.4.1.2, §7.4.3.5.3), in the key-only form that
+// register_instance sends and in the key a written instance keeps, which the
+// type support projects from the whole sample.
+static void mutable_topics(DDS_Publisher pub, DDS_Topic topic, DDS_Topic keyless_topic, int version) {
+    const uint8_t encap = version == ZIDL_XCDR2 ? 0x0b : 0x03;
+    const uint8_t list_end[4] = { 0x02, 0x7f, 0x00, 0x00 };
+    const uint8_t empty_x1[8] = { 0x00, 0x03, 0x00, 0x00, 0x02, 0x7f, 0x00, 0x00 };
+    const uint8_t empty_x2[8] = { 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    const uint8_t *empty = version == ZIDL_XCDR2 ? empty_x2 : empty_x1;
+    uint8_t buf[256];
+    int key_only = -1;
+
+    DDS_DataWriter dw = DDS_Publisher_create_datawriter(pub, topic, nullptr, nullptr, 0);
+    assert(dw != nullptr);
+    BindingSmokeMutableDataWriter writer(dw, version);
+    BindingSmokeMutable key{};
+    key.id = 9u;
+    DDS_InstanceHandle_t h = writer.register_instance(key);
+    assert(h != DDS_HANDLE_NIL);
+    size_t len = kept(dw, h, buf, sizeof(buf), &key_only);
+    assert(key_only == 1 && buf[1] == encap);
+    if (version == ZIDL_XCDR1) assert(std::memcmp(buf + len - 4, list_end, 4) == 0);
+
+    BindingSmokeMutable sample{};
+    sample.id = 10u;
+    sample.label = "cpp-mutable";
+    assert(writer.write(sample) == DDS_RETCODE_OK);
+    h = writer.lookup_instance(sample);
+    assert(h != DDS_HANDLE_NIL);
+    len = kept(dw, h, buf, sizeof(buf), &key_only);
+    assert(key_only == 1 && buf[1] == encap);
+    BindingSmokeMutable holder{};
+    holder.label = "kept";
+    assert(writer.get_key_value(holder, h) == DDS_RETCODE_OK);
+    assert(holder.id == 10u && holder.label == "kept");
+
+    DDS_DataWriter kdw = DDS_Publisher_create_datawriter(pub, keyless_topic, nullptr, nullptr, 0);
+    assert(kdw != nullptr);
+    BindingSmokeMutableKeylessDataWriter keyless(kdw, version);
+    h = keyless.register_instance(BindingSmokeMutableKeyless{});
+    assert(h != DDS_HANDLE_NIL);
+    len = kept(kdw, h, buf, sizeof(buf), &key_only);
+    assert(key_only == 1 && len == 8 && std::memcmp(buf, empty, 8) == 0);
 }
 
 int main() {
@@ -88,6 +149,23 @@ int main() {
     BindingSmokeStatusDataReader object_reader(std::shared_ptr<DDS::DataReader>{});
     BindingSmokeStatusDataReader::Sample absent{};
     assert(object_reader.take(absent, nullptr, 0, nullptr) == DDS_RETCODE_BAD_PARAMETER);
+
+    zzdds_DomainParticipantFactory factory = zzdds_DomainParticipantFactory_create();
+    assert(factory != nullptr);
+    DDS_DomainParticipantFactory dds_factory = zzdds_DomainParticipantFactory_as_DDS_DomainParticipantFactory(factory);
+    DDS_DomainParticipant dp = DDS_DomainParticipantFactory_create_participant(dds_factory, test_domain(), nullptr, nullptr, 0);
+    assert(dp != nullptr);
+    assert(BindingSmokeMutableTypeSupport::register_type(dp, "BindingSmokeMutable") == DDS_RETCODE_OK);
+    assert(BindingSmokeMutableKeylessTypeSupport::register_type(dp, "BindingSmokeMutableKeyless") == DDS_RETCODE_OK);
+    DDS_Publisher pub = DDS_DomainParticipant_create_publisher(dp, nullptr, nullptr, 0);
+    DDS_Topic topic = DDS_DomainParticipant_create_topic(dp, "CppSmokeMutable", "BindingSmokeMutable", nullptr, nullptr, 0);
+    DDS_Topic keyless_topic = DDS_DomainParticipant_create_topic(dp, "CppSmokeMutableKeyless", "BindingSmokeMutableKeyless", nullptr, nullptr, 0);
+    assert(pub != nullptr && topic != nullptr && keyless_topic != nullptr);
+    mutable_topics(pub, topic, keyless_topic, ZIDL_XCDR1);
+    mutable_topics(pub, topic, keyless_topic, ZIDL_XCDR2);
+    assert(DDS_DomainParticipant_delete_contained_entities(dp) == DDS_RETCODE_OK);
+    assert(DDS_DomainParticipantFactory_delete_participant(dds_factory, dp) == DDS_RETCODE_OK);
+    zzdds_DomainParticipantFactory_release(factory);
 
     return 0;
 }

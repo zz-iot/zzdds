@@ -210,12 +210,18 @@ pub fn prefixedCNameFromQualified(alloc: std.mem.Allocator, qname: []const u8, t
     return out.toOwnedSlice(alloc);
 }
 
-/// Canonical topic-struct eligibility for zzdds wrappers: non-nested, non-mutable
-/// structs (keyed or keyless).
+/// Canonical topic-struct eligibility for zzdds wrappers: non-nested structs
+/// of any extensibility (keyed or keyless).
 pub fn isTopicStruct(s: *const StructDecl) bool {
-    if (s.annotations.is_nested) return false;
-    if (s.annotations.extensibility == .mutable) return false;
-    return true;
+    return !s.annotations.is_nested;
+}
+
+/// Whether zidl's C, C++ and Java codecs give the struct the selected-field
+/// family (`field_index`, `deserialize_selected`, `KEY_FIELD_MASK`): any
+/// non-nested struct but a mutable one, as zidl's `supportsSelection`.
+/// Wrappers decode a whole mutable sample instead.
+pub fn supportsSelection(s: *const StructDecl) bool {
+    return !s.annotations.is_nested and s.annotations.extensibility != .mutable;
 }
 
 /// Collect all non-imported topic structs from `items` in declaration order.
@@ -855,7 +861,7 @@ test "parseRequest errors, type kinds, and classifyFilterKind" {
     try std.testing.expectEqual(FilterKind.skip, classifyFilterKind(ms[8].resolved_type, tt));
     try std.testing.expectEqual(FilterKind.i64, classifyFilterKind(ms[9].resolved_type, tt));
     try std.testing.expectEqual(FilterKind.u64, classifyFilterKind(ms[10].resolved_type, tt));
-    try std.testing.expect(!isTopicStruct(&parsed.request.items[0].struct_));
+    try std.testing.expect(isTopicStruct(&parsed.request.items[0].struct_));
 }
 
 test "structHasHeapFields covers nested structs, unions, and zidl typedef schema" {

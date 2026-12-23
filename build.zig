@@ -1031,7 +1031,7 @@ pub fn build(b: *std.Build) void {
         c_smoke_mod.addIncludePath(b.path("include"));
         c_smoke_mod.linkLibrary(zzdds_lib);
         const c_smoke = b.addExecutable(.{ .name = "zzdds_c_binding_smoke", .root_module = c_smoke_mod });
-        binding_smoke_step.dependOn(&b.addRunArtifact(c_smoke).step);
+        binding_smoke_step.dependOn(&addTestRun(b, c_smoke, &dcps_test_domain).step);
 
         // Plain-C counterpart to cpp_allocator_smoke.cpp below: proves
         // zzdds_DomainParticipantFactory_create_with_allocator's C-ABI allocator injection
@@ -1254,7 +1254,7 @@ pub fn build(b: *std.Build) void {
             cpp_smoke_mod.addIncludePath(b.path("include"));
             cpp_smoke_mod.linkLibrary(zzdds_lib);
             const cpp_smoke = b.addExecutable(.{ .name = "zzdds_cpp_binding_smoke", .root_module = cpp_smoke_mod });
-            binding_smoke_step.dependOn(&b.addRunArtifact(cpp_smoke).step);
+            binding_smoke_step.dependOn(&addTestRun(b, cpp_smoke, &dcps_test_domain).step);
 
             // Read view types over a live reader, as c_view_smoke does: the
             // generated take_view into a ViewLoan. Built like the binding smoke
@@ -1779,7 +1779,7 @@ pub fn build(b: *std.Build) void {
                     compile_java_smoke.addFileArg(runtime_jar.jar);
                 }
                 compile_java_smoke.addArgs(&.{"test/bindings/smoke/JavaSmoke.java"});
-                for (&[_][]const u8{ "Binding_smoke.java", "BindingSmokeStatusTypeSupport.java", "BindingSmokeStatusDataWriter.java", "BindingSmokeStatusDataReader.java", "BindingSmokeBlobTypeSupport.java", "BindingSmokeBlobDataWriter.java", "BindingSmokeBlobDataReader.java", "BindingSmokeBigKeyTypeSupport.java", "BindingSmokeBigKeyDataWriter.java", "BindingSmokeBigKeyDataReader.java" }) |f| {
+                for (&[_][]const u8{ "Binding_smoke.java", "BindingSmokeStatusTypeSupport.java", "BindingSmokeStatusDataWriter.java", "BindingSmokeStatusDataReader.java", "BindingSmokeBlobTypeSupport.java", "BindingSmokeBlobDataWriter.java", "BindingSmokeBlobDataReader.java", "BindingSmokeBigKeyTypeSupport.java", "BindingSmokeBigKeyDataWriter.java", "BindingSmokeBigKeyDataReader.java", "BindingSmokeMutableTypeSupport.java", "BindingSmokeMutableDataWriter.java", "BindingSmokeMutableDataReader.java", "BindingSmokeMutableKeylessTypeSupport.java", "BindingSmokeMutableKeylessDataWriter.java", "BindingSmokeMutableKeylessDataReader.java" }) |f| {
                     compile_java_smoke.addFileArg(gen_smoke_java_dir.path(b, f));
                 }
                 for (&[_][]const u8{

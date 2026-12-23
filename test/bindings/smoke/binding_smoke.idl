@@ -16,3 +16,14 @@
     @key string name;
     long value;
 };
+
+// Mutable topics: XCDR1 encodes them as PL_CDR parameter lists and XCDR2 as
+// PL_CDR2 (XTypes 1.3 §7.4.1.2, §7.4.3.5.3).
+@mutable struct BindingSmokeMutable {
+    @key unsigned long id;
+    string<32> label;
+};
+
+@mutable struct BindingSmokeMutableKeyless {
+    unsigned long count;
+};

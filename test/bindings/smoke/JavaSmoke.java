@@ -423,6 +423,63 @@ public class JavaSmoke {
         check(name.toString().equals(bigKey.get_name()) && bigKey.get_value() == 0, "big key get_key_value() filled the key, and only the key");
         check(publisher.delete_datawriter(bigRaw) == 0, "delete_datawriter (big key)");
         check(dp.delete_topic(bigTopic) == 0, "delete_topic (big key)");
+
+        checkMutableTopics(dp, publisher, BindingSmokeMutableDataWriter.XCDR1, (byte) 0x03,
+                new byte[] { 0x00, 0x03, 0x00, 0x00, 0x02, 0x7f, 0x00, 0x00 });
+        checkMutableTopics(dp, publisher, BindingSmokeMutableDataWriter.XCDR2, (byte) 0x0b,
+                new byte[] { 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 });
+    }
+
+    /** Mutable topics through the wrappers: XCDR1 encodes them as PL_CDR, XCDR2
+     *  as PL_CDR2 (XTypes 1.3 §7.4.1.2, §7.4.3.5.3), in the key-only form that
+     *  register_instance sends and in the key a written instance keeps, which
+     *  the type support projects from the whole sample. */
+    static void checkMutableTopics(Dcps.DDS.DomainParticipant dp, Dcps.DDS.Publisher publisher,
+                                   int version, byte encap, byte[] emptyKey) {
+        final int ok = Dcps.DDS.RETCODE_OK.value;
+        byte[][] out = new byte[1][];
+        boolean[] keyOnly = new boolean[1];
+        String suffix = "-xcdr" + version;
+        check(BindingSmokeMutableTypeSupport.register(dp, null) == 0, "TypeSupport.register (mutable)");
+        check(BindingSmokeMutableKeylessTypeSupport.register(dp, null) == 0, "TypeSupport.register (mutable keyless)");
+        Dcps.DDS.Topic topic = dp.create_topic("JavaSmokeMutable" + suffix, "BindingSmokeMutable", null, null, 0);
+        Dcps.DDS.DataWriter raw = publisher.create_datawriter(topic, null, null, 0);
+        check(topic != null && raw != null, "create_topic/create_datawriter (mutable" + suffix + ")");
+        BindingSmokeMutableDataWriter writer = new BindingSmokeMutableDataWriter(raw, version);
+
+        Binding_smoke.BindingSmokeMutable key = new Binding_smoke.BindingSmokeMutable();
+        key.set_id(9);
+        long registered = writer.register_instance(key);
+        check(registered != 0, "mutable register_instance()" + suffix);
+        check(io.zzdds.runtime.ZzddsRuntime.getKeyValueWriter(raw, registered, out, keyOnly) == ok, "mutable getKeyValueWriter()" + suffix);
+        byte[] kept = out[0];
+        check(keyOnly[0] && kept[1] == encap, "mutable key-only encapsulation" + suffix);
+        if (version == BindingSmokeMutableDataWriter.XCDR1)
+            check(kept[kept.length - 4] == 0x02 && kept[kept.length - 3] == 0x7f, "XCDR1 mutable key ends with PID_LIST_END");
+
+        Binding_smoke.BindingSmokeMutable sample = new Binding_smoke.BindingSmokeMutable();
+        sample.set_id(10);
+        sample.set_label("java-mutable");
+        check(writer.write(sample, 0L) == 0, "mutable write()" + suffix);
+        long written = writer.lookup_instance(sample);
+        check(io.zzdds.runtime.ZzddsRuntime.getKeyValueWriter(raw, written, out, keyOnly) == ok, "written mutable getKeyValueWriter()" + suffix);
+        check(keyOnly[0] && out[0][1] == encap, "a written mutable instance keeps its projected key" + suffix);
+        Binding_smoke.BindingSmokeMutable holder = new Binding_smoke.BindingSmokeMutable();
+        holder.set_label("kept");
+        check(writer.get_key_value(holder, written) == ok && holder.get_id() == 10 && "kept".equals(holder.get_label()),
+                "mutable get_key_value() filled the key, and only the key" + suffix);
+
+        Dcps.DDS.Topic keylessTopic = dp.create_topic("JavaSmokeMutableKeyless" + suffix, "BindingSmokeMutableKeyless", null, null, 0);
+        Dcps.DDS.DataWriter keylessRaw = publisher.create_datawriter(keylessTopic, null, null, 0);
+        check(keylessTopic != null && keylessRaw != null, "create_topic/create_datawriter (mutable keyless" + suffix + ")");
+        BindingSmokeMutableKeylessDataWriter keyless = new BindingSmokeMutableKeylessDataWriter(keylessRaw, version);
+        long only = keyless.register_instance(new Binding_smoke.BindingSmokeMutableKeyless());
+        check(only != 0, "mutable keyless register_instance()" + suffix);
+        check(io.zzdds.runtime.ZzddsRuntime.getKeyValueWriter(keylessRaw, only, out, keyOnly) == ok, "mutable keyless getKeyValueWriter()" + suffix);
+        check(keyOnly[0] && java.util.Arrays.equals(out[0], emptyKey), "mutable keyless key is an empty mutable frame" + suffix);
+
+        check(publisher.delete_datawriter(raw) == 0 && publisher.delete_datawriter(keylessRaw) == 0, "delete_datawriter (mutable" + suffix + ")");
+        check(dp.delete_topic(topic) == 0 && dp.delete_topic(keylessTopic) == 0, "delete_topic (mutable" + suffix + ")");
     }
 
     static void checkGeneratedConstruction() {

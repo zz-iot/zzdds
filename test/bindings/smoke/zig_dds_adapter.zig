@@ -43,8 +43,9 @@ pub fn reset() void {
     last_key_hash = @as([16]u8, @splat(0));
 }
 
-pub fn writerUsesXcdr2(_: DDS.DataWriter) bool {
-    return false;
+/// Writer handle 2 stands for an XCDR2 writer; any other is XCDR1.
+pub fn writerUsesXcdr2(dw: DDS.DataWriter) bool {
+    return dw == 2;
 }
 
 /// Write loans, 8-byte aligned as zzdds gives them. A publish keeps the
@@ -176,4 +177,9 @@ pub fn capturedKind() ?WriteKind {
 
 pub fn capturedKeyHash() [16]u8 {
     return last_key_hash;
+}
+
+/// The last payload written, until a reader takes it.
+pub fn capturedPayload() ?[]const u8 {
+    return if (pending) |s| s.data else null;
 }

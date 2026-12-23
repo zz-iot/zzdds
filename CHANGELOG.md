@@ -12,6 +12,14 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 - Updated zidl to 0.6.4. Generated mutable structs and unions now encode in XCDR1, as
   PL_CDR parameter lists (XTypes 1.3 §7.4.1.2), in every language.
+- Mutable topic structs now get TypeSupport, DataWriter and DataReader wrappers in every
+  language; before, the generator skipped them. XCDR1 writers send them as PL_CDR and
+  XCDR2 writers as PL_CDR2 (XTypes 1.3 §7.4.1.2, §7.4.3.5.3).
+  - The Zig wrappers wrote the plain XCDR1 header (0x0001) for mutable types.
+  - A keyless mutable type's key-only form is now an empty mutable frame: PID_LIST_END
+    in XCDR1, a zero DHEADER in XCDR2. Java's XCDR2 key projection left the DHEADER out.
+  - The C, C++ and Java wrappers decode a whole mutable sample where they used the
+    selected-field helpers, which zidl doesn't generate for mutable types.
 
 ## 2026-12-22
 
