@@ -8,6 +8,11 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-23
+
+- Updated zidl to 0.6.4. Generated mutable structs and unions now encode in XCDR1, as
+  PL_CDR parameter lists (XTypes 1.3 §7.4.1.2), in every language.
+
 ## 2026-12-22
 
 - Writers and readers now match on their types (XTypes 1.3 §7.6.3.4.2), not their type
