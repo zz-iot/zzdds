@@ -588,7 +588,7 @@ Wireshark correlation and deterministic tests. Both paths embed `ZZDDS_VENDOR_ID
 
 **Conditional compilation via build options, not runtime flags.**
 `-Dipv4`, `-Dipv6`, `-Dinterface-monitor`, `-Dwire-trace`,
-`-Dxtypes`, `-Dcontent-subscription-profile`. A flag decides only whether code is
+`-Dxtypes` (with `-Dtype-lookup` under it), `-Dcontent-subscription-profile`. A flag decides only whether code is
 compiled in; once it is, what it does at runtime is configuration (the wire trace's
 filter, for one, is a config setting, not the former `-Dguid-filter` flag). Dead-code elimination removes unused
 paths at compile time — no runtime overhead, no `#ifdef`-style branching at call sites.

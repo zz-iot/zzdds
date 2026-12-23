@@ -171,6 +171,11 @@ pub const ParticipantAnnouncement = struct {
     /// The participant's registered type metadata, which a TypeLookup
     /// service answers from. Null serves none. Outlives the plugin's use of it.
     type_metadata: ?*xtypes.Registry = null,
+    /// Whether the participant runs the TypeLookup service, in a library
+    /// built with it (config `xtypes.type_lookup_enabled`). Without it, the
+    /// service is neither advertised nor run, and `typeJudgement` has no
+    /// answers.
+    type_lookup: bool = true,
 };
 
 /// Injected capability letting discovery (SPDP/SEDP, always UDP) ask whether a
@@ -443,6 +448,8 @@ pub const ReaderData = struct {
     unicast_locators: []const Locator,
     multicast_locators: []const Locator,
     type_object: []const u8 = &.{},
+    /// Its PID_TYPE_CONSISTENCY; null when it announced none.
+    type_consistency: ?TypeConsistency = null,
     origin: ?origin.Version = null,
     raw_parameter_list: []const u8 = &.{},
 };
@@ -471,15 +478,109 @@ pub const Callbacks = struct {
     /// A newly discovered remote endpoint was dropped by the discovery layer
     /// because `max_remote_endpoints` was reached.
     on_endpoint_dropped: ?*const fn (ctx: *anyopaque, guid: Guid, is_writer: bool) void = null,
+    /// XTypes: the types of endpoints of the participant `prefix` were
+    /// judged (see `Discovery.typeJudgement`): their pairs that waited can
+    /// be decided.
+    on_types_judged: ?*const fn (ctx: *anyopaque, prefix: GuidPrefix) void = null,
 };
 
-/// A remote endpoint whose type differs from the local type of its name.
-pub const TypeRequest = struct {
+/// A DataReader's TypeConsistencyEnforcementQosPolicy (DDS-XTypes 1.3
+/// §7.6.3.4), as PID_TYPE_CONSISTENCY carries it: a short kind, then five
+/// booleans. The defaults are 1.3's.
+pub const TypeConsistency = struct {
+    /// ALLOW_TYPE_COERCION (kind 1): the reader's type need only be
+    /// assignable from the writer's. DISALLOW_TYPE_COERCION (kind 0): it
+    /// must be equivalent.
+    allow_type_coercion: bool = true,
+    ignore_sequence_bounds: bool = true,
+    ignore_string_bounds: bool = true,
+    ignore_member_names: bool = false,
+    prevent_type_widening: bool = false,
+    force_type_validation: bool = false,
+
+    pub const pid: u16 = 0x0074;
+
+    /// A remote reader that announces none: the 1.3 defaults when it
+    /// announces TypeInformation, else DISALLOW_TYPE_COERCION, as 1.3 says
+    /// for a reader without XTypes. 1.3 §7.6.3.4.1 says DISALLOW for both;
+    /// see docs/design/type-consistency.md for why zzdds doesn't.
+    pub fn ofAbsent(has_type_information: bool) TypeConsistency {
+        return if (has_type_information) .{} else disallowed;
+    }
+
+    const disallowed: TypeConsistency = .{
+        .allow_type_coercion = false,
+        .ignore_sequence_bounds = false,
+        .ignore_string_bounds = false,
+        .prevent_type_widening = true,
+    };
+
+    /// The parameter's value, 8 bytes with padding.
+    pub fn encode(self: TypeConsistency, little_endian: bool) [8]u8 {
+        var out: [8]u8 = @splat(0);
+        std.mem.writeInt(u16, out[0..2], @intFromBool(self.allow_type_coercion), if (little_endian) .little else .big);
+        out[2] = @intFromBool(self.ignore_sequence_bounds);
+        out[3] = @intFromBool(self.ignore_string_bounds);
+        out[4] = @intFromBool(self.ignore_member_names);
+        out[5] = @intFromBool(self.prevent_type_widening);
+        out[6] = @intFromBool(self.force_type_validation);
+        return out;
+    }
+
+    /// A received value. One with only the kind takes the kind's defaults
+    /// (1.3 §7.6.3.4.1); an unknown kind is taken as DISALLOW, the stricter.
+    /// DISALLOW sets the assignability options, but not
+    /// force_type_validation, which applies with either kind (§7.6.3.4.2).
+    pub fn decode(bytes: []const u8, little_endian: bool) TypeConsistency {
+        if (bytes.len < 2) return disallowed;
+        const kind = std.mem.readInt(u16, bytes[0..2], if (little_endian) .little else .big);
+        if (kind != 1) {
+            var d = disallowed;
+            if (bytes.len >= 7) d.force_type_validation = bytes[6] != 0;
+            return d;
+        }
+        if (bytes.len < 7) return .{};
+        return .{
+            .ignore_sequence_bounds = bytes[2] != 0,
+            .ignore_string_bounds = bytes[3] != 0,
+            .ignore_member_names = bytes[4] != 0,
+            .prevent_type_widening = bytes[5] != 0,
+            .force_type_validation = bytes[6] != 0,
+        };
+    }
+};
+
+/// Whether a reader's type is assignable from a writer's, when one is local
+/// and the other a remote endpoint whose type differs.
+pub const TypeQuery = struct {
+    /// The remote endpoint.
     endpoint: Guid,
     is_writer: bool,
+    /// Its type name, for logs.
     type_name: []const u8,
     /// Its PID_TYPE_INFORMATION.
     type_information: []const u8,
+    /// The local endpoint's minimal type identifier.
+    local: xtypes.TypeKey,
+    /// The reader's policy: the remote's for a remote reader, the local's
+    /// for a remote writer.
+    consistency: TypeConsistency,
+    /// Whether the pair's data representation is encoding version 2: the
+    /// remote endpoint's, which a match requires the local one's to equal.
+    /// Appendable types are delimited only in version 2 (§7.2.4.2).
+    encoding_version_2: bool,
+};
+
+/// A TypeQuery's answer once the remote type is fetched and compared.
+pub const TypeJudgement = enum {
+    assignable,
+    not_assignable,
+    /// The remote type couldn't be had: its participant serves none, or it
+    /// was too large. Such a pair waits and never matches.
+    unresolved,
+    /// The remote TypeObjects were malformed, or beyond the comparison's
+    /// limits.
+    invalid,
 };
 
 /// Per-tick facts fed into a Discovery plugin's WLP periodic driver (RTPS
@@ -622,11 +723,12 @@ pub const Discovery = struct {
         broker_evidence: ?*const fn (ctx: *anyopaque, evidence: *const BrokerEvidence) void = null,
         /// Optional: configure the pending receive queue depth before `attach_runtime`.
         set_ingress_pending_limit: ?*const fn (ctx: *anyopaque, limit: u32) void = null,
-        /// XTypes: fetch the TypeObjects of a remote endpoint's type from its
-        /// participant (TypeLookup, DDS-XTypes 1.3 §7.6.3.3.4). Queues the
-        /// work and returns: callers may hold their own locks. Null for a
-        /// plugin that can't fetch types.
-        request_types: ?*const fn (ctx: *anyopaque, req: *const TypeRequest) void = null,
+        /// XTypes: the answer to `query`, if known. Otherwise null: the
+        /// remote type is fetched from the endpoint's participant (TypeLookup,
+        /// DDS-XTypes 1.3 §7.6.3.3.4) and compared, and `on_types_judged`
+        /// told. Queues the work and returns: callers may hold their own
+        /// locks. Null for a plugin that can't fetch types.
+        type_judgement: ?*const fn (ctx: *anyopaque, query: *const TypeQuery) ?TypeJudgement = null,
     };
 
     // Forwarding helpers
@@ -729,8 +831,11 @@ pub const Discovery = struct {
         if (self.vtable.set_ingress_pending_limit) |f| f(self.ctx, limit);
     }
 
-    pub fn requestTypes(self: Discovery, req: *const TypeRequest) void {
-        if (self.vtable.request_types) |f| f(self.ctx, req);
+    /// Null while the answer waits; `.unresolved` from a plugin that can't
+    /// fetch types.
+    pub fn typeJudgement(self: Discovery, query: *const TypeQuery) ?TypeJudgement {
+        const f = self.vtable.type_judgement orelse return .unresolved;
+        return f(self.ctx, query);
     }
 };
 
@@ -1213,4 +1318,36 @@ test "filterReachableLocators strips foreign loopback locators while preserving 
     const data_out = filterReachableLocatorsForDataWithLoopback(alloc, &.{ tcp_lan, tcp_lo, shm }, dr, false);
     defer alloc.free(data_out);
     try std.testing.expectEqualSlices(Locator, &.{ tcp_lan, shm }, data_out);
+}
+
+test "PID_TYPE_CONSISTENCY: the 1.3 defaults round-trip, and a short or unknown value is read as 1.3 says" {
+    const testing = std.testing;
+    const all: TypeConsistency = .{
+        .ignore_sequence_bounds = false,
+        .ignore_string_bounds = true,
+        .ignore_member_names = true,
+        .prevent_type_widening = true,
+        .force_type_validation = true,
+    };
+    for ([_]bool{ true, false }) |le| {
+        try testing.expectEqual(TypeConsistency{}, TypeConsistency.decode(&TypeConsistency.encode(.{}, le), le));
+        try testing.expectEqual(all, TypeConsistency.decode(&TypeConsistency.encode(all, le), le));
+    }
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 1, 1, 0, 0, 0, 0 }, &TypeConsistency.encode(.{}, true));
+    try testing.expectEqualSlices(u8, &.{ 0, 1, 1, 1, 0, 0, 0, 0 }, &TypeConsistency.encode(.{}, false));
+    // DISALLOW: its assignability options don't apply (§7.6.3.4.1), but
+    // force_type_validation does (§7.6.3.4.2).
+    const disallow = TypeConsistency.decode(&.{ 0, 0, 1, 1, 1, 0, 1, 0 }, true);
+    try testing.expect(!disallow.allow_type_coercion);
+    try testing.expect(disallow.prevent_type_widening and !disallow.ignore_sequence_bounds and !disallow.ignore_string_bounds and !disallow.ignore_member_names);
+    try testing.expect(disallow.force_type_validation);
+    try testing.expect(!TypeConsistency.decode(&.{ 0, 0, 1, 1, 1, 0, 0, 0 }, true).force_type_validation);
+    try testing.expect(TypeConsistency.decode(&.{ 2, 0, 1, 1, 0, 0, 1, 0 }, true).force_type_validation);
+    // The kind alone takes its defaults; an unknown kind, or none, is DISALLOW.
+    try testing.expectEqual(TypeConsistency{}, TypeConsistency.decode(&.{ 1, 0 }, true));
+    try testing.expect(!TypeConsistency.decode(&.{ 2, 0, 1, 1, 0, 0, 0, 0 }, true).allow_type_coercion);
+    try testing.expect(!TypeConsistency.decode(&.{1}, true).allow_type_coercion);
+    // Absent: 1.3's default with TypeInformation, else DISALLOW.
+    try testing.expectEqual(TypeConsistency{}, TypeConsistency.ofAbsent(true));
+    try testing.expect(!TypeConsistency.ofAbsent(false).allow_type_coercion);
 }

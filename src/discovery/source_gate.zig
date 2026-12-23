@@ -123,6 +123,7 @@ pub const Gate = struct {
                 .on_reader_lost = onReaderLost,
                 .on_wlp_alive = onWlpAlive,
                 .on_endpoint_removed = onEndpointRemoved,
+                .on_types_judged = onTypesJudged,
             },
         };
     }
@@ -308,6 +309,15 @@ pub const Gate = struct {
         defer self.mu.unlock();
         const down = self.down orelse return;
         down.on_wlp_alive(down.ctx, prefix, kind);
+    }
+
+    /// From the TypeLookup client, not an evidence source.
+    fn onTypesJudged(ctx: *anyopaque, prefix: GuidPrefix) void {
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        const down = self.down orelse return;
+        if (down.on_types_judged) |f| f(down.ctx, prefix);
     }
 
     // ── Broker source ────────────────────────────────────────────────────

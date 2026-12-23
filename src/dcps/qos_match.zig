@@ -116,7 +116,7 @@ fn livLeaseNs(l: anytype) ?i64 {
 
 /// First advertised DataRepresentationId (0 = XCDR1, 2 = XCDR2); the single
 /// element zzdds emits. Empty sequence → 0.
-fn firstRepr(seq: anytype) i16 {
+pub fn firstRepr(seq: anytype) i16 {
     const b = seq._buffer orelse return 0;
     if (seq._length == 0) return 0;
     return b[0];

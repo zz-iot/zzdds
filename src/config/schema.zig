@@ -16,6 +16,7 @@ pub const Config = struct {
     discovery: DiscoveryConfig = .{},
     qos: QosDefaults = .{},
     trace: TraceConfig = .{},
+    xtypes: XTypesConfig = .{},
 
     /// The discovery preset with its overrides applied and checked
     /// (DiscoveryConfig). What a participant can run is its own check.
@@ -473,6 +474,32 @@ pub const QosDefaults = struct {
     history_kind: HistoryKind = .keep_last,
     history_depth: i32 = 1,
 };
+
+/// DDS-XTypes features a participant runs (the IDL's XTypesConfig).
+pub const XTypesConfig = struct {
+    /// Null runs the TypeLookup service if the library includes it
+    /// (-Dtype-lookup).
+    type_lookup_enabled: ?bool = null,
+
+    /// Whether the participant runs the TypeLookup service, or
+    /// error.Unsupported if it asks for one the library doesn't include.
+    pub fn typeLookup(self: *const XTypesConfig) error{Unsupported}!bool {
+        const built = @import("build_options").type_lookup;
+        const want = self.type_lookup_enabled orelse return built;
+        if (want and !built) return error.Unsupported;
+        return want;
+    }
+};
+
+test "XTypesConfig: the TypeLookup service follows the build unless turned off, and can't be turned on without it" {
+    const built = @import("build_options").type_lookup;
+    try std.testing.expectEqual(built, try (XTypesConfig{}).typeLookup());
+    try std.testing.expectEqual(false, try (XTypesConfig{ .type_lookup_enabled = false }).typeLookup());
+    if (built)
+        try std.testing.expectEqual(true, try (XTypesConfig{ .type_lookup_enabled = true }).typeLookup())
+    else
+        try std.testing.expectError(error.Unsupported, (XTypesConfig{ .type_lookup_enabled = true }).typeLookup());
+}
 
 /// The RTPS wire trace (`src/trace.zig`). Used only in a `-Dwire-trace`
 /// build; otherwise validated and ignored.

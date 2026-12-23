@@ -340,19 +340,19 @@ pub const SpdpSedpDiscovery = struct {
         .set_endpoint_observer = vtSetEndpointObserver,
         .broker_evidence = vtBrokerEvidence,
         .set_ingress_pending_limit = vtSetIngressPendingLimit,
-        .request_types = vtRequestTypes,
+        .type_judgement = vtTypeJudgement,
     };
 
-    /// Only while discovery runs.
-    fn vtRequestTypes(ctx: *anyopaque, req: *const iface.TypeRequest) void {
-        if (!build_opts.xtypes) return;
+    /// Asks only while discovery runs.
+    fn vtTypeJudgement(ctx: *anyopaque, query: *const iface.TypeQuery) ?iface.TypeJudgement {
+        if (!build_opts.type_lookup) return .unresolved;
         const self: *Self = @ptrCast(@alignCast(ctx));
         {
             self.mu.lock();
             defer self.mu.unlock();
-            if (self.phase != .started) return;
+            if (self.phase != .started) return null;
         }
-        self.type_lookup.requestTypes(req);
+        return self.type_lookup.judgement(query);
     }
 
     /// Only while discovery runs: the participant stops what feeds this
@@ -460,7 +460,8 @@ pub const SpdpSedpDiscovery = struct {
         // The type metadata of this participant's topic types is announced
         // on its endpoints (PID_TYPE_INFORMATION) and served; peers' types
         // are fetched.
-        if (build_opts.xtypes) try self.type_lookup.start(local);
+        const type_lookup = build_opts.type_lookup and local.type_lookup;
+        if (type_lookup) try self.type_lookup.start(local, up);
         try self.sedp.start(local, up);
 
         // SPDP deliberately never "discovers" this participant itself (see
@@ -518,7 +519,7 @@ pub const SpdpSedpDiscovery = struct {
         // Peers learn of the TypeLookup service from SPDP. This participant's
         // own endpoints don't use it, so the self-match above leaves it out.
         var announced = local.*;
-        if (build_opts.xtypes) announced.builtin_endpoint_set |= type_lookup_mod.advertised_endpoints;
+        if (type_lookup) announced.builtin_endpoint_set |= type_lookup_mod.advertised_endpoints;
         try self.spdp.start(&announced, up);
     }
 

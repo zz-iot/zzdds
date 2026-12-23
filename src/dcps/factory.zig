@@ -334,6 +334,10 @@ pub const DomainParticipantFactoryImpl = struct {
         if (!self.lifetime.acquire()) return null;
         defer self.lifetime.release(self, destroy);
         if (!discoverySupported(&config)) return null;
+        _ = config.xtypes.typeLookup() catch {
+            log_mod.dcps.warn("create_participant: xtypes.type_lookup_enabled asks for the TypeLookup service, which this library is built without (-Dtype-lookup=false)", .{});
+            return null;
+        };
         // Read once, so the participant is started exactly when it is enabled.
         const autoenable = self.autoenableCreated();
         if (!startupPolicyAllowed(&config, autoenable)) return null;

@@ -230,6 +230,17 @@ module zzdds {
                                 StringSeq       filter_participants;
     };
 
+    // DDS-XTypes features a participant runs, within what the library was
+    // built with (-Dxtypes, -Dtype-lookup).
+    struct XTypesConfig {
+        // The TypeLookup service (XTypes 1.3 §7.6.3.3), server and client.
+        // Unset, it runs if the library includes it; set TRUE in a library
+        // without it, participant creation fails. Off, the participant
+        // neither serves nor fetches types: endpoints whose type identifiers
+        // differ match on their type names (docs/design/type-consistency.md).
+        @optional boolean type_lookup_enabled;
+    };
+
     struct DomainParticipantConfig {
         DomainConfig      domain;
         ParticipantConfig participant;
@@ -238,6 +249,7 @@ module zzdds {
         DiscoveryConfig   discovery;
         QosDefaults       qos;
         TraceConfig       trace;
+        XTypesConfig      xtypes;
     };
 
     // How a runtime makes progress: hosted workers, or the application's
