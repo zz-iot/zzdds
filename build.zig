@@ -2616,6 +2616,7 @@ pub fn build(b: *std.Build) void {
         "test/dcps/handle_retirement_test.zig",
         "test/dcps/discovery_race_test.zig",
         "test/dcps/constrained_profile_test.zig",
+        "test/dcps/nil_vtable_test.zig",
     };
     const resource_test_step = b.step("test-resource-construction", "Test programmatic resource resolution and construction (requires -Dresource-construction=true)");
     for (dcps_test_files) |src| {
