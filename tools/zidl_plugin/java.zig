@@ -38,14 +38,16 @@ pub fn generate(
             .appendable => "0x09",
             .mutable => "0x0b",
         };
+        // XCDR1 serializes a mutable type as PL_CDR (XTypes 1.3 Table 35).
+        const xcdr1_id: []const u8 = if (s.annotations.extensibility == .mutable) "0x03" else "0x01";
 
         try out_files.append(alloc, .{
             .path = try std.fmt.allocPrint(alloc, "{s}TypeSupport.java", .{c_name}),
-            .content = try emitTypeSupport(alloc, req, s, c_name, type_java, xcdr2_id),
+            .content = try emitTypeSupport(alloc, req, s, c_name, type_java, xcdr1_id, xcdr2_id),
         });
         try out_files.append(alloc, .{
             .path = try std.fmt.allocPrint(alloc, "{s}DataWriter.java", .{c_name}),
-            .content = try emitDataWriter(alloc, req.options, s, c_name, type_java, writer_iface, write_kind_iface, time_t_iface, retcode_oor, retcode_err, retcode_bp, xcdr2_id),
+            .content = try emitDataWriter(alloc, req.options, s, c_name, type_java, writer_iface, write_kind_iface, time_t_iface, retcode_oor, retcode_err, retcode_bp, xcdr1_id, xcdr2_id),
         });
         try out_files.append(alloc, .{
             .path = try std.fmt.allocPrint(alloc, "{s}DataReader.java", .{c_name}),
@@ -221,12 +223,21 @@ fn appendFilterCases(
     }
 }
 
+/// A sample decode from `buf` (positioned after the encapsulation): the
+/// selected-field family where zidl has it (`ir.supportsSelection`), else
+/// (mutable structs) the plain decode.
+fn sampleDecode(alloc: std.mem.Allocator, s: *const ir.StructDecl, type_java: []const u8, buf: []const u8, mask: []const u8) ![]const u8 {
+    if (ir.supportsSelection(s)) return std.fmt.allocPrint(alloc, "{s}.deserializeSelected({s}, 4, _xcdrVersion, {s})", .{ type_java, buf, mask });
+    return std.fmt.allocPrint(alloc, "{s}.deserializeFrom({s}, 4, _xcdrVersion)", .{ type_java, buf });
+}
+
 fn emitTypeSupport(
     alloc: std.mem.Allocator,
     req: *const ir.Request,
     s: *const ir.StructDecl,
     c_name: []const u8,
     type_java: []const u8,
+    xcdr1_id: []const u8,
     xcdr2_id: []const u8,
 ) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -286,11 +297,11 @@ fn emitTypeSupport(
             \\            int _xcdrVersion = io.zidl.cdr.Cdr.detectXcdr(_sample);
             \\            java.nio.ByteBuffer _in = java.nio.ByteBuffer.wrap(_sample).order(java.nio.ByteOrder.LITTLE_ENDIAN);
             \\            _in.position(4);
-            \\            {[t]s} _key = {[t]s}.deserializeSelected(_in, 4, _xcdrVersion, {[t]s}.KEY_FIELD_MASK);
+            \\            {[t]s} _key = {[kd]s};
             \\            for (int _cap = 64; ; _cap *= 2) {{
             \\                java.nio.ByteBuffer _out = java.nio.ByteBuffer.allocate(_cap).order(java.nio.ByteOrder.LITTLE_ENDIAN);
             \\                try {{
-            \\                    _out.put((byte)0x00); _out.put((byte)(_xcdrVersion == 1 ? 0x01 : {[x2]s})); _out.put((byte)0x00); _out.put((byte)0x00);
+            \\                    _out.put((byte)0x00); _out.put((byte)(_xcdrVersion == 1 ? {[x1]s} : {[x2]s})); _out.put((byte)0x00); _out.put((byte)0x00);
             \\                    _key.serializeKey(_out, 4, _xcdrVersion);
             \\                    byte[] _bytes = new byte[_out.position()];
             \\                    _out.rewind(); _out.get(_bytes);
@@ -304,12 +315,19 @@ fn emitTypeSupport(
             \\        }}
             \\    }}
             \\
-        , .{ .t = type_java, .x2 = xcdr2_id }));
+        , .{ .t = type_java, .x1 = xcdr1_id, .x2 = xcdr2_id, .kd = try sampleDecode(alloc, s, type_java, "_in", try std.fmt.allocPrint(alloc, "{s}.KEY_FIELD_MASK", .{type_java})) }));
     } else {
-        const app_dheader = if (s.annotations.extensibility == .appendable)
-            "        if (_xcdrVersion == 2) return new byte[] { 0x00, (byte)0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };\n"
-        else
-            "";
+        // An empty key-only body: a zero DHEADER for appendable XCDR2, and an
+        // empty mutable frame (a zero DHEADER, or PID_LIST_END in XCDR1).
+        const app_dheader = switch (s.annotations.extensibility) {
+            .appendable => "        if (_xcdrVersion == 2) return new byte[] { 0x00, (byte)0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };\n",
+            .mutable =>
+            \\        if (_xcdrVersion == 1) return new byte[] { 0x00, (byte)0x03, 0x00, 0x00, (byte)0x02, (byte)0x7f, 0x00, 0x00 };
+            \\        if (_xcdrVersion == 2) return new byte[] { 0x00, (byte)0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+            \\
+            ,
+            .final => "",
+        };
         try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
             \\    public static byte[] computeKeyHashFromCdr(byte[] _payload) {{
             \\        return new byte[16];
@@ -353,22 +371,26 @@ fn emitTypeSupport(
         , .{ .t = type_java, .mask = mask });
     }
 
-    // getFieldFromCdr: uses fieldIndex + deserializeSelected on all topic structs.
+    // getFieldFromCdr: fieldIndex + deserializeSelected, or (mutable) the
+    // whole sample.
     try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
         \\    public static Object getFieldFromCdr(byte[] _payload, String _field) {{
         \\        io.zidl.cdr.Cdr.requireApi(2);
         \\        java.nio.ByteBuffer _buf = java.nio.ByteBuffer.wrap(_payload).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         \\        int _xcdrVersion = io.zidl.cdr.Cdr.detectXcdr(_payload);
         \\        _buf.position(4);
-        \\        int _fi = {[t]s}.fieldIndex(_field);
-        \\        {[t]s} _obj = {[t]s}.deserializeSelected(_buf, 4, _xcdrVersion, _fi < 0 ? 0L : (1L << _fi));
+        \\{[fi]s}        {[t]s} _obj = {[de]s};
         \\        return _filterValue(_obj, _field);
         \\    }}
         \\
         \\    private static Object _filterValue({[t]s} _obj, String _field) {{
         \\        switch (_field) {{
         \\
-    , .{ .t = type_java }));
+    , .{
+        .t = type_java,
+        .fi = if (ir.supportsSelection(s)) try std.fmt.allocPrint(alloc, "        int _fi = {s}.fieldIndex(_field);\n", .{type_java}) else "",
+        .de = try sampleDecode(alloc, s, type_java, "_buf", "_fi < 0 ? 0L : (1L << _fi)"),
+    }));
     try appendFilterCases(alloc, req, s, &out);
     try out.appendSlice(alloc,
         \\            default: return null;
@@ -403,6 +425,7 @@ fn emitDataWriter(
     retcode_oor: []const u8,
     retcode_err: []const u8,
     retcode_bp: []const u8,
+    xcdr1_id: []const u8,
     xcdr2_id: []const u8,
 ) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -410,14 +433,17 @@ fn emitDataWriter(
 
     const key_ser_expr = if (s.has_key)
         "if (keyOnly) value.serializeKey(_buf, 4, xcdrVersion); else value.serialize(_buf, 4, xcdrVersion);"
-    else if (s.annotations.extensibility == .appendable)
-        "if (keyOnly) { if (xcdrVersion == XCDR2) _buf.putInt(0); } else value.serialize(_buf, 4, xcdrVersion);"
-    else
-        "if (!keyOnly) value.serialize(_buf, 4, xcdrVersion);";
+    else switch (s.annotations.extensibility) {
+        // An empty key-only body: a zero DHEADER for appendable XCDR2; for
+        // mutable, a zero DHEADER or (XCDR1) PID_LIST_END, 0x7f02 length 0.
+        .appendable => "if (keyOnly) { if (xcdrVersion == XCDR2) _buf.putInt(0); } else value.serialize(_buf, 4, xcdrVersion);",
+        .mutable => "if (keyOnly) _buf.putInt(xcdrVersion == XCDR2 ? 0 : 0x7f02); else value.serialize(_buf, 4, xcdrVersion);",
+        .final => "if (!keyOnly) value.serialize(_buf, 4, xcdrVersion);",
+    };
     const key_hash_expr = if (s.has_key) "value.computeKeyHash()" else "new byte[16]";
     const key_arg_hash_expr = if (s.has_key) "key.computeKeyHash()" else "new byte[16]";
     const decode_key_expr = if (s.has_key)
-        try std.fmt.allocPrint(alloc, "{[c]s}TypeSupport.copyKeyFields(key_holder, _keyOnly[0] ? {[t]s}.deserializeKey(_buf, 4, _xcdrVersion) : {[t]s}.deserializeSelected(_buf, 4, _xcdrVersion, {[t]s}.KEY_FIELD_MASK));", .{ .c = c_name, .t = type_java })
+        try std.fmt.allocPrint(alloc, "{[c]s}TypeSupport.copyKeyFields(key_holder, _keyOnly[0] ? {[t]s}.deserializeKey(_buf, 4, _xcdrVersion) : {[kd]s});", .{ .c = c_name, .t = type_java, .kd = try sampleDecode(alloc, s, type_java, "_buf", try std.fmt.allocPrint(alloc, "{s}.KEY_FIELD_MASK", .{type_java})) })
     else
         "// Keyless type: no key fields to copy.";
 
@@ -437,7 +463,7 @@ fn emitDataWriter(
         \\        while (true) {{
         \\            java.nio.ByteBuffer _buf = java.nio.ByteBuffer.allocate(_cap).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         \\            try {{
-        \\                if (xcdrVersion == XCDR1) {{ _buf.put((byte)0x00); _buf.put((byte)0x01); _buf.put((byte)0x00); _buf.put((byte)0x00); }}
+        \\                if (xcdrVersion == XCDR1) {{ _buf.put((byte)0x00); _buf.put((byte){[x1]s}); _buf.put((byte)0x00); _buf.put((byte)0x00); }}
         \\                else {{ _buf.put((byte)0x00); _buf.put((byte){[x2]s}); _buf.put((byte)0x00); _buf.put((byte)0x00); }}
         \\                {[kser]s}
         \\                byte[] _out = new byte[_buf.position()];
@@ -532,6 +558,7 @@ fn emitDataWriter(
         .oor = retcode_oor,
         .er = retcode_err,
         .bp = retcode_bp,
+        .x1 = xcdr1_id,
         .x2 = xcdr2_id,
         .kser = key_ser_expr,
         .kh = key_hash_expr,
@@ -562,7 +589,7 @@ fn emitDataReader(
     else
         try std.fmt.allocPrint(alloc, "new {[t]s}()", .{ .t = type_java });
     const decode_key_expr = if (s.has_key)
-        try std.fmt.allocPrint(alloc, "{[c]s}TypeSupport.copyKeyFields(key_holder, _keyOnly[0] ? {[t]s}.deserializeKey(_buf, 4, _xcdrVersion) : {[t]s}.deserializeSelected(_buf, 4, _xcdrVersion, {[t]s}.KEY_FIELD_MASK));", .{ .c = c_name, .t = type_java })
+        try std.fmt.allocPrint(alloc, "{[c]s}TypeSupport.copyKeyFields(key_holder, _keyOnly[0] ? {[t]s}.deserializeKey(_buf, 4, _xcdrVersion) : {[kd]s});", .{ .c = c_name, .t = type_java, .kd = try sampleDecode(alloc, s, type_java, "_buf", try std.fmt.allocPrint(alloc, "{s}.KEY_FIELD_MASK", .{type_java})) })
     else
         "// Keyless type: no key fields to copy.";
     const key_arg_hash_expr = if (s.has_key) "key.computeKeyHash()" else "new byte[16]";
@@ -883,6 +910,64 @@ test "java emitter generates TypeSupport, DataWriter, DataReader for keyed and k
         \\    public static byte[] computeKeyHashFromCdr(byte[] _payload) {
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "registerTypeMetadata") == null);
+}
+
+test "java emitter gives XCDR1 mutable payloads the PL_CDR encapsulation" {
+    const req_json =
+        \\{
+        \\  "protocol_version": 1,
+        \\  "zidl_version": "0.6.4",
+        \\  "language": "java",
+        \\  "input_stem": "demo",
+        \\  "input_path": "demo.idl",
+        \\  "options": { "java_import_packages": ["DDS=io.zzdds.dcps"] },
+        \\  "plugin_options": {},
+        \\  "core_files": ["Demo.java"],
+        \\  "spec": {
+        \\    "items": [
+        \\      {
+        \\        "kind": "struct", "name": "MutKeyed", "qualified_name": "MutKeyed", "has_key": true,
+        \\        "annotations": { "extensibility": "mutable", "is_topic": true, "is_nested": false },
+        \\        "members": [
+        \\          { "name": "id", "type": { "kind": "base", "name": "int32" }, "resolved_type": { "kind": "base", "name": "int32" }, "dimensions": [], "annotations": { "is_key": true, "is_optional": false, "member_id": 0 } }
+        \\        ]
+        \\      },
+        \\      {
+        \\        "kind": "struct", "name": "MutKeyless", "qualified_name": "MutKeyless", "has_key": false,
+        \\        "annotations": { "extensibility": "mutable", "is_topic": true, "is_nested": false },
+        \\        "members": [
+        \\          { "name": "v", "type": { "kind": "base", "name": "int32" }, "resolved_type": { "kind": "base", "name": "int32" }, "dimensions": [], "annotations": { "is_key": false, "is_optional": false, "member_id": 0 } }
+        \\        ]
+        \\      }
+        \\    ],
+        \\    "type_table": {}
+        \\  }
+        \\}
+    ;
+    var parsed = try ir.parseRequest(std.testing.allocator, req_json);
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    // Keyed: the key projection and the DataWriter's header.
+    try std.testing.expectEqualStrings("MutKeyedTypeSupport.java", files.items[0].path);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "_out.put((byte)(_xcdrVersion == 1 ? 0x03 : 0x0b));") != null);
+    try std.testing.expectEqualStrings("MutKeyedDataWriter.java", files.items[1].path);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[1].content, "if (xcdrVersion == XCDR1) { _buf.put((byte)0x00); _buf.put((byte)0x03);") != null);
+    // zidl's Java codec has no selected-field family for mutable types.
+    for ([_]usize{ 0, 1, 2 }) |i| try std.testing.expect(std.mem.indexOf(u8, files.items[i].content, "deserializeSelected") == null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "MutKeyed _key = Demo.MutKeyed.deserializeFrom(_in, 4, _xcdrVersion);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "MutKeyed _obj = Demo.MutKeyed.deserializeFrom(_buf, 4, _xcdrVersion);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "fieldIndex") == null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[1].content, ": Demo.MutKeyed.deserializeFrom(_buf, 4, _xcdrVersion));") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[2].content, ": Demo.MutKeyed.deserializeFrom(_buf, 4, _xcdrVersion));") != null);
+    // Keyless: an empty mutable frame, PID_LIST_END in XCDR1 and a zero
+    // DHEADER in XCDR2, in the key projection and in key-only writes.
+    try std.testing.expectEqualStrings("MutKeylessTypeSupport.java", files.items[3].path);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "if (_xcdrVersion == 1) return new byte[] { 0x00, (byte)0x03, 0x00, 0x00, (byte)0x02, (byte)0x7f, 0x00, 0x00 };") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "if (_xcdrVersion == 2) return new byte[] { 0x00, (byte)0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[4].content, "if (keyOnly) _buf.putInt(xcdrVersion == XCDR2 ? 0 : 0x7f02); else value.serialize(_buf, 4, xcdrVersion);") != null);
 }
 
 test "java emitter covers all filter types, optionals, inheritance, modules, and options" {

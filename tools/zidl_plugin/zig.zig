@@ -335,11 +335,24 @@ fn appendSwapKeyMembers(
     return count;
 }
 
-fn xcdr2HeaderMethod(ext: ir.Extensibility) []const u8 {
+/// The writer method for a top-level type's encapsulation header. Each one
+/// picks the id for the writer's version, so XCDR1 mutable gets PL_CDR.
+fn encapHeaderMethod(ext: ir.Extensibility) []const u8 {
     return switch (ext) {
         .final => "writeEncapHeader",
         .appendable => "writeEncapHeaderDelimited",
         .mutable => "writeEncapHeaderMutable",
+    };
+}
+
+/// The empty key-only body of a keyless type: nothing for final, a zero
+/// DHEADER for appendable XCDR2, and an empty mutable frame (a zero DHEADER,
+/// or PID_LIST_END in XCDR1) for mutable.
+fn keylessKeyStmt(ext: ir.Extensibility) []const u8 {
+    return switch (ext) {
+        .final => "",
+        .appendable => "try w.patchDheaderMaybeChecked(try w.reserveDheaderMaybe());",
+        .mutable => "try w.finishMutable(try w.beginMutable());",
     };
 }
 
@@ -351,8 +364,7 @@ fn emitTypeSupport(
     depth: usize,
     out: *std.ArrayListUnmanaged(u8),
 ) !void {
-    const x2_hdr = xcdr2HeaderMethod(s.annotations.extensibility);
-    const appendable = s.annotations.extensibility == .appendable;
+    const hdr = encapHeaderMethod(s.annotations.extensibility);
 
     var scan: FilterScan = .{};
     scanFilterFields(req, s, &scan);
@@ -422,17 +434,13 @@ fn emitTypeSupport(
             \\
             \\    pub fn keyCdr(value: *const {[t]s}, xcdr2: bool, allocator: std.mem.Allocator) ![]u8 {{
             \\        const _Enc = struct {{
-            \\            fn x2(w: anytype, v: *const {[t]s}) !void {{
-            \\                try w.{[x2]s}();
-            \\                try {[t]s}.serializeKey(w, v.*);
-            \\            }}
-            \\            fn x1(w: anytype, v: *const {[t]s}) !void {{
-            \\                try w.writeEncapHeader();
+            \\            fn write(w: anytype, v: *const {[t]s}) !void {{
+            \\                try w.{[hdr]s}();
             \\                try {[t]s}.serializeKey(w, v.*);
             \\            }}
             \\        }};
-            \\        if (xcdr2) return zidl_cdr.serializeAlloc(_cdr_fast, .xcdr2, .little, allocator, value, _Enc.x2);
-            \\        return zidl_cdr.serializeAlloc(_cdr_fast, .xcdr1, .little, allocator, value, _Enc.x1);
+            \\        if (xcdr2) return zidl_cdr.serializeAlloc(_cdr_fast, .xcdr2, .little, allocator, value, _Enc.write);
+            \\        return zidl_cdr.serializeAlloc(_cdr_fast, .xcdr1, .little, allocator, value, _Enc.write);
             \\    }}
             \\
             \\    pub fn projectKeyFromCdr(ctx: *anyopaque, sample: []const u8, allocator: std.mem.Allocator) ?[]u8 {{
@@ -450,12 +458,10 @@ fn emitTypeSupport(
             \\        }}
             \\    }}
             \\
-        , .{ .t = type_name, .x2 = x2_hdr }));
+        , .{ .t = type_name, .hdr = hdr }));
     } else {
-        const app_dheader = if (appendable)
-            "                const _dh = try w.reserveDheaderMaybe();\n                try w.patchDheaderMaybeChecked(_dh);\n"
-        else
-            "";
+        const stmt = keylessKeyStmt(s.annotations.extensibility);
+        const empty_body = if (stmt.len == 0) "" else try std.fmt.allocPrint(alloc, "                {s}\n", .{stmt});
         try buf.appendSlice(alloc, try std.fmt.allocPrint(alloc,
             \\    pub fn computeKeyHashFromCdr(ctx: *anyopaque, payload: []const u8) [16]u8 {{
             \\        _ = ctx;
@@ -472,15 +478,12 @@ fn emitTypeSupport(
             \\    pub fn keyCdr(value: *const {[t]s}, xcdr2: bool, allocator: std.mem.Allocator) ![]u8 {{
             \\        _ = value;
             \\        const _Enc = struct {{
-            \\            fn x2(w: anytype, _: void) !void {{
-            \\                try w.{[x2]s}();
-            \\{[adh]s}            }}
-            \\            fn x1(w: anytype, _: void) !void {{
-            \\                try w.writeEncapHeader();
-            \\            }}
+            \\            fn write(w: anytype, _: void) !void {{
+            \\                try w.{[hdr]s}();
+            \\{[body]s}            }}
             \\        }};
-            \\        if (xcdr2) return zidl_cdr.serializeAlloc(_cdr_fast, .xcdr2, .little, allocator, {{}}, _Enc.x2);
-            \\        return zidl_cdr.serializeAlloc(_cdr_fast, .xcdr1, .little, allocator, {{}}, _Enc.x1);
+            \\        if (xcdr2) return zidl_cdr.serializeAlloc(_cdr_fast, .xcdr2, .little, allocator, {{}}, _Enc.write);
+            \\        return zidl_cdr.serializeAlloc(_cdr_fast, .xcdr1, .little, allocator, {{}}, _Enc.write);
             \\    }}
             \\
             \\    pub fn projectKeyFromCdr(ctx: *anyopaque, sample: []const u8, allocator: std.mem.Allocator) ?[]u8 {{
@@ -489,7 +492,7 @@ fn emitTypeSupport(
             \\        return keyCdr(undefined, _reader.isXcdr2(), allocator) catch null;
             \\    }}
             \\
-        , .{ .t = type_name, .x2 = x2_hdr, .adh = app_dheader }));
+        , .{ .t = type_name, .hdr = hdr, .body = empty_body }));
     }
 
     if (batch) {
@@ -572,8 +575,7 @@ fn emitDataWriter(
     depth: usize,
     out: *std.ArrayListUnmanaged(u8),
 ) !void {
-    const x2_hdr = xcdr2HeaderMethod(s.annotations.extensibility);
-    const appendable = s.annotations.extensibility == .appendable;
+    const hdr = encapHeaderMethod(s.annotations.extensibility);
 
     const hash_expr = if (s.has_key)
         try std.fmt.allocPrint(alloc, "{s}.computeKeyHash(&value)", .{type_name})
@@ -581,10 +583,8 @@ fn emitDataWriter(
         "std.mem.zeroes([16]u8)";
     const key_only_ser = if (s.has_key)
         try std.fmt.allocPrint(alloc, "try {s}.serializeKey(w, v);", .{type_name})
-    else if (appendable)
-        "if (version == .xcdr2) { const _dh = try w.reserveDheaderMaybe(); try w.patchDheaderMaybeChecked(_dh); }"
     else
-        "{}";
+        keylessKeyStmt(s.annotations.extensibility);
 
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     try buf.appendSlice(alloc, try std.fmt.allocPrint(alloc,
@@ -633,7 +633,7 @@ fn emitDataWriter(
         \\    fn _writeLoanedAs(comptime version: zidl_cdr.XcdrVersion, dw: _zzdds.DDS.DataWriter, comptime kind: _zzdds.WriteKind, comptime key_only: bool, value: {[t]s}, hash: [16]u8, timestamp: ?_zzdds.DDS.Time_t) !void {{
         \\        const _Enc = struct {{
         \\            fn write(w: anytype, v: {[t]s}) !void {{
-        \\                if (version == .xcdr2) try w.{[x2]s}() else try w.writeEncapHeader();
+        \\                try w.{[hdr]s}();
         \\                if (key_only) {{
         \\                    _ = &v;
         \\                    {[ks]s}
@@ -655,7 +655,7 @@ fn emitDataWriter(
         \\        if (timestamp) |ts| try _zzdds.publishLoanRawWithTimestamp(dw, &_loan, _counter.len, kind, hash, ts) else try _zzdds.publishLoanRaw(dw, &_loan, _counter.len, kind, hash);
         \\    }}
         \\
-    , .{ .t = type_name, .h = hash_expr, .x2 = x2_hdr, .ks = key_only_ser }));
+    , .{ .t = type_name, .h = hash_expr, .hdr = hdr, .ks = key_only_ser }));
 
     if (req.options.generate_views) {
         try buf.appendSlice(alloc, try std.fmt.allocPrint(alloc,
@@ -698,7 +698,7 @@ fn emitDataWriter(
             \\    fn _loanBuilder(comptime version: zidl_cdr.XcdrVersion, loan: *BuilderLoan) !void {{
             \\        const _Enc = struct {{
             \\            fn write(w: anytype, b: *{[t]s}.Builder) !void {{
-            \\                if (version == .xcdr2) try w.{[x2]s}() else try w.writeEncapHeader();
+            \\                try w.{[hdr]s}();
             \\                try {[t]s}.Builder.serialize(w, b);
             \\            }}
             \\        }};
@@ -713,7 +713,7 @@ fn emitDataWriter(
             \\        loan._len = _counter.len;
             \\    }}
             \\
-        , .{ .t = type_name, .x2 = x2_hdr }));
+        , .{ .t = type_name, .hdr = hdr }));
     }
 
     const reg_hash = if (s.has_key)
@@ -1145,4 +1145,30 @@ test "zig emitter generates companion file with TypeSupport, DataWriter, DataRea
     var files2: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
     try generate(arena.allocator(), &req2, &files2);
     try std.testing.expectEqual(@as(usize, 0), files2.items.len);
+}
+
+test "zig emitter writes mutable topics with version-aware headers and empty mutable keys" {
+    const req_json =
+        \\{"protocol_version":1,"zidl_version":"0.6.4","language":"zig","input_stem":"mut","input_path":"mut.idl",
+        \\ "options":{},"plugin_options":{},"core_files":["mut.zig"],"spec":{"items":[
+        \\ {"kind":"struct","name":"MutKeyed","qualified_name":"MutKeyed","has_key":true,
+        \\  "annotations":{"extensibility":"mutable","is_topic":true,"is_nested":false},"members":[
+        \\  {"name":"id","type":{"kind":"base","name":"int32"},"annotations":{"is_key":true}}]},
+        \\ {"kind":"struct","name":"MutKeyless","qualified_name":"MutKeyless","has_key":false,
+        \\  "annotations":{"extensibility":"mutable","is_topic":true,"is_nested":false},"members":[
+        \\  {"name":"v","type":{"kind":"base","name":"int32"}}]}],
+        \\ "type_table":{}}}
+    ;
+    var parsed = try ir.parseRequest(std.testing.allocator, req_json);
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    const src = files.items[0].content;
+    // writeEncapHeaderMutable picks PL_CDR (XCDR1) or PL_CDR2 (XCDR2) itself.
+    try std.testing.expect(std.mem.indexOf(u8, src, "writeEncapHeader()") == null);
+    try std.testing.expect(std.mem.count(u8, src, "try w.writeEncapHeaderMutable();") >= 4);
+    try std.testing.expect(std.mem.indexOf(u8, src, "                try w.writeEncapHeaderMutable();\n                try w.finishMutable(try w.beginMutable());\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "_ = &v;\n                    try w.finishMutable(try w.beginMutable());") != null);
 }

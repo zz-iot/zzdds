@@ -80,21 +80,48 @@ const Generator = struct {
         return if (entry.* == .struct_) &entry.struct_ else null;
     }
 
+    /// A sample decode into `value`: the selected-field family where zidl has
+    /// it (`ir.supportsSelection`), else (mutable structs) the plain deserialize.
+    fn sampleDecode(self: *Generator, s: *const ir.StructDecl, c_name: []const u8, reader: []const u8, mask: []const u8, value: []const u8) ![]const u8 {
+        if (ir.supportsSelection(s)) return std.fmt.allocPrint(self.alloc, "{s}_deserialize_selected({s}, {s}, {s})", .{ c_name, reader, mask, value });
+        return std.fmt.allocPrint(self.alloc, "{s}_deserialize({s}, {s})", .{ c_name, reader, value });
+    }
+
+    /// The key fields of a whole sample in `_r`, decoded into `_tmp`.
+    fn keyDecode(self: *Generator, s: *const ir.StructDecl, c_name: []const u8) ![]const u8 {
+        return self.sampleDecode(s, c_name, "&_r", try std.fmt.allocPrint(self.alloc, "{s}_KEY_FIELD_MASK", .{c_name}), "&_tmp");
+    }
+
     fn emitKeyless(self: *Generator, s: *const ir.StructDecl, c_name: []const u8, cpp_qname: []const u8) !void {
-        const appendable = s.annotations.extensibility == .appendable;
+        // An empty key-only body: nothing for final, a zero DHEADER for
+        // appendable XCDR2, and an empty mutable frame (a zero DHEADER, or
+        // PID_LIST_END in XCDR1) for mutable.
+        const ext = s.annotations.extensibility;
         try self.print("static int {s}_serialize_key(ZidlCdrWriter *_w, const {s} *_v) {{\n", .{ c_name, cpp_qname });
         try self.writeI("(void)_v;\n");
-        if (appendable) {
-            try self.writeI("size_t _dh;\n");
-            try self.writeI("int _rc = zidl_cdr_reserve_dheader_maybe(_w, &_dh);\n");
-            try self.writeI("if (_rc) return _rc;\n");
-            try self.writeI("if (_dh != (size_t)-1) { _rc = zidl_cdr_patch_dheader_checked(_w, _dh); if (_rc) return _rc; }\n");
-        } else try self.writeI("(void)_w;\n");
+        switch (ext) {
+            .appendable => {
+                try self.writeI("size_t _dh;\n");
+                try self.writeI("int _rc = zidl_cdr_reserve_dheader_maybe(_w, &_dh);\n");
+                try self.writeI("if (_rc) return _rc;\n");
+                try self.writeI("if (_dh != (size_t)-1) { _rc = zidl_cdr_patch_dheader_checked(_w, _dh); if (_rc) return _rc; }\n");
+            },
+            .mutable => {
+                try self.writeI("size_t _frame = 0;\n");
+                try self.writeI("int _rc = zidl_cdr_begin_mutable_write(_w, &_frame);\n");
+                try self.writeI("if (_rc) return _rc;\n");
+                try self.writeI("_rc = zidl_cdr_end_mutable_write(_w, _frame);\n");
+                try self.writeI("if (_rc) return _rc;\n");
+            },
+            .final => try self.writeI("(void)_w;\n"),
+        }
         try self.writeI("return ZIDL_CDR_OK;\n}\n");
         try self.print("static int {s}_deserialize_key(ZidlCdrReader *_r, {s} *) {{\n", .{ c_name, cpp_qname });
-        if (appendable) {
-            try self.writeI("if (_r->xcdr_version == ZIDL_XCDR2) {\n        size_t end;\n        return zidl_cdr_read_mutable_dheader(_r, &end);\n    }\n");
-        } else try self.writeI("(void)_r;\n");
+        switch (ext) {
+            .appendable => try self.writeI("if (_r->xcdr_version == ZIDL_XCDR2) {\n        size_t end;\n        return zidl_cdr_read_mutable_dheader(_r, &end);\n    }\n"),
+            .mutable => try self.writeI("return zidl_cdr_skip_mutable(_r);\n"),
+            .final => try self.writeI("(void)_r;\n"),
+        }
         try self.writeI("return ZIDL_CDR_OK;\n}\n");
         try self.print("static int {s}_compute_key_hash(const {s} *_v, uint8_t _hash[16]) {{\n", .{ c_name, cpp_qname });
         try self.writeI("(void)_v;\n");
@@ -330,10 +357,12 @@ const Generator = struct {
         try self.writeI("int _rc = zidl_cdr_reader_init(&_r_data, _payload, _payload_len);\n");
         try self.writeI("if (_rc) return false;\n");
         try self.writeI("ZidlCdrReader *_r = &_r_data;\n");
-        try self.writeI("uint32_t _fi = 0;\n");
-        try self.printI("const uint64_t _want = {s}_field_index(_field, _field_len, &_fi) ? (static_cast<uint64_t>(1) << _fi) : 0;\n", .{c_name});
+        if (ir.supportsSelection(s)) {
+            try self.writeI("uint32_t _fi = 0;\n");
+            try self.printI("const uint64_t _want = {s}_field_index(_field, _field_len, &_fi) ? (static_cast<uint64_t>(1) << _fi) : 0;\n", .{c_name});
+        }
         try self.printI("{s} _v{{}};\n", .{cpp_qname});
-        try self.printI("_rc = {s}_deserialize_selected(_r, _want, &_v);\n", .{c_name});
+        try self.printI("_rc = {s};\n", .{try self.sampleDecode(s, c_name, "_r", "_want", "&_v")});
         try self.writeI("if (_rc) return false;\n");
         try self.printI("_matched = {s}_zzdds_extract_field(_v, _field, _field_len, _out, _scratch, _scratch_len);\n", .{c_name});
         try self.emitRetcodeCatch("_matched = false;", "_matched = false;");
@@ -475,7 +504,7 @@ const Generator = struct {
         try self.emitAllocationTry();
         try self.printI("{s} _tmp{{}};\n", .{cpp_qname});
         try self.writeI("ZidlCdrReader _r;\n");
-        try self.printI("if (zidl_cdr_reader_init(&_r, _buf, _len) != 0 || (_key_only ? {s}_deserialize_key(&_r, &_tmp) : {s}_deserialize_selected(&_r, {s}_KEY_FIELD_MASK, &_tmp)) != 0) {{\n", .{ c_name, c_name, c_name });
+        try self.printI("if (zidl_cdr_reader_init(&_r, _buf, _len) != 0 || (_key_only ? {s}_deserialize_key(&_r, &_tmp) : {s}) != 0) {{\n", .{ c_name, try self.keyDecode(s, c_name) });
         try self.writeI("    _rc = DDS_RETCODE_ERROR;\n");
         try self.writeI("} else {\n");
         self.indent_depth -= 1;
@@ -646,7 +675,7 @@ const Generator = struct {
         if (s.has_key) {
             try self.printI("{s} _tmp{{}};\n", .{cpp_qname});
             try self.writeI("ZidlCdrReader _r;\n");
-            try self.printI("if (zidl_cdr_reader_init(&_r, sample, sample_len) == 0 && {s}_deserialize_selected(&_r, {s}_KEY_FIELD_MASK, &_tmp) == 0) {{\n", .{ c_name, c_name });
+            try self.printI("if (zidl_cdr_reader_init(&_r, sample, sample_len) == 0 && {s} == 0) {{\n", .{try self.keyDecode(s, c_name)});
             // Counted, then written straight into `out` when it fits.
             try self.writeI("    const int _version = _r.xcdr_version == ZIDL_XCDR2 ? ZIDL_XCDR2 : ZIDL_XCDR1;\n");
             try self.printI("    const {s}_Payload _p{{ &_tmp, true }};\n", .{class_name});
@@ -1333,4 +1362,37 @@ test "C++ companions preserve module scope, inherited keys, filters and view hel
     req.items = &.{};
     try generate(alloc, req, &files);
     try std.testing.expectEqual(0, files.items.len);
+}
+
+test "C++ companions decode whole mutable samples and frame keyless mutable keys" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const fixture =
+        \\{"protocol_version":1,"zidl_version":"0.6.4","language":"cpp","input_stem":"mut","input_path":"mut.idl",
+        \\ "options":{},"plugin_options":{},"core_files":["mut.hpp"],"spec":{"items":[
+        \\ {"kind":"struct","name":"MutKeyed","qualified_name":"MutKeyed","has_key":true,
+        \\  "annotations":{"extensibility":"mutable","is_topic":true},"members":[
+        \\  {"name":"id","type":{"kind":"base","name":"int32"},"annotations":{"is_key":true}},
+        \\  {"name":"label","type":{"kind":"string"}}]},
+        \\ {"kind":"struct","name":"MutKeyless","qualified_name":"MutKeyless","has_key":false,
+        \\  "annotations":{"extensibility":"mutable","is_topic":true},"members":[
+        \\  {"name":"v","type":{"kind":"base","name":"int32"}}]}],
+        \\ "type_table":{}}}
+    ;
+    var parsed = try ir.parseRequest(alloc, fixture);
+    defer parsed.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(alloc, &parsed.request, &files);
+    const src = files.items[1].content;
+    for ([_][]const u8{ "_deserialize_selected", "_field_index", "_KEY_FIELD_MASK" }) |absent|
+        try std.testing.expect(std.mem.indexOf(u8, src, absent) == null);
+    for ([_][]const u8{
+        "_rc = MutKeyed_deserialize(_r, &_v);",
+        "zidl_cdr_reader_init(&_r, sample, sample_len) == 0 && MutKeyed_deserialize(&_r, &_tmp) == 0",
+        "_key_only ? MutKeyed_deserialize_key(&_r, &_tmp) : MutKeyed_deserialize(&_r, &_tmp)",
+        "int _rc = zidl_cdr_begin_mutable_write(_w, &_frame);",
+        "_rc = zidl_cdr_end_mutable_write(_w, _frame);",
+        "return zidl_cdr_skip_mutable(_r);",
+    }) |needle| try std.testing.expect(std.mem.indexOf(u8, src, needle) != null);
 }

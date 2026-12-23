@@ -20,7 +20,13 @@ import zidl_cdr
 import zzdds
 from zzdds import DDS, ext, runtime
 
-from binding_smoke import BindingSmokeBigKey, BindingSmokeBlob, BindingSmokeStatus
+from binding_smoke import (
+    BindingSmokeBigKey,
+    BindingSmokeBlob,
+    BindingSmokeMutable,
+    BindingSmokeMutableKeyless,
+    BindingSmokeStatus,
+)
 from binding_smoke_zzdds import (
     BindingSmokeBigKeyDataReader,
     BindingSmokeBigKeyDataWriter,
@@ -28,6 +34,12 @@ from binding_smoke_zzdds import (
     BindingSmokeBlobDataReader,
     BindingSmokeBlobDataWriter,
     BindingSmokeBlobTypeSupport,
+    BindingSmokeMutableDataReader,
+    BindingSmokeMutableDataWriter,
+    BindingSmokeMutableKeylessDataReader,
+    BindingSmokeMutableKeylessDataWriter,
+    BindingSmokeMutableKeylessTypeSupport,
+    BindingSmokeMutableTypeSupport,
     BindingSmokeStatusDataReader,
     BindingSmokeStatusDataWriter,
     BindingSmokeStatusTypeSupport,
@@ -37,6 +49,60 @@ from binding_smoke_zzdds import (
 def check(cond: bool, msg: str) -> None:
     if not cond:
         raise AssertionError(f"FAIL: {msg}")
+
+
+def take_within(reader, timeout: float = 10.0):
+    """The next valid sample `reader` takes within `timeout` seconds."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        s = reader.take()
+        if s is not None and s.valid_data:
+            return s.data
+        if s is None:
+            time.sleep(0.02)
+    raise AssertionError("FAIL: no sample within the timeout")
+
+
+def mutable_topics(dp_w, dp_r, pub, sub, wq, rq) -> None:
+    """Mutable topics through the wrappers: XCDR1 encodes them as PL_CDR, XCDR2
+    as PL_CDR2 (XTypes 1.3 §7.4.1.2, §7.4.3.5.3), in samples, key-only samples
+    and the key a writer's instance keeps."""
+    empty = {1: b"\x00\x03\x00\x00\x02\x7f\x00\x00", 2: b"\x00\x0b\x00\x00\x00\x00\x00\x00"}
+    for name, type_name, writer_cls, reader_cls in (
+        ("PySmokeMutable", "BindingSmokeMutable", BindingSmokeMutableDataWriter, BindingSmokeMutableDataReader),
+        ("PySmokeMutableKeyless", "BindingSmokeMutableKeyless",
+         BindingSmokeMutableKeylessDataWriter, BindingSmokeMutableKeylessDataReader),
+    ):
+        topic_w = dp_w.create_topic(name, type_name, None, None, 0)
+        topic_r = dp_r.create_topic(name, type_name, None, None, 0)
+        check(topic_w is not None and topic_r is not None, f"created {name} topics")
+        raw_w = pub.create_datawriter(topic_w, wq, None, 0)
+        raw_r = sub.create_datareader(topic_r, rq, None, 0)
+        check(raw_w is not None and raw_r is not None, f"created {name} writer and reader")
+        reader = reader_cls(raw_r)
+        for version, encap in ((1, b"\x00\x03"), (2, b"\x00\x0b")):
+            writer = writer_cls(raw_w, version)
+            if writer_cls is BindingSmokeMutableDataWriter:
+                sample = BindingSmokeMutable(id=10 + version, label=f"mutable-x{version}")
+                payload = writer._to_payload(sample, False)
+                check(payload[:2] == encap, f"XCDR{version} mutable sample encapsulation {payload[:4]!r}")
+                key = writer._to_payload(sample, True)
+                check(key[:2] == encap, f"XCDR{version} mutable key encapsulation {key[:4]!r}")
+                if version == 1:
+                    check(payload[-4:] == key[-4:] == b"\x02\x7f\x00\x00", "XCDR1 mutable lists end with PID_LIST_END")
+                check(writer.write(sample, DDS.HANDLE_NIL) == DDS.RETCODE_OK, f"XCDR{version} mutable write")
+                got = take_within(reader)
+                check(got.id == sample.id and got.label == sample.label, f"XCDR{version} mutable round trip: {got!r}")
+                h = writer.lookup_instance(sample)
+                holder = BindingSmokeMutable(id=0, label="kept")
+                check(writer.get_key_value(holder, h) == DDS.RETCODE_OK, f"XCDR{version} mutable get_key_value")
+                check(holder.id == sample.id and holder.label == "kept", f"mutable key value {holder!r}")
+            else:
+                sample = BindingSmokeMutableKeyless(count=version)
+                check(writer._to_payload(sample, False)[:2] == encap, f"XCDR{version} keyless encapsulation")
+                check(writer._to_payload(sample, True) == empty[version], f"XCDR{version} keyless empty key")
+                check(writer.write(sample, DDS.HANDLE_NIL) == DDS.RETCODE_OK, f"XCDR{version} keyless write")
+                check(take_within(reader).count == version, f"XCDR{version} keyless round trip")
 
 
 def main() -> int:
@@ -80,6 +146,9 @@ def main() -> int:
         check(BindingSmokeStatusTypeSupport.register(dp) == DDS.RETCODE_OK, "register BindingSmokeStatus")
         check(BindingSmokeBlobTypeSupport.register(dp) == DDS.RETCODE_OK, "register BindingSmokeBlob")
         check(BindingSmokeBigKeyTypeSupport.register(dp) == DDS.RETCODE_OK, "register BindingSmokeBigKey")
+        check(BindingSmokeMutableTypeSupport.register(dp) == DDS.RETCODE_OK, "register BindingSmokeMutable")
+        check(BindingSmokeMutableKeylessTypeSupport.register(dp) == DDS.RETCODE_OK,
+              "register BindingSmokeMutableKeyless")
 
     pub = dp_w.create_publisher(None, None, 0)
     sub = dp_r.create_subscriber(None, None, 0)
@@ -410,6 +479,10 @@ def main() -> int:
     blob_out = BindingSmokeBlob(id=0, data=b"keep")
     check(blob_w.get_key_value(blob_out, blob_h) == DDS.RETCODE_OK, "blob get_key_value OK")
     check(blob_out.id == 55 and blob_out.data == b"keep", "blob key projection preserved non-key data")
+
+    # ── 4b. Mutable topics: PL_CDR in XCDR1, PL_CDR2 in XCDR2 ─────────────────
+    mutable_topics(dp_w, dp_r, pub, sub, wq, rq)
+    print("  mutable topics, XCDR1 and XCDR2: OK")
 
     # ── 5. ContentFilteredTopic automatic reader-side filtering ───────────────
     cft = dp_r.create_contentfilteredtopic("PySmokeCft", topic_r, "id > 50 AND label = 'passes-filter'", [])

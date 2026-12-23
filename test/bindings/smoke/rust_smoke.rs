@@ -31,7 +31,10 @@ mod binding_smoke;
 mod binding_smoke_zzdds;
 use binding_smoke_zzdds::{
     BindingSmokeBigKey, BindingSmokeBigKeyDataWriter, BindingSmokeBigKeyTypeSupport,
-    BindingSmokeBlob, BindingSmokeBlobDataWriter, BindingSmokeBlobTypeSupport, BindingSmokeStatus,
+    BindingSmokeBlob, BindingSmokeBlobDataWriter, BindingSmokeBlobTypeSupport, BindingSmokeMutable,
+    BindingSmokeMutableDataReader, BindingSmokeMutableDataWriter, BindingSmokeMutableKeyless,
+    BindingSmokeMutableKeylessDataReader, BindingSmokeMutableKeylessDataWriter,
+    BindingSmokeMutableKeylessTypeSupport, BindingSmokeMutableTypeSupport, BindingSmokeStatus,
     BindingSmokeStatusDataReader, BindingSmokeStatusDataWriter, BindingSmokeStatusTypeSupport,
 };
 
@@ -289,6 +292,19 @@ unsafe extern "C" fn counting_free(ctx: *mut c_void, ptr: *mut c_void, len: usiz
     }
 }
 
+/// The next valid sample `take` returns within ten seconds.
+fn take_within<T>(mut take: impl FnMut() -> Option<runtime::Sample<T>>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match take() {
+            Some(s) if s.valid_data => return s.data,
+            Some(_) => {}
+            None => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    panic!("no sample within ten seconds");
+}
+
 fn main() {
     println!("Rust zzdds binding smoke test:");
     check_c_abi_layout();
@@ -311,6 +327,8 @@ fn main() {
         assert_eq!(BindingSmokeStatusTypeSupport::register(dp), DDS::RETCODE_OK);
         assert_eq!(BindingSmokeBlobTypeSupport::register(dp), DDS::RETCODE_OK);
         assert_eq!(BindingSmokeBigKeyTypeSupport::register(dp), DDS::RETCODE_OK);
+        assert_eq!(BindingSmokeMutableTypeSupport::register(dp), DDS::RETCODE_OK);
+        assert_eq!(BindingSmokeMutableKeylessTypeSupport::register(dp), DDS::RETCODE_OK);
     }
     // Type metadata reaches zzdds, which refuses bytes that don't parse.
     assert_eq!(
@@ -769,6 +787,50 @@ fn main() {
     assert_eq!(blob_out.id, 55);
     assert_eq!(blob_out.data, b"keep");
     println!("  [4] >4 KiB key get_key_value & Blob key projection OK");
+
+    // ── 4b. Mutable topics: PL_CDR in XCDR1, PL_CDR2 in XCDR2 ─────────────────
+    // XTypes 1.3 §7.4.1.2, §7.4.3.5.3: in samples, in the key-only form that
+    // register_instance sends, and in the key a written instance keeps.
+    let mutable_names = [("RsSmokeMutable", "BindingSmokeMutable"), ("RsSmokeMutableKeyless", "BindingSmokeMutableKeyless")];
+    let [(m_tw, m_r), (k_tw, k_r)] = mutable_names.map(|(name, type_name)| {
+        let tw = dp_w.create_topic(name, type_name, &topic_qos, None, 0).expect("mutable topic_w");
+        let tr = dp_r.create_topic(name, type_name, &topic_qos, None, 0).expect("mutable topic_r");
+        (tw, sub.create_datareader(&tr, &rq, None, 0).expect("mutable reader"))
+    });
+    let m_w = pub_.create_datawriter(&m_tw, &wq, None, 0).expect("mutable writer");
+    let m_reader = BindingSmokeMutableDataReader::new(m_r);
+    let k_reader = BindingSmokeMutableKeylessDataReader::new(k_r);
+    for (version, encap, empty) in [
+        (XcdrVersion::Xcdr1, 0x03u8, [0x00u8, 0x03, 0x00, 0x00, 0x02, 0x7f, 0x00, 0x00]),
+        (XcdrVersion::Xcdr2, 0x0b, [0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+    ] {
+        let writer = BindingSmokeMutableDataWriter::with_xcdr_version(m_w.clone(), version);
+        let key = BindingSmokeMutable { id: 20 + encap as u32, label: String::new() };
+        let h = writer.register_instance(&key);
+        assert_ne!(h, DDS::HANDLE_NIL);
+        let (kept, key_only) = runtime::get_key_value_writer_raw(&m_w, h).expect("mutable key");
+        assert!(key_only && kept[1] == encap, "mutable key-only encapsulation {kept:02x?}");
+        if version == XcdrVersion::Xcdr1 {
+            assert_eq!(&kept[kept.len() - 4..], &[0x02, 0x7f, 0x00, 0x00], "XCDR1 key ends with PID_LIST_END");
+        }
+        let sample = BindingSmokeMutable { id: 30 + encap as u32, label: format!("mutable-{encap:02x}") };
+        assert_eq!(writer.write(&sample, DDS::HANDLE_NIL), DDS::RETCODE_OK);
+        let got = take_within(|| m_reader.take().expect("mutable take"));
+        assert_eq!((got.id, got.label.as_str()), (sample.id, sample.label.as_str()));
+        let mut holder = BindingSmokeMutable { id: 0, label: "kept".into() };
+        assert_eq!(writer.get_key_value(&mut holder, writer.lookup_instance(&sample)), DDS::RETCODE_OK);
+        assert_eq!((holder.id, holder.label.as_str()), (sample.id, "kept"));
+
+        // A keyless writer's one instance keeps its first key: a writer each.
+        let k_w = pub_.create_datawriter(&k_tw, &wq, None, 0).expect("keyless writer");
+        let keyless = BindingSmokeMutableKeylessDataWriter::with_xcdr_version(k_w.clone(), version);
+        let h = keyless.register_instance(&BindingSmokeMutableKeyless::default());
+        assert_ne!(h, DDS::HANDLE_NIL);
+        assert_eq!(runtime::get_key_value_writer_raw(&k_w, h).expect("keyless key"), (empty.to_vec(), true));
+        assert_eq!(keyless.write(&BindingSmokeMutableKeyless { count: encap as u32 }, DDS::HANDLE_NIL), DDS::RETCODE_OK);
+        assert_eq!(take_within(|| k_reader.take().expect("keyless take")).count, encap as u32);
+    }
+    println!("  mutable topics, XCDR1 and XCDR2: OK");
 
     // ── 5. ContentFilteredTopic automatic filtering + cft_match_sample ────────
     let cft = dp_r

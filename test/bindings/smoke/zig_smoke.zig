@@ -60,4 +60,59 @@ pub fn main() !void {
 
     try writer.unregister_instance(sample, 0);
     try std.testing.expectEqual(zzdds.WriteKind.unregister, zzdds.capturedKind().?);
+
+    try mutableTopics(1, .{ 0x00, 0x03 }, &.{ 0x00, 0x03, 0x00, 0x00, 0x02, 0x7f, 0x00, 0x00 });
+    try mutableTopics(2, .{ 0x00, 0x0b }, &.{ 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 });
+}
+
+/// Mutable topics through the wrappers: XCDR1 (writer 1) encodes them as
+/// PL_CDR, XCDR2 (writer 2) as PL_CDR2, in samples, key-only samples and key
+/// projections (XTypes 1.3 §7.4.1.2, §7.4.3.5.3).
+fn mutableTopics(dw: usize, encap: [2]u8, empty_key: []const u8) !void {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer std.debug.assert(gpa.deinit() == .ok);
+    const alloc = gpa.allocator();
+    const xcdr2 = dw == 2;
+    const sample = smoke.BindingSmokeMutable{
+        .id = 9,
+        .label = try zidl_cdr.BoundedArray(u8, 32).fromSlice("mutable"),
+    };
+    const writer = smoke.BindingSmokeMutableDataWriter.init(dw, std.heap.page_allocator);
+    try writer.write(sample, 0);
+    const payload = zzdds.capturedPayload().?;
+    try std.testing.expectEqualSlices(u8, &encap, payload[0..2]);
+    if (!xcdr2) try std.testing.expectEqualSlices(u8, &.{ 0x02, 0x7f, 0x00, 0x00 }, payload[payload.len - 4 ..]);
+
+    // The key projection of the sample, as a reader's instance map makes it.
+    const projected = smoke.BindingSmokeMutableTypeSupport.projectKeyFromCdr(undefined, payload, alloc).?;
+    defer alloc.free(projected);
+    const key = try smoke.BindingSmokeMutableTypeSupport.keyCdr(&sample, xcdr2, alloc);
+    defer alloc.free(key);
+    try std.testing.expectEqualSlices(u8, key, projected);
+    try std.testing.expectEqualSlices(u8, &encap, key[0..2]);
+
+    const reader = smoke.BindingSmokeMutableDataReader.init(1, std.heap.page_allocator);
+    var taken: smoke.BindingSmokeMutable = .{};
+    var info: zzdds.DDS.SampleInfo = .{};
+    if (!try reader.take_next_sample(&taken, &info)) return error.NoSample;
+    try std.testing.expectEqual(sample.id, taken.id);
+    try std.testing.expectEqualStrings(sample.label.slice(), taken.label.slice());
+
+    // A dispose sends the key-only form, the same bytes as the projection.
+    try writer.dispose(sample, 0);
+    try std.testing.expectEqualSlices(u8, key, zzdds.capturedPayload().?);
+
+    const keyless = smoke.BindingSmokeMutableKeylessDataWriter.init(dw, std.heap.page_allocator);
+    try keyless.write(.{ .count = 3 }, 0);
+    try std.testing.expectEqualSlices(u8, &encap, zzdds.capturedPayload().?[0..2]);
+    const keyless_reader = smoke.BindingSmokeMutableKeylessDataReader.init(1, std.heap.page_allocator);
+    var keyless_taken: smoke.BindingSmokeMutableKeyless = .{};
+    if (!try keyless_reader.take_next_sample(&keyless_taken, &info)) return error.NoSample;
+    try std.testing.expectEqual(@as(u32, 3), keyless_taken.count);
+    try keyless.dispose(.{ .count = 3 }, 0);
+    try std.testing.expectEqualSlices(u8, empty_key, zzdds.capturedPayload().?);
+    const keyless_key = try smoke.BindingSmokeMutableKeylessTypeSupport.keyCdr(undefined, xcdr2, alloc);
+    defer alloc.free(keyless_key);
+    try std.testing.expectEqualSlices(u8, empty_key, keyless_key);
+    zzdds.reset();
 }
