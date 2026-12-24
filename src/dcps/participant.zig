@@ -862,10 +862,45 @@ const TypeAnswer = struct {
 };
 
 /// A discovered endpoint's TypeLookup answers, one for its pairs in each
-/// encoding version (`RemoteType.version`): a remote reader may pair with
-/// local writers offering either, and the type check of one must not drop
-/// the other's answer. A remote writer's pairs use its offer's alone.
-const TypeAnswers = [2]?TypeAnswer;
+/// encoding version and reader's policy: a remote reader may pair with
+/// local writers offering either version, and a remote writer with local
+/// readers of different TYPE_CONSISTENCY. The type check of one pair must
+/// not drop another's answer, or its match could wait again once the
+/// client's bounded answers drop it too. As many as the local endpoints'
+/// distinct versions and policies.
+const TypeAnswers = struct {
+    items: std.ArrayListUnmanaged(TypeAnswer) = .empty,
+
+    /// The answer kept for pairs of `consistency` in this encoding version.
+    fn find(self: *TypeAnswers, consistency: disc.TypeConsistency, encoding_version_2: bool) ?*TypeAnswer {
+        for (self.items.items) |*a| {
+            if (a.encoding_version_2 == encoding_version_2 and std.meta.eql(a.consistency, consistency)) return a;
+        }
+        return null;
+    }
+
+    /// Keeps `answer` in place of its pairs' last. Out of memory, it isn't
+    /// kept: the client asks again.
+    fn keep(self: *TypeAnswers, alloc: std.mem.Allocator, answer: TypeAnswer) void {
+        if (self.find(answer.consistency, answer.encoding_version_2)) |a| {
+            a.* = answer;
+        } else self.items.append(alloc, answer) catch {};
+    }
+
+    /// Drops the answers that waited for a type server: one now serves.
+    fn clearUnresolved(self: *TypeAnswers) void {
+        var i: usize = 0;
+        while (i < self.items.items.len) {
+            if (self.items.items[i].judgement == .unresolved) {
+                _ = self.items.swapRemove(i);
+            } else i += 1;
+        }
+    }
+
+    fn deinit(self: *TypeAnswers, alloc: std.mem.Allocator) void {
+        self.items.deinit(alloc);
+    }
+};
 
 /// Persistent record of a remote writer discovered via SEDP, kept independent
 /// of whether any local DataReader for the topic exists yet.  Lets a
@@ -896,7 +931,7 @@ const DiscoveredWriter = struct {
     /// its name (there is at most one).
     inconsistent_counted: bool = false,
     /// Its pairs' TypeLookup answers, once had.
-    type_answers: TypeAnswers = .{ null, null },
+    type_answers: TypeAnswers = .{},
     /// The announced local readers on its topic its QoS wasn't checked
     /// against, as their types were inconsistent with it. Only a QoS checked
     /// can have counted as incompatible already. Kept for each reader, as
@@ -926,6 +961,7 @@ const DiscoveredWriter = struct {
         alloc.free(self.unicast_locators);
         alloc.free(self.multicast_locators);
         alloc.free(self.type_information);
+        self.type_answers.deinit(alloc);
         self.unchecked.deinit(alloc);
     }
 };
@@ -977,7 +1013,7 @@ const DiscoveredReader = struct {
     type_consistency: ?disc.TypeConsistency = null,
     /// As DiscoveredWriter's.
     inconsistent_counted: bool = false,
-    type_answers: TypeAnswers = .{ null, null },
+    type_answers: TypeAnswers = .{},
     /// As DiscoveredWriter's, for its pairs in each encoding version
     /// (`RemoteType.version`): their types are checked apart.
     qos_checked: [2]bool = .{ true, true },
@@ -1006,6 +1042,7 @@ const DiscoveredReader = struct {
         alloc.free(self.unicast_locators);
         alloc.free(self.multicast_locators);
         alloc.free(self.type_information);
+        self.type_answers.deinit(alloc);
     }
 };
 
@@ -2823,14 +2860,14 @@ pub const DomainParticipantImpl = struct {
             defer self.mu.unlock();
             for (self.discovered_writers.values()) |*dw| {
                 if (!self.rejudgesLocked(which, dw.guid, dw.topic_name)) continue;
-                if (which == .server_available) clearUnresolved(&dw.type_answers);
+                if (which == .server_available) dw.type_answers.clearUnresolved();
                 const v = dw.view();
                 var copy = makeDiscoveredWriter(self.alloc, &v) orelse continue;
                 copies.append(self.alloc, .{ .gen = self.currentDiscoveryGenLocked(dw.guid), .writer = copy }) catch copy.deinit(self.alloc);
             }
             for (self.discovered_readers.values()) |*dr| {
                 if (!self.rejudgesLocked(which, dr.guid, dr.topic_name)) continue;
-                if (which == .server_available) clearUnresolved(&dr.type_answers);
+                if (which == .server_available) dr.type_answers.clearUnresolved();
                 const v = dr.view();
                 var copy = makeDiscoveredReader(self.alloc, &v) orelse continue;
                 copies.append(self.alloc, .{ .gen = self.currentDiscoveryGenLocked(dr.guid), .reader = copy }) catch copy.deinit(self.alloc);
@@ -2856,14 +2893,6 @@ pub const DomainParticipantImpl = struct {
 
     fn onTypeServerAvailable(ctx: *anyopaque, prefix: GuidPrefix) void {
         cast(ctx).rejudge(.{ .server_available = prefix });
-    }
-
-    fn clearUnresolved(answers: *TypeAnswers) void {
-        for (answers) |*slot| {
-            if (slot.*) |answer| {
-                if (answer.judgement == .unresolved) slot.* = null;
-            }
-        }
     }
 
     /// From discovery: types of the participant `prefix` were judged.
@@ -3239,6 +3268,8 @@ pub const DomainParticipantImpl = struct {
         var handed_off = false;
         if (found_guid) |g| {
             _ = self.active_readers.remove(entityIdKey(g.entity_id));
+            // Writers it judged inconsistent no longer keep it.
+            for (self.discovered_writers.values()) |*dw| dw.unchecked.set(self.alloc, g.entity_id, false);
             self.releaseGuidHandleIfGoneLocked(g);
             self.withdrawDiscoveryGenLocked(g);
             handed_off = self.handOffDisposalLocked(g);
@@ -3392,7 +3423,7 @@ pub const DomainParticipantImpl = struct {
         }
 
         /// The pair's encoding version, as an index: 0 for version 1, 1
-        /// for version 2 (`TypeAnswers`, `DiscoveredReader.qos_checked`).
+        /// for version 2 (`DiscoveredReader.qos_checked`).
         fn version(self: RemoteType) usize {
             return @intFromBool(self.encoding_version_2);
         }
@@ -3433,10 +3464,9 @@ pub const DomainParticipantImpl = struct {
         if (!policy.allow_type_coercion) return .inconsistent;
         // Nothing to compare them with: as without type information.
         if (!build_opts.type_lookup or !self.type_lookup) return if (same_name) .consistent else .inconsistent;
-        const kept_all = self.typeAnswersLocked(remote.guid, remote.is_writer) orelse remote.unrecorded;
-        const kept: ?*?TypeAnswer = if (kept_all) |all| &all[remote.version()] else null;
+        const kept = self.typeAnswersLocked(remote.guid, remote.is_writer) orelse remote.unrecorded;
         const j = known: {
-            if (kept) |k| if (k.*) |a| if (a.answers(local.?, remote_key.?, policy, remote.encoding_version_2)) break :known a.judgement;
+            if (kept) |k| if (k.find(policy, remote.encoding_version_2)) |a| if (a.answers(local.?, remote_key.?, policy, remote.encoding_version_2)) break :known a.judgement;
             const j = self.discovery.typeJudgement(&.{
                 .endpoint = remote.guid,
                 .is_writer = remote.is_writer,
@@ -3446,7 +3476,7 @@ pub const DomainParticipantImpl = struct {
                 .consistency = policy,
                 .encoding_version_2 = remote.encoding_version_2,
             }) orelse return .waiting;
-            if (kept) |k| k.* = .{ .local = local.?, .remote = remote_key.?, .consistency = policy, .encoding_version_2 = remote.encoding_version_2, .judgement = j };
+            if (kept) |k| k.keep(self.alloc, .{ .local = local.?, .remote = remote_key.?, .consistency = policy, .encoding_version_2 = remote.encoding_version_2, .judgement = j });
             break :known j;
         };
         return switch (j) {
@@ -4599,7 +4629,8 @@ pub const DomainParticipantImpl = struct {
         // Which announced readers this checks its QoS against.
         var unchecked: UncheckedReaders = if (prev) |dw| dw.unchecked.clone(self.alloc) else .{};
         defer unchecked.deinit(self.alloc);
-        var unrecorded: TypeAnswers = .{ null, null };
+        var unrecorded: TypeAnswers = .{};
+        defer unrecorded.deinit(self.alloc);
         var remote = RemoteType.ofWriter(data);
         remote.unrecorded = &unrecorded;
         // Once per writer, when its type is first found inconsistent.
@@ -4695,7 +4726,7 @@ pub const DomainParticipantImpl = struct {
         if (self.discovered_writers.getPtr(data.guid)) |dw| {
             if (inconsistent) dw.inconsistent_counted = true;
             std.mem.swap(UncheckedReaders, &dw.unchecked, &unchecked);
-            keepAnswers(&dw.type_answers, unrecorded);
+            keepAnswers(self.alloc, &dw.type_answers, &unrecorded);
         }
         if (how == .announced) if (self.builtin_sub) |bs| {
             push_dr = bs.pub_dr;
@@ -4959,7 +4990,8 @@ pub const DomainParticipantImpl = struct {
         // As in onWriterDiscovered, for its pairs in each encoding version.
         const prev_dr = self.discovered_readers.getPtr(data.guid);
         var qos_checked: [2]?bool = .{ null, null };
-        var unrecorded: TypeAnswers = .{ null, null };
+        var unrecorded: TypeAnswers = .{};
+        defer unrecorded.deinit(self.alloc);
         // Paired with each local writer below, and each Topic.
         var remote = RemoteType.ofReader(data, qm_mod.XCDR);
         remote.unrecorded = &unrecorded;
@@ -5041,7 +5073,7 @@ pub const DomainParticipantImpl = struct {
             for (qos_checked, &dr.qos_checked) |c, *kept| if (c) |checked| {
                 kept.* = checked;
             };
-            keepAnswers(&dr.type_answers, unrecorded);
+            keepAnswers(self.alloc, &dr.type_answers, &unrecorded);
         }
         if (how == .announced) if (self.builtin_sub) |bs| {
             push_dr = bs.sub_dr;
@@ -5273,7 +5305,7 @@ pub const DomainParticipantImpl = struct {
         const r = self.discovered_writers.getOrPut(self.alloc, data.guid) catch return fresh.deinit(self.alloc);
         if (r.found_existing) {
             fresh.inconsistent_counted = r.value_ptr.inconsistent_counted;
-            fresh.type_answers = r.value_ptr.type_answers;
+            std.mem.swap(TypeAnswers, &fresh.type_answers, &r.value_ptr.type_answers);
             std.mem.swap(UncheckedReaders, &fresh.unchecked, &r.value_ptr.unchecked);
             r.value_ptr.deinit(self.alloc);
         }
@@ -5285,7 +5317,7 @@ pub const DomainParticipantImpl = struct {
         const r = self.discovered_readers.getOrPut(self.alloc, data.guid) catch return fresh.deinit(self.alloc);
         if (r.found_existing) {
             fresh.inconsistent_counted = r.value_ptr.inconsistent_counted;
-            fresh.type_answers = r.value_ptr.type_answers;
+            std.mem.swap(TypeAnswers, &fresh.type_answers, &r.value_ptr.type_answers);
             fresh.qos_checked = r.value_ptr.qos_checked;
             r.value_ptr.deinit(self.alloc);
         }
@@ -5621,10 +5653,8 @@ pub const DomainParticipantImpl = struct {
     }
 
     /// Keeps in a record the answers had before it was made.
-    fn keepAnswers(kept: *TypeAnswers, unrecorded: TypeAnswers) void {
-        for (unrecorded, kept) |u, *k| if (u) |a| {
-            k.* = a;
-        };
+    fn keepAnswers(alloc: std.mem.Allocator, kept: *TypeAnswers, unrecorded: *const TypeAnswers) void {
+        for (unrecorded.items.items) |a| kept.keep(alloc, a);
     }
 
     /// `qos` with `kept`'s DATA_REPRESENTATION, borrowed.

@@ -600,6 +600,57 @@ test "readers of one Topic whose policies judge a writer differently each count 
     try testing.expectEqual(@as(i32, 1), try requestedIncompatibleCount(best_effort));
 }
 
+test "readers of different policies keep their answers for a writer, and stay matched once the client has dropped them" {
+    if (comptime !@hasField(DDS.DataReaderQos, "type_consistency")) return error.SkipZigTest;
+    if (!typeLookupBuilt()) return error.SkipZigTest;
+    var fx = try Fixture.initJudged(testing.allocator);
+    defer fx.deinit();
+    const one = try metadata(1);
+    defer one.deinit(testing.allocator);
+    const two = try metadata(2);
+    defer two.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeB", one.type_information, one.type_objects);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", two.type_information, two.type_objects);
+    Judge.answer_b = .assignable;
+
+    const topic_b = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    const td = @as(*TopicImpl, @ptrCast(@alignCast(topic_b.ptr))).toTopicDescription();
+    const sub_b = fx.dp_b.create_subscriber(.{}, null, 0);
+    var rq = DDS.DataReaderQos{};
+    rq.reliability.kind = .BEST_EFFORT_RELIABILITY_QOS;
+    const defaults = sub_b.create_datareader(td, rq, null, 0);
+    rq.type_consistency.ignore_member_names = true;
+    const names = sub_b.create_datareader(td, rq, null, 0);
+    rq.type_consistency = .{ .kind = .DISALLOW_TYPE_COERCION };
+    const disallow = sub_b.create_datareader(td, rq, null, 0);
+    fx.mr.settle();
+
+    const topic_a = fx.dp_a.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    var wq = DDS.DataWriterQos{};
+    wq.reliability.kind = .BEST_EFFORT_RELIABILITY_QOS;
+    const dw_a = fx.dp_a.create_publisher(.{}, null, 0).create_datawriter(topic_a, wq, null, 0);
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(defaults));
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(names));
+
+    // The client no longer answers, as once its bounded answers drop them:
+    // the writer's refresh is judged by what its record kept, for each.
+    Judge.answer_b = null;
+    const again = "again";
+    wq.user_data.value = .{ ._buffer = @constCast(again.ptr), ._length = again.len, ._maximum = again.len, ._release = false };
+    try testing.expectEqual(DDS.RETCODE_OK, dw_a.set_qos(wq));
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(defaults));
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(names));
+
+    // A reader deleted is forgotten by the writers it found inconsistent.
+    const p: *zzdds.dcps.DomainParticipantImpl = @ptrCast(@alignCast(fx.dp_b.ptr));
+    const dw_rec = &p.discovered_writers.values()[0];
+    try testing.expectEqual(@as(usize, 1), dw_rec.unchecked.ids.items.len);
+    try testing.expectEqual(DDS.RETCODE_OK, sub_b.delete_datareader(disallow));
+    try testing.expectEqual(@as(usize, 0), p.discovered_writers.values()[0].unchecked.ids.items.len);
+}
+
 test "a reader's TYPE_CONSISTENCY reaches the remote writers that judge it" {
     if (comptime !@hasField(DDS.DataReaderQos, "type_consistency")) return error.SkipZigTest;
     if (!typeLookupBuilt()) return error.SkipZigTest;
