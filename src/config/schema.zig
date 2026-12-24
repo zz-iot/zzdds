@@ -121,6 +121,12 @@ pub const ParticipantConfig = struct {
     /// How often to re-announce this participant to peers (ms).
     /// Should be << lease_duration_ms.
     announcement_period_ms: u32 = 3_000,
+    /// Number of extra rapid SPDP startup announcements sent after the initial
+    /// announcement (resending the same SN with jitter to avoid N-way bursts
+    /// and EMA distortion on peers). 0 disables the startup burst.
+    initial_burst_extra_count: u32 = 2,
+    /// Base interval (ms) between extra startup SPDP announcements (±25% jitter).
+    initial_burst_period_ms: u32 = 100,
     /// Strategy for generating the 12-byte GUID prefix.
     guid_strategy: GuidStrategy = .spec_random,
 };

@@ -76,6 +76,8 @@ pub const SpdpSedpDiscovery = struct {
     transport: Transport,
     domain_id: u32,
     announcement_period_ms: u32,
+    initial_burst_extra_count: u32 = spdp.SpdpEndpoints.DEFAULT_INITIAL_BURST_EXTRA_COUNT,
+    initial_burst_period_ms: u32 = spdp.SpdpEndpoints.DEFAULT_INITIAL_BURST_PERIOD_MS,
     tracer: ?trace.Tracer = null,
     spdp: *spdp.SpdpEndpoints,
     sedp: *sedp.SedpEndpoints,
@@ -160,6 +162,7 @@ pub const SpdpSedpDiscovery = struct {
             self.announcement_period_ms,
         );
         errdefer sp.deinit();
+        sp.setInitialBurst(self.initial_burst_extra_count, self.initial_burst_period_ms);
 
         const se = try sedp.SedpEndpoints.init(alloc, self.transport);
         errdefer se.deinit();
@@ -223,6 +226,12 @@ pub const SpdpSedpDiscovery = struct {
             self.timers.deinit();
             self.ingress_budget.deinit();
         }
+    }
+
+    pub fn setInitialBurst(self: *Self, extra_count: u32, period_ms: u32) void {
+        self.initial_burst_extra_count = extra_count;
+        self.initial_burst_period_ms = period_ms;
+        self.spdp.setInitialBurst(extra_count, period_ms);
     }
 
     pub fn deinit(self: *Self) void {

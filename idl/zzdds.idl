@@ -40,6 +40,8 @@ module zzdds {
         @default("") string       name;
         @default(10000) unsigned long lease_duration_ms;
         @default(3000)  unsigned long announcement_period_ms;
+        @default(2)     unsigned long initial_burst_extra_count;
+        @default(100)   unsigned long initial_burst_period_ms;
         @default(GUID_SPEC_RANDOM) GuidStrategy guid_strategy;
     };
 
