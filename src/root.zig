@@ -56,6 +56,7 @@ pub const combined_discovery = @import("discovery/combined.zig");
 pub const direct_discovery = @import("discovery/direct.zig");
 /// Broker discovery, for tests that run a broker beside a participant.
 pub const broker = struct {
+    pub const service = @import("broker/service.zig");
     pub const wire = @import("broker/wire.zig");
     pub const introduction = @import("broker/introduction.zig");
     pub const server_admission = @import("broker/server_admission.zig");

@@ -2292,6 +2292,21 @@ pub fn build(b: *std.Build) void {
     });
 
     const test_step = b.step("test", "Run Zenzen DDS tests");
+    if (!freestanding) {
+        const broker_mod = b.createModule(.{
+            .root_source_file = b.path("tools/broker.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "zzdds", .module = zzdds_mod }},
+        });
+        const broker = b.addExecutable(.{ .name = "zzdds-broker", .root_module = broker_mod });
+        const install_broker = b.addInstallArtifact(broker, .{});
+        b.step("broker", "Build and install the standalone discovery broker").dependOn(&install_broker.step);
+        const broker_tests = b.addTest(.{ .name = "broker_tool_test", .root_module = broker_mod });
+        test_step.dependOn(&b.addRunArtifact(broker_tests).step);
+        test_step.dependOn(&broker.step);
+    }
     // The Windows .def scanner runs on the host only for Windows targets;
     // its own tests run everywhere.
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{

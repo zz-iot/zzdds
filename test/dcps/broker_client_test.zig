@@ -18,7 +18,6 @@ const DomainParticipantImpl = zzdds.dcps.DomainParticipantImpl;
 const config_mod = zzdds.config;
 const broker = zzdds.broker;
 const schema = broker.wire.schema;
-const intro = broker.introduction;
 const ServerDriver = broker.bootstrap_driver.ServerDriver;
 const Locator = zzdds.transport.Locator;
 const ManualPoll = zzdds.runtime.testing.ManualPoll;
@@ -30,33 +29,7 @@ const sec = std.time.ns_per_s;
 
 /// A broker service's SPDP sample for `domain`.
 fn serverSample(alloc: std.mem.Allocator, domain: u32) ![]u8 {
-    var caps: schema.ServiceCapabilities = .{ .descriptor_version = intro.descriptor_version };
-    var service: schema.ServiceDescriptor = .{
-        .service_kind = intro.broker_discovery,
-        .roles = schema.ROLE_SERVER,
-        .introduction_writer = intro.introduction_writer,
-        .introduction_reader = intro.introduction_reader,
-    };
-    service.versions.appendAssumeCapacity(.{ .major_version = broker.wire.major_version, .minimum_minor = 0, .maximum_minor = broker.wire.baseline_minor });
-    service.encodings.appendAssumeCapacity(broker.wire.body_encoding);
-    service.supported_features.appendAssumeCapacity(schema.FEATURE_TOPIC_CANDIDATES);
-    service.supported_features.appendAssumeCapacity(schema.FEATURE_TOPIC_PARTITION_CANDIDATES);
-    caps.services.appendAssumeCapacity(service);
-    var param_buf: [128]u8 = undefined;
-    const param = try intro.writeParameter(&param_buf, .little, intro.pid_capabilities, caps);
-    const ann: zzdds.discovery.ParticipantAnnouncement = .{
-        .guid = .{ .prefix = .{ .bytes = @splat(0x5b) }, .entity_id = zzdds.discovery.EntityIds.participant },
-        .domain_id = domain,
-        .name = "broker",
-        .metatraffic_unicast_locators = &.{},
-        .metatraffic_multicast_locators = &.{},
-        .default_unicast_locators = &.{},
-        .default_multicast_locators = &.{},
-        .lease_duration_ms = 10_000,
-        .builtin_endpoint_set = 0,
-        .service_parameters = param,
-    };
-    return zzdds.spdp_discovery.encodeSpdpParticipant(alloc, &ann);
+    return broker.service.sample(alloc, domain, "", .{ .bytes = @splat(0x5b) });
 }
 
 const Admitted = struct {
@@ -353,7 +326,7 @@ const OriginFixture = struct {
         errdefer if (self.lossy) |l| l.deinit(alloc);
         self.server = try ServerDriver.create(alloc, transport, self.p.runtime.?, .{
             .admission = admission,
-            .local = Locator.udp4(.{ 0, 0, 0, 0 }, brokerPort()),
+            .local = Locator.udp4(.{ 127, 0, 0, 1 }, brokerPort()),
             .transport_kind = .udp,
             .on_confirmed = .{ .ctx = &self.admitted, .run = Admitted.confirm },
             // Tests commit remote origins to the store directly.
@@ -565,7 +538,7 @@ const StartupFixture = struct {
         const alloc = testing.allocator;
         const domain = test_domain.get();
         std.debug.assert(self.server == null and self.server_udp == null);
-        const server_udp = try UdpTransport.init(alloc, .{ .participant_id = 62, .ipv6_enabled = false }, domain, null);
+        const server_udp = try UdpTransport.initService(alloc, false);
         errdefer server_udp.deinit();
         try server_udp.transport().attachBackend(self.mp.runtime.backend);
         const sample = try serverSample(alloc, domain);
@@ -574,7 +547,7 @@ const StartupFixture = struct {
         if (options.server_view_modes) |modes| admission.view_modes = modes;
         const server = try ServerDriver.create(alloc, server_udp.transport(), &self.mp.runtime, .{
             .admission = admission,
-            .local = Locator.udp4(.{ 0, 0, 0, 0 }, brokerPort()),
+            .local = Locator.udp4(.{ 127, 0, 0, 1 }, brokerPort()),
             .transport_kind = .udp,
             // Tests commit remote origins to the store directly.
             .unregistered_lease_ns = 2 * sec,
@@ -636,6 +609,38 @@ const StartupFixture = struct {
         self.mp.deinit();
     }
 };
+
+test "a UDP broker fails to start on an occupied address and can retry after release" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var mp: ManualPoll = undefined;
+    try mp.init(alloc);
+    defer mp.deinit();
+    const sample = try serverSample(alloc, test_domain.get());
+    defer alloc.free(sample);
+    const config: ServerDriver.Config = .{
+        .admission = serverAdmission(test_domain.get(), sample),
+        .local = Locator.udp4(.{ 127, 0, 0, 1 }, StartupFixture.brokerPort()),
+        .transport_kind = .udp,
+    };
+    const first = try UdpTransport.initService(alloc, false);
+    defer first.deinit();
+    const second = try UdpTransport.initService(alloc, false);
+    defer second.deinit();
+    try first.transport().attachBackend(mp.runtime.backend);
+    try second.transport().attachBackend(mp.runtime.backend);
+    const b = try ServerDriver.create(alloc, second.transport(), &mp.runtime, config);
+    defer b.destroy();
+    {
+        const a = try ServerDriver.create(alloc, first.transport(), &mp.runtime, config);
+        defer a.destroy();
+        try a.start();
+        defer a.stop();
+        try testing.expectError(error.BindFailed, b.start());
+    }
+    try b.start();
+    b.stop();
+}
 
 test "BROKER_REQUIRE_READY creation returns a participant only once it is READY" {
     if (!ManualPoll.supported) return error.SkipZigTest;
@@ -1635,7 +1640,7 @@ fn admitOver(path: Path, participant_id: u16) !void {
         sv.stop();
         sv.destroy();
     };
-    const serving: Serving = .{ .path = path, .participant_id = participant_id, .port = broker_port, .rt = rt, .sample = sample, .admitted = &admitted };
+    const serving: Serving = .{ .path = path, .port = broker_port, .rt = rt, .sample = sample, .admitted = &admitted };
     server = try serving.start(&server_udp, &server_tcp);
 
     try driveUntil(&mp, client, established);
@@ -1672,7 +1677,6 @@ fn admitOver(path: Path, participant_id: u16) !void {
 /// A broker for `admitOver`, on its path.
 const Serving = struct {
     path: Path,
-    participant_id: u16,
     port: u16,
     rt: *zzdds.runtime.Runtime,
     sample: []const u8,
@@ -1683,7 +1687,7 @@ const Serving = struct {
         const loopback6: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
         const transport = switch (self.path) {
             .udp6 => blk: {
-                udp.* = try UdpTransport.init(alloc, .{ .participant_id = self.participant_id + 60, .ipv6_enabled = true, .bind_wildcard = true }, test_domain.get(), null);
+                udp.* = try UdpTransport.initService(alloc, true);
                 break :blk udp.*.?.transport();
             },
             .tcp4, .tcp6 => blk: {
@@ -1696,7 +1700,7 @@ const Serving = struct {
             .admission = serverAdmission(test_domain.get(), self.sample),
             .local = switch (self.path) {
                 .tcp4 => Locator.tcp4(.{ 127, 0, 0, 1 }, self.port),
-                .udp6 => Locator.udp6(@splat(0), self.port),
+                .udp6 => Locator.udp6(loopback6, self.port),
                 .tcp6 => Locator.tcp6(loopback6, self.port),
             },
             .transport_kind = if (self.path == .udp6) .udp else .tcp,

@@ -31,6 +31,7 @@
         // `-Dc-binding` install, so it must travel with the package.
         "scripts",
         // Windows C-ABI builds generate DLL exports from generated C sources.
+        "tools/broker.zig",
         "tools/gen_windows_def.zig",
         "tools/run_with_library_path.zig",
         "tools/zidl_plugin",
