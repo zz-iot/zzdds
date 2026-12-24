@@ -65,6 +65,9 @@ only. If the broker stops, clients retry admission. Remote associations survive
 while their freshness grants hold or another discovery source sustains them.
 The next session uploads a fresh inventory and synchronizes a new view.
 
+See [standalone broker process tests](testing.md#standalone-broker-processes)
+for an automated check of this setup.
+
 ## First release limits
 
 - `max_clients` (1–65535) sizes each of the pending challenge, introduction
