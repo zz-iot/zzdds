@@ -182,8 +182,10 @@ invalid past either, so a peer's types can't exhaust the stack or the CPU.
   later.
 - **Answers are kept** per remote type, local type, direction, reader policy and encoding
   version, while the remote participant remains, at most `max_decided` of them. Each
-  remote endpoint's record keeps its own pairs' answer too (`TypeAnswer`), so an answer
-  the client dropped isn't fetched again, and deciding a pair again doesn't unmatch it. A
+  remote endpoint's record keeps its own pairs' answer too (`TypeAnswer`), one per
+  encoding version, as a remote reader may pair with local writers in both. An answer
+  the client dropped isn't fetched again, and deciding a pair again doesn't unmatch it.
+  Whether a remote reader's QoS was checked is kept per encoding version too. A
   request without a reply is sent again while the participant remains, with backoff up
   to 16 s. A remote type that can't be had is unresolved: its participant serves none, or
   it doesn't fit the cache, or it is still incomplete after `max_rounds` requests. Its
