@@ -111,9 +111,9 @@ may silently suppress incompatible-QoS reporting. The registry assigns feature 1
 topic/partition candidates. Server administration syntax is an implementation surface;
 this fragment introduces no arbitrary client filter-expression API.
 
-Initial v1 has fixed cached discovery and direct-only user/WLP traffic: omit configurable
+Initial v1 has fixed cached discovery and direct user, WLP and TypeLookup traffic: omit configurable
 relay/ICE/profile selectors until supported. Existing illustrative future settings do not
-promise implemented relay, TypeLookup or DDS Security behavior.
+promise implemented relay or DDS Security behavior.
 
 Unspecified bootstrap values resolve to finite build/platform defaults. Zero is not an
 alias for infinity or default; reject it for these fields. Require retry_min <= retry_max,
@@ -145,7 +145,9 @@ only from the broker's view, at most `discovery.max_remote_participants` of them
 beyond it wait for room; beside SPDP, SPDP caps what it learns, and the broker installs
 only while fewer than the cap are installed from either source); the
 participant's own endpoints still match through its own SEDP, broker or no broker. WLP
-does not yet reach participants known only through the broker. With the broker enabled,
+and TypeLookup use the installed participant's advertised built-in endpoints and
+metatraffic locators. Losing one source leaves these associations intact while
+the other source sustains that record. With the broker enabled,
 a participant runs a client that is admitted, confirms
 ACCEPT on the session's reliable CONTROL stream, uploads the participant's origin
 inventory and its later changes, and installs the broker's view, which discovery

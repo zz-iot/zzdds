@@ -459,6 +459,9 @@ pub const ReaderData = struct {
 /// Implementations must not block; they should enqueue the event and return.
 pub const Callbacks = struct {
     ctx: *anyopaque,
+    /// SPDP reports changes to built-in endpoints or locators here when
+    /// there is no accompanying participant USER_DATA update.
+    on_participant_routes_changed: ?*const fn (*anyopaque, *const ParticipantData) void = null,
     on_participant_discovered: *const fn (ctx: *anyopaque, data: *const ParticipantData) void,
     on_participant_lost: *const fn (ctx: *anyopaque, guid: Guid) void,
     on_writer_discovered: *const fn (ctx: *anyopaque, data: *const WriterData) void,

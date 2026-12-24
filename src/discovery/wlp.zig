@@ -215,8 +215,7 @@ pub const WlpEndpoints = struct {
         self.pair.stop();
     }
 
-    /// Called by SpdpEndpoints (via combined.zig's DiscoveredFanout) when a
-    /// remote participant is found.
+    /// From the reconciled participant record or local bootstrap.
     pub fn onParticipantDiscovered(ctx: *anyopaque, data: *const ParticipantData) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         const uc = iface.filterReachableLocators(self.alloc, data.metatraffic_unicast_locators, self.transport, "wlp metatraffic unicast", self);
@@ -226,8 +225,7 @@ pub const WlpEndpoints = struct {
         self.pair.matchRemote(self.alloc, data, uc, mc);
     }
 
-    /// Called by SpdpEndpoints (via combined.zig's DiscoveredFanout) when a
-    /// remote participant is lost; see SedpEndpoints.onParticipantLost.
+    /// The reconciled participant has gone away.
     pub fn onParticipantLost(ctx: *anyopaque, prefix: GuidPrefix) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         self.pair.unmatchRemote(prefix);

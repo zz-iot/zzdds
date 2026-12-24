@@ -318,7 +318,7 @@ pub const TypeLookupEndpoints = struct {
         self.requests.stop();
     }
 
-    /// From SPDP, through combined.zig's DiscoveredFanout.
+    /// From the reconciled participant record.
     pub fn onParticipantDiscovered(ctx: *anyopaque, data: *const iface.ParticipantData) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         const uc = iface.filterReachableLocators(self.alloc, data.metatraffic_unicast_locators, self.transport, "type lookup metatraffic unicast", self);

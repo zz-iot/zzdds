@@ -107,6 +107,7 @@ fn buildPayloadWithLocator(alloc: std.mem.Allocator, p: GuidPrefix, lease_ms: u3
 // ── Event tracker ─────────────────────────────────────────────────────────────
 
 const Tracker = struct {
+    routes_changed: u32 = 0,
     discovered: u32 = 0,
     lost: u32 = 0,
     lost_guid: ?Guid = null,
@@ -115,6 +116,7 @@ const Tracker = struct {
         return .{
             .ctx = self,
             .on_participant_discovered = onDiscovered,
+            .on_participant_routes_changed = onRoutesChanged,
             .on_participant_lost = onLost,
             .on_writer_discovered = noopWd,
             .on_writer_lost = noopGuid,
@@ -125,6 +127,11 @@ const Tracker = struct {
     }
 
     fn noopWlpAlive(_: *anyopaque, _: GuidPrefix, _: u8) void {}
+
+    fn onRoutesChanged(ctx: *anyopaque, _: *const ParticipantData) void {
+        const self: *Tracker = @ptrCast(@alignCast(ctx));
+        self.routes_changed += 1;
+    }
 
     fn onDiscovered(ctx: *anyopaque, _: *const ParticipantData) void {
         const self: *Tracker = @ptrCast(@alignCast(ctx));
@@ -1336,6 +1343,8 @@ test "SPDP: a known participant announcing new locators has SEDP match it afresh
     try testing.expectEqual(SedpTracker{ .discovered = 4, .lost = 3 }, st);
     try testing.expectEqualSlices(Locator, &.{new_loc}, spdp.known.get(peer).?.data.metatraffic_unicast_locators);
 
+    // Each change also reaches the service proxies.
+    try testing.expectEqual(@as(u32, 3), tr.routes_changed);
     // DCPS heard of it once, and never lost it.
     try testing.expectEqual(@as(u32, 1), tr.discovered);
     try testing.expectEqual(@as(u32, 0), tr.lost);
