@@ -76,9 +76,9 @@ of whatever `ParticipantAnnouncement.guid.entity_id` happens to hold — `encode
 overrides it explicitly, same as the pre-codec encoder did.
 
 **Wire deltas from the pre-codec hand encoders (all spec-legal; `test/discovery/wire_golden_test.zig`
-is the contract, live interop is the gate):** (1) a default writer/reader now emits
-`PID_DATA_REPRESENTATION [2]` (XCDR2 acceptance) — the real announce path always ran
-`reprFromQos`; the old golden capture had `[0]` only because it bypassed it. (2)
+is the contract, live interop is the gate):** (1) `PID_DATA_REPRESENTATION` follows
+DDS-XTypes 1.3 §7.6.3.1.1: a writer announces its offer alone (`[0]` by default), and a
+reader every representation it accepts (`[2, 0]` by default). (2)
 `PID_TYPE_INFORMATION` is replayed after `PID_PARTITION` rather than before (PL_CDR
 parameter order is not significant, RTPS §9.6.2.1).
 

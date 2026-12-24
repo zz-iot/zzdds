@@ -134,7 +134,7 @@ const Harness = struct {
             .prefix = prefix,
             .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 },
         };
-        var repr = [_]i16{2}; // XCDR2 -- matches the local default so a genuine match can occur
+        var repr = [_]i16{2}; // XCDR2 -- a default reader accepts it, so a genuine match can occur
         var q = iface.DiscoveredWriterData{
             .reliability = .{ .kind = 2, .max_blocking_time = .{} },
             .history = .{ .kind = 0, .depth = 1 },
@@ -165,10 +165,10 @@ const Harness = struct {
             .prefix = prefix,
             .entity_id = .{ .entity_key = .{ 0, 0, 4 }, .entity_kind = 0x07 },
         };
-        var repr = [_]i16{2}; // XCDR2 -- matches the local default so a genuine match can occur
+        var repr = [_]i16{ 2, 0 }; // what a default reader accepts, so a genuine match can occur
         var q = iface.DiscoveredReaderData{
             .reliability = .{ .kind = 2, .max_blocking_time = .{} },
-            .dataRepresentation = .{ ._maximum = 1, ._length = 1, ._buffer = &repr, ._release = false },
+            .dataRepresentation = .{ ._maximum = 2, ._length = 2, ._buffer = &repr, ._release = false },
         };
         const data = iface.ReaderData{
             .guid = reader_guid,

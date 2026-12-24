@@ -12,6 +12,7 @@ const nil = @import("nil.zig");
 const waitset = @import("waitset.zig");
 const filter_mod = @import("filter.zig");
 const qos_change = @import("qos_change.zig");
+const qos_match = @import("qos_match.zig");
 const c_abi_handle = @import("../util/c_abi_handle.zig");
 const listener_box_mod = @import("../util/listener_box.zig");
 const listener_lane = @import("listener_lane.zig");
@@ -390,6 +391,15 @@ pub const TopicImpl = struct {
         if (!qos_change.eql(DDS.TopicDataQosPolicy, &self.qos.topic_data, &qos.topic_data)) self.topic_data_gen +%= 1;
         std.mem.swap(DDS.TopicQos, &self.qos, qos);
         return true;
+    }
+
+    /// What a DataWriter of this Topic whose own DATA_REPRESENTATION is
+    /// `writer` offers (`qos_match.writerOffer`). Takes only `qos_mu`.
+    pub fn representationOffer(self: *Self, writer: []const i16) i16 {
+        self.qos_mu.lock();
+        defer self.qos_mu.unlock();
+        const v = &self.qos.data_representation.value;
+        return qos_match.writerOffer(writer, if (v._buffer) |b| b[0..v._length] else &.{});
     }
 
     /// The generation of this Topic's TOPIC_DATA. Takes only `qos_mu`, as

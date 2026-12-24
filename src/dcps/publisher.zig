@@ -17,6 +17,7 @@ const writer_mod = @import("writer.zig");
 const topic_mod = @import("topic.zig");
 const key_value = @import("key_value.zig");
 const qos_change = @import("qos_change.zig");
+const qos_match = @import("qos_match.zig");
 const ZZDDS = @import("zzdds_ext_generated").zzdds;
 const extensions_mod = @import("../c_abi/extensions.zig");
 const waitset = @import("waitset.zig");
@@ -491,6 +492,8 @@ pub const PublisherImpl = struct {
         publication_handle: DDS.InstanceHandle_t,
         guid: proto.Guid,
         topic_use: topic_mod.TopicUse,
+        /// The representation it writes and offers (`qos_match.writerOffer`).
+        representation: i16,
     };
 
     /// First step of `createDataWriter`: creates the protocol writer, which
@@ -502,13 +505,22 @@ pub const PublisherImpl = struct {
         // First, before `a_topic` is read: it may not be this participant's.
         const topic_use = self.cbs.retain_topic(self.cbs.ctx, a_topic.ptr) orelse return error.TopicOfAnotherParticipant;
         errdefer topic_use.abandon();
-        var parts: ProtoWriterParts = .{ .pw = undefined, .publication_handle = DDS.HANDLE_NIL, .guid = undefined, .topic_use = topic_use };
+        // Decided once, as DATA_REPRESENTATION cannot change: its own first
+        // entry, else its Topic's (DDS-XTypes 1.3 §7.6.3.1.1). The protocol
+        // writer announces it alone.
+        const own = qos.data_representation.value;
+        const own_ids: []const i16 = if (own._buffer) |b| b[0..own._length] else &.{};
+        var offer = [1]i16{if (topic_use.topicImpl()) |t| t.representationOffer(own_ids) else qos_match.writerOffer(own_ids, &.{})};
+        if (!qos_match.encodable(offer[0])) return error.UnsupportedRepresentation;
+        var proto_qos = qos.*;
+        proto_qos.data_representation.value = .{ ._maximum = 1, ._length = 1, ._buffer = &offer, ._release = false };
+        var parts: ProtoWriterParts = .{ .pw = undefined, .publication_handle = DDS.HANDLE_NIL, .guid = undefined, .topic_use = topic_use, .representation = offer[0] };
         parts.pw = try self.cbs.create_proto_writer(
             self.cbs.ctx,
             topic_use.topicImpl(),
             a_topic.get_name(),
             a_topic.get_type_name(),
-            qos.*,
+            proto_qos,
             self.presentationQos(),
             &parts.publication_handle,
             &parts.guid,
@@ -563,6 +575,7 @@ pub const PublisherImpl = struct {
             return nil.nil_datawriter;
         };
         dw.topic_use = parts.topic_use;
+        dw.representation = parts.representation;
         dw.timers_changed = self.cbs.timers_changed;
         if (self.cbs.key_projection) |f| dw.key_projection = f(self.cbs.ctx, a_topic.get_type_name());
         if (self.cbs.listener_group) |g| dw.listeners.attach(g);
@@ -1196,8 +1209,15 @@ pub const PublisherImpl = struct {
         return DDS.RETCODE_OK;
     }
 
-    fn vtCopyFromTopicQos(_: *anyopaque, dw_qos: *DDS.DataWriterQos, topic_qos: *const DDS.TopicQos) DDS.ReturnCode_t {
+    fn vtCopyFromTopicQos(ctx: *anyopaque, dw_qos: *DDS.DataWriterQos, topic_qos: *const DDS.TopicQos) DDS.ReturnCode_t {
         // Copy the subset of Topic QoS fields that apply to DataWriter.
+        // DATA_REPRESENTATION too (DDS-XTypes 1.3 §7.6.3.1.1): a copy,
+        // replacing the list `dw_qos` owned. First, so nothing changes if it
+        // cannot be made.
+        const alloc = cast(ctx).alloc;
+        const repr = topic_qos.data_representation.value.clone(alloc) catch return DDS.RETCODE_OUT_OF_RESOURCES;
+        dw_qos.data_representation.value.deinit(alloc);
+        dw_qos.data_representation.value = repr;
         dw_qos.durability = topic_qos.durability;
         dw_qos.deadline = topic_qos.deadline;
         dw_qos.latency_budget = topic_qos.latency_budget;

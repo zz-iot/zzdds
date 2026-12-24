@@ -254,16 +254,14 @@ pub fn createGuardCondition(alloc: std.mem.Allocator) !DDS.GuardCondition {
 
 // ── QoS helpers ──────────────────────────────────────────────────────────────
 
-/// Return true if the writer's data-representation QoS specifies XCDRv2.
-/// Reads the QoS directly from DataWriterImpl without allocating.
+/// Whether the writer writes XCDR2: its offer, decided at creation from its
+/// DATA_REPRESENTATION, else its Topic's, else XCDR (DDS-XTypes 1.3
+/// §7.6.3.1.1).
 pub fn writerUsesXcdr2(writer: DDS.DataWriter) bool {
     const impl: *DataWriterImpl = @ptrCast(@alignCast(writer.ptr));
     if (!impl.acquireQuiesce()) return false;
     defer impl.releaseQuiesce();
-    const rep = impl.qos.data_representation.value;
-    if (rep._length == 0) return false;
-    const buf = rep._buffer orelse return false;
-    return buf[0] == DDS.XCDR2_DATA_REPRESENTATION;
+    return impl.representation == DDS.XCDR2_DATA_REPRESENTATION;
 }
 
 // ── Writer operations ─────────────────────────────────────────────────────────

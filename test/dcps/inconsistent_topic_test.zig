@@ -601,11 +601,20 @@ test "a pair in XCDR1 is compared in encoding version 1, and one in XCDR2 in ver
     try testing.expect(Judge.asked_b > 0);
     try testing.expectEqual(Judge.asked_b, Judge.asked_b_v1);
 
-    // A's XCDR2 writer and reader, of the default representation: B
-    // compares each pair in version 2.
-    const asked = Judge.asked_b;
-    _ = fx.dp_a.create_publisher(.{}, null, 0).create_datawriter(topic_a, .{}, null, 0);
+    // A's reader of the default representation accepts both: B's XCDR1
+    // writer, and B's Topic, pair with it in version 1.
+    var asked = Judge.asked_b;
     _ = fx.dp_a.create_subscriber(.{}, null, 0).create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic_a.ptr))).toTopicDescription(), .{}, null, 0);
+    fx.mr.settle();
+    try testing.expect(Judge.asked_b > asked);
+    try testing.expectEqual(Judge.asked_b, Judge.asked_b_v1);
+    try testing.expectEqual(@as(i32, 2), publicationsMatched(dw));
+
+    // A's XCDR2 writer: B compares its pair in version 2.
+    asked = Judge.asked_b;
+    var xcdr2 = [_]i16{DDS.XCDR2_DATA_REPRESENTATION};
+    wq.data_representation.value = .{ ._maximum = 1, ._length = 1, ._buffer = &xcdr2, ._release = false };
+    _ = fx.dp_a.create_publisher(.{}, null, 0).create_datawriter(topic_a, wq, null, 0);
     fx.mr.settle();
     try testing.expect(Judge.asked_b > asked);
     try testing.expectEqual(asked, Judge.asked_b_v1);
@@ -664,10 +673,11 @@ fn requestedIncompatibleCount(dr: DDS.DataReader) !i32 {
 fn fireRemoteReader(p: *zzdds.dcps.DomainParticipantImpl, n: u8, type_name: []const u8, type_information: []const u8, policy: ?zzdds.discovery.TypeConsistency) void {
     const iface = zzdds.discovery;
     const pfx = zzdds.rtps.GuidPrefix{ .bytes = .{ 0xCC, 0xDD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } };
-    var repr = [_]i16{2};
+    // As a reader of the default representation announces.
+    var repr = [_]i16{ 2, 0 };
     var q = iface.DiscoveredReaderData{
         .reliability = .{ .kind = 1, .max_blocking_time = .{} }, // best effort
-        .dataRepresentation = .{ ._maximum = 1, ._length = 1, ._buffer = &repr, ._release = false },
+        .dataRepresentation = .{ ._maximum = 2, ._length = 2, ._buffer = &repr, ._release = false },
     };
     const data = iface.ReaderData{
         .guid = .{ .prefix = pfx, .entity_id = .{ .entity_key = .{ 0, n, 4 }, .entity_kind = 0x07 } },

@@ -277,8 +277,9 @@ and `readerDiscoveredData(dr, presentation)`, replacing `writerQosSnapshot` /
   Publisher/Subscriber-level policy, not on the writer/reader QoS);
 * keep the normalizations that live in `writerQosSnapshot` today and do not disappear:
   codegen `{0,0}` duration ⇒ RTPS `DURATION_INFINITE`; `KEEP_LAST` depth `< 1` ⇒ `1`;
-  reader side advertises XCDR2 acceptance when `data_representation` is unset (interop
-  behaviour, `reprFromQos`);
+  a writer advertises its offer alone (the participant keeps its QoS with it), and a reader
+  every representation it accepts, XCDR2 and XCDR1 when `data_representation` is unset
+  (`qos_match.writerOffer` / `readerAccepts`);
 * convert DDS `Duration_t` ⇒ RTPS `Duration_t`;
 * decide `@optional` present-vs-null: a policy at its spec default is left null so the PID
   is omitted, matching today's conditional emit (`encodeWriterData` omits `PID_DEADLINE` /

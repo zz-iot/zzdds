@@ -95,6 +95,7 @@ const topic_immutable = .{
     "history",
     "resource_limits",
     "ownership",
+    "data_representation",
 };
 
 /// `new` changes one of `old`'s immutable policies.

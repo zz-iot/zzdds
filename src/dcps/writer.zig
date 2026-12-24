@@ -140,6 +140,10 @@ pub const DataWriterImpl = struct {
     proto_writer: proto.ProtocolWriter,
     /// Replaced by set_qos under `qos_mu`; get_qos reads it under it.
     qos: DDS.DataWriterQos,
+    /// The representation it writes and offers, decided at creation from its
+    /// DATA_REPRESENTATION and its Topic's (`PublisherImpl.createProtoWriter`):
+    /// `qos` keeps what the application set.
+    representation: i16 = 0,
     /// As DataReaderImpl.qos_mu: orders set_qos calls.
     qos_mu: Mutex = .{},
     /// Entity::enable() state. Seeded by publisher.zig's vtCreateDataWriter

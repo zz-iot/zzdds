@@ -36,9 +36,9 @@ pub const CacheChange = struct {
 
 ## Encoding
 
-- **Writer cache**: always CDR2_LE (XCDR2, little-endian). For `@final` types XCDR1 and XCDR2 produce identical bytes; XCDR2 encap ID (`0x0011`, bytes `{0x00, 0x11}`) is always used. For `@appendable`/`@mutable` types XCDR2 is the only valid choice.
+- **Writer cache**: little-endian, in the representation the DataWriter offers (DDS-XTypes 1.3 §7.6.3.1.1): the first entry of its `DATA_REPRESENTATION`, else of its Topic's, else XCDR1. It is decided when the writer is created, as the policy cannot change. Every type encodes in both versions; `@mutable` types use PL_CDR in XCDR1 (§7.4.1.2) and PL_CDR2 in XCDR2. A writer whose offer is neither XCDR1 nor XCDR2 is not created.
 - **Reader cache**: whatever encoding the remote writer sent — may be CDR_BE, CDR_LE, CDR2_BE, CDR2_LE. **The reader cache is routinely a mix of encodings** from different matched writers. The 4-byte encap header is self-describing; CdrReader (zidl-rt) handles all variants.
-- The `DATA_REPRESENTATION` QoS policy (XCDR_DATA_REPRESENTATION) is used during SEDP matching to detect incompatibility. If a reader only accepts XCDR1 and a writer only produces XCDR2, they become QoS-incompatible and will not match.
+- The `DATA_REPRESENTATION` QoS policy is used during SEDP matching: a reader's list must contain the writer's offer, or they are QoS-incompatible. A reader without the policy accepts XCDR2 and XCDR1, the spec's default being XCDR1 alone; an endpoint that announces none is taken as XCDR1.
 
 ## Allocator strategy
 

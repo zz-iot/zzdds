@@ -114,12 +114,49 @@ fn livLeaseNs(l: anytype) ?i64 {
     return rtpsDurNs(v.lease_duration);
 }
 
-/// First advertised DataRepresentationId (0 = XCDR1, 2 = XCDR2); the single
-/// element zzdds emits. Empty sequence → 0.
+/// DataRepresentationId_t values (DDS-XTypes 1.3 §7.6.3.1.1).
+pub const XCDR: i16 = 0;
+pub const XCDR2: i16 = 2;
+
+/// The representation a DataWriter writes and offers (DDS-XTypes 1.3
+/// §7.6.3.1.1): the first entry of its own DATA_REPRESENTATION, else of its
+/// Topic's, else XCDR, which an empty list means.
+pub fn writerOffer(writer: []const i16, topic: []const i16) i16 {
+    if (writer.len > 0) return writer[0];
+    if (topic.len > 0) return topic[0];
+    return XCDR;
+}
+
+/// What zzdds encodes: a DataWriter offering anything else is not created.
+pub fn encodable(id: i16) bool {
+    return id == XCDR or id == XCDR2;
+}
+
+/// The representations a DataReader with no DATA_REPRESENTATION of its own
+/// accepts, and announces. The spec's default is XCDR alone; zzdds decodes
+/// each sample by its encapsulation, so it accepts both, XCDR2 first for
+/// peers that read only the first entry.
+pub const default_reader_accepts: []const i16 = &.{ XCDR2, XCDR };
+
+/// The representations a DataReader whose own list is `reader` accepts.
+pub fn readerAccepts(reader: []const i16) []const i16 {
+    return if (reader.len > 0) reader else default_reader_accepts;
+}
+
+/// A writer's offer: the first entry it announced, XCDR if it announced
+/// none (DDS-XTypes 1.3 §7.6.3.1.1).
 pub fn firstRepr(seq: anytype) i16 {
-    const b = seq._buffer orelse return 0;
-    if (seq._length == 0) return 0;
+    const b = seq._buffer orelse return XCDR;
+    if (seq._length == 0) return XCDR;
     return b[0];
+}
+
+/// Whether a reader that announced `seq` accepts `offer`: whether `seq`
+/// contains it, or, empty, whether it is XCDR (DDS-XTypes 1.3 §7.6.3.1.1).
+pub fn acceptsRepr(seq: anytype, offer: i16) bool {
+    const b = seq._buffer orelse return offer == XCDR;
+    if (seq._length == 0) return offer == XCDR;
+    return std.mem.indexOfScalar(i16, b[0..seq._length], offer) != null;
 }
 
 fn presScope(p: anytype) u32 {
@@ -186,12 +223,10 @@ pub fn checkDiscovered(
         }
     }
 
-    // DATA_REPRESENTATION: writer offers a single representation; reader accepts
-    // exactly its configured representation (strict equality — matches the
-    // single-element PID_DATA_REPRESENTATION zzdds emits). A peer that omits
-    // PID_DATA_REPRESENTATION decodes with an empty sequence, which `firstRepr`
-    // reports as XCDR1 (0) — the classic default assumed by DDS-XTypes §7.6.3.
-    if (firstRepr(w.dataRepresentation) != firstRepr(r.dataRepresentation))
+    // DATA_REPRESENTATION: the reader's list must contain the writer's offer,
+    // its first entry (DDS-XTypes 1.3 §7.6.3.1.1). An endpoint that omits
+    // PID_DATA_REPRESENTATION decodes with an empty sequence: XCDR.
+    if (!acceptsRepr(r.dataRepresentation, firstRepr(w.dataRepresentation)))
         return .{ .incompatible = .data_representation };
 
     // PRESENTATION: publisher access_scope >= subscriber's; coherent/ordered
@@ -358,6 +393,46 @@ test "checkDiscovered: data_representation mismatch → incompatible" {
     const w = wire.DiscoveredWriterData{ .reliability = REL, .dataRepresentation = .{ ._maximum = 1, ._length = 1, ._buffer = &w_ids, ._release = false } };
     const r = wire.DiscoveredReaderData{ .reliability = REL, .dataRepresentation = .{ ._maximum = 1, ._length = 1, ._buffer = &r_ids, ._release = false } };
     try testing.expectEqual(MatchResult{ .incompatible = .data_representation }, checkDiscovered(&w, &r));
+}
+
+fn reprSeqOf(comptime T: type, ids: []i16) @FieldType(T, "dataRepresentation") {
+    return .{ ._maximum = @intCast(ids.len), ._length = @intCast(ids.len), ._buffer = if (ids.len > 0) ids.ptr else null, ._release = false };
+}
+
+test "checkDiscovered: a reader's list must contain the writer's first representation" {
+    var xcdr2 = [_]i16{2};
+    var xcdr = [_]i16{0};
+    var both = [_]i16{ 2, 0 };
+    var writer_both = [_]i16{ 0, 2 };
+    const Case = struct { w: []i16, r: []i16, ok: bool };
+    const cases = [_]Case{
+        .{ .w = &xcdr, .r = &both, .ok = true },
+        .{ .w = &xcdr2, .r = &both, .ok = true },
+        .{ .w = &xcdr, .r = &xcdr2, .ok = false },
+        .{ .w = &xcdr2, .r = &xcdr, .ok = false },
+        // Only a writer's first entry is offered.
+        .{ .w = &writer_both, .r = &xcdr2, .ok = false },
+        // Announcing none means XCDR, for either side.
+        .{ .w = &.{}, .r = &xcdr, .ok = true },
+        .{ .w = &.{}, .r = &xcdr2, .ok = false },
+        .{ .w = &xcdr, .r = &.{}, .ok = true },
+        .{ .w = &xcdr2, .r = &.{}, .ok = false },
+    };
+    for (cases) |c| {
+        const w = wire.DiscoveredWriterData{ .reliability = REL, .dataRepresentation = reprSeqOf(wire.DiscoveredWriterData, c.w) };
+        const r = wire.DiscoveredReaderData{ .reliability = REL, .dataRepresentation = reprSeqOf(wire.DiscoveredReaderData, c.r) };
+        const expected: MatchResult = if (c.ok) .compatible else .{ .incompatible = .data_representation };
+        try testing.expectEqual(expected, checkDiscovered(&w, &r));
+    }
+}
+
+test "writerOffer and readerAccepts fall back as DDS-XTypes 1.3 §7.6.3.1.1 says" {
+    try testing.expectEqual(XCDR2, writerOffer(&.{ 2, 0 }, &.{0}));
+    try testing.expectEqual(XCDR2, writerOffer(&.{}, &.{2}));
+    try testing.expectEqual(XCDR, writerOffer(&.{}, &.{}));
+    try testing.expectEqualSlices(i16, &.{0}, readerAccepts(&.{0}));
+    try testing.expectEqualSlices(i16, &.{ 2, 0 }, readerAccepts(&.{}));
+    try testing.expect(encodable(XCDR) and encodable(XCDR2) and !encodable(1));
 }
 
 test "checkDiscovered: presentation scope weaker → incompatible" {

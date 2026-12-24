@@ -8,6 +8,21 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-24
+
+- Data-representation matching follows XTypes 1.3 §7.6.3.1.1.
+  - A DataWriter offers the first entry of its `DATA_REPRESENTATION`, else of its
+    Topic's, else XCDR1, and announces that alone. A default writer offers XCDR1, where
+    it used to announce XCDR2 while its wrappers wrote XCDR1. A writer whose offer
+    zzdds can't encode, such as XML, isn't created.
+  - A DataReader announces every representation it accepts: its list, or XCDR2 and
+    XCDR1 by default. A writer matches a reader whose list contains its offer, where
+    both first entries had to be equal.
+  - `TopicQos` has `data_representation`. It can't change once the Topic is enabled,
+    and `copy_from_topic_qos` copies it.
+  - A remote reader's type check uses the encoding version of the local writer it's
+    paired with, not its own first entry.
+
 ## 2026-12-23
 
 - Updated zidl to 0.6.4. Generated mutable structs and unions now encode in XCDR1, as

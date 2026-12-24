@@ -1049,6 +1049,8 @@ const ActiveWriter = struct {
     // pubDestroyProtoWriter/deinit) -- the caller only guarantees its buffer
     // valid for the duration of the create_datawriter call, same class of
     // bug dupePartitionNames already exists to avoid for partition_names.
+    // Its DATA_REPRESENTATION is the writer's offer alone
+    // (`PublisherImpl.createProtoWriter`), not what the application set.
     qos: DDS.DataWriterQos,
     partition_names: []const []const u8 = &.{}, // heap-owned copy via dupePartitionNames
     group_data: []const u8 = &.{}, // the Publisher's GROUP_DATA, heap-owned via dupeOctets
@@ -3316,10 +3318,11 @@ pub const DomainParticipantImpl = struct {
         type_information: []const u8,
         /// A remote reader's PID_TYPE_CONSISTENCY; null when it sent none.
         consistency: ?disc.TypeConsistency = null,
-        /// Whether its data representation, which a match requires the
-        /// local endpoint's to equal, is encoding version 2: anything but
-        /// XCDR1, which an endpoint that announces none uses. Appendable
-        /// types are delimited only in version 2 (DDS-XTypes 1.3 §7.2.4.2).
+        /// Whether the pair's data is encoding version 2: what the writer
+        /// offers is anything but XCDR, which a writer that announces none
+        /// offers. Appendable types are delimited only in version 2
+        /// (DDS-XTypes 1.3 §7.2.4.2). A remote writer's offer; for a remote
+        /// reader, which may accept both, the local writer's (`pairedWith`).
         encoding_version_2: bool,
         /// Where a TypeLookup answer is kept before its record is made, at
         /// its first announcement (see `typeAnswerLocked`).
@@ -3329,12 +3332,21 @@ pub const DomainParticipantImpl = struct {
             return .{ .guid = data.guid, .is_writer = true, .type_name = data.type_name, .type_information = data.type_object, .encoding_version_2 = encodingVersion2(data.qos.dataRepresentation) };
         }
 
-        fn ofReader(data: *const disc.ReaderData) RemoteType {
-            return .{ .guid = data.guid, .is_writer = false, .type_name = data.type_name, .type_information = data.type_object, .consistency = data.type_consistency, .encoding_version_2 = encodingVersion2(data.qos.dataRepresentation) };
+        /// Paired with a local writer offering `offer`.
+        fn ofReader(data: *const disc.ReaderData, offer: i16) RemoteType {
+            return .{ .guid = data.guid, .is_writer = false, .type_name = data.type_name, .type_information = data.type_object, .consistency = data.type_consistency, .encoding_version_2 = offer != qm_mod.XCDR };
+        }
+
+        /// A remote reader paired instead with a local writer offering
+        /// `offer`; a remote writer as it is.
+        fn pairedWith(self: RemoteType, offer: i16) RemoteType {
+            var out = self;
+            if (!self.is_writer) out.encoding_version_2 = offer != qm_mod.XCDR;
+            return out;
         }
 
         fn encodingVersion2(representation: anytype) bool {
-            return qm_mod.firstRepr(representation) != DDS.XCDR_DATA_REPRESENTATION;
+            return qm_mod.firstRepr(representation) != qm_mod.XCDR;
         }
     };
 
@@ -3417,7 +3429,9 @@ pub const DomainParticipantImpl = struct {
         var any = false;
         for (self.topics.items) |t| {
             if (!std.mem.eql(u8, t.topic_name, topic_name)) continue;
-            if (self.typeVerdictLocked(t.type_name, remote) != .inconsistent) continue;
+            // A remote reader as against a writer of the Topic's own
+            // DATA_REPRESENTATION.
+            if (self.typeVerdictLocked(t.type_name, remote.pairedWith(t.representationOffer(&.{}))) != .inconsistent) continue;
             t.recordInconsistent(1);
             t.raise_pending = true;
             any = true;
@@ -4892,7 +4906,8 @@ pub const DomainParticipantImpl = struct {
         const prev_qos = if (self.discovered_readers.getPtr(data.guid)) |dr| (if (dr.qos_checked) &dr.qos else null) else null;
         var qos_checked: ?bool = null;
         var unrecorded: ?TypeAnswer = null;
-        var remote = RemoteType.ofReader(data);
+        // Paired with each local writer below, and each Topic.
+        var remote = RemoteType.ofReader(data, qm_mod.XCDR);
         remote.unrecorded = &unrecorded;
         const counted = if (self.discovered_readers.getPtr(data.guid)) |dr| dr.inconsistent_counted else false;
         const inconsistent = !counted and self.recordInconsistentLocked(data.topic_name, remote);
@@ -4902,7 +4917,7 @@ pub const DomainParticipantImpl = struct {
         var aw_it = self.active_writers.valueIterator();
         while (aw_it.next()) |aw| {
             if (!std.mem.eql(u8, aw.topic_name, data.topic_name)) continue;
-            const verdict = self.typeVerdictLocked(aw.type_name, remote);
+            const verdict = self.typeVerdictLocked(aw.type_name, remote.pairedWith(writerOffer(aw)));
             if (verdict == .inconsistent) {
                 if (aw.announced) qos_checked = false;
                 if (can_unmatch) unmatchReaderLocked(aw, data.guid, &removed);
@@ -5541,6 +5556,18 @@ pub const DomainParticipantImpl = struct {
         return owned;
     }
 
+    /// What the local writer `aw` offers: its QoS keeps that alone.
+    fn writerOffer(aw: *const ActiveWriter) i16 {
+        return qm_mod.firstRepr(aw.qos.data_representation.value);
+    }
+
+    /// `qos` with `kept`'s DATA_REPRESENTATION, borrowed.
+    fn keepRepresentation(qos: anytype, kept: @TypeOf(qos)) @TypeOf(qos) {
+        var out = qos;
+        out.data_representation = kept.data_representation;
+        return out;
+    }
+
     fn freeOwnedQos(alloc: std.mem.Allocator, qos: anytype) void {
         qos.data_representation.value.deinit(alloc);
         freeUserData(alloc, qos.user_data);
@@ -5614,7 +5641,9 @@ pub const DomainParticipantImpl = struct {
                 errdefer if (names) |n| freePartitionNames(self.alloc, n);
                 const group_data: ?[]const u8 = if (change.group_data) |g| try dupeOctets(self.alloc, g) else null;
                 errdefer if (group_data) |g| freeOctets(self.alloc, g);
-                var qos: ?QosOf(kind) = if (change.qos) |q| try ownQos(self.alloc, q.*) else null;
+                // DATA_REPRESENTATION cannot change: a writer keeps its offer
+                // (`PublisherImpl.createProtoWriter`).
+                var qos: ?QosOf(kind) = if (change.qos) |q| try ownQos(self.alloc, keepRepresentation(q.*, ep.qos)) else null;
                 errdefer if (qos) |*q| freeOwnedQos(self.alloc, q);
                 // The Topic's TOPIC_DATA as it is now; the announcement
                 // takes a copy.
@@ -5750,7 +5779,7 @@ pub const DomainParticipantImpl = struct {
                 const after = disc_adapter.writerDiscoveredData(qos.*, presentation);
                 for (self.discovered_readers.values()) |*dr| {
                     if (!std.mem.eql(u8, dr.topic_name, ep.topic_name)) continue;
-                    if (!dr.qos_checked or self.typeVerdictLocked(ep.type_name, RemoteType.ofReader(&dr.view())) == .inconsistent) continue;
+                    if (!dr.qos_checked or self.typeVerdictLocked(ep.type_name, RemoteType.ofReader(&dr.view(), writerOffer(ep))) == .inconsistent) continue;
                     if (self.ignoredRemoteLocked(.reader, dr.guid, dr.topic_name)) continue;
                     if (!qm_mod.checkDiscovered(&before, &dr.qos).isCompatible()) continue;
                     const result = qm_mod.checkDiscovered(&after, &dr.qos);
@@ -5857,7 +5886,7 @@ pub const DomainParticipantImpl = struct {
                         if (std.mem.eql(u8, n, dr.topic_name)) continue :reader_scan;
                     }
                     if (!std.mem.eql(u8, dr.topic_name, aw.topic_name)) continue;
-                    const verdict = self.typeVerdictLocked(aw.type_name, RemoteType.ofReader(&dr.view()));
+                    const verdict = self.typeVerdictLocked(aw.type_name, RemoteType.ofReader(&dr.view(), writerOffer(aw)));
                     if (verdict == .inconsistent) {
                         dr.qos_checked = false;
                         if (can_unmatch) _ = removed.unmatchReaderLocked(aw, dr.guid);
@@ -6885,7 +6914,7 @@ pub const DomainParticipantImpl = struct {
         }
         for (self.discovered_readers.values()) |*dr| {
             if (!std.mem.eql(u8, dr.topic_name, tn_s)) continue;
-            dr.inconsistent_counted = self.typeVerdictLocked(tt_s, RemoteType.ofReader(&dr.view())) == .inconsistent;
+            dr.inconsistent_counted = self.typeVerdictLocked(tt_s, RemoteType.ofReader(&dr.view(), t.representationOffer(&.{}))) == .inconsistent;
             if (dr.inconsistent_counted) inconsistent += 1;
         }
         if (inconsistent > 0) {

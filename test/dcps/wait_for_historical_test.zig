@@ -126,7 +126,7 @@ const Harness = struct {
             .prefix = prefix,
             .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 },
         };
-        var repr = [_]i16{2}; // XCDR2 — matches reader's expected value
+        var repr = [_]i16{2}; // XCDR2, which a default reader accepts
         var q = iface.DiscoveredWriterData{
             .reliability = .{ .kind = reliability_kind + 1, .max_blocking_time = .{} },
             .durabilityKind = durability_kind,

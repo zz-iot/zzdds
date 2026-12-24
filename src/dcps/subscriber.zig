@@ -1482,8 +1482,15 @@ pub const SubscriberImpl = struct {
         return DDS.RETCODE_OK;
     }
 
-    fn vtCopyFromTopicQos(_: *anyopaque, dr_qos: *DDS.DataReaderQos, topic_qos: *const DDS.TopicQos) DDS.ReturnCode_t {
+    fn vtCopyFromTopicQos(ctx: *anyopaque, dr_qos: *DDS.DataReaderQos, topic_qos: *const DDS.TopicQos) DDS.ReturnCode_t {
         // Copy the subset of TopicQos fields that apply to DataReader.
+        // DATA_REPRESENTATION too (DDS-XTypes 1.3 §7.6.3.1.1): a copy,
+        // replacing the list `dr_qos` owned. First, so nothing changes if it
+        // cannot be made.
+        const alloc = cast(ctx).alloc;
+        const repr = topic_qos.data_representation.value.clone(alloc) catch return DDS.RETCODE_OUT_OF_RESOURCES;
+        dr_qos.data_representation.value.deinit(alloc);
+        dr_qos.data_representation.value = repr;
         dr_qos.durability = topic_qos.durability;
         dr_qos.deadline = topic_qos.deadline;
         dr_qos.latency_budget = topic_qos.latency_budget;
