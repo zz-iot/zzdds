@@ -123,7 +123,7 @@ int main(int argc, char **argv) {
     printf("Bystander: created writer for ParticipantIgnoredTopic.\n");
 
     IgnoreEventDataWriter writer;
-    IgnoreEventDataWriter_init(&writer, dw, ZIDL_XCDR1);
+    IgnoreEventDataWriter_init(&writer, dw);
     for (int seq = 0; seq < SAMPLE_COUNT; seq++) {
         IgnoreEvent ev;
         memset(&ev, 0, sizeof(ev));

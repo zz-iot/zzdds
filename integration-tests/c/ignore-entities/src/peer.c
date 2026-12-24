@@ -135,8 +135,8 @@ int main(int argc, char **argv) {
      * right away -- both writers exist continuously from here on, giving
      * the ignorer's readers every real opportunity to (wrongly) match. */
     IgnoreEventDataWriter topic_ignored_writer, pub_ignored_writer;
-    IgnoreEventDataWriter_init(&topic_ignored_writer, topic_ignored_dw, ZIDL_XCDR1);
-    IgnoreEventDataWriter_init(&pub_ignored_writer, pub_ignored_dw, ZIDL_XCDR1);
+    IgnoreEventDataWriter_init(&topic_ignored_writer, topic_ignored_dw);
+    IgnoreEventDataWriter_init(&pub_ignored_writer, pub_ignored_dw);
     for (int seq = 0; seq < SAMPLE_COUNT; seq++) {
         IgnoreEvent ev;
         memset(&ev, 0, sizeof(ev));
@@ -203,7 +203,7 @@ int main(int argc, char **argv) {
     }
 
     IgnoreEventDataWriter control_writer;
-    IgnoreEventDataWriter_init(&control_writer, control_dw, ZIDL_XCDR1);
+    IgnoreEventDataWriter_init(&control_writer, control_dw);
     for (int seq = 0; seq < SAMPLE_COUNT; seq++) {
         IgnoreEvent ev;
         memset(&ev, 0, sizeof(ev));

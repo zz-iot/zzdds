@@ -188,7 +188,7 @@ int main(int argc, char **argv) {
     printf("Create reader for topic: SessionOut2\n");
 
     SessionEventDataWriter in_writer;
-    SessionEventDataWriter_init(&in_writer, in_dw, ZIDL_XCDR1);
+    SessionEventDataWriter_init(&in_writer, in_dw);
     SessionEventDataReader out1_reader, out2_reader;
     SessionEventDataReader_init(&out1_reader, out1_dr);
     SessionEventDataReader_init(&out2_reader, out2_dr);

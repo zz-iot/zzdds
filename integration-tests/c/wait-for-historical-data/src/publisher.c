@@ -133,7 +133,7 @@ int main(int argc, char **argv) {
     printf("Create writer for topic: HistoryEvent\n");
 
     HistoryEventDataWriter writer;
-    HistoryEventDataWriter_init(&writer, dw, ZIDL_XCDR1);
+    HistoryEventDataWriter_init(&writer, dw);
 
     /* -- Historical batch: written immediately, no reader matched yet. -- */
     int seq = 0;

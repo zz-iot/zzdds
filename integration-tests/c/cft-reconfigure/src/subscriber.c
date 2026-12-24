@@ -285,7 +285,7 @@ int main(int argc, char **argv) {
     }
 
     CftEventDataWriter go_writer;
-    CftEventDataWriter_init(&go_writer, go_dw, ZIDL_XCDR1);
+    CftEventDataWriter_init(&go_writer, go_dw);
 
     printf("Subscriber: ready.\n");
     fflush(stdout);
