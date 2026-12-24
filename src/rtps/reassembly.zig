@@ -4,9 +4,11 @@
 const std = @import("std");
 const msg = @import("message/root.zig");
 const sn_mod = @import("sequence_number.zig");
+const history_mod = @import("history.zig");
 const time_mod = @import("../util/time.zig");
 
 const SequenceNumber = sn_mod.SequenceNumber;
+const ChangeKind = history_mod.ChangeKind;
 
 /// The PID_KEY_HASH of a DATA or DATA_FRAG's inline QoS, or all zeroes when
 /// it carries none.
@@ -17,6 +19,40 @@ pub fn keyHashFromInlineQos(inline_qos: ?msg.submessage.InlineQos) [16]u8 {
         }
     }
     return std.mem.zeroes([16]u8);
+}
+
+/// The change kind a DATA or DATA_FRAG's PID_STATUS_INFO says, or alive when
+/// it carries none.
+pub fn changeKindFromInlineQos(inline_qos: ?msg.submessage.InlineQos) ChangeKind {
+    const si = (inline_qos orelse return .alive).get(.status_info) orelse return .alive;
+    if (si.len < 4) return .alive;
+    // StatusInfo_t is {unused,unused,unused,status} (RTPS 2.5 §9.4.5.11),
+    // always big-endian regardless of message endianness.
+    const v = std.mem.readInt(u32, si[0..4], .big);
+    // Both bits (0x3) is an unregister that also disposes: the instance is
+    // NOT_ALIVE_DISPOSED, and the writer no longer has it registered. Other
+    // bits are reserved.
+    return switch (v & 0x3) {
+        0x1 => .not_alive_disposed,
+        0x2 => .not_alive_unregistered,
+        0x3 => .not_alive_disposed_unregistered,
+        else => .alive,
+    };
+}
+
+/// A DATA or DATA_FRAG's PID_LIFESPAN (RTPS 2.5 §8.7.2 Table 8.85) in
+/// nanoseconds, or null when it carries none or DURATION_INFINITE: the
+/// writer's discovered lifespan applies then.
+pub fn lifespanFromInlineQos(inline_qos: ?msg.submessage.InlineQos, little_endian: bool) ?i64 {
+    const ls = (inline_qos orelse return null).get(.lifespan) orelse return null;
+    if (ls.len < 8) return null;
+    const order: std.builtin.Endian = if (little_endian) .little else .big;
+    const rd = time_mod.RtpsDuration{
+        .seconds = std.mem.readInt(i32, ls[0..4], order),
+        .fraction = std.mem.readInt(u32, ls[4..8], order),
+    };
+    if (rd.isInfinite()) return null;
+    return rd.toDuration().toNs();
 }
 
 /// Bounds on the fragmented samples a reader reassembles at once for one
@@ -39,15 +75,20 @@ pub const ReassemblyEntry = struct {
     fragment_size: u16,
     total_frags: u32,
     received: std.DynamicBitSet,
-    /// Source timestamp from the INFO_TS submessage preceding the first DATA_FRAG
-    /// fragment. Carried forward to the assembled CacheChange for BY_SOURCE_TIMESTAMP
+    /// Source timestamp from the INFO_TS submessage preceding fragment 1, else
+    /// the first fragment to arrive. Carried forward to the assembled CacheChange for BY_SOURCE_TIMESTAMP
     /// destination-order QoS and history-cache ordering.
     source_timestamp: time_mod.RtpsTimestamp,
-    /// MD5 key hash from PID_KEY_HASH inline QoS, if present in the first fragment.
+    /// MD5 key hash from PID_KEY_HASH inline QoS: fragment 1's, else that of
+    /// the first fragment to arrive, else zero.
     key_hash: [16]u8,
-    /// Coherent-set inline QoS, which only fragment 1 carries (RTPS 2.5 §8.7.6).
-    /// Fragments can arrive in any order, so these are captured whenever
-    /// fragment 1 does.
+    /// The inline QoS below only fragment 1 carries (RTPS 2.5 §8.7.6,
+    /// §9.6.3). Fragments can arrive in any order, so it is captured
+    /// whenever fragment 1 does. Its PID_STATUS_INFO: a dispose or unregister
+    /// past a fragment is reassembled too.
+    kind: ChangeKind = .alive,
+    /// Its PID_LIFESPAN, in nanoseconds (lifespanFromInlineQos).
+    inline_lifespan_ns: ?i64 = null,
     coherent_set_sn: ?SequenceNumber = null,
     group_seq_num: ?SequenceNumber = null,
     group_coherent_sn: ?SequenceNumber = null,
@@ -93,11 +134,37 @@ pub const ReassemblyEntry = struct {
         return self.received.count() == self.total_frags;
     }
 
-    /// Record fragment 1's coherent-set inline QoS, if `df` carries fragment 1.
-    pub fn captureInlineQos(self: *ReassemblyEntry, df: msg.submessage.DataFragSubmessage) void {
+    /// The change this complete reassembly is, with `payload`: its bytes, or
+    /// a handle made of them.
+    pub fn change(self: *const ReassemblyEntry, writer_guid: history_mod.Guid, sn: SequenceNumber, payload: history_mod.PayloadRef) history_mod.CacheChange {
+        return .{
+            .kind = self.kind,
+            .writer_guid = writer_guid,
+            .sequence_number = sn,
+            .source_timestamp = self.source_timestamp,
+            .instance_handle = history_mod.INSTANCE_HANDLE_NIL,
+            .key_hash = self.key_hash,
+            .data = payload.bytes,
+            .owner = payload.owner,
+            .coherent_set_sn = self.coherent_set_sn,
+            .group_seq_num = self.group_seq_num,
+            .group_coherent_sn = self.group_coherent_sn,
+            .inline_lifespan_ns = self.inline_lifespan_ns,
+        };
+    }
+
+    /// Record fragment 1's source timestamp and inline QoS, if `df` carries
+    /// fragment 1.
+    pub fn captureFirst(self: *ReassemblyEntry, df: msg.submessage.DataFragSubmessage, source_timestamp: time_mod.RtpsTimestamp) void {
         if (df.fragment_starting_num != 1) return;
+        self.source_timestamp = source_timestamp;
         const iq = df.inline_qos orelse return;
         const le = df.isLittleEndian();
+        if (iq.get(.key_hash)) |kh| if (kh.len == 16) {
+            self.key_hash = kh[0..16].*;
+        };
+        self.kind = changeKindFromInlineQos(iq);
+        self.inline_lifespan_ns = lifespanFromInlineQos(iq, le);
         // Non-positive PID_COHERENT_SET values (SEQUENCENUMBER_UNKNOWN) mark
         // the end of a set, not membership: same rule as a DATA's.
         if (iq.getSequenceNumber(.coherent_set, le)) |cs| {

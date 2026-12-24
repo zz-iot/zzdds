@@ -1811,8 +1811,9 @@ pub const StatefulWriter = struct {
 
     /// Whether `ch` goes to `rp` in DATA_FRAGs: an alive change past
     /// wholeMaxOf. A dispose or unregister goes whole while `rp`'s path
-    /// holds it: a reassembled change keeps no PID_STATUS_INFO (or origin
-    /// version), and its key-only payload is small.
+    /// holds it: its key-only payload is small, and a reader may keep only
+    /// a DATA's PID_STATUS_INFO (as built-in readers keep only a DATA's
+    /// origin version), though a zzdds reader keeps fragment 1's.
     fn fragmentsFor(self: *const Self, rp: *const ReaderProxy, ch: *const CacheChange) bool {
         if (ch.data.len <= self.wholeMaxOf(rp)) return false;
         return ch.kind == .alive or ch.data.len > rp.path_room;

@@ -55,7 +55,6 @@ pub const Prematch = unmatched_mod.Prematch;
 pub const MatchCommit = writer_sm.MatchCommit;
 pub const UnmatchCommit = writer_sm.UnmatchCommit;
 pub const MatchResult = writer_sm.MatchResult;
-const keyHashFromInlineQos = reassembly_mod.keyHashFromInlineQos;
 
 // ── Delivery callback ─────────────────────────────────────────────────────────
 
@@ -794,8 +793,6 @@ pub const StatefulReader = struct {
         // Validate fragment parameters to avoid divide-by-zero or huge allocs.
         if (df.fragment_size == 0 or df.data_size == 0) return;
 
-        const total_frags = ReassemblyEntry.fragmentCount(df.data_size, df.fragment_size);
-
         if (wp.?.reassembly.getPtr(sn) == null) {
             switch (self.admitReassemblyLocked(wp.?, sn, df.data_size)) {
                 .start => {},
@@ -805,24 +802,13 @@ pub const StatefulReader = struct {
                     return;
                 },
             }
-            const data = try self.alloc.alloc(u8, df.data_size);
-            errdefer self.alloc.free(data);
-            var received = try std.DynamicBitSet.initEmpty(self.alloc, total_frags);
-            errdefer received.deinit();
-            const key_hash = keyHashFromInlineQos(df.inline_qos);
-            try wp.?.reassembly.put(self.alloc, sn, .{
-                .data = data,
-                .data_size = df.data_size,
-                .fragment_size = df.fragment_size,
-                .total_frags = total_frags,
-                .received = received,
-                .source_timestamp = source_timestamp,
-                .key_hash = key_hash,
-            });
+            var fresh = (try ReassemblyEntry.init(self.alloc, df, source_timestamp)).?;
+            errdefer fresh.deinit(self.alloc);
+            try wp.?.reassembly.put(self.alloc, sn, fresh);
         }
 
         const entry = wp.?.reassembly.getPtr(sn).?;
-        entry.captureInlineQos(df);
+        entry.captureFirst(df, source_timestamp);
         entry.receiveFrag(df);
 
         if (!entry.isComplete()) return;
@@ -833,19 +819,7 @@ pub const StatefulReader = struct {
         // buffer, and a keeper copies it.
         const assembled = PayloadRef.adopt(self.alloc, entry.data, .@"1", entry.data.len) catch
             PayloadRef.borrowed(entry.data);
-        const change = CacheChange{
-            .kind = .alive,
-            .writer_guid = writer_guid,
-            .sequence_number = sn,
-            .source_timestamp = entry.source_timestamp,
-            .instance_handle = history_mod.INSTANCE_HANDLE_NIL,
-            .key_hash = entry.key_hash,
-            .data = assembled.bytes,
-            .owner = assembled.owner,
-            .coherent_set_sn = entry.coherent_set_sn,
-            .group_seq_num = entry.group_seq_num,
-            .group_coherent_sn = entry.group_coherent_sn,
-        };
+        const change = entry.change(writer_guid, sn, assembled);
         // Retire the completed buffer even when validation/admission fails. A
         // retransmission may rebuild it; no stale completed buffer pins memory.
         defer {
@@ -2373,6 +2347,89 @@ test "StatefulReader DATA_FRAG: source_timestamp and key_hash preserved through 
 
     try testing.expectEqual(expected_ts, ctx.ts);
     try testing.expectEqual(expected_kh, ctx.kh);
+}
+
+/// Delivers one fragmented sample to `reader`, fragment 2 first, with
+/// fragment 1 carrying `kind`'s PID_STATUS_INFO, a key hash, a lifespan and
+/// its INFO_TS: matched, or held from before the match and then matched.
+/// Returns what the reader delivered.
+fn reassembleOutOfOrder(kind: ChangeKind, held_first: bool) !CacheChange {
+    var null_ctx: TestNullCtx = .{};
+    const null_transport = Transport{ .ctx = &null_ctx, .vtable = &test_null_vtable };
+    const reader = try StatefulReader.init(testing.allocator, makeGuid(32, 0xC7), null_transport, true);
+    defer reader.deinit();
+
+    const Ctx = struct {
+        got: ?CacheChange = null,
+        fn onData(ctx: *anyopaque, change: *const CacheChange) history_mod.Delivery {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.got = change.*;
+            self.got.?.data = &.{};
+            self.got.?.owner = null;
+            return .kept;
+        }
+    };
+    var ctx = Ctx{};
+    reader.setCallback(.{ .ctx = &ctx, .on_data = Ctx.onData });
+
+    var kh = [16]u8{ 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF };
+    var status: [4]u8 = undefined;
+    std.mem.writeInt(u32, &status, @backingInt(kind), .big);
+    var lifespan = [_]u8{ 2, 0, 0, 0, 0, 0, 0, 0 }; // 2 s, little-endian
+    const params = [_]msg.submessage.InlineQosParam{
+        .{ .pid = .key_hash, .value = &kh },
+        .{ .pid = .status_info, .value = &status },
+        .{ .pid = .lifespan, .value = &lifespan },
+    };
+    var frag1_bytes = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
+    var frag2_bytes = [_]u8{ 0x55, 0x66, 0x77, 0x88 };
+    var frag = std.mem.zeroes(msg.submessage.DataFragSubmessage);
+    frag.writer_sn = 1;
+    frag.fragments_in_submessage = 1;
+    frag.fragment_size = 4;
+    frag.data_size = 8;
+    var frag1 = frag;
+    frag1.flags = msg.submessage.DataFragFlags.inline_qos | msg.submessage.DataFragFlags.endianness;
+    frag1.fragment_starting_num = 1;
+    frag1.inline_qos = .{ .params = @constCast(&params) };
+    frag1.serialized_payload = &frag1_bytes;
+    var frag2 = frag;
+    frag2.fragment_starting_num = 2;
+    frag2.serialized_payload = &frag2_bytes;
+    const frag1_ts = time_mod.RtpsTimestamp{ .seconds = 4242, .fraction = 7 };
+    // Fragment 2 has no INFO_TS: it gets its receive time.
+    const frag2_ts = time_mod.RtpsTimestamp{ .seconds = 9999, .fraction = 1 };
+
+    const wguid = makeGuid(32, 0xC2);
+    if (held_first) {
+        var held = UnmatchedCache.init(testing.allocator, test_unmatched_limits);
+        defer held.deinit();
+        held.putFrag(wguid, guid_mod.EntityIds.unknown, frag2, frag2_ts, 0, std.time.ns_per_s);
+        held.putFrag(wguid, guid_mod.EntityIds.unknown, frag1, frag1_ts, 0, std.time.ns_per_s);
+        const proxy = try WriterProxy.init(testing.allocator, wguid, &.{}, &.{}, true);
+        _ = try reader.addOrRefreshMatchedWriterWith(proxy, &.{ .cache = &held }, null);
+    } else {
+        const proxy = try WriterProxy.init(testing.allocator, wguid, &.{}, &.{}, true);
+        try reader.addMatchedWriter(proxy);
+        try reader.handleDataFrag(wguid, frag2_ts, frag2);
+        try reader.handleDataFrag(wguid, frag1_ts, frag1);
+    }
+    const got = ctx.got orelse return error.NotDelivered;
+    try testing.expectEqual(frag1_ts, got.source_timestamp);
+    try testing.expectEqual(kh, got.key_hash);
+    try testing.expectEqual(@as(?i64, 2 * std.time.ns_per_s), got.inline_lifespan_ns);
+    return got;
+}
+
+test "StatefulReader DATA_FRAG: a reassembled change keeps fragment 1's status info, key hash, lifespan and timestamp, in any arrival order" {
+    // A dispose or unregister past a fragment is a change of its kind, not
+    // an alive sample of its key-only payload (RTPS 2.5 §8.7.6, §9.6.3).
+    for ([_]bool{ false, true }) |held_first| {
+        for ([_]ChangeKind{ .alive, .not_alive_disposed, .not_alive_unregistered, .not_alive_disposed_unregistered }) |kind| {
+            const got = try reassembleOutOfOrder(kind, held_first);
+            try testing.expectEqual(kind, got.kind);
+        }
+    }
 }
 
 test "StatefulReader DATA_FRAG: a reassembly started before the match finishes after it" {

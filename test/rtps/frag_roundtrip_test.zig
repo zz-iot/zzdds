@@ -131,6 +131,7 @@ const WriterDispatch = struct {
 const Collector = struct {
     alloc: std.mem.Allocator,
     samples: std.ArrayListUnmanaged([]u8),
+    kinds: std.ArrayListUnmanaged(rtps.history.ChangeKind) = .empty,
 
     fn init(alloc: std.mem.Allocator) Collector {
         return .{ .alloc = alloc, .samples = .empty };
@@ -139,6 +140,7 @@ const Collector = struct {
     fn deinit(self: *Collector) void {
         for (self.samples.items) |s| self.alloc.free(s);
         self.samples.deinit(self.alloc);
+        self.kinds.deinit(self.alloc);
     }
 
     fn callback(self: *Collector) rtps.DataCallback {
@@ -150,7 +152,9 @@ const Collector = struct {
         const copy = self.alloc.dupe(u8, ch.data) catch return .kept;
         self.samples.append(self.alloc, copy) catch {
             self.alloc.free(copy);
+            return .kept;
         };
+        self.kinds.append(self.alloc, ch.kind) catch {};
         return .kept;
     }
 };
@@ -280,6 +284,46 @@ test "DATA_FRAG: large payload assembles correctly (BEST_EFFORT)" {
     try testing.expectEqual(@as(usize, 1), col.samples.items.len);
     try testing.expectEqual(PAYLOAD_LEN, col.samples.items[0].len);
     try testing.expectEqualSlices(u8, &payload, col.samples.items[0]);
+}
+
+test "DATA_FRAG: a dispose or unregister past its path's room is fragmented, and reassembled as one" {
+    // A dispose or unregister goes whole while its path holds it; past
+    // that, it is fragmented, and its PID_STATUS_INFO rides on fragment 1.
+    const alloc = testing.allocator;
+    var key_only: [300]u8 = undefined;
+    for (&key_only, 0..) |*b, i| b.* = @truncate(i);
+
+    const net = try MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt_w = try MockTransport.init(alloc, net, &.{WRITER_LOC});
+    defer mt_w.deinit();
+    // Room for 128 bytes past the message headroom: less than the key.
+    mt_w.max_message = 1024 + 128;
+    const mt_r = try MockTransport.init(alloc, net, &.{READER_LOC});
+    defer mt_r.deinit();
+
+    const writer = try makeWriter(alloc, mt_w.transport());
+    defer writer.deinit();
+    const reader = try makeReader(alloc, mt_r.transport(), true);
+    defer reader.deinit();
+
+    var col = Collector.init(alloc);
+    defer col.deinit();
+    reader.setCallback(col.callback());
+
+    var wd = WriterDispatch{ .writer = writer };
+    var rd = ReaderDispatch{ .reader = reader };
+    try mt_w.transport().listen(&WRITER_LOC, wd.makeHandler());
+    try mt_r.transport().listen(&READER_LOC, rd.makeHandler());
+    try addProxies(alloc, writer, reader, true);
+
+    const kinds = [_]rtps.history.ChangeKind{ .not_alive_disposed, .not_alive_unregistered, .not_alive_disposed_unregistered };
+    for (kinds) |kind| _ = try writer.write(kind, NIL_TS, NIL_IH, NIL_KH, &key_only);
+    // Fragment 1 goes live, and NACK_FRAGs repair the rest.
+    for (0..16) |_| net.deliverAll();
+
+    try testing.expectEqualSlices(rtps.history.ChangeKind, &kinds, col.kinds.items);
+    for (col.samples.items) |s| try testing.expectEqualSlices(u8, &key_only, s);
 }
 
 test "DATA_FRAG: large payload assembles correctly (RELIABLE)" {

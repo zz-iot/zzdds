@@ -41,6 +41,7 @@ const reader_sm = @import("../rtps/reader_sm.zig");
 const history_mod = @import("../rtps/history.zig");
 const guid_mod = @import("../rtps/guid.zig");
 const unmatched_mod = @import("../rtps/unmatched_cache.zig");
+const reassembly_mod = @import("../rtps/reassembly.zig");
 const disc = @import("../discovery/interface.zig");
 const transport_if = @import("../transport/interface.zig");
 const IngressBudget = @import("../transport/ingress_budget.zig").IngressBudget;
@@ -3196,28 +3197,6 @@ pub const DomainParticipantImpl = struct {
         return @bitCast([4]u8{ id.entity_key[0], id.entity_key[1], id.entity_key[2], id.entity_kind });
     }
 
-    fn decodeChangeKind(iq: ?submsg_mod.InlineQos) history_mod.ChangeKind {
-        if (iq) |q| {
-            if (q.get(.status_info)) |si| {
-                if (si.len >= 4) {
-                    // StatusInfo_t is {unused,unused,unused,status} (RTPS §9.4.5.11),
-                    // always big-endian regardless of message endianness.
-                    const v = std.mem.readInt(u32, si[0..4], .big);
-                    // Both bits (0x3) is an unregister that also disposes: the
-                    // instance is NOT_ALIVE_DISPOSED, and the writer no longer
-                    // has it registered. Other bits are reserved.
-                    return switch (v & 0x3) {
-                        0x1 => .not_alive_disposed,
-                        0x2 => .not_alive_unregistered,
-                        0x3 => .not_alive_disposed_unregistered,
-                        else => .alive,
-                    };
-                }
-            }
-        }
-        return .alive;
-    }
-
     /// Decode the inline `PID_KEY_HASH` (RTPS §9.6.4.8), if the writer sent one.
     /// Returns `null` when the parameter is absent (or malformed) — distinct from
     /// a *present* all-zero hash, which `resolveKeyHash` must honour verbatim
@@ -3254,26 +3233,6 @@ pub const DomainParticipantImpl = struct {
         const sn = (iq orelse return null).getSequenceNumber(.group_coherent_set, little_endian) orelse return null;
         if (sn < 1) return null;
         return sn;
-    }
-
-    /// Decode this sample's PID_LIFESPAN inline QoS (RTPS §8.7.2 Table 8.85), if
-    /// the writer sent one. Returns the duration in nanoseconds, or null if absent
-    /// or DURATION_INFINITE — the caller falls back to the SEDP-discovered writer
-    /// duration in that case.
-    fn decodeLifespan(iq: ?submsg_mod.InlineQos, little_endian: bool) ?i64 {
-        if (iq) |q| {
-            if (q.get(.lifespan)) |ls| {
-                if (ls.len >= 8) {
-                    const order: std.builtin.Endian = if (little_endian) .little else .big;
-                    const seconds = std.mem.readInt(i32, ls[0..4], order);
-                    const fraction = std.mem.readInt(u32, ls[4..8], order);
-                    const rd = time_mod.RtpsDuration{ .seconds = seconds, .fraction = fraction };
-                    if (rd.isInfinite()) return null;
-                    return rd.toDuration().toNs();
-                }
-            }
-        }
-        return null;
     }
 
     /// Resolve the effective 16-byte key hash for a received change.
@@ -3902,12 +3861,12 @@ pub const DomainParticipantImpl = struct {
                         !dst_prefix.eql(self.guid.prefix)) continue;
 
                     const writer_guid = Guid{ .prefix = src_prefix, .entity_id = d.writer_entity_id };
-                    const kind = decodeChangeKind(d.inline_qos);
+                    const kind = reassembly_mod.changeKindFromInlineQos(d.inline_qos);
                     const key_hash = decodeKeyHash(d.inline_qos);
                     const coherent_set_sn = decodeCoherentSetSn(d.inline_qos, d.isLittleEndian());
                     const group_seq_num = decodeGroupSeqNum(d.inline_qos, d.isLittleEndian());
                     const group_coherent_sn = decodeGroupCoherentSn(d.inline_qos, d.isLittleEndian());
-                    const lifespan_ns = decodeLifespan(d.inline_qos, d.isLittleEndian());
+                    const lifespan_ns = reassembly_mod.lifespanFromInlineQos(d.inline_qos, d.isLittleEndian());
 
                     if (d.inline_qos) |iq| {
                         if (iq.get(.directed_write)) |dw_bytes| {

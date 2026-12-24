@@ -184,7 +184,7 @@ pub const UnmatchedCache = struct {
                 if (s.change.sequence_number == sn and s.target.eql(target)) return;
             }
             for (w.partials.items, 0..) |p, i| {
-                if (p.sn == sn and p.target.eql(target)) return self.receiveFragLocked(writer, w, i, df);
+                if (p.sn == sn and p.target.eql(target)) return self.receiveFragLocked(writer, w, i, df, source_timestamp);
             }
         }
         if (df.data_size > self.limits.max_bytes) return;
@@ -204,13 +204,13 @@ pub const UnmatchedCache = struct {
             return;
         };
         self.bytes += df.data_size;
-        self.receiveFragLocked(writer, w, w.partials.items.len - 1, df);
+        self.receiveFragLocked(writer, w, w.partials.items.len - 1, df, source_timestamp);
     }
 
     /// Adds `df` to `w.partials[idx]`, which becomes a sample once complete.
-    fn receiveFragLocked(self: *Self, writer: Guid, w: *Writer, idx: usize, df: msg.submessage.DataFragSubmessage) void {
+    fn receiveFragLocked(self: *Self, writer: Guid, w: *Writer, idx: usize, df: msg.submessage.DataFragSubmessage, source_timestamp: time_mod.RtpsTimestamp) void {
         const p = &w.partials.items[idx];
-        p.entry.captureInlineQos(df);
+        p.entry.captureFirst(df, source_timestamp);
         p.entry.receiveFrag(df);
         if (!p.entry.isComplete()) return;
 
@@ -223,19 +223,7 @@ pub const UnmatchedCache = struct {
             return;
         };
         self.appendSampleLocked(w, .{
-            .change = .{
-                .kind = .alive,
-                .writer_guid = writer,
-                .sequence_number = done.sn,
-                .source_timestamp = done.entry.source_timestamp,
-                .instance_handle = history_mod.INSTANCE_HANDLE_NIL,
-                .key_hash = done.entry.key_hash,
-                .data = assembled.bytes,
-                .owner = assembled.owner,
-                .coherent_set_sn = done.entry.coherent_set_sn,
-                .group_seq_num = done.entry.group_seq_num,
-                .group_coherent_sn = done.entry.group_coherent_sn,
-            },
+            .change = done.entry.change(writer, done.sn, assembled),
             // A reassembled sample's key hash is fragment 1's PID_KEY_HASH or
             // zero, as for one reassembled after the match.
             .has_key_hash = true,
