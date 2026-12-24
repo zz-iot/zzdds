@@ -106,7 +106,15 @@ const Remote = struct {
     /// null for infinite.
     deadline_s: ?i32 = null,
     partitions: []const []const u8 = &.{},
+    /// Its DATA_REPRESENTATION list; null for what a zzdds endpoint of the
+    /// default representation announces.
+    representation: ?[]const i16 = null,
+    topic: []const u8 = TOPIC,
 };
+
+fn reprSeq(comptime T: type, ids: []const i16) T {
+    return .{ ._maximum = @intCast(ids.len), ._length = @intCast(ids.len), ._buffer = if (ids.len > 0) @constCast(ids.ptr) else null, ._release = false };
+}
 
 const Harness = struct {
     mr: *ManualRuntime,
@@ -176,7 +184,6 @@ const Harness = struct {
     }
 
     fn announceWriter(h: *Harness, guid: Guid, remote: Remote) void {
-        var repr = [_]i16{2};
         var q = iface.DiscoveredWriterData{
             .reliability = .{ .kind = remote.reliability, .max_blocking_time = .{} },
             .history = .{ .kind = 0, .depth = 1 },
@@ -184,7 +191,8 @@ const Harness = struct {
             .ownershipStrength = remote.ownership_strength,
             .liveliness = if (remote.lease_s) |l| .{ .kind = 0, .lease_duration = .{ .seconds = l, .fraction = 0 } } else null,
             .deadline = if (remote.deadline_s) |d| .{ .seconds = d, .fraction = 0 } else null,
-            .dataRepresentation = .{ ._maximum = 1, ._length = 1, ._buffer = &repr, ._release = false },
+            // As a writer of the default representation announces.
+            .dataRepresentation = reprSeq(@FieldType(iface.DiscoveredWriterData, "dataRepresentation"), remote.representation orelse &.{0}),
         };
         const data = iface.WriterData{
             .guid = guid,
@@ -204,18 +212,19 @@ const Harness = struct {
         h.announceReaderWith(guid, .{});
     }
 
-    /// Of `remote`, only `deadline_s` and `partitions` are announced.
+    /// Of `remote`, only `deadline_s`, `partitions` and `representation` are
+    /// announced.
     fn announceReaderWith(h: *Harness, guid: Guid, remote: Remote) void {
-        var repr = [_]i16{2};
         var q = iface.DiscoveredReaderData{
             .reliability = .{ .kind = 2, .max_blocking_time = .{} },
             .deadline = if (remote.deadline_s) |d| .{ .seconds = d, .fraction = 0 } else null,
-            .dataRepresentation = .{ ._maximum = 1, ._length = 1, ._buffer = &repr, ._release = false },
+            // As a reader of the default representation announces.
+            .dataRepresentation = reprSeq(@FieldType(iface.DiscoveredReaderData, "dataRepresentation"), remote.representation orelse &.{ 2, 0 }),
         };
         const data = iface.ReaderData{
             .guid = guid,
             .participant_guid = .{ .prefix = guid.prefix, .entity_id = EntityIds.participant },
-            .topic_name = TOPIC,
+            .topic_name = remote.topic,
             .type_name = "T",
             .qos = &q,
             .partition_names = remote.partitions,
@@ -1191,4 +1200,136 @@ test "a reader refreshed into a partition its writer is not in is unmatched" {
     try testing.expectEqual(@as(i32, 0), pubMatched(w).current_count);
     try testing.expectEqual(@as(usize, 0), w.proto_writer.matchedReaderCount());
     try testing.expectEqual(@as(i32, 0), offeredIncompatible(w));
+}
+
+// ── DATA_REPRESENTATION (DDS-XTypes 1.3 §7.6.3.1.1) ──────────────────────────
+
+fn lastOfferedPolicy(w: *DataWriterImpl) DDS.QosPolicyId_t {
+    var st: DDS.OfferedIncompatibleQosStatus = .{};
+    const dw = w.toDDSDataWriter();
+    _ = dw.vtable.get_offered_incompatible_qos_status(dw.ptr, &st);
+    st.policies.deinit(testing.allocator);
+    return st.last_policy_id;
+}
+
+test "a writer offers the first entry of its DATA_REPRESENTATION, XCDR without one, to readers whose lists contain it" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    var reliable = DDS.DataWriterQos{};
+    reliable.reliability.kind = .RELIABLE_RELIABILITY_QOS;
+    const w = h.writer(reliable, null);
+    try testing.expect(!zzdds.writerUsesXcdr2(w.toDDSDataWriter()));
+
+    // XCDR: the default reader's list contains it, as does an empty one.
+    h.announceReaderWith(endpointGuid(0x81, 1, READER_KIND), .{});
+    h.announceReaderWith(endpointGuid(0x81, 2, READER_KIND), .{ .representation = &.{} });
+    try testing.expectEqual(@as(i32, 2), pubMatched(w).current_count);
+    // A reader of XCDR2 alone does not accept it.
+    h.announceReaderWith(endpointGuid(0x81, 3, READER_KIND), .{ .representation = &.{2} });
+    try testing.expectEqual(@as(i32, 2), pubMatched(w).current_count);
+    try testing.expectEqual(@as(i32, 1), offeredIncompatible(w));
+    try testing.expectEqual(DDS.DATAREPRESENTATION_QOS_POLICY_ID, lastOfferedPolicy(w));
+
+    // Only the first entry is offered.
+    var xcdr2_first = reliable;
+    var ids = [_]i16{ 2, 0 };
+    xcdr2_first.data_representation.value = .{ ._maximum = 2, ._length = 2, ._buffer = &ids, ._release = false };
+    const w2 = h.writer(xcdr2_first, null);
+    try testing.expect(zzdds.writerUsesXcdr2(w2.toDDSDataWriter()));
+    try testing.expectEqual(@as(i32, 2), pubMatched(w2).current_count);
+    try testing.expectEqual(@as(i32, 1), offeredIncompatible(w2));
+    h.announceReaderWith(endpointGuid(0x81, 4, READER_KIND), .{ .representation = &.{0} });
+    try testing.expectEqual(@as(i32, 2), pubMatched(w2).current_count);
+    try testing.expectEqual(@as(i32, 3), pubMatched(w).current_count);
+
+    // get_qos gives back what was set, not the offer.
+    var got: DDS.DataWriterQos = .{};
+    try testing.expectEqual(DDS.RETCODE_OK, w.toDDSDataWriter().get_qos(&got));
+    defer got.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 0), got.data_representation.value._length);
+}
+
+test "a reader without DATA_REPRESENTATION accepts XCDR and XCDR2; one with a list, only what it lists" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    var reliable = DDS.DataReaderQos{};
+    reliable.reliability.kind = .RELIABLE_RELIABILITY_QOS;
+    const r = h.reader(reliable, null);
+    h.announceWriter(endpointGuid(0x82, 1, WRITER_KIND), .{});
+    h.announceWriter(endpointGuid(0x82, 2, WRITER_KIND), .{ .representation = &.{2} });
+    // Announcing none offers XCDR.
+    h.announceWriter(endpointGuid(0x82, 3, WRITER_KIND), .{ .representation = &.{} });
+    try testing.expectEqual(@as(i32, 3), subMatched(r).current_count);
+
+    var xcdr2 = reliable;
+    var ids = [_]i16{2};
+    xcdr2.data_representation.value = .{ ._maximum = 1, ._length = 1, ._buffer = &ids, ._release = false };
+    const r2 = h.reader(xcdr2, null);
+    try testing.expectEqual(@as(i32, 1), subMatched(r2).current_count);
+    try testing.expectEqual(@as(i32, 2), requestedIncompatible(r2));
+}
+
+test "a writer without DATA_REPRESENTATION offers its Topic's first, and one zzdds cannot encode is not created" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    var topic_ids = [_]i16{ 2, 0 };
+    var tq = DDS.TopicQos{};
+    tq.data_representation.value = .{ ._maximum = 2, ._length = 2, ._buffer = &topic_ids, ._release = false };
+    const topic = h.dp.create_topic("Represented", "T", tq, null, 0);
+    try testing.expect(topic.ptr != dcps.nil_topic.ptr);
+
+    var reliable = DDS.DataWriterQos{};
+    reliable.reliability.kind = .RELIABLE_RELIABILITY_QOS;
+    const dw = h.pub_.create_datawriter(topic, reliable, null, 0);
+    try testing.expect(zzdds.writerUsesXcdr2(dw));
+
+    // It keeps that offer through a change of its QoS: a reader of XCDR
+    // alone still does not accept it.
+    var changed_dw = reliable;
+    changed_dw.deadline.period = .{ .sec = 5, .nanosec = 0 };
+    try testing.expectEqual(DDS.RETCODE_OK, dw.set_qos(changed_dw));
+    const dwi: *DataWriterImpl = @ptrCast(@alignCast(dw.ptr));
+    h.announceReaderWith(endpointGuid(0x83, 1, READER_KIND), .{ .topic = "Represented", .representation = &.{0} });
+    h.announceReaderWith(endpointGuid(0x83, 2, READER_KIND), .{ .topic = "Represented" });
+    try testing.expectEqual(@as(i32, 1), pubMatched(dwi).current_count);
+    try testing.expectEqual(@as(i32, 1), offeredIncompatible(dwi));
+    var own_ids = [_]i16{0};
+    var own = DDS.DataWriterQos{};
+    own.data_representation.value = .{ ._maximum = 1, ._length = 1, ._buffer = &own_ids, ._release = false };
+    try testing.expect(!zzdds.writerUsesXcdr2(h.pub_.create_datawriter(topic, own, null, 0)));
+
+    // XML: not created.
+    var xml_ids = [_]i16{DDS.XML_DATA_REPRESENTATION};
+    var xml = DDS.DataWriterQos{};
+    xml.data_representation.value = .{ ._maximum = 1, ._length = 1, ._buffer = &xml_ids, ._release = false };
+    try testing.expectEqual(dcps.nil_datawriter.ptr, h.pub_.create_datawriter(topic, xml, null, 0).ptr);
+
+    // An enabled Topic's DATA_REPRESENTATION cannot change.
+    var changed = tq;
+    changed.data_representation.value._length = 1;
+    try testing.expectEqual(DDS.RETCODE_IMMUTABLE_POLICY, topic.set_qos(changed));
+}
+
+test "copy_from_topic_qos copies DATA_REPRESENTATION, replacing the list it had" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    var topic_ids = [_]i16{2};
+    var tq = DDS.TopicQos{};
+    tq.data_representation.value = .{ ._maximum = 1, ._length = 1, ._buffer = &topic_ids, ._release = false };
+
+    var wq: DDS.DataWriterQos = .{};
+    var had = [_]i16{0};
+    wq.data_representation.value = try (DDS.DataRepresentationIdSeq{ ._maximum = 1, ._length = 1, ._buffer = &had, ._release = false }).clone(testing.allocator);
+    try testing.expectEqual(DDS.RETCODE_OK, h.pub_.copy_from_topic_qos(&wq, tq));
+    defer wq.data_representation.value.deinit(testing.allocator);
+    try testing.expectEqualSlices(i16, &.{2}, wq.data_representation.value._buffer.?[0..wq.data_representation.value._length]);
+
+    var rq: DDS.DataReaderQos = .{};
+    try testing.expectEqual(DDS.RETCODE_OK, h.sub.copy_from_topic_qos(&rq, tq));
+    defer rq.data_representation.value.deinit(testing.allocator);
+    try testing.expectEqualSlices(i16, &.{2}, rq.data_representation.value._buffer.?[0..rq.data_representation.value._length]);
 }

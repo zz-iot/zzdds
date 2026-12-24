@@ -616,6 +616,9 @@ module DDS {
         TransportPriorityQosPolicy  transport_priority;
         LifespanQosPolicy           lifespan;
         OwnershipQosPolicy          ownership;
+#ifdef ZZDDS_XTYPES
+        DataRepresentationQosPolicy data_representation;
+#endif
     };
 
     struct DataWriterQos {

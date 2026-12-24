@@ -475,7 +475,7 @@ test "DCPS: DCPSPublication reports endpoint identity and disposal" {
 /// Announces the remote keyed writer `guid` on `topic`, with QoS a reliable
 /// local DataReader of the default data representation matches.
 fn fireMatchableWriter(dp_impl: *DomainParticipantImpl, guid: Guid, topic: []const u8, type_name: []const u8) void {
-    var repr = [_]i16{2}; // XCDR2, the local default
+    var repr = [_]i16{2}; // XCDR2, which a default reader accepts
     var q = iface.DiscoveredWriterData{
         .reliability = .{ .kind = 2, .max_blocking_time = .{} },
         .history = .{ .kind = 0, .depth = 1 },

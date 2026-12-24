@@ -141,9 +141,10 @@ invalid past either, so a peer's types can't exhaust the stack or the CPU.
 - **Each pair is compared in its encoding version.** Appendable types are delimited only
   in encoding version 2 (§7.2.4.2), so a pair in XCDR1 is compared with that in mind:
   a reader of `sequence<P2>` can't read `sequence<P3>` there, where nothing marks where
-  each element ends. A match requires the writer's and reader's data representations
-  to be equal, so the remote endpoint's own decides, and a remote endpoint's verdict
-  stays the same for every local endpoint of its Topic.
+  each element ends. The writer's offer decides: a remote writer's own, and for a remote
+  reader, which may accept both, the local writer's. A Topic counts a remote reader as
+  against a writer of its own `DATA_REPRESENTATION`. A remote reader's verdict can so
+  differ between local writers of different representations.
 - **A remote reader without `PID_TYPE_CONSISTENCY`** is taken as DISALLOW_TYPE_COERCION
   when it announces no TypeInformation, and at the 1.3 defaults when it does. This departs
   from §7.6.3.4.1, which says DISALLOW_TYPE_COERCION for any endpoint that announces no
@@ -181,8 +182,10 @@ invalid past either, so a peer's types can't exhaust the stack or the CPU.
   later.
 - **Answers are kept** per remote type, local type, direction, reader policy and encoding
   version, while the remote participant remains, at most `max_decided` of them. Each
-  remote endpoint's record keeps its own pairs' answer too (`TypeAnswer`), so an answer
-  the client dropped isn't fetched again, and deciding a pair again doesn't unmatch it. A
+  remote endpoint's record keeps its own pairs' answer too (`TypeAnswer`), one per
+  encoding version, as a remote reader may pair with local writers in both. An answer
+  the client dropped isn't fetched again, and deciding a pair again doesn't unmatch it.
+  Whether a remote reader's QoS was checked is kept per encoding version too. A
   request without a reply is sent again while the participant remains, with backoff up
   to 16 s. A remote type that can't be had is unresolved: its participant serves none, or
   it doesn't fit the cache, or it is still incomplete after `max_rounds` requests. Its

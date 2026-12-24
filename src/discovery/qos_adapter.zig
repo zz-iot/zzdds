@@ -24,6 +24,7 @@ const time_mod = @import("../util/time.zig");
 const wire = @import("zzdds_disc_generated");
 
 const DDS = @import("zzdds_generated").DDS;
+const qos_match = @import("../dcps/qos_match.zig");
 
 const Duration = time_mod.Duration;
 const RtpsDuration = time_mod.RtpsDuration;
@@ -47,20 +48,6 @@ fn durUnset(sec: i32, nanosec: u32) bool {
     return false;
 }
 
-/// Map an XTypes `DataRepresentationId_t` sequence to the single i16 the wire
-/// carries: `2` (XCDR2) or `0` (XCDR1). Ported verbatim from
-/// `participant.zig`'s `reprFromQos` + the hand encoder's `if (== 2) 2 else 0`.
-///   - writer, empty list  → XCDR2 acceptance (2)
-///   - reader, empty list  → XCDR2 acceptance (2)
-///   - explicit list with a `2` entry → 2, else → 0 (XCDR1-only list)
-fn reprI16(ids: []const i16) i16 {
-    if (ids.len == 0) return 2;
-    for (ids) |id| {
-        if (id == 2) return 2;
-    }
-    return 0;
-}
-
 fn idsOf(policy: DDS.DataRepresentationQosPolicy) []const i16 {
     if (policy.value._buffer) |b| return b[0..policy.value._length];
     return &.{};
@@ -71,10 +58,12 @@ fn userDataOf(policy: DDS.UserDataQosPolicy) []const u8 {
     return &.{};
 }
 
-/// Static 1-element `sequence<short>` backings for `dataRepresentation` (the
-/// member is always emitted; the adapter output borrows one of these).
+/// Static `sequence<short>` backings for `dataRepresentation` (the member
+/// is always emitted; the adapter output borrows one of these or the QoS's
+/// own list).
 var REPR_XCDR1 = [_]i16{0};
 var REPR_XCDR2 = [_]i16{2};
+var REPR_READER_DEFAULT = [_]i16{ 2, 0 };
 
 /// The generated inline sequence structs for `dataRepresentation` / `userData`
 /// are structurally identical on `DiscoveredWriterData` and
@@ -84,6 +73,18 @@ fn reprSeq(comptime FT: type, xcdr2: bool) FT {
         ._maximum = 1,
         ._length = 1,
         ._buffer = if (xcdr2) &REPR_XCDR2 else &REPR_XCDR1,
+        ._release = false,
+    };
+}
+
+/// A reader's whole list, borrowed, or `REPR_READER_DEFAULT` for none
+/// (`qos_match.readerAccepts`).
+fn readerReprSeq(comptime FT: type, ids: []const i16) FT {
+    const list: []i16 = if (ids.len > 0) @constCast(ids) else &REPR_READER_DEFAULT;
+    return .{
+        ._maximum = @intCast(list.len),
+        ._length = @intCast(list.len),
+        ._buffer = list.ptr,
         ._release = false,
     };
 }
@@ -136,8 +137,10 @@ pub fn writerDiscoveredData(
     const ud = userDataOf(qos.user_data);
     const keep_all = qos.history.kind == .KEEP_ALL_HISTORY_QOS;
 
+    // Its offer (`qos_match.writerOffer`): the participant keeps each local
+    // writer's QoS with its offer alone, having resolved it from its Topic's.
     const repr_xcdr2 = if (comptime build_opts.xtypes)
-        reprI16(idsOf(qos.data_representation)) == 2
+        qos_match.writerOffer(idsOf(qos.data_representation), &.{}) == qos_match.XCDR2
     else
         false; // non-XTypes writer advertised XCDR1
 
@@ -186,12 +189,9 @@ pub fn readerDiscoveredData(
     const reliable = qos.reliability.kind == .RELIABLE_RELIABILITY_QOS;
     const ud = userDataOf(qos.user_data);
 
-    // Reader default (empty list, XTypes on) advertises XCDR2 acceptance so
-    // XCDR2-only writers (OpenDDS) match; non-XTypes also advertises 2.
-    const repr_xcdr2 = if (comptime build_opts.xtypes)
-        reprI16(idsOf(qos.data_representation)) == 2
-    else
-        true;
+    // Every representation it accepts (`qos_match.readerAccepts`), so
+    // writers of either match; non-XTypes accepts both too.
+    const repr_ids: []const i16 = if (comptime build_opts.xtypes) idsOf(qos.data_representation) else &.{};
 
     return .{
         .reliability = .{
@@ -214,7 +214,7 @@ pub fn readerDiscoveredData(
             qos.liveliness.lease_duration.sec,
             qos.liveliness.lease_duration.nanosec,
         ),
-        .dataRepresentation = reprSeq(@FieldType(wire.DiscoveredReaderData, "dataRepresentation"), repr_xcdr2),
+        .dataRepresentation = readerReprSeq(@FieldType(wire.DiscoveredReaderData, "dataRepresentation"), repr_ids),
     };
 }
 

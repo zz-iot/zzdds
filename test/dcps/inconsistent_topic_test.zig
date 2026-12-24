@@ -146,6 +146,8 @@ const Judge = struct {
     var a: ?*zzdds.intraprocess.DirectDiscovery = null;
     var answer_a: ?Judgement = null;
     var answer_b: ?Judgement = null;
+    /// `dp_b`'s answer for pairs in encoding version 2, when it differs.
+    var answer_b_v2: ??Judgement = null;
     /// How often `dp_b` asked: in all, and of pairs in encoding version 1.
     var asked_b: u32 = 0;
     var asked_b_v1: u32 = 0;
@@ -155,6 +157,7 @@ const Judge = struct {
         a = null;
         answer_a = null;
         answer_b = null;
+        answer_b_v2 = null;
         asked_b = 0;
         asked_b_v1 = 0;
     }
@@ -171,6 +174,7 @@ const Judge = struct {
         if (a != null and ctx == @as(*anyopaque, @ptrCast(a.?))) return answer_a;
         asked_b += 1;
         if (!q.encoding_version_2) asked_b_v1 += 1;
+        if (q.encoding_version_2) if (answer_b_v2) |v2| return v2;
         return answer_b;
     }
 };
@@ -601,14 +605,123 @@ test "a pair in XCDR1 is compared in encoding version 1, and one in XCDR2 in ver
     try testing.expect(Judge.asked_b > 0);
     try testing.expectEqual(Judge.asked_b, Judge.asked_b_v1);
 
-    // A's XCDR2 writer and reader, of the default representation: B
-    // compares each pair in version 2.
-    const asked = Judge.asked_b;
-    _ = fx.dp_a.create_publisher(.{}, null, 0).create_datawriter(topic_a, .{}, null, 0);
+    // A's reader of the default representation accepts both: B's XCDR1
+    // writer, and B's Topic, pair with it in version 1.
+    var asked = Judge.asked_b;
     _ = fx.dp_a.create_subscriber(.{}, null, 0).create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic_a.ptr))).toTopicDescription(), .{}, null, 0);
     fx.mr.settle();
     try testing.expect(Judge.asked_b > asked);
+    try testing.expectEqual(Judge.asked_b, Judge.asked_b_v1);
+    try testing.expectEqual(@as(i32, 2), publicationsMatched(dw));
+
+    // A's XCDR2 writer: B compares its pair in version 2.
+    asked = Judge.asked_b;
+    var xcdr2 = [_]i16{DDS.XCDR2_DATA_REPRESENTATION};
+    wq.data_representation.value = .{ ._maximum = 1, ._length = 1, ._buffer = &xcdr2, ._release = false };
+    _ = fx.dp_a.create_publisher(.{}, null, 0).create_datawriter(topic_a, wq, null, 0);
+    fx.mr.settle();
+    try testing.expect(Judge.asked_b > asked);
     try testing.expectEqual(asked, Judge.asked_b_v1);
+}
+
+test "a remote reader keeps its pairs' type answers apart in each encoding version" {
+    if (!typeLookupBuilt()) return error.SkipZigTest;
+    var fx = try Fixture.initJudged(testing.allocator);
+    defer fx.deinit();
+    const one = try metadata(1);
+    defer one.deinit(testing.allocator);
+    const two = try metadata(2);
+    defer two.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeB", one.type_information, one.type_objects);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", two.type_information, two.type_objects);
+    Judge.answer_b = .assignable;
+    // B's XCDR1 and XCDR2 writers pair with A's reader of the default
+    // representation, which accepts both, in each version.
+    const topic_b = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    const v1 = writerOf(fx, topic_b, DDS.XCDR_DATA_REPRESENTATION, .{});
+    const v2 = writerOf(fx, topic_b, DDS.XCDR2_DATA_REPRESENTATION, .{});
+    const topic_a = fx.dp_a.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    _ = fx.dp_a.create_subscriber(.{}, null, 0).create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic_a.ptr))).toTopicDescription(), .{}, null, 0);
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 1), publicationsMatched(v1));
+    try testing.expectEqual(@as(i32, 1), publicationsMatched(v2));
+    const asked = Judge.asked_b;
+
+    // The service no longer has the answers: decided again, both pairs keep
+    // theirs.
+    Judge.answer_b = null;
+    fx.judged(fx.dp_b);
+    try testing.expectEqual(asked, Judge.asked_b);
+    try testing.expectEqual(@as(i32, 1), publicationsMatched(v1));
+    try testing.expectEqual(@as(i32, 1), publicationsMatched(v2));
+}
+
+test "a remote reader's QoS is checked apart in each encoding version, and its incompatibility counts once" {
+    try checkQosByVersion(.remote_first);
+    try checkQosByVersion(.local_first);
+}
+
+/// B's XCDR2 and XCDR1 writers against A's reader, discovered before B's
+/// writers or after them.
+fn checkQosByVersion(order: enum { remote_first, local_first }) !void {
+    if (!typeLookupBuilt()) return error.SkipZigTest;
+    errdefer std.debug.print("{s}\n", .{@tagName(order)});
+    var fx = try Fixture.initJudged(testing.allocator);
+    defer fx.deinit();
+    const one = try metadata(1);
+    defer one.deinit(testing.allocator);
+    const two = try metadata(2);
+    defer two.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeB", one.type_information, one.type_objects);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", two.type_information, two.type_objects);
+    // A's reader accepts both, but its type is assignable in version 2
+    // alone. It requests a shorter deadline than B's XCDR2 writer offers.
+    Judge.answer_b = .not_assignable;
+    Judge.answer_b_v2 = .assignable;
+    var long = DDS.DataWriterQos{};
+    long.deadline.period = .{ .sec = 2, .nanosec = 0 };
+    const topic_b = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    const topic_a = fx.dp_a.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    var rq = DDS.DataReaderQos{};
+    rq.deadline.period = .{ .sec = 1, .nanosec = 0 };
+    const sub_a = fx.dp_a.create_subscriber(.{}, null, 0);
+    if (order == .remote_first) _ = sub_a.create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic_a.ptr))).toTopicDescription(), rq, null, 0);
+    fx.mr.settle();
+    const v2 = writerOf(fx, topic_b, DDS.XCDR2_DATA_REPRESENTATION, long);
+    const v1 = writerOf(fx, topic_b, DDS.XCDR_DATA_REPRESENTATION, long);
+    if (order == .local_first) _ = sub_a.create_datareader(@as(*TopicImpl, @ptrCast(@alignCast(topic_a.ptr))).toTopicDescription(), rq, null, 0);
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 0), try offeredIncompatibleCount(v1));
+    try testing.expectEqual(@as(i32, 1), try offeredIncompatibleCount(v2));
+
+    // Decided again, still incompatible: not counted again.
+    fx.judged(fx.dp_b);
+    try testing.expectEqual(@as(i32, 1), try offeredIncompatibleCount(v2));
+
+    // Its writer's QoS changed, compatible and then not: counted again.
+    var short = DDS.DataWriterQos{};
+    try testing.expectEqual(DDS.RETCODE_OK, v2.vtable.get_qos(v2.ptr, &short));
+    defer short.deinit(testing.allocator);
+    short.deadline.period = .{ .sec = 1, .nanosec = 0 };
+    try testing.expectEqual(DDS.RETCODE_OK, v2.vtable.set_qos(v2.ptr, &short));
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 1), publicationsMatched(v2));
+    short.deadline.period = .{ .sec = 2, .nanosec = 0 };
+    try testing.expectEqual(DDS.RETCODE_OK, v2.vtable.set_qos(v2.ptr, &short));
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 2), try offeredIncompatibleCount(v2));
+    try testing.expectEqual(@as(i32, 0), try offeredIncompatibleCount(v1));
+}
+
+/// A writer on `dp_b`'s `topic` offering `representation`, with `qos`
+/// otherwise.
+fn writerOf(fx: Fixture, topic: DDS.Topic, representation: i16, qos: DDS.DataWriterQos) DDS.DataWriter {
+    var repr = [_]i16{representation};
+    var wq = qos;
+    wq.data_representation.value = .{ ._maximum = 1, ._length = 1, ._buffer = &repr, ._release = false };
+    const dw = fx.dp_b.create_publisher(.{}, null, 0).create_datawriter(topic, wq, null, 0);
+    fx.mr.settle();
+    return dw;
 }
 
 test "a Topic created again counts what its predecessor counted, once found inconsistent with it" {
@@ -664,10 +777,11 @@ fn requestedIncompatibleCount(dr: DDS.DataReader) !i32 {
 fn fireRemoteReader(p: *zzdds.dcps.DomainParticipantImpl, n: u8, type_name: []const u8, type_information: []const u8, policy: ?zzdds.discovery.TypeConsistency) void {
     const iface = zzdds.discovery;
     const pfx = zzdds.rtps.GuidPrefix{ .bytes = .{ 0xCC, 0xDD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } };
-    var repr = [_]i16{2};
+    // As a reader of the default representation announces.
+    var repr = [_]i16{ 2, 0 };
     var q = iface.DiscoveredReaderData{
         .reliability = .{ .kind = 1, .max_blocking_time = .{} }, // best effort
-        .dataRepresentation = .{ ._maximum = 1, ._length = 1, ._buffer = &repr, ._release = false },
+        .dataRepresentation = .{ ._maximum = 2, ._length = 2, ._buffer = &repr, ._release = false },
     };
     const data = iface.ReaderData{
         .guid = .{ .prefix = pfx, .entity_id = .{ .entity_key = .{ 0, n, 4 }, .entity_kind = 0x07 } },
