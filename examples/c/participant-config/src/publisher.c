@@ -223,7 +223,7 @@ int main(int argc, char **argv) {
     printf("Create writer for topic: ConfigPing\n");
 
     ConfigPingDataWriter writer;
-    ConfigPingDataWriter_init(&writer, dw, ZIDL_XCDR1);
+    ConfigPingDataWriter_init(&writer, dw);
 
     for (int waited_ms = 0; !patomic_load(&state.reader_ready); waited_ms += POLL_PERIOD_MS) {
         if (waited_ms >= READER_READY_TIMEOUT_MS) {

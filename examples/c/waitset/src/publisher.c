@@ -264,7 +264,7 @@ int main(int argc, char **argv) {
     /* ── Write samples: priority = count ── */
 
     WaitsetSampleDataWriter writer;
-    WaitsetSampleDataWriter_init(&writer, dw, ZIDL_XCDR1);
+    WaitsetSampleDataWriter_init(&writer, dw);
     for (int i = 0; i < SAMPLE_COUNT; i++) {
         WaitsetSample sample;
         memset(&sample, 0, sizeof(sample));

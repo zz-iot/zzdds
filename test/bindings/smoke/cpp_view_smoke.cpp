@@ -57,6 +57,8 @@ int main() {
     DDS_Publisher_get_default_datawriter_qos(pub, &dw_qos);
     dw_qos.reliability.kind = DDS_ReliabilityQosPolicyKind_RELIABLE_RELIABILITY_QOS;
     dw_qos.history.kind = DDS_HistoryQosPolicyKind_KEEP_ALL_HISTORY_QOS;
+    DDS_DataRepresentationId_t xcdr2 = DDS_XCDR2_DATA_REPRESENTATION;
+    dw_qos.data_representation.value = DDS_DataRepresentationIdSeq{1, 1, &xcdr2, false};
     DDS_DataWriter dw = DDS_Publisher_create_datawriter(pub, topic, &dw_qos, nullptr, 0);
     assert(dw != nullptr);
 
@@ -74,7 +76,8 @@ int main() {
     sample.label = "view smoke";
     for (int i = 0; i < 64; ++i) sample.payload.push_back(static_cast<uint8_t>(i * 3));
     sample.samples = {1.5, -2.25, 1e300};
-    ViewSmokeFrameDataWriter writer(dw, ZIDL_XCDR2);
+    ViewSmokeFrameDataWriter writer(dw);
+    assert(writer.xcdr_version() == ZIDL_XCDR2);
     assert(writer.write(sample) == DDS_RETCODE_OK);
 
     ViewSmokeFrameDataReader reader(dr);

@@ -22,6 +22,16 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
     and `copy_from_topic_qos` copies it.
   - A remote reader's type check uses the encoding version of the local writer it's
     paired with, not its own first entry.
+- `DataWriter::get_data_representation()` (zzdds extension) returns the representation
+  a writer offers and writes, or -1 for a nil or deleted writer.
+- The C, C++, Java, Python and Rust typed DataWriter wrappers write what their writer
+  offers, and no longer take an XCDR version. A writer that should write XCDR2 says so
+  in its `DATA_REPRESENTATION`.
+  - C: `FooDataWriter_init(self, writer)`.
+  - C++: `FooDataWriter(writer)`, with `xcdr_version()`.
+  - Java: `new FooDataWriter(writer)`, with `xcdrVersion()`.
+  - Python: `FooDataWriter(writer)`, with the `xcdr_version` property.
+  - Rust: `TypedDataWriter::new(writer)`; `with_xcdr_version` is removed.
 
 ## 2026-12-23
 

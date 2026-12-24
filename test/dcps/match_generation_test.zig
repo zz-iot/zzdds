@@ -1212,6 +1212,18 @@ fn lastOfferedPolicy(w: *DataWriterImpl) DDS.QosPolicyId_t {
     return st.last_policy_id;
 }
 
+test "get_data_representation is a writer's offer, and -1 for the nil writer" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    var qos = DDS.DataWriterQos{};
+    var ids = [_]i16{ 2, 0 };
+    qos.data_representation.value = .{ ._maximum = 2, ._length = 2, ._buffer = &ids, ._release = false };
+    try testing.expectEqual(DDS.XCDR2_DATA_REPRESENTATION, h.writer(qos, null).toDDSDataWriter().get_data_representation());
+    try testing.expectEqual(DDS.XCDR_DATA_REPRESENTATION, h.writer(.{}, null).toDDSDataWriter().get_data_representation());
+    try testing.expectEqual(@as(i16, -1), dcps.nil_datawriter.get_data_representation());
+}
+
 test "a writer offers the first entry of its DATA_REPRESENTATION, XCDR without one, to readers whose lists contain it" {
     var h: Harness = undefined;
     try h.init();

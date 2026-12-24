@@ -113,7 +113,7 @@ int main(void) {
     }
 
     SensorSampleDataWriter typed_writer;
-    SensorSampleDataWriter_init(&typed_writer, dw, ZIDL_XCDR1);
+    SensorSampleDataWriter_init(&typed_writer, dw);
 
     /* Milestone 2: SensorLog has an unbounded string and sequence -- writing
      * it needs no heap at all (the fields just point at this process's own
@@ -136,7 +136,7 @@ int main(void) {
     }
 
     SensorLogDataWriter log_writer;
-    SensorLogDataWriter_init(&log_writer, log_dw, ZIDL_XCDR1);
+    SensorLogDataWriter_init(&log_writer, log_dw);
 
     printf("publisher: writing %d samples on domain %d...\n", SAMPLE_COUNT, DOMAIN_ID);
 

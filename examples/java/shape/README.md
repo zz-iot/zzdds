@@ -65,9 +65,9 @@ and creates the participant via `create_participant_ex` — same approach as
 ## Wire format note (XCDR1 vs XCDR2)
 
 `zig/shape`, `c/shape`, and `cpp/shape` default to XCDR1 wire encoding.
-This port's writer explicitly selects the same via
-`new ShapeTypeDataWriter(writer, ShapeTypeDataWriter.XCDR1)` and declares
-`data_representation=[XCDR_DATA_REPRESENTATION]` in its QoS to match —
+This port's writer declares `data_representation=[XCDR_DATA_REPRESENTATION]`
+in its QoS (`-x 2` for XCDR2), and `new ShapeTypeDataWriter(writer)` writes
+whatever the writer offers —
 readers don't need to pick a version at all, since a `ShapeTypeDataReader`
 parses each payload's own encapsulation header and self-configures for
 either XCDR1 or XCDR2.

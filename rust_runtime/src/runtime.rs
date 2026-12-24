@@ -1353,15 +1353,13 @@ pub struct TypedDataWriter<T: TopicType> {
 }
 
 impl<T: TopicType> TypedDataWriter<T> {
+    /// Writes what `writer` offers, fixed at its creation.
     pub fn new(writer: DDS::DataWriter) -> Self {
-        Self {
-            writer,
-            xcdr_version: XcdrVersion::Xcdr1,
-            _marker: PhantomData,
-        }
-    }
-
-    pub fn with_xcdr_version(writer: DDS::DataWriter, xcdr_version: XcdrVersion) -> Self {
+        let xcdr_version = if writer.get_data_representation() == DDS::XCDR2_DATA_REPRESENTATION {
+            XcdrVersion::Xcdr2
+        } else {
+            XcdrVersion::Xcdr1
+        };
         Self {
             writer,
             xcdr_version,
@@ -1373,6 +1371,8 @@ impl<T: TopicType> TypedDataWriter<T> {
         &self.writer
     }
 
+    /// The XCDR version it writes: XCDR2 if its writer offers XCDR2, else
+    /// XCDR1.
     pub fn xcdr_version(&self) -> XcdrVersion {
         self.xcdr_version
     }

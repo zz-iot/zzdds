@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use zidl_cdr::XcdrVersion;
 use zzdds::{ext, runtime, DDS};
 
 #[path = "../build/gen/shape.rs"]
@@ -385,11 +384,6 @@ fn run_publisher(dp: &DDS::DomainParticipant, base_topic: DDS::Topic, opts: &Opt
             return ExitCode::FAILURE;
         }
     };
-    let xcdr_version = if opts.data_representation == 2 {
-        XcdrVersion::Xcdr2
-    } else {
-        XcdrVersion::Xcdr1
-    };
     let dw_mask = DDS::OFFERED_INCOMPATIBLE_QOS_STATUS | DDS::OFFERED_DEADLINE_MISSED_STATUS;
 
     let mut writers = Vec::with_capacity(n);
@@ -404,10 +398,7 @@ fn run_publisher(dp: &DDS::DomainParticipant, base_topic: DDS::Topic, opts: &Opt
             eprintln!("FAIL: create_datawriter returned None");
             return ExitCode::FAILURE;
         };
-        typed_writers.push(ShapeTypeDataWriter::with_xcdr_version(
-            dw.clone(),
-            xcdr_version,
-        ));
+        typed_writers.push(ShapeTypeDataWriter::new(dw.clone()));
         writers.push(dw);
         println!("Create writer for topic: {} color: {}", tn, base_color);
     }
