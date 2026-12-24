@@ -163,7 +163,7 @@ const Harness = struct {
     fn prepareReaderQos(_: *anyopaque, _: DDS.InstanceHandle_t, _: *const DDS.DataReaderQos) anyerror!void {}
     fn announceReader(_: *anyopaque, _: DDS.InstanceHandle_t) void {}
     fn registerTimerNotify(_: *anyopaque, _: DDS.InstanceHandle_t, _: *anyopaque, _: *const fn (*anyopaque, i64) void, _: *const fn (*anyopaque) ?i64, _: *const fn (*anyopaque) bool, _: *const fn (*anyopaque) void) void {}
-    fn registerGetFieldRefresh(_: *anyopaque, _: DDS.InstanceHandle_t, _: []const u8, _: *anyopaque, _: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter) void) void {
+    fn registerGetFieldRefresh(_: *anyopaque, _: DDS.InstanceHandle_t, _: []const u8, _: *anyopaque, _: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter, zzdds.rtps.history.KeyHashers) void) void {
         // unchanged: no field lookups exercised by these tests
     }
     fn registerWlpAliveNotify(_: *anyopaque, _: DDS.InstanceHandle_t, _: *anyopaque, _: *const fn (*anyopaque, zzdds.protocol.GuidPrefix, u8) void) void {}
@@ -498,7 +498,7 @@ const match_on_register_vtable = proto.ProtocolReader.Vtable{
         fn f(_: *anyopaque, _: proto.Guid, _: proto.EntityId, _: proto.SequenceNumber, _: proto.SequenceNumber, _: i32, _: bool, _: bool) void {}
     }.f,
     .handle_data_frag = struct {
-        fn f(_: *anyopaque, _: proto.Guid, _: proto.RtpsTimestamp, _: proto.DataFragSubmessage, _: proto.KeyHashers) void {}
+        fn f(_: *anyopaque, _: proto.Guid, _: proto.RtpsTimestamp, _: proto.DataFragSubmessage) void {}
     }.f,
     .handle_heartbeat_frag = struct {
         fn f(_: *anyopaque, _: proto.Guid, _: proto.SequenceNumber, _: u32, _: i32) void {}

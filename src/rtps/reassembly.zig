@@ -27,26 +27,6 @@ pub fn keyHashFromInlineQos(inline_qos: ?msg.submessage.InlineQos) [16]u8 {
     return std.mem.zeroes([16]u8);
 }
 
-/// Hashes a change's payload into its key hash.
-pub const KeyHashFn = *const fn (ctx: *anyopaque, payload: []const u8) [16]u8;
-
-/// A reader's key-hash functions, for a change that arrived without
-/// PID_KEY_HASH: `alive` hashes a complete sample, and `key_only` the
-/// key-only payload of a dispose or unregister. Without one, the key hash
-/// stays zero.
-pub const KeyHashers = struct {
-    ctx: *anyopaque = undefined,
-    alive: ?KeyHashFn = null,
-    key_only: ?KeyHashFn = null,
-
-    /// The key hash of a `kind` change carrying `payload`, or null with no
-    /// function for it.
-    pub fn hash(self: KeyHashers, kind: ChangeKind, payload: []const u8) ?[16]u8 {
-        const f = (if (kind == .alive) self.alive else self.key_only) orelse return null;
-        return f(self.ctx, payload);
-    }
-};
-
 /// The change kind a DATA or DATA_FRAG's PID_STATUS_INFO says, or alive when
 /// it carries none.
 pub fn changeKindFromInlineQos(inline_qos: ?msg.submessage.InlineQos) ChangeKind {
@@ -108,8 +88,8 @@ pub const ReassemblyEntry = struct {
     /// MD5 key hash from PID_KEY_HASH inline QoS: fragment 1's, else that of
     /// the first fragment to arrive, else zero.
     key_hash: [16]u8,
-    /// Whether a fragment carried PID_KEY_HASH: without one, the reader
-    /// hashes the completed payload (KeyHashers).
+    /// Whether a fragment carried PID_KEY_HASH: without one, the DCPS
+    /// reader hashes the completed payload (CacheChange.key_hash_absent).
     has_key_hash: bool,
     /// The inline QoS below only fragment 1 carries (RTPS 2.5 §8.7.6,
     /// §9.6.3). Fragments can arrive in any order, so it is captured
@@ -180,6 +160,7 @@ pub const ReassemblyEntry = struct {
             .group_seq_num = self.group_seq_num,
             .group_coherent_sn = self.group_coherent_sn,
             .inline_lifespan_ns = self.inline_lifespan_ns,
+            .key_hash_absent = !self.has_key_hash,
         };
     }
 

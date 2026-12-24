@@ -52,7 +52,7 @@ pub const Limits = struct {
 
 /// Computes a sample's key hash from its serialized payload: what a reader
 /// uses for a held sample that arrived without PID_KEY_HASH.
-pub const KeyHashFn = reassembly_mod.KeyHashFn;
+pub const KeyHashFn = history_mod.KeyHashFn;
 
 /// A newly matched writer's held data, for one reader: passed with the
 /// match (protocol.MatchedWriterInfo.prematch) for the reader to collect
@@ -223,8 +223,9 @@ pub const UnmatchedCache = struct {
         };
         self.appendSampleLocked(w, .{
             .change = done.entry.change(writer, done.sn, assembled),
-            // Without PID_KEY_HASH, the reader's hashes it (Prematch.collect).
-            .has_key_hash = done.entry.has_key_hash,
+            // Without PID_KEY_HASH, the change says so, and the DCPS reader
+            // hashes it (CacheChange.key_hash_absent), as after the match.
+            .has_key_hash = true,
             .target = done.target,
             .expires_ns = done.expires_ns,
         });

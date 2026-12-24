@@ -15,6 +15,7 @@ const qos_change = @import("qos_change.zig");
 const topic_mod = @import("topic.zig");
 const key_value = @import("key_value.zig");
 const filter_mod = @import("filter.zig");
+const history_mod = @import("../rtps/history.zig");
 const waitset = @import("waitset.zig");
 const Mutex = @import("../util/mutex.zig").Mutex;
 const DefaultQos = @import("default_qos.zig").DefaultQos;
@@ -163,7 +164,7 @@ pub const ParticipantCbs = struct {
         handle: DDS.InstanceHandle_t,
         type_name: []const u8,
         notify_ctx: *anyopaque,
-        refresh_fn: *const fn (notify_ctx: *anyopaque, new_get_field: ?filter_mod.CdrFieldGetter) void,
+        refresh_fn: *const fn (notify_ctx: *anyopaque, new_get_field: ?filter_mod.CdrFieldGetter, key_hashers: history_mod.KeyHashers) void,
     ) void,
 
     /// Register a WLP (RTPS §8.4.13) alive-notification callback for a

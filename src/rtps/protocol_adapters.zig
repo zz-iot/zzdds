@@ -870,7 +870,6 @@ pub const RtpsProtocolReader = struct {
         writer_guid: Guid,
         source_timestamp: protocol.RtpsTimestamp,
         df: submsg_mod.DataFragSubmessage,
-        hashers: protocol.KeyHashers,
     ) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         // A fragment of a sample is evidence of its write, as a DATA is
@@ -880,7 +879,7 @@ pub const RtpsProtocolReader = struct {
                 if (cb.on_writer_alive) |f| f(cb.ctx, writer_guid, .data);
             }
         }
-        self.reader.handleDataFragHashed(writer_guid, source_timestamp, df, hashers) catch {};
+        self.reader.handleDataFrag(writer_guid, source_timestamp, df) catch {};
     }
 
     fn vtHandleHeartbeatFrag(
@@ -1096,7 +1095,7 @@ test "RtpsProtocolReader: a matched writer's DATA_FRAG is evidence it is alive, 
     df.serialized_payload = &bytes;
     const ts = std.mem.zeroes(protocol.RtpsTimestamp);
 
-    pr.handleDataFrag(writer_guid, ts, df, .{});
+    pr.handleDataFrag(writer_guid, ts, df);
     try testing.expectEqual(@as(usize, 0), seen.data);
 
     _ = try pr.addMatchedWriter(&.{
@@ -1106,6 +1105,6 @@ test "RtpsProtocolReader: a matched writer's DATA_FRAG is evidence it is alive, 
         .reliability = .reliable,
     });
     const at_match = seen.data;
-    pr.handleDataFrag(writer_guid, ts, df, .{});
+    pr.handleDataFrag(writer_guid, ts, df);
     try testing.expectEqual(at_match + 1, seen.data);
 }

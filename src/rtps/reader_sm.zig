@@ -42,7 +42,6 @@ pub const RtpsTimestamp = time_mod.RtpsTimestamp;
 pub const Transport = iface.Transport;
 pub const Locator = iface.Locator;
 pub const ReassemblyEntry = reassembly_mod.ReassemblyEntry;
-pub const KeyHashers = reassembly_mod.KeyHashers;
 pub const ReassemblyLimits = reassembly_mod.Limits;
 
 /// What a reliable reader holds per writer, received out of order and
@@ -764,12 +763,6 @@ pub const StatefulReader = struct {
     /// reassembly buffer; delivers the complete change once all fragments arrive.
     /// Fragments from a writer not yet matched are ignored, as in handleData.
     pub fn handleDataFrag(self: *Self, writer_guid: Guid, source_timestamp: time_mod.RtpsTimestamp, df: msg.submessage.DataFragSubmessage) !void {
-        return self.handleDataFragHashed(writer_guid, source_timestamp, df, .{});
-    }
-
-    /// handleDataFrag, with the key hash of a sample no fragment of which
-    /// carries PID_KEY_HASH computed by `hashers`, as a DATA's is.
-    pub fn handleDataFragHashed(self: *Self, writer_guid: Guid, source_timestamp: time_mod.RtpsTimestamp, df: msg.submessage.DataFragSubmessage, hashers: KeyHashers) !void {
         self.mu.lock();
         // As in handleGap.
         var samples_lost: i32 = 0;
@@ -825,10 +818,7 @@ pub const StatefulReader = struct {
         // buffer, and a keeper copies it.
         const assembled = PayloadRef.adopt(self.alloc, entry.data, .@"1", entry.data.len) catch
             PayloadRef.borrowed(entry.data);
-        var change = entry.change(writer_guid, sn, assembled);
-        if (!entry.has_key_hash) if (hashers.hash(change.kind, change.data)) |kh| {
-            change.key_hash = kh;
-        };
+        const change = entry.change(writer_guid, sn, assembled);
         // Retire the completed buffer even when validation/admission fails. A
         // retransmission may rebuild it; no stale completed buffer pins memory.
         defer {
@@ -1002,6 +992,7 @@ pub const StatefulReader = struct {
         // End markers are protocol metadata, not application samples.
         if (!isEndMarker(&change)) if (self.sample_processor) |processor| {
             change.key_hash = try processor.process(processor.ctx, change.data, change.kind, change.key_hash);
+            change.key_hash_absent = false;
         };
         const sn = change.sequence_number;
 
@@ -2363,8 +2354,7 @@ const FragCase = struct {
     kind: ChangeKind,
     /// Held from before the match, then matched; else matched first.
     held_first: bool,
-    /// Fragment 1 carries PID_KEY_HASH; else the reader's key-hash
-    /// functions hash the payload.
+    /// Fragment 1 carries PID_KEY_HASH; else the change says it has none.
     with_key_hash: bool = true,
     /// Fragment 1 arrives again, as a repair without INFO_TS or inline QoS,
     /// before fragment 2.
@@ -2372,21 +2362,6 @@ const FragCase = struct {
 };
 
 const test_inline_kh = [16]u8{ 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF };
-
-/// The hashes test key-hash functions give: one for a complete sample, one
-/// for a key-only payload.
-const TestHashers = struct {
-    var unused: u8 = 0;
-    const alive_kh: [16]u8 = @splat(0xA1);
-    const key_only_kh: [16]u8 = @splat(0xB2);
-    fn alive(_: *anyopaque, _: []const u8) [16]u8 {
-        return alive_kh;
-    }
-    fn keyOnly(_: *anyopaque, _: []const u8) [16]u8 {
-        return key_only_kh;
-    }
-    const hashers: KeyHashers = .{ .ctx = &unused, .alive = alive, .key_only = keyOnly };
-};
 
 /// Delivers one fragmented sample to a reader as `case` says, fragment 2
 /// first or last, with fragment 1 carrying `case.kind`'s PID_STATUS_INFO,
@@ -2459,18 +2434,16 @@ fn reassembleOutOfOrder(case: FragCase) !CacheChange {
     }
 
     const wguid = makeGuid(32, 0xC2);
-    const h = TestHashers.hashers;
     if (case.held_first) {
         var held = UnmatchedCache.init(testing.allocator, test_unmatched_limits);
         defer held.deinit();
         for (sends[0..n]) |x| held.putFrag(wguid, guid_mod.EntityIds.unknown, x.df, x.ts, 0, std.time.ns_per_s);
         const proxy = try WriterProxy.init(testing.allocator, wguid, &.{}, &.{}, true);
-        const prematch = Prematch{ .cache = &held, .key_hash_ctx = h.ctx, .key_hash_fn = h.alive, .key_hash_only_fn = h.key_only };
-        _ = try reader.addOrRefreshMatchedWriterWith(proxy, &prematch, null);
+        _ = try reader.addOrRefreshMatchedWriterWith(proxy, &.{ .cache = &held }, null);
     } else {
         const proxy = try WriterProxy.init(testing.allocator, wguid, &.{}, &.{}, true);
         try reader.addMatchedWriter(proxy);
-        for (sends[0..n]) |x| try reader.handleDataFragHashed(wguid, x.ts, x.df, h);
+        for (sends[0..n]) |x| try reader.handleDataFrag(wguid, x.ts, x.df);
     }
     const got = ctx.got orelse return error.NotDelivered;
     try testing.expectEqual(frag1_ts, got.source_timestamp);
@@ -2486,19 +2459,19 @@ test "StatefulReader DATA_FRAG: a reassembled change keeps fragment 1's status i
             const got = try reassembleOutOfOrder(.{ .kind = kind, .held_first = held_first });
             try testing.expectEqual(kind, got.kind);
             try testing.expectEqual(test_inline_kh, got.key_hash);
+            try testing.expect(!got.key_hash_absent);
         }
     }
 }
 
-test "StatefulReader DATA_FRAG: a reassembled change without PID_KEY_HASH is hashed from its payload, as a DATA is" {
-    // Its complete sample, or the key-only payload of a dispose or
-    // unregister: not a zero hash, which names another instance.
+test "StatefulReader DATA_FRAG: a reassembled change without PID_KEY_HASH says so, for the DCPS reader to hash" {
+    // Not a zero hash taken for the writer's, which names another instance:
+    // the DCPS reader hashes its payload (CacheChange.key_hash_absent).
     for ([_]bool{ false, true }) |held_first| {
-        for ([_]ChangeKind{ .alive, .not_alive_disposed, .not_alive_unregistered }) |kind| {
+        for ([_]ChangeKind{ .alive, .not_alive_disposed }) |kind| {
             const got = try reassembleOutOfOrder(.{ .kind = kind, .held_first = held_first, .with_key_hash = false });
             try testing.expectEqual(kind, got.kind);
-            const want = if (kind == .alive) TestHashers.alive_kh else TestHashers.key_only_kh;
-            try testing.expectEqual(want, got.key_hash);
+            try testing.expect(got.key_hash_absent);
         }
     }
 }
