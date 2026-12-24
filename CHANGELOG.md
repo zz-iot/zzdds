@@ -10,6 +10,10 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-24
 
+- Participants discovered only through the broker now exchange writer
+  liveliness assertions and TypeLookup messages directly. Hybrid discovery
+  keeps these services while either source sustains the participant record.
+
 - A sample reassembled from DATA_FRAGs keeps fragment 1's inline QoS and source
   timestamp, in any arrival order. A fragmented dispose or unregister from another
   implementation, which used to arrive as an alive sample of its key, now disposes or

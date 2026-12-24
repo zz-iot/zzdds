@@ -39,38 +39,6 @@ pub const ParticipantAnnouncement = iface.ParticipantAnnouncement;
 pub const WriterAnnouncement = iface.WriterAnnouncement;
 pub const ReaderAnnouncement = iface.ReaderAnnouncement;
 
-/// Fans a single SPDP "participant discovered" or "participant lost"
-/// notification out to SEDP, WLP and TypeLookup. SpdpEndpoints only supports
-/// one downstream listener (a single `sedp_ctx` slot, see spdp.zig's
-/// setSedp) -- this shim lets that one slot reach every builtin-endpoint
-/// module instead of hand-modifying SPDP itself for more listeners.
-const DiscoveredFanout = struct {
-    sedp: *sedp.SedpEndpoints,
-    wlp: *wlp_mod.WlpEndpoints,
-    type_lookup: *type_lookup_mod.TypeLookupEndpoints,
-
-    fn onParticipantDiscovered(ctx: *anyopaque, data: *const iface.ParticipantData) void {
-        const self: *DiscoveredFanout = @ptrCast(@alignCast(ctx));
-        sedp.SedpEndpoints.onParticipantDiscovered(self.sedp, data);
-        wlp_mod.WlpEndpoints.onParticipantDiscovered(self.wlp, data);
-        type_lookup_mod.TypeLookupEndpoints.onParticipantDiscovered(self.type_lookup, data);
-    }
-
-    fn onParticipantLost(ctx: *anyopaque, prefix: iface.GuidPrefix) void {
-        const self: *DiscoveredFanout = @ptrCast(@alignCast(ctx));
-        sedp.SedpEndpoints.onParticipantLost(self.sedp, prefix);
-        wlp_mod.WlpEndpoints.onParticipantLost(self.wlp, prefix);
-        type_lookup_mod.TypeLookupEndpoints.onParticipantLost(self.type_lookup, prefix);
-    }
-
-    /// SEDP's receive-side fallback, for what its own endpoints don't take.
-    fn tryHandle(ctx: *anyopaque, sm: msg_submessage.SubMessage, src_prefix: iface.GuidPrefix) bool {
-        const self: *DiscoveredFanout = @ptrCast(@alignCast(ctx));
-        return wlp_mod.WlpEndpoints.tryHandleFromSedp(self.wlp, sm, src_prefix) or
-            type_lookup_mod.TypeLookupEndpoints.tryHandle(self.type_lookup, sm, src_prefix);
-    }
-};
-
 pub const SpdpSedpDiscovery = struct {
     alloc: std.mem.Allocator,
     transport: Transport,
@@ -83,7 +51,6 @@ pub const SpdpSedpDiscovery = struct {
     sedp: *sedp.SedpEndpoints,
     wlp: *wlp_mod.WlpEndpoints,
     type_lookup: *type_lookup_mod.TypeLookupEndpoints,
-    disc_fanout: DiscoveredFanout,
     /// Between the sources, SPDP and SEDP and the broker's view, and the
     /// participant's callbacks: one reconciled account of each entity.
     gate: source_gate.Gate = undefined,
@@ -144,7 +111,6 @@ pub const SpdpSedpDiscovery = struct {
             .sedp = undefined,
             .wlp = undefined,
             .type_lookup = undefined,
-            .disc_fanout = undefined,
         };
         try self.initParts(.fresh);
         return self;
@@ -178,7 +144,6 @@ pub const SpdpSedpDiscovery = struct {
         self.sedp = se;
         self.wlp = wl;
         self.type_lookup = tl;
-        self.disc_fanout = .{ .sedp = se, .wlp = wl, .type_lookup = tl };
         if (gate == .replace) self.gate.deinit();
         self.gate.init(alloc, sp, se);
         if (self.tracer) |t| {
@@ -188,15 +153,14 @@ pub const SpdpSedpDiscovery = struct {
             tl.setTracer(t);
         }
 
-        // Wire SPDP → SEDP+WLP+TypeLookup fanout: on each participant discovery event,
-        // each creates proxy state machines so they can exchange traffic, and
-        // on each loss each drops them.
-        sp.setSedp(&self.disc_fanout, DiscoveredFanout.onParticipantDiscovered, DiscoveredFanout.onParticipantLost);
+        // Only direct discovery starts SEDP. WLP and TypeLookup follow
+        // the participant installed by the gate, from either source.
+        sp.setSedp(se, sedp.SedpEndpoints.onParticipantDiscovered, sedp.SedpEndpoints.onParticipantLost);
 
         // WLP and TypeLookup share SEDP's metatraffic unicast listener rather
         // than opening a second one on the same port (see sedp.zig's
         // setWlpDispatch).
-        se.setWlpDispatch(&self.disc_fanout, DiscoveredFanout.tryHandle);
+        se.setWlpDispatch(self, tryHandle);
 
         // Wire SEDP → SPDP relay: unicast SPDP responses arrive on the metatraffic
         // unicast port (RTPS §9.6.1.1), which SEDP owns.  Forward them to SPDP.
@@ -471,6 +435,8 @@ pub const SpdpSedpDiscovery = struct {
         // are fetched.
         const type_lookup = build_opts.type_lookup and local.type_lookup;
         if (type_lookup) try self.type_lookup.start(local, up);
+        self.gate.wlp = self.wlp;
+        self.gate.type_lookup = if (type_lookup) self.type_lookup else null;
         try self.sedp.start(local, up);
 
         // SPDP deliberately never "discovers" this participant itself (see
@@ -523,9 +489,10 @@ pub const SpdpSedpDiscovery = struct {
             .builtin_endpoint_set = local.builtin_endpoint_set,
             .vendor_id = header_mod.VENDOR_ID,
         };
-        DiscoveredFanout.onParticipantDiscovered(&self.disc_fanout, &self_data);
+        sedp.SedpEndpoints.onParticipantDiscovered(self.sedp, &self_data);
+        wlp_mod.WlpEndpoints.onParticipantDiscovered(self.wlp, &self_data);
 
-        // Peers learn of the TypeLookup service from SPDP. This participant's
+        // Peers learn of the TypeLookup service from the participant sample. Our
         // own endpoints don't use it, so the self-match above leaves it out.
         var announced = local.*;
         if (type_lookup) announced.builtin_endpoint_set |= type_lookup_mod.advertised_endpoints;
@@ -535,6 +502,13 @@ pub const SpdpSedpDiscovery = struct {
     fn vtStop(ctx: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         self.stopParts();
+    }
+
+    /// SEDP's receive-side fallback, for what its own endpoints don't take.
+    fn tryHandle(ctx: *anyopaque, sm: msg_submessage.SubMessage, src_prefix: iface.GuidPrefix) bool {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        return wlp_mod.WlpEndpoints.tryHandleFromSedp(self.wlp, sm, src_prefix) or
+            type_lookup_mod.TypeLookupEndpoints.tryHandle(self.type_lookup, sm, src_prefix);
     }
 
     fn stopParts(self: *Self) void {

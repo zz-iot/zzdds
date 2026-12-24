@@ -68,6 +68,11 @@ The next session uploads a fresh inventory and synchronizes a new view.
 See [standalone broker process tests](testing.md#standalone-broker-processes)
 for an automated check of this setup.
 
+Broker-only peers exchange writer liveliness assertions (WLP) and, when
+enabled, TypeLookup requests and replies directly. Allow traffic between
+the peers' advertised metatraffic addresses as well as their user data
+addresses. Reaching the broker alone does not establish either path.
+
 ## First release limits
 
 - `max_clients` (1–65535) sizes each of the pending challenge, introduction
@@ -80,6 +85,3 @@ for an automated check of this setup.
 - One listener keeps every registration in the same driver and store.
   Multiple listeners sharing an authority, administrative inspection, bounded
   session draining and SDK release packaging remain future work.
-- Broker-only peers currently lack direct WLP associations. Verify workloads
-  requiring remote TypeLookup separately. See the
-  [implementation status](implementation_status.md#discovery).

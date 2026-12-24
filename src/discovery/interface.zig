@@ -459,6 +459,9 @@ pub const ReaderData = struct {
 /// Implementations must not block; they should enqueue the event and return.
 pub const Callbacks = struct {
     ctx: *anyopaque,
+    /// SPDP reports changes to built-in endpoints or locators here when
+    /// there is no accompanying participant USER_DATA update.
+    on_participant_routes_changed: ?*const fn (*anyopaque, *const ParticipantData) void = null,
     on_participant_discovered: *const fn (ctx: *anyopaque, data: *const ParticipantData) void,
     on_participant_lost: *const fn (ctx: *anyopaque, guid: Guid) void,
     on_writer_discovered: *const fn (ctx: *anyopaque, data: *const WriterData) void,
@@ -478,6 +481,8 @@ pub const Callbacks = struct {
     /// A newly discovered remote endpoint was dropped by the discovery layer
     /// because `max_remote_endpoints` was reached.
     on_endpoint_dropped: ?*const fn (ctx: *anyopaque, guid: Guid, is_writer: bool) void = null,
+    /// A known participant now serves types. Retry its unresolved pairs.
+    on_type_server_available: ?*const fn (ctx: *anyopaque, prefix: GuidPrefix) void = null,
     /// XTypes: the types of endpoints of the participant `prefix` were
     /// judged (see `Discovery.typeJudgement`): their pairs that waited can
     /// be decided.

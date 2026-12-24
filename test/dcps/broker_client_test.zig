@@ -1561,25 +1561,7 @@ test "a remote participant leaves discovery when its freshness lapses, though th
     try driveUntil(&fx.mp, discovered, Discovered.both);
 }
 
-fn serverAdmission(domain: u32, sample: []const u8) @FieldType(ServerDriver.Config, "admission") {
-    return .{
-        .domain_id = domain,
-        .domain_tag = "",
-        .server_sample = sample,
-        .receive_limits = .{ .maximum_frame_bytes = 8192, .maximum_records = 16, .maximum_record_bytes = 4096, .maximum_inventory_bytes = 65536 },
-        .min_lease_ns = 1 * sec,
-        .max_lease_ns = 30 * sec,
-        .establishment_timeout_ns = 5 * sec,
-        .admission_retry_window_ns = 2 * sec,
-        .cookie_lifetime_ns = 1 * sec,
-        .introduction_lifetime_ns = 3 * sec,
-        .max_reply_frame_bytes = 1200,
-        .reply_overhead_bytes = 0,
-        .max_pending = 4,
-        .max_introductions = 4,
-        .max_registrations = 4,
-    };
-}
+const serverAdmission = @import("loopback_broker.zig").serverAdmission;
 
 const Path = enum { tcp4, udp6, tcp6 };
 

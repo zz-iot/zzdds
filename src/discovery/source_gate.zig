@@ -12,7 +12,8 @@
 //!
 //! A participant known only through the broker is told to the participant
 //! with the locators its record announces; SPDP and SEDP do not learn it,
-//! so no direct discovery traffic starts toward it. Its endpoints fall back
+//! so no direct discovery traffic starts toward it. WLP and TypeLookup use
+//! the installed metatraffic locators directly. User endpoints fall back
 //! to the installed participant's locators, from whichever source installed
 //! it. The broker's endpoint records are kept: when their participant is
 //! installed again they are, too, as the view repeats nothing it holds.
@@ -21,6 +22,9 @@
 //! participant's. Broker participant records are decoded before the gate's
 //! lock, since decoding takes SPDP's.
 
+const WlpEndpoints = @import("wlp.zig").WlpEndpoints;
+const tl_mod = @import("type_lookup.zig");
+const TypeLookupEndpoints = tl_mod.TypeLookupEndpoints;
 const std = @import("std");
 const builtin = @import("builtin");
 const iface = @import("interface.zig");
@@ -35,7 +39,10 @@ const Callbacks = iface.Callbacks;
 const Guid = iface.Guid;
 const GuidPrefix = iface.GuidPrefix;
 const Locator = @import("../transport/interface.zig").Locator;
-const DataLocators = spdp.SpdpEndpoints.DataLocators;
+const Routes = struct {
+    data: spdp.SpdpEndpoints.DataLocators,
+    builtins: u32,
+};
 const VENDOR_ID = @import("../rtps/message/header.zig").VENDOR_ID;
 
 /// Admits a source's evidence of an entity. Null admits all of it.
@@ -58,13 +65,15 @@ pub const Gate = struct {
     alloc: std.mem.Allocator,
     spdp: *spdp.SpdpEndpoints,
     sedp: *sedp.SedpEndpoints,
+    wlp: ?*WlpEndpoints = null,
+    type_lookup: ?*TypeLookupEndpoints = null,
     authorizer: ?Authorizer = null,
     mu: Mutex = .{},
     /// The participant's callbacks, while discovery runs.
     down: ?Callbacks = null,
     table: evidence.Table,
     /// Each installed participant's data locators, as installed.
-    locators: std.AutoHashMapUnmanaged([12]u8, DataLocators) = .empty,
+    locators: std.AutoHashMapUnmanaged([12]u8, Routes) = .empty,
     /// The broker view's endpoint records.
     kept: std.AutoHashMapUnmanaged([16]u8, Kept) = .empty,
     /// Optional cap on distinct remote endpoints retained in `table` (0 = unlimited).
@@ -116,6 +125,7 @@ pub const Gate = struct {
             .up = .{
                 .ctx = self,
                 .on_participant_discovered = onParticipantDiscovered,
+                .on_participant_routes_changed = onRoutesChanged,
                 .on_participant_lost = onParticipantLost,
                 .on_writer_discovered = onWriterDiscovered,
                 .on_writer_lost = onWriterLost,
@@ -139,7 +149,7 @@ pub const Gate = struct {
 
     fn clear(self: *Gate) void {
         var locs = self.locators.valueIterator();
-        while (locs.next()) |l| l.deinit(self.alloc);
+        while (locs.next()) |l| l.data.deinit(self.alloc);
         self.locators.clearRetainingCapacity();
         var kept = self.kept.valueIterator();
         while (kept.next()) |k| self.alloc.free(k.payload);
@@ -234,14 +244,22 @@ pub const Gate = struct {
     // ── Direct source ────────────────────────────────────────────────────
 
     fn onParticipantDiscovered(ctx: *anyopaque, data: *const iface.ParticipantData) void {
-        const self = fromCtx(ctx);
+        fromCtx(ctx).directParticipant(data, false);
+    }
+
+    fn onRoutesChanged(ctx: *anyopaque, data: *const iface.ParticipantData) void {
+        fromCtx(ctx).directParticipant(data, true);
+    }
+
+    fn directParticipant(self: *Gate, data: *const iface.ParticipantData, routes_only: bool) void {
         defer self.admitWaiting();
         self.mu.lock();
         defer self.mu.unlock();
         const down = self.down orelse return;
         const guid = bytesOf(data.guid);
+        const known = self.table.isInstalled(guid);
         const d = self.table.put(guid, .participant, .direct, heldOf(data.origin, data.raw_parameter_list), self.admitted(.direct, .participant, guid)) catch return;
-        self.participantDecided(down, d, data);
+        self.participantDecided(down, d, data, !routes_only or !known);
     }
 
     fn onParticipantLost(ctx: *anyopaque, guid: Guid) void {
@@ -380,7 +398,7 @@ pub const Gate = struct {
     fn installLocked(self: *Gate, down: Callbacks, guid: Guid, version: origin.Version, payload_digest: u64, data: *const iface.ParticipantData) bool {
         const bytes = bytesOf(guid);
         const d = self.table.put(bytes, .participant, .broker, .{ .version = version, .digest = payload_digest }, self.admitted(.broker, .participant, bytes)) catch return false;
-        self.participantDecided(down, d, data);
+        self.participantDecided(down, d, data, true);
         return true;
     }
 
@@ -490,11 +508,11 @@ pub const Gate = struct {
 
     /// Decodes a kept record as SEDP does, with its participant's locators,
     /// and tells `down` of it, if given. Whether it was deliverable.
-    fn deliver(self: *Gate, down: ?Callbacks, k: Kept, locs: DataLocators) bool {
+    fn deliver(self: *Gate, down: ?Callbacks, k: Kept, locs: Routes) bool {
         const source: sedp.SedpEndpoints.BrokerSource = .{
             .version = k.version,
-            .unicast_for_data = locs.unicast,
-            .multicast_for_data = locs.multicast,
+            .unicast_for_data = locs.data.unicast,
+            .multicast_for_data = locs.data.multicast,
             .zzdds = k.zzdds,
         };
         return self.sedp.deliverBrokerEndpoint(k.payload, k.is_writer, source, if (down) |*d| d else null);
@@ -507,15 +525,36 @@ pub const Gate = struct {
     // ── Shared ───────────────────────────────────────────────────────────
 
     /// A participant's evidence was put: `data` is what installs.
-    fn participantDecided(self: *Gate, down: Callbacks, d: evidence.Decision, data: *const iface.ParticipantData) void {
+    fn participantDecided(self: *Gate, down: Callbacks, d: evidence.Decision, data: *const iface.ParticipantData, notify: bool) void {
         told(d, .participant, bytesOf(data.guid));
         switch (d) {
             .install, .refresh => {
+                // matchRemote refreshes advertised proxies. Retire any
+                // withdrawn capabilities before matching the new set.
+                var gained_server = false;
+                if (self.locators.get(data.guid.prefix.bytes)) |old| {
+                    gained_server = old.builtins & tl_mod.server_endpoints != tl_mod.server_endpoints and
+                        data.builtin_endpoint_set & tl_mod.server_endpoints == tl_mod.server_endpoints;
+                    const removed = old.builtins & ~data.builtin_endpoint_set;
+                    if (removed != 0) {
+                        if (self.wlp) |w| w.pair.unmatchWithdrawn(data.guid.prefix, removed);
+                        if (self.type_lookup) |t| t.unmatchWithdrawn(data.guid.prefix, removed);
+                    }
+                }
+                // Install services before replaying endpoints. A match may
+                // immediately need to fetch a type from this participant.
+                if (self.wlp) |w| WlpEndpoints.onParticipantDiscovered(w, data);
+                if (self.type_lookup) |t| TypeLookupEndpoints.onParticipantDiscovered(t, data);
                 const moved = self.setLocators(data);
-                down.on_participant_discovered(down.ctx, data);
+                if (notify) down.on_participant_discovered(down.ctx, data);
                 // The broker's endpoints of it, which its view does not
                 // repeat.
                 self.replay(down, data.guid.prefix.bytes, moved);
+                // Already installed endpoints may be waiting on a type.
+                // With unchanged locators there is no replay to retry them.
+                if (gained_server and self.type_lookup != null) {
+                    if (down.on_type_server_available) |retry| retry(down.ctx, data.guid.prefix);
+                }
             },
             .uninstall => self.participantGone(down, data.guid),
             .none, .conflict => {},
@@ -526,8 +565,9 @@ pub const Gate = struct {
     fn setLocators(self: *Gate, data: *const iface.ParticipantData) bool {
         const new_uc = data.default_unicast_locators_for_data;
         const new_mc = data.default_multicast_locators_for_data;
-        if (self.locators.get(data.guid.prefix.bytes)) |old| {
-            if (sameLocators(old.unicast, new_uc) and sameLocators(old.multicast, new_mc)) return false;
+        if (self.locators.getPtr(data.guid.prefix.bytes)) |old| {
+            old.builtins = data.builtin_endpoint_set;
+            if (sameLocators(old.data.unicast, new_uc) and sameLocators(old.data.multicast, new_mc)) return false;
         }
         const uc = self.alloc.dupe(Locator, new_uc) catch return false;
         const mc = self.alloc.dupe(Locator, new_mc) catch {
@@ -539,8 +579,8 @@ pub const Gate = struct {
             self.alloc.free(mc);
             return false;
         };
-        if (gop.found_existing) gop.value_ptr.deinit(self.alloc);
-        gop.value_ptr.* = .{ .unicast = uc, .multicast = mc };
+        if (gop.found_existing) gop.value_ptr.data.deinit(self.alloc);
+        gop.value_ptr.* = .{ .data = .{ .unicast = uc, .multicast = mc }, .builtins = data.builtin_endpoint_set };
         return true;
     }
 
@@ -625,7 +665,9 @@ pub const Gate = struct {
     /// The participant is uninstalled: told, and its endpoints with it.
     fn participantGone(self: *Gate, down: Callbacks, guid: Guid) void {
         self.table.uninstallParticipant(guid.prefix.bytes);
-        if (self.locators.fetchRemove(guid.prefix.bytes)) |kv| kv.value.deinit(self.alloc);
+        if (self.locators.fetchRemove(guid.prefix.bytes)) |kv| kv.value.data.deinit(self.alloc);
+        if (self.wlp) |w| WlpEndpoints.onParticipantLost(w, guid.prefix);
+        if (self.type_lookup) |t| TypeLookupEndpoints.onParticipantLost(t, guid.prefix);
         down.on_participant_lost(down.ctx, guid);
         // Room, perhaps, for one waiting.
         if (self.waiting.count() != 0) self.room = true;
@@ -685,6 +727,7 @@ const Harness = struct {
         readers: u32 = 0,
         readers_lost: u32 = 0,
         alive: u32 = 0,
+        rejudged: u32 = 0,
         dropped: u32 = 0,
     };
 
@@ -711,6 +754,7 @@ const Harness = struct {
             .on_reader_discovered = onReader,
             .on_reader_lost = onReaderLost,
             .on_wlp_alive = onAlive,
+            .on_type_server_available = onServerAvailable,
             .on_endpoint_dropped = onDropped,
         };
         self.up = self.gate.start(&self.down);
@@ -731,6 +775,10 @@ const Harness = struct {
 
     /// The participant's SPDP record, its data at `port`.
     fn participantRecord(port: u16) ![]u8 {
+        return recordWithBuiltins(port, 0);
+    }
+
+    fn recordWithBuiltins(port: u16, bits: u32) ![]u8 {
         const data = [_]Locator{Locator.udp4(.{ 127, 0, 0, 1 }, port)};
         return spdp.encodeSpdpParticipant(testing.allocator, &.{
             .guid = participant,
@@ -741,7 +789,7 @@ const Harness = struct {
             .default_unicast_locators = &data,
             .default_multicast_locators = &.{},
             .lease_duration_ms = 10_000,
-            .builtin_endpoint_set = 0,
+            .builtin_endpoint_set = bits,
         });
     }
 
@@ -845,6 +893,9 @@ const Harness = struct {
     fn onReaderLost(ctx: *anyopaque, _: Guid) void {
         of(ctx).heard.readers_lost += 1;
     }
+    fn onServerAvailable(ctx: *anyopaque, _: GuidPrefix) void {
+        of(ctx).heard.rejudged += 1;
+    }
     fn onAlive(ctx: *anyopaque, _: GuidPrefix, _: u8) void {
         of(ctx).heard.alive += 1;
     }
@@ -852,6 +903,46 @@ const Harness = struct {
         of(ctx).heard.dropped += 1;
     }
 };
+
+test "a TypeLookup server survives loss of either source until the participant or service goes away" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const tl = try TypeLookupEndpoints.init(testing.allocator, h.mt.transport());
+    defer tl.deinit();
+    h.gate.type_lookup = tl;
+    const bits = tl_mod.advertised_endpoints;
+    const record = try Harness.recordWithBuiltins(7400, bits);
+    defer testing.allocator.free(record);
+    const plain = try Harness.participantRecord(7400);
+    defer testing.allocator.free(plain);
+    var peer = h.sp.decodeBrokerParticipant(Harness.prefix, record, VENDOR_ID, Harness.version(1)) orelse return error.InvalidParticipant;
+    defer peer.deinit();
+
+    h.brokerParticipant(1, record);
+    try testing.expectEqual(1, tl.servers.items.len);
+    h.up.on_participant_discovered(h.up.ctx, &peer.data);
+    h.up.on_participant_lost(h.up.ctx, Harness.participant);
+    try testing.expectEqual(1, tl.servers.items.len);
+    h.brokerGone(.participant, Harness.participant, null);
+    try testing.expectEqual(0, tl.servers.items.len);
+
+    h.up.on_participant_discovered(h.up.ctx, &peer.data);
+    h.brokerParticipant(1, record);
+    h.brokerGone(.participant, Harness.participant, null);
+    try testing.expectEqual(1, tl.servers.items.len);
+    const heard = h.heard.participants;
+    peer.data.builtin_endpoint_set = 0;
+    peer.data.origin = Harness.version(2);
+    peer.data.raw_parameter_list = plain;
+    h.up.on_participant_routes_changed.?(h.up.ctx, &peer.data);
+    try testing.expectEqual(heard, h.heard.participants);
+    try testing.expectEqual(0, tl.servers.items.len);
+    try testing.expectEqual(0, h.heard.rejudged);
+    h.brokerParticipant(3, record);
+    try testing.expectEqual(1, tl.servers.items.len);
+    try testing.expectEqual(1, h.heard.rejudged);
+}
 
 test "a participant installed again brings back the broker's endpoints of it" {
     var h: Harness = undefined;

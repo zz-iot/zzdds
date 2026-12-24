@@ -57,7 +57,7 @@ const Pair = struct {
 /// LIVELINESS QoS, and waits (generously, matching loopback_test.zig's own
 /// Valgrind-safe margins) for them to match.
 fn setupMatchedPair(alloc: std.mem.Allocator, w_pid: u32, r_pid: u32, liveliness: DDS.LivelinessQosPolicy) !Pair {
-    return setupMatchedPairEx(alloc, w_pid, r_pid, liveliness, .RELIABLE_RELIABILITY_QOS);
+    return setupMatchedPairEx(alloc, w_pid, r_pid, liveliness, .RELIABLE_RELIABILITY_QOS, .{});
 }
 
 /// Like setupMatchedPair, but lets the reader's RELIABILITY differ from the
@@ -71,17 +71,19 @@ fn setupMatchedPairEx(
     r_pid: u32,
     liveliness: DDS.LivelinessQosPolicy,
     reader_reliability: DDS.ReliabilityQosPolicyKind,
+    config: zzdds.config.Config,
 ) !Pair {
     const udp_w = try UdpTransport.init(alloc, .{ .participant_id = w_pid }, test_domain.get(), null);
     errdefer udp_w.deinit();
     const disc_w = try SpdpSedpDiscovery.init(alloc, udp_w.transport(), test_domain.get(), 1_000);
     errdefer disc_w.deinit();
-    const factory_w = try DomainParticipantFactoryImpl.init(alloc, udp_w.transport(), disc_w.toDiscovery(), noop_security, .spec_random, .{});
+    const factory_w = try DomainParticipantFactoryImpl.init(alloc, udp_w.transport(), disc_w.toDiscovery(), noop_security, .spec_random, config);
     errdefer factory_w.deinit();
     const dpf_w = factory_w.toDDSFactory();
     const dp_w = dpf_w.create_participant(test_domain.get(), .{}, null, 0);
     errdefer _ = dpf_w.delete_participant(dp_w);
 
+    try testing.expect(dp_w.ptr != zzdds.dcps.NIL_PTR);
     const pub_w = dp_w.create_publisher(.{}, null, 0);
     const topic_w = dp_w.create_topic("WlpTopic", "WlpType", .{}, null, 0);
     var dw_qos = DDS.DataWriterQos{};
@@ -93,12 +95,13 @@ fn setupMatchedPairEx(
     errdefer udp_r.deinit();
     const disc_r = try SpdpSedpDiscovery.init(alloc, udp_r.transport(), test_domain.get(), 1_000);
     errdefer disc_r.deinit();
-    const factory_r = try DomainParticipantFactoryImpl.init(alloc, udp_r.transport(), disc_r.toDiscovery(), noop_security, .spec_random, .{});
+    const factory_r = try DomainParticipantFactoryImpl.init(alloc, udp_r.transport(), disc_r.toDiscovery(), noop_security, .spec_random, config);
     errdefer factory_r.deinit();
     const dpf_r = factory_r.toDDSFactory();
     const dp_r = dpf_r.create_participant(test_domain.get(), .{}, null, 0);
     errdefer _ = dpf_r.delete_participant(dp_r);
 
+    try testing.expect(dp_r.ptr != zzdds.dcps.NIL_PTR);
     const sub_r = dp_r.create_subscriber(.{}, null, 0);
     const topic_r = dp_r.create_topic("WlpTopic", "WlpType", .{}, null, 0);
     const topic_desc_r = @as(*TopicImpl, @ptrCast(@alignCast(topic_r.ptr))).toTopicDescription();
@@ -205,6 +208,23 @@ test "wlp: negative control -- MANUAL_BY_PARTICIPANT writer that never asserts d
     });
     defer pair.deinit();
 
+    try waitForExpiry(&pair);
+}
+
+test "broker-only WLP restores an expired manual writer without a data write" {
+    var broker = try @import("loopback_broker.zig").init();
+    defer broker.deinit();
+    var pair = try setupMatchedPairEx(testing.allocator, 40, 41, .{
+        .kind = .MANUAL_BY_PARTICIPANT_LIVELINESS_QOS,
+        .lease_duration = .{ .sec = 1, .nanosec = 0 },
+    }, .RELIABLE_RELIABILITY_QOS, broker.config());
+    defer pair.deinit();
+    // Matching counts as initial evidence. Let it expire before asserting.
+    try waitForExpiry(&pair);
+    try assertUntilAlive(pair.dr, pair.dp_w.ptr, pair.dp_w.vtable.assert_liveliness, 20 * std.time.ns_per_s);
+}
+
+fn waitForExpiry(pair: *Pair) !void {
     // No assert_liveliness() calls at all -- proves the QoS/lease machinery
     // genuinely expires the writer without WLP traffic, so the positive test
     // above isn't vacuously lenient.
@@ -273,7 +293,7 @@ test "wlp: MANUAL_BY_TOPIC assert_liveliness() reaches a BEST_EFFORT-matched rea
     var pair = try setupMatchedPairEx(alloc, 38, 39, .{
         .kind = .MANUAL_BY_TOPIC_LIVELINESS_QOS,
         .lease_duration = .{ .sec = 1, .nanosec = 0 },
-    }, .BEST_EFFORT_RELIABILITY_QOS);
+    }, .BEST_EFFORT_RELIABILITY_QOS, .{});
     defer pair.deinit();
 
     // See assertUntilAlive's doc comment for why this polls to a generous

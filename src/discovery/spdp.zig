@@ -896,6 +896,7 @@ pub const SpdpEndpoints = struct {
         // A known participant announcing different locators (its host
         // gained or lost an interface).
         var locators_changed = false;
+        var builtins_changed = false;
         // A known participant announcing different USER_DATA.
         var user_data_changed = false;
         {
@@ -967,6 +968,7 @@ pub const SpdpEndpoints = struct {
                 }
                 // Capture whether a probe was active before we overwrite the entry.
                 was_probing = gop.value_ptr.probe_active;
+                builtins_changed = !same_sn and gop.value_ptr.data.builtin_endpoint_set != kp.data.builtin_endpoint_set;
                 locators_changed = !same_sn and !participantLocatorsEql(&gop.value_ptr.data, &kp.data);
                 user_data_changed = !same_sn and !std.mem.eql(u8, gop.value_ptr.data.user_data, kp.data.user_data);
                 // Carry sedp_seen forward — a fresh decode always starts false.
@@ -984,11 +986,11 @@ pub const SpdpEndpoints = struct {
 
             if (locators_changed) {
                 log.spdp.info("spdp: participant {x} announced new locators", .{guid_prefix.bytes});
-                // SEDP's and WLP's built-in proxies for it are matched
+                // SEDP's built-in proxies for it are matched
                 // afresh, with the new locators: each side then replays its
                 // endpoints to the other, which reach DCPS again as
                 // refreshes, so their matches move to the new locators too.
-                // Not a loss: DCPS is not told, and keeps the endpoints.
+                // DCPS keeps the participant and its endpoints.
                 if (self.on_participant_lost_sedp) |cb| cb(self.sedp_ctx.?, guid_prefix);
                 if (self.on_participant_discovered_sedp) |cb| cb(self.sedp_ctx.?, &kp.data);
                 // Announced to its new unicast locators too. The old ones
@@ -1005,6 +1007,10 @@ pub const SpdpEndpoints = struct {
             if (user_data_changed) {
                 log.spdp.info("spdp: participant {x} announced new USER_DATA", .{guid_prefix.bytes});
                 if (self.callbacks) |cbs| cbs.on_participant_discovered(cbs.ctx, &kp.data);
+            } else if (locators_changed or builtins_changed) {
+                if (self.callbacks) |cbs| {
+                    if (cbs.on_participant_routes_changed) |changed| changed(cbs.ctx, &kp.data);
+                }
             }
 
             // Fire callbacks and unicast reply only for genuinely new participants.

@@ -547,6 +547,43 @@ test "a pair of differently named types counts its incompatible QoS once a type 
     try testing.expectEqual(@as(i32, 1), try requestedIncompatibleCount(b.dr));
 }
 
+test "a newly available type server reopens unresolved reader and writer pairs only" {
+    if (!typeLookupBuilt()) return error.SkipZigTest;
+    var fx = try Fixture.initJudged(testing.allocator);
+    defer fx.deinit();
+    const one = try metadata(1);
+    defer one.deinit(testing.allocator);
+    const two = try metadata(2);
+    defer two.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeB", one.type_information, one.type_objects);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", two.type_information, two.type_objects);
+    Judge.answer_b = .unresolved;
+    const b = fx.endpointsOn(fx.dp_b, "TypeB", .BEST_EFFORT_RELIABILITY_QOS, .BEST_EFFORT_RELIABILITY_QOS);
+    _ = fx.endpointsOfType("TypeB");
+    try testing.expectEqual(0, publicationsMatched(b.dw));
+    try testing.expectEqual(0, subscriptionsMatched(b.dr));
+    const asked = Judge.asked_b;
+    try testing.expect(asked > 0);
+
+    // An ordinary completion for this peer leaves the cached answers alone.
+    Judge.answer_b = .assignable;
+    fx.judged(fx.dp_b);
+    try testing.expectEqual(asked, Judge.asked_b);
+    const peer: *zzdds.dcps.DomainParticipantImpl = @ptrCast(@alignCast(fx.dp_a.ptr));
+    const impl: *zzdds.dcps.DomainParticipantImpl = @ptrCast(@alignCast(fx.dp_b.ptr));
+    const cbs = impl.disc_callbacks;
+    cbs.on_type_server_available.?(cbs.ctx, peer.guid.prefix);
+    fx.mr.settle();
+    try testing.expectEqual(1, publicationsMatched(b.dw));
+    try testing.expectEqual(1, subscriptionsMatched(b.dr));
+
+    const resolved = Judge.asked_b;
+    Judge.answer_b = null;
+    cbs.on_type_server_available.?(cbs.ctx, peer.guid.prefix);
+    fx.mr.settle();
+    try testing.expectEqual(resolved, Judge.asked_b);
+}
+
 test "a type check's answer is kept with the endpoint's record, and not asked for again" {
     if (!typeLookupBuilt()) return error.SkipZigTest;
     var fx = try Fixture.initJudged(testing.allocator);

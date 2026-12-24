@@ -75,10 +75,8 @@ Forward-looking only: known gaps, planned features, and open design questions.
   topic index shared by every candidate view, rather than each session's own copy of
   the other origins' endpoints; a topic/partition view weighs each candidate against
   the session's own endpoints in turn.
-  Gaps: WLP does not reach participants known only through the broker, so their
-  MANUAL_BY_PARTICIPANT (and idle best-effort AUTOMATIC) writers' liveliness is not
-  asserted to readers here, nor ours to theirs; a later, shorter SPDP
-  participant lease does not shorten an existing registration's origin lease.
+  Broker-only peers exchange WLP and TypeLookup messages directly. A later,
+  shorter SPDP participant lease does not shorten an existing registration's origin lease.
 - **Broker freshness cost** — keep aggregate freshness. Once the standalone
   broker is ready and zzest can measure broker-only and hybrid discovery,
   [compare freshness with broker-authoritative expiry](design/concurrency-broker-status.md#deferred-investigation-broker-freshness).
@@ -103,9 +101,9 @@ Forward-looking only: known gaps, planned features, and open design questions.
   `BEST_EFFORT_PARTICIPANT_MESSAGE_DATA_READER` in `builtinEndpointQos`, is not implemented.
   (AUTOMATIC's `lease/3`-floored-at-100ms send period is a deliberate simplification, not a
   gap.)
-- **Discovery dispatch** — [`DiscoveredFanout`](../src/discovery/combined.zig)
-  forwards participant discovery and loss from SPDP to SEDP, WLP and TypeLookup.
-  WLP and TypeLookup also share SEDP's receive path. Consider separate listener
+- **Discovery dispatch** — WLP and TypeLookup follow the [reconciled participant
+  record](../src/discovery/source_gate.zig) and share SEDP's receive path.
+  Consider separate listener
   registrations alongside the routing work below. The transport already allows
   several handlers on a port.
 - **Entity-ID-based RTPS submessage routing** — today, every handler registered on a port

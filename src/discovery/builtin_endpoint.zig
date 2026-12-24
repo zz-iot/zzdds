@@ -135,8 +135,17 @@ pub const BuiltinPair = struct {
     /// count the peer's announcements as already received, and they would
     /// never be delivered again.
     pub fn unmatchRemote(self: *Self, prefix: GuidPrefix) void {
-        if (self.reader) |r| r.removeMatchedWriter(.{ .prefix = prefix, .entity_id = self.writer_entity_id });
-        if (self.writer) |w| w.removeMatchedReader(.{ .prefix = prefix, .entity_id = self.reader_entity_id });
+        self.unmatchWithdrawn(prefix, self.remote_writer_bit | self.remote_reader_bit);
+    }
+
+    /// Preserve sequence state for each endpoint the peer still advertises.
+    pub fn unmatchWithdrawn(self: *Self, prefix: GuidPrefix, removed: u32) void {
+        if (removed & self.remote_writer_bit != 0) {
+            if (self.reader) |r| r.removeMatchedWriter(.{ .prefix = prefix, .entity_id = self.writer_entity_id });
+        }
+        if (removed & self.remote_reader_bit != 0) {
+            if (self.writer) |w| w.removeMatchedReader(.{ .prefix = prefix, .entity_id = self.reader_entity_id });
+        }
     }
 
     /// Route one already-parsed submessage to this pair if its writer/reader

@@ -1545,6 +1545,7 @@ pub const DomainParticipantImpl = struct {
                 .on_wlp_alive = wlpAliveFromDiscovery,
                 .on_endpoint_dropped = onEndpointDropped,
                 .on_types_judged = onTypesJudged,
+                .on_type_server_available = onTypeServerAvailable,
             },
             .data_listen_port = 0,
             .meta_userdata_listen_port = 0,
@@ -2757,6 +2758,8 @@ pub const DomainParticipantImpl = struct {
     const Rejudge = union(enum) {
         /// Those of a participant, whose types were judged.
         participant: GuidPrefix,
+        /// A previously unavailable server can now answer unresolved pairs.
+        server_available: GuidPrefix,
         /// Those on the topics of local Topics of a type, newly registered.
         local_type: []const u8,
     };
@@ -2781,12 +2784,14 @@ pub const DomainParticipantImpl = struct {
             defer self.mu.unlock();
             for (self.discovered_writers.values()) |*dw| {
                 if (!self.rejudgesLocked(which, dw.guid, dw.topic_name)) continue;
+                if (which == .server_available) clearUnresolved(&dw.type_answers);
                 const v = dw.view();
                 var copy = makeDiscoveredWriter(self.alloc, &v) orelse continue;
                 copies.append(self.alloc, .{ .gen = self.currentDiscoveryGenLocked(dw.guid), .writer = copy }) catch copy.deinit(self.alloc);
             }
             for (self.discovered_readers.values()) |*dr| {
                 if (!self.rejudgesLocked(which, dr.guid, dr.topic_name)) continue;
+                if (which == .server_available) clearUnresolved(&dr.type_answers);
                 const v = dr.view();
                 var copy = makeDiscoveredReader(self.alloc, &v) orelse continue;
                 copies.append(self.alloc, .{ .gen = self.currentDiscoveryGenLocked(dr.guid), .reader = copy }) catch copy.deinit(self.alloc);
@@ -2800,13 +2805,25 @@ pub const DomainParticipantImpl = struct {
 
     fn rejudgesLocked(self: *Self, which: Rejudge, guid: Guid, topic_name: []const u8) bool {
         switch (which) {
-            .participant => |prefix| return guid.prefix.eql(prefix),
+            .participant, .server_available => |prefix| return guid.prefix.eql(prefix),
             .local_type => |type_name| {
                 for (self.topics.items) |t| {
                     if (std.mem.eql(u8, t.topic_name, topic_name) and std.mem.eql(u8, t.type_name, type_name)) return true;
                 }
                 return false;
             },
+        }
+    }
+
+    fn onTypeServerAvailable(ctx: *anyopaque, prefix: GuidPrefix) void {
+        cast(ctx).rejudge(.{ .server_available = prefix });
+    }
+
+    fn clearUnresolved(answers: *TypeAnswers) void {
+        for (answers) |*slot| {
+            if (slot.*) |answer| {
+                if (answer.judgement == .unresolved) slot.* = null;
+            }
         }
     }
 

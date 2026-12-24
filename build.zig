@@ -2659,6 +2659,9 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, src, "test/c_abi/typesupport_test.zig") or std.mem.eql(u8, src, "test/dcps/type_support_test.zig")) {
             b.step(if (std.mem.eql(u8, src, "test/c_abi/typesupport_test.zig")) "test-c-abi-typesupport" else "test-native-typesupport", "Check typesupport registration and checked admission").dependOn(&run.step);
         }
+        if (std.mem.eql(u8, src, "test/dcps/wlp_loopback_test.zig")) {
+            b.step("test-wlp-loopback", "Check writer liveliness over loopback UDP").dependOn(&run.step);
+        }
         if (std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) {
             b.step("test-type-lookup-loopback", "Fetch and compare peers' types with TypeLookup over loopback UDP").dependOn(&run.step);
         }

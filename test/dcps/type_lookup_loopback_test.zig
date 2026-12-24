@@ -277,10 +277,21 @@ fn waitMatched(dr: DDS.DataReader, n: i32, deadline: i64) !void {
 /// A reads T{long}; B writes T of `kinds_b`, which A's T can read. Each
 /// fetches the other's T and finds it consistent with its own.
 fn fetchBothWays(pid_a: u32, pid_b: u32, kinds_b: []const u8) !void {
-    var a = try Side.init(pid_a);
+    return fetchWith(pid_a, pid_b, kinds_b, .{});
+}
+
+test "broker-only peers fetch different assignable types from each other" {
+    var broker = try @import("loopback_broker.zig").init();
+    defer broker.deinit();
+    try fetchWith(82, 83, &.{ long, long }, broker.config());
+}
+
+fn fetchWith(pid_a: u32, pid_b: u32, kinds_b: []const u8, config: zzdds.config.Config) !void {
+    var a = try Side.initWith(pid_a, config);
     defer a.deinit();
-    var b = try Side.init(pid_b);
+    var b = try Side.initWith(pid_b, config);
     defer b.deinit();
+    try testing.expect(a.dp.ptr != zzdds.dcps.NIL_PTR and b.dp.ptr != zzdds.dcps.NIL_PTR);
     const md_a = try structMetadata(&.{long});
     defer md_a.deinit(alloc);
     const md_b = try structMetadata(kinds_b);

@@ -318,7 +318,7 @@ pub const TypeLookupEndpoints = struct {
         self.requests.stop();
     }
 
-    /// From SPDP, through combined.zig's DiscoveredFanout.
+    /// From the reconciled participant record.
     pub fn onParticipantDiscovered(ctx: *anyopaque, data: *const iface.ParticipantData) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         const uc = iface.filterReachableLocators(self.alloc, data.metatraffic_unicast_locators, self.transport, "type lookup metatraffic unicast", self);
@@ -330,16 +330,33 @@ pub const TypeLookupEndpoints = struct {
         if (data.builtin_endpoint_set & server_endpoints == server_endpoints and !data.guid.prefix.eql(self.local_prefix)) {
             self.mu.lock();
             defer self.mu.unlock();
-            if (self.serverIndexLocked(data.guid.prefix) == null) self.servers.append(self.alloc, data.guid.prefix) catch {
+            if (self.serverIndexLocked(data.guid.prefix) != null) return;
+            self.servers.append(self.alloc, data.guid.prefix) catch {
                 log.xtypes.warn("type lookup: out of memory recording a server; its types won't be fetched", .{});
+                return;
             };
+            // A comparison made while the peer had no server can now run.
+            var i: usize = 0;
+            while (i < self.decided.items.len) {
+                const d = self.decided.items[i];
+                if (d.judgement == .unresolved and d.prefix.eql(data.guid.prefix)) {
+                    _ = self.decided.orderedRemove(i);
+                } else i += 1;
+            }
         }
     }
 
     pub fn onParticipantLost(ctx: *anyopaque, prefix: GuidPrefix) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
-        self.requests.unmatchRemote(prefix);
-        self.replies.unmatchRemote(prefix);
+        self.unmatchWithdrawn(prefix, advertised_endpoints);
+    }
+
+    /// Our fetches depend only on the remote server. A peer can stop
+    /// asking us for types while still answering our outstanding requests.
+    pub fn unmatchWithdrawn(self: *Self, prefix: GuidPrefix, removed: u32) void {
+        self.requests.unmatchWithdrawn(prefix, removed);
+        self.replies.unmatchWithdrawn(prefix, removed);
+        if (removed & server_endpoints == 0) return;
         self.mu.lock();
         const tell = self.forgetLocked(prefix);
         self.mu.unlock();
@@ -1521,6 +1538,50 @@ test "a request without a reply is sent again, with backoff, while its peer rema
     try testing.expect(writer.cache.getChange(sent + 1) == null);
     try testing.expectEqualSlices(Judgement, &.{.unresolved}, p.a.judged.items);
     try testing.expectEqual(@as(?Judgement, .unresolved), p.ask("T", true, p.reg_b.typeInformation("T").?, .{}));
+}
+
+test "an unresolved comparison can run when the peer starts serving types" {
+    const alloc = testing.allocator;
+    var p: TestPair = undefined;
+    try p.init(alloc);
+    defer p.deinit();
+    try testRegister(alloc, &p.reg_a, "T", &.{long});
+    try testRegister(alloc, &p.reg_b, "T", &.{ long, long });
+    const peer = testPeer(2, advertised_endpoints);
+    p.a.unmatchWithdrawn(peer.guid.prefix, server_endpoints);
+    // The same question about a different peer stays unresolved.
+    const info = p.reg_b.typeInformation("T").?;
+    try testing.expectEqual(null, p.askOf(3, "T", true, info, .{}));
+    p.want("T", true);
+    _ = p.a.step(0);
+    try testing.expectEqualSlices(Judgement, &.{ .unresolved, .unresolved }, p.a.judged.items);
+    TypeLookupEndpoints.onParticipantDiscovered(p.a, &peer);
+    try testing.expectEqual(@as(?Judgement, .unresolved), p.askOf(3, "T", true, info, .{}));
+    p.want("T", true);
+    p.exchange(0);
+    _ = p.a.step(0);
+    try testing.expectEqualSlices(Judgement, &.{ .unresolved, .unresolved, .assignable }, p.a.judged.items);
+}
+
+test "a peer withdrawing only its client still answers an in-flight type request" {
+    const alloc = testing.allocator;
+    var p: TestPair = undefined;
+    try p.init(alloc);
+    defer p.deinit();
+    try testRegister(alloc, &p.reg_a, "T", &.{long});
+    try testRegister(alloc, &p.reg_b, "T", &.{ long, long });
+    p.want("T", true);
+    _ = p.a.step(0);
+    relay(p.a.requests.writer.?, &p.sent_a, p.b, TypeLookupEndpoints.onRequest);
+    const peer = testPeer(2, server_endpoints);
+    p.a.unmatchWithdrawn(peer.guid.prefix, advertised_endpoints & ~server_endpoints);
+    TypeLookupEndpoints.onParticipantDiscovered(p.a, &peer);
+    try testing.expectEqual(0, p.a.requests.reader.?.writer_proxies.items.len);
+    try testing.expectEqual(0, p.a.replies.writer.?.reader_proxies.items.len);
+    try testing.expectEqual(1, p.a.pending.items.len);
+    relay(p.b.replies.writer.?, &p.sent_b, p.a, TypeLookupEndpoints.onReply);
+    _ = p.a.step(0);
+    try testing.expectEqualSlices(Judgement, &.{.assignable}, p.a.judged.items);
 }
 
 test "a request sent again is the same request, so a late reply to it still answers it" {
