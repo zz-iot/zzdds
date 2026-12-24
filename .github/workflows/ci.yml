@@ -192,7 +192,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Select preinstalled ARM64 JDK 21
+        if: runner.arch == 'ARM64' && runner.os != 'Windows'
+        run: bash scripts/ci_arm_jdk.sh
+
       - name: Install JDK (java-binding needs jni.h, not just a JRE)
+        if: runner.arch != 'ARM64' || runner.os == 'Windows'
         uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -543,7 +548,12 @@ jobs:
         with:
           version: "0.17.1"
 
+      - name: Select preinstalled ARM64 JDK 21
+        if: runner.arch == 'ARM64' && runner.os != 'Windows'
+        run: bash scripts/ci_arm_jdk.sh
+
       - name: Install JDK (Java SDK and JNI)
+        if: runner.arch != 'ARM64' || runner.os == 'Windows'
         uses: actions/setup-java@v6
         with:
           distribution: temurin
