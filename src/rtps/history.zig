@@ -68,6 +68,26 @@ pub const INSTANCE_HANDLE_NIL: InstanceHandle = std.mem.zeroes([16]u8);
 /// 0x1, unregistered 0x2, and both is an unregister that also disposes, as
 /// `unregister_instance` does under WRITER_DATA_LIFECYCLE
 /// `autodispose_unregistered_instances`.
+/// Hashes a change's payload into its key hash.
+pub const KeyHashFn = *const fn (ctx: *anyopaque, payload: []const u8) [16]u8;
+
+/// A reader's key-hash functions, for a change that arrived without
+/// PID_KEY_HASH: `alive` hashes a complete sample, and `key_only` the
+/// key-only payload of a dispose or unregister. Without one, the key hash
+/// stays zero.
+pub const KeyHashers = struct {
+    ctx: *anyopaque = undefined,
+    alive: ?KeyHashFn = null,
+    key_only: ?KeyHashFn = null,
+
+    /// The key hash of a `kind` change carrying `payload`, or null with no
+    /// function for it.
+    pub fn hash(self: KeyHashers, kind: ChangeKind, payload: []const u8) ?[16]u8 {
+        const f = (if (kind == .alive) self.alive else self.key_only) orelse return null;
+        return f(self.ctx, payload);
+    }
+};
+
 pub const ChangeKind = enum(u8) {
     alive = 0,
     not_alive_disposed = 1,
@@ -137,6 +157,11 @@ pub const CacheChange = struct {
     /// null = not present on this sample; the reader falls back to whatever
     /// duration it learned for this writer via SEDP discovery.
     inline_lifespan_ns: ?i64 = null,
+    /// Reader side only: reassembled from DATA_FRAGs none of which carried
+    /// PID_KEY_HASH, and not hashed by the reader's sample processor. The
+    /// DCPS reader hashes its payload with its type's key-hash functions,
+    /// as the participant does a DATA's (resolveKeyHash).
+    key_hash_absent: bool = false,
 
     /// The change's payload as a handle (borrowed if it has no owner).
     pub fn payload(self: *const CacheChange) PayloadRef {

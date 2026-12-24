@@ -187,3 +187,83 @@ test "get_field refresh: reader created against a CFT before any TypeSupport has
     try testing.expect(dr.get_field_fn == null);
     dr.mu.unlock();
 }
+
+// Key-hash functions distinguishable by their hashes: a complete sample's
+// and a key-only payload's, before and after a replacing registration.
+fn keyHashFor(comptime b: u8) fn (*anyopaque, []const u8) [16]u8 {
+    return struct {
+        fn f(_: *anyopaque, _: []const u8) [16]u8 {
+            return @splat(b);
+        }
+    }.f;
+}
+
+test "key-hash refresh: a change reassembled without PID_KEY_HASH is hashed with the reader's current key-hash functions" {
+    // The DCPS reader keeps its type's key-hash functions as it keeps
+    // get_field, refreshed under its lock before a replacing registration
+    // frees their context, and hashes a flagged change's payload with them:
+    // its complete sample alive, its key-only payload otherwise.
+    const alloc = testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit();
+    var ctx: u8 = 0;
+    _ = fx.dpImpl().registerTypeSupport("GfrType", .{
+        .ctx = &ctx,
+        .compute_key_hash = keyHashFor(0xA1),
+        .compute_key_hash_key_only = keyHashFor(0xB1),
+        .has_key = true,
+    });
+    const dr_raw = fx.sub_r.create_datareader(fx.dp_r.vtable.lookup_topicdescription(fx.dp_r.ptr, "GfrTopic"), .{}, null, 0);
+    const dr: *DataReaderImpl = @ptrCast(@alignCast(dr_raw.ptr));
+    const adapter: *zzdds.rtps.protocol_adapters.RtpsProtocolReader = @ptrCast(@alignCast(dr.proto_reader.ctx));
+    const cb = adapter.reader.callback.?;
+
+    const Deliver = struct {
+        fn change(sn: i64, kind: zzdds.rtps.ChangeKind, absent: bool) zzdds.rtps.CacheChange {
+            return .{
+                .kind = kind,
+                .writer_guid = .{ .prefix = .{ .bytes = @splat(0x42) }, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } },
+                .sequence_number = sn,
+                .source_timestamp = .zero,
+                .instance_handle = @splat(0),
+                .key_hash = @splat(0x77),
+                .data = &.{ 0, 1, 0, 0, 9, 0, 0, 0 },
+                .key_hash_absent = absent,
+            };
+        }
+    };
+    const hasInstance = struct {
+        fn f(r: *DataReaderImpl, comptime b: u8) bool {
+            r.mu.lock();
+            defer r.mu.unlock();
+            return r.instances.getByKey(@splat(b)) != null;
+        }
+    }.f;
+
+    var c = Deliver.change(1, .alive, true);
+    _ = cb.on_data(cb.ctx, &c);
+    c = Deliver.change(2, .not_alive_disposed, true);
+    _ = cb.on_data(cb.ctx, &c);
+    try testing.expect(hasInstance(dr, 0xA1));
+    try testing.expect(hasInstance(dr, 0xB1));
+    // A change with its key hash keeps it.
+    c = Deliver.change(3, .alive, false);
+    _ = cb.on_data(cb.ctx, &c);
+    try testing.expect(hasInstance(dr, 0x77));
+
+    // A replacing registration: the reader hashes with the new functions.
+    _ = fx.dpImpl().registerTypeSupport("GfrType", .{
+        .ctx = &ctx,
+        .compute_key_hash = keyHashFor(0xA2),
+        .compute_key_hash_key_only = keyHashFor(0xB2),
+        .has_key = true,
+    });
+    c = Deliver.change(4, .alive, true);
+    _ = cb.on_data(cb.ctx, &c);
+    c = Deliver.change(5, .not_alive_unregistered, true);
+    _ = cb.on_data(cb.ctx, &c);
+    try testing.expect(hasInstance(dr, 0xA2));
+    try testing.expect(hasInstance(dr, 0xB2));
+    try testing.expect(!hasInstance(dr, 0));
+    _ = fx.sub_r.delete_datareader(dr_raw);
+}

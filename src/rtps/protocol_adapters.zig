@@ -872,6 +872,13 @@ pub const RtpsProtocolReader = struct {
         df: submsg_mod.DataFragSubmessage,
     ) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
+        // A fragment of a sample is evidence of its write, as a DATA is
+        // (vtHandleIncomingChange).
+        if (self.reader.isWriterMatched(writer_guid)) {
+            if (self.writer_match_cb) |cb| {
+                if (cb.on_writer_alive) |f| f(cb.ctx, writer_guid, .data);
+            }
+        }
         self.reader.handleDataFrag(writer_guid, source_timestamp, df) catch {};
     }
 
@@ -1045,4 +1052,59 @@ test "RtpsProtocolWriter: a reader the combined end-marker send reached on no lo
     try RtpsProtocolWriter.unsentReaders(testing.allocator, &infos, other_w, &unsent);
     try testing.expectEqual(@as(usize, 1), unsent.items.len);
     try testing.expect(unsent.items[0].guid.eql(b));
+}
+
+test "RtpsProtocolReader: a matched writer's DATA_FRAG is evidence it is alive, as its DATA is" {
+    // A MANUAL_BY_TOPIC writer whose samples all pass a fragment asserts
+    // its liveliness with each write (DDS 1.4 §2.2.3.11), so a fragment
+    // counts as a DATA does. An unmatched writer's count for nothing.
+    const testing = std.testing;
+    var null_ctx: u8 = 0;
+    const transport = reader_sm.Transport{ .ctx = &null_ctx, .vtable = &reader_sm.test_null_vtable };
+    const reader_guid = Guid{ .prefix = .{ .bytes = @as([12]u8, @splat(0x11)) }, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x07 } };
+    const writer_guid = Guid{ .prefix = .{ .bytes = @as([12]u8, @splat(0x22)) }, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } };
+
+    const adapter = try RtpsProtocolReader.init(testing.allocator, reader_guid, transport, true);
+    defer adapter.deinit();
+
+    const Seen = struct {
+        data: usize = 0,
+        fn alive(ctx: *anyopaque, _: Guid, evidence: protocol.AliveEvidence) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (evidence == .data) self.data += 1;
+        }
+        fn matched(_: *anyopaque, _: *const MatchedWriterInfo) void {}
+        fn unmatched(_: *anyopaque, _: Guid) void {}
+    };
+    var seen = Seen{};
+    const pr = adapter.toProtocolReader();
+    pr.setWriterMatchCallback(.{
+        .ctx = &seen,
+        .on_writer_matched = Seen.matched,
+        .on_writer_unmatched = Seen.unmatched,
+        .on_writer_alive = Seen.alive,
+    });
+
+    var bytes = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
+    var df = std.mem.zeroes(submsg_mod.DataFragSubmessage);
+    df.writer_sn = 1;
+    df.fragment_starting_num = 1;
+    df.fragments_in_submessage = 1;
+    df.fragment_size = 4;
+    df.data_size = 8;
+    df.serialized_payload = &bytes;
+    const ts = std.mem.zeroes(protocol.RtpsTimestamp);
+
+    pr.handleDataFrag(writer_guid, ts, df);
+    try testing.expectEqual(@as(usize, 0), seen.data);
+
+    _ = try pr.addMatchedWriter(&.{
+        .guid = writer_guid,
+        .unicast_locators = &.{},
+        .multicast_locators = &.{},
+        .reliability = .reliable,
+    });
+    const at_match = seen.data;
+    pr.handleDataFrag(writer_guid, ts, df);
+    try testing.expectEqual(at_match + 1, seen.data);
 }

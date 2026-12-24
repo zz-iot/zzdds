@@ -37,7 +37,7 @@ design decisions with rationale.
 | `StatefulWriter` / `StatefulReader` (reliable) | Complete | `src/rtps/writer_sm.zig`, `reader_sm.zig` |
 | `StatelessWriter` / `StatelessReader` (best-effort) | Complete | Same files |
 | HEARTBEAT / ACKNACK / GAP | Complete | To a reader reached only over shared memory or TCP, which report their losses: no HEARTBEAT per sample, and the periodic one only while it owes an acknowledgment (`docs/design/reliability-over-reliable-transports.md`) |
-| DATA_FRAG fragmentation + reassembly | Implemented | Writers size fragments per reader path. Over UDP, the datagram limit can reduce the configured `rtps.fragment_size`. SEDP, WLP and TypeLookup writers also use this setting. See [transport limits](design/reliability-over-reliable-transports.md#fragments). |
+| DATA_FRAG fragmentation + reassembly | Implemented | Writers size fragments per reader path. Over UDP, the datagram limit can reduce the configured `rtps.fragment_size`. SEDP, WLP and TypeLookup writers also use this setting. A reassembled sample keeps fragment 1's source timestamp and inline QoS: status info (a fragmented dispose or unregister), key hash, lifespan and coherent-set membership. See [transport limits](design/reliability-over-reliable-transports.md#fragments). |
 | HEARTBEAT_FRAG / NACK_FRAG | Complete | Fragment ACK/retransmit; per-proxy stale-count suppression (§8.3.8.12–13) |
 | `PID_COHERENT_SET` (0x0056) inline QoS | Complete | Emitted on coherent-set members; sets end on an end marker, a sample of another set or one outside any set; incomplete sets are discarded (RTPS 2.5 §8.7.6) |
 | `PID_GROUP_SEQ_NUM` (0x0064) inline QoS | Complete | Emitted by Publisher on every write under ordered/coherent access; used to sort on `begin_access` |

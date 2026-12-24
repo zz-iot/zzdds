@@ -669,6 +669,12 @@ pub const DataReaderImpl = struct {
     /// Populated/refreshed exclusively by refreshGetFieldFn, under `mu`.
     get_field_fn: ?filter_mod.CdrFieldGetter = null,
 
+    /// Its type's key-hash functions, for a change reassembled without
+    /// PID_KEY_HASH (CacheChange.key_hash_absent). Refreshed with
+    /// get_field_fn, under `mu`, before a replaced registration frees their
+    /// context; used only under `mu`.
+    key_hashers: history_mod.KeyHashers = .{},
+
     /// SampleLost status counters. Guarded by `mu`.
     sample_lost_total: i32 = 0,
     sample_lost_total_change: i32 = 0,
@@ -1455,13 +1461,21 @@ pub const DataReaderImpl = struct {
     /// Must not block; must not call back into the ProtocolReader.
     /// Returns what it did with the change: a dropped one fails the history
     /// owed with it (wait_for_historical_data).
-    fn onDataCb(ctx: *anyopaque, change: *const history_mod.CacheChange) history_mod.Delivery {
+    fn onDataCb(ctx: *anyopaque, incoming: *const history_mod.CacheChange) history_mod.Delivery {
         const self: *Self = @ptrCast(@alignCast(ctx));
         if (!self.quiesce.acquire()) return .dropped;
         defer self.quiesce.release(self, reallyDeinit);
 
-        const copy = Held.of(self.alloc, change) catch return .dropped;
+        const copy = Held.of(self.alloc, incoming) catch return .dropped;
         self.mu.lock();
+
+        // A change reassembled without PID_KEY_HASH is hashed from its
+        // payload, as the participant hashes a DATA's (resolveKeyHash).
+        var resolved = incoming.*;
+        if (resolved.key_hash_absent) if (self.key_hashers.hash(resolved.kind, resolved.data)) |kh| {
+            resolved.key_hash = kh;
+        };
+        const change: *const history_mod.CacheChange = &resolved;
 
         // COHERENT SETS: a sample counts toward its writer's set arriving
         // complete even if a filter below drops it -- RTPS 2.5 §8.7.6 leaves
@@ -3733,7 +3747,7 @@ pub const DataReaderImpl = struct {
     /// ContentFilteredTopic) would keep pointing at the old TypeSupport's
     /// ctx after registerTypeSupport() frees it, and the next CFT/
     /// QueryCondition evaluation would dereference freed memory.
-    pub fn refreshGetFieldFn(ctx: *anyopaque, new_get_field: ?filter_mod.CdrFieldGetter) void {
+    pub fn refreshGetFieldFn(ctx: *anyopaque, new_get_field: ?filter_mod.CdrFieldGetter, key_hashers: history_mod.KeyHashers) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         // get_field_fn and cft_filter are read under self.mu everywhere else
         // (on_receive's CFT check, readFiltered/takeFiltered's QueryCondition
@@ -3745,6 +3759,7 @@ pub const DataReaderImpl = struct {
         defer if (old) |getter| if (getter.release) |release| release(getter.ctx);
         defer self.mu.unlock();
         self.get_field_fn = new_get_field;
+        self.key_hashers = key_hashers;
         // Always derive cft_filter from cft_ptr (immutable, set once at
         // creation) rather than mutating/dropping a previously-built
         // CftFilterState -- CftFilterState.get_field_fn is non-optional, so

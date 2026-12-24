@@ -163,7 +163,7 @@ const Harness = struct {
     fn prepareReaderQos(_: *anyopaque, _: DDS.InstanceHandle_t, _: *const DDS.DataReaderQos) anyerror!void {}
     fn announceReader(_: *anyopaque, _: DDS.InstanceHandle_t) void {}
     fn registerTimerNotify(_: *anyopaque, _: DDS.InstanceHandle_t, _: *anyopaque, _: *const fn (*anyopaque, i64) void, _: *const fn (*anyopaque) ?i64, _: *const fn (*anyopaque) bool, _: *const fn (*anyopaque) void) void {}
-    fn registerGetFieldRefresh(_: *anyopaque, _: DDS.InstanceHandle_t, _: []const u8, _: *anyopaque, _: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter) void) void {
+    fn registerGetFieldRefresh(_: *anyopaque, _: DDS.InstanceHandle_t, _: []const u8, _: *anyopaque, _: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter, zzdds.rtps.history.KeyHashers) void) void {
         // unchanged: no field lookups exercised by these tests
     }
     fn registerWlpAliveNotify(_: *anyopaque, _: DDS.InstanceHandle_t, _: *anyopaque, _: *const fn (*anyopaque, zzdds.protocol.GuidPrefix, u8) void) void {}
@@ -558,4 +558,44 @@ test "create_datareader: a writer matched while the reader is being created join
     const cw = r.coherent_writers.get(MATCHED_WRITER) orelse return error.WriterNotTracked;
     try testing.expect(cw.publisher_known);
     try testing.expect(cw.publisher.eql(MATCHED_PUBLISHER));
+}
+
+// ── The reader's type callbacks precede its first match ─────────────────────
+
+var type_refreshed = false;
+var refreshed_before_match: ?bool = null;
+var key_hash_ctx: u8 = 0;
+
+fn keyHashOfTest(_: *anyopaque, _: []const u8) [16]u8 {
+    return @splat(0x5A);
+}
+
+fn refreshTypeCallbacks(_: *anyopaque, _: DDS.InstanceHandle_t, _: []const u8, notify_ctx: *anyopaque, refresh: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter, zzdds.rtps.history.KeyHashers) void) void {
+    refresh(notify_ctx, null, .{ .ctx = &key_hash_ctx, .alive = keyHashOfTest, .key_only = keyHashOfTest });
+    type_refreshed = true;
+}
+
+fn noteMatchRegistration(_: *anyopaque, _: DDS.InstanceHandle_t, _: *anyopaque, _: *const fn (*anyopaque) void) void {
+    refreshed_before_match = type_refreshed;
+}
+
+test "create_datareader: the reader has its key-hash functions before it can match" {
+    // A writer matched as soon as the reader registers for matches can
+    // replay a sample reassembled without PID_KEY_HASH, which the reader
+    // hashes with them: they are installed first.
+    const alloc = testing.allocator;
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    h.sub.cbs.create_proto_reader = createMatchOnRegisterReader;
+    h.sub.cbs.register_get_field_refresh = refreshTypeCallbacks;
+    h.sub.cbs.register_matched_notify = noteMatchRegistration;
+    type_refreshed = false;
+    refreshed_before_match = null;
+
+    const dr = h.sub.toDDSSubscriber().create_datareader(dcps.nil_topic_description, .{}, null, 0);
+    const r: *DataReaderImpl = @ptrCast(@alignCast(dr.ptr));
+    try testing.expectEqual(@as(?bool, true), refreshed_before_match);
+    r.mu.lock();
+    defer r.mu.unlock();
+    try testing.expect(r.key_hashers.alive != null);
 }

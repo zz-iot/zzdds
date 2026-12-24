@@ -41,6 +41,7 @@ const reader_sm = @import("../rtps/reader_sm.zig");
 const history_mod = @import("../rtps/history.zig");
 const guid_mod = @import("../rtps/guid.zig");
 const unmatched_mod = @import("../rtps/unmatched_cache.zig");
+const reassembly_mod = @import("../rtps/reassembly.zig");
 const disc = @import("../discovery/interface.zig");
 const transport_if = @import("../transport/interface.zig");
 const IngressBudget = @import("../transport/ingress_budget.zig").IngressBudget;
@@ -305,7 +306,7 @@ const BuiltinSubscriberState = struct {
                 fn f(_: *anyopaque, _: DDS.InstanceHandle_t, _: *anyopaque, _: *const fn (*anyopaque, i64) void, _: *const fn (*anyopaque) ?i64, _: *const fn (*anyopaque) bool, _: *const fn (*anyopaque) void) void {}
             }.f,
             .register_get_field_refresh = struct {
-                fn f(_: *anyopaque, _: DDS.InstanceHandle_t, _: []const u8, _: *anyopaque, _: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter) void) void {}
+                fn f(_: *anyopaque, _: DDS.InstanceHandle_t, _: []const u8, _: *anyopaque, _: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter, history_mod.KeyHashers) void) void {}
             }.f,
             .register_wlp_alive_notify = struct {
                 fn f(_: *anyopaque, _: DDS.InstanceHandle_t, _: *anyopaque, _: *const fn (*anyopaque, GuidPrefix, u8) void) void {}
@@ -756,7 +757,7 @@ fn earlier(a: ?i64, b: ?i64) ?i64 {
 /// reader that cached the old one -- see reader.zig's refreshGetFieldFn.
 const RefreshGetField = struct {
     ctx: *anyopaque,
-    refresh: *const fn (ctx: *anyopaque, new_get_field: ?filter_mod.CdrFieldGetter) void,
+    refresh: *const fn (ctx: *anyopaque, new_get_field: ?filter_mod.CdrFieldGetter, key_hashers: history_mod.KeyHashers) void,
 };
 
 /// Callback registered by DataWriterImpl so that the participant can assert
@@ -1039,6 +1040,14 @@ pub const TypeSupport = struct {
     /// projection already registered. `setKeyProjection` installs one with
     /// a context the participant releases.
     key_projection: ?key_value.KeyProjection = null,
+    /// Its key-hash functions, for a change reassembled without
+    /// PID_KEY_HASH (CacheChange.key_hash_absent). None with a sample
+    /// processor, which hashes every change itself.
+    fn keyHashers(self: TypeSupport) history_mod.KeyHashers {
+        if (self.sample_processor != null) return .{};
+        return .{ .ctx = self.ctx, .alive = self.compute_key_hash, .key_only = self.compute_key_hash_key_only };
+    }
+
     fn fieldGetter(self: TypeSupport) ?filter_mod.CdrFieldGetter {
         const func = self.get_field orelse return null;
         const pin = if (self.sample_processor) |p| (if (p.ctx == self.ctx) p else null) else null;
@@ -2605,7 +2614,7 @@ pub const DomainParticipantImpl = struct {
                     // freed memory once the deinit below runs.
                     if (ar.refresh_get_field) |rf| {
                         const new_get_field = ts.fieldGetter();
-                        rf.refresh(rf.ctx, new_get_field);
+                        rf.refresh(rf.ctx, new_get_field, ts.keyHashers());
                     }
                 }
             }
@@ -3196,28 +3205,6 @@ pub const DomainParticipantImpl = struct {
         return @bitCast([4]u8{ id.entity_key[0], id.entity_key[1], id.entity_key[2], id.entity_kind });
     }
 
-    fn decodeChangeKind(iq: ?submsg_mod.InlineQos) history_mod.ChangeKind {
-        if (iq) |q| {
-            if (q.get(.status_info)) |si| {
-                if (si.len >= 4) {
-                    // StatusInfo_t is {unused,unused,unused,status} (RTPS §9.4.5.11),
-                    // always big-endian regardless of message endianness.
-                    const v = std.mem.readInt(u32, si[0..4], .big);
-                    // Both bits (0x3) is an unregister that also disposes: the
-                    // instance is NOT_ALIVE_DISPOSED, and the writer no longer
-                    // has it registered. Other bits are reserved.
-                    return switch (v & 0x3) {
-                        0x1 => .not_alive_disposed,
-                        0x2 => .not_alive_unregistered,
-                        0x3 => .not_alive_disposed_unregistered,
-                        else => .alive,
-                    };
-                }
-            }
-        }
-        return .alive;
-    }
-
     /// Decode the inline `PID_KEY_HASH` (RTPS §9.6.4.8), if the writer sent one.
     /// Returns `null` when the parameter is absent (or malformed) — distinct from
     /// a *present* all-zero hash, which `resolveKeyHash` must honour verbatim
@@ -3254,26 +3241,6 @@ pub const DomainParticipantImpl = struct {
         const sn = (iq orelse return null).getSequenceNumber(.group_coherent_set, little_endian) orelse return null;
         if (sn < 1) return null;
         return sn;
-    }
-
-    /// Decode this sample's PID_LIFESPAN inline QoS (RTPS §8.7.2 Table 8.85), if
-    /// the writer sent one. Returns the duration in nanoseconds, or null if absent
-    /// or DURATION_INFINITE — the caller falls back to the SEDP-discovered writer
-    /// duration in that case.
-    fn decodeLifespan(iq: ?submsg_mod.InlineQos, little_endian: bool) ?i64 {
-        if (iq) |q| {
-            if (q.get(.lifespan)) |ls| {
-                if (ls.len >= 8) {
-                    const order: std.builtin.Endian = if (little_endian) .little else .big;
-                    const seconds = std.mem.readInt(i32, ls[0..4], order);
-                    const fraction = std.mem.readInt(u32, ls[4..8], order);
-                    const rd = time_mod.RtpsDuration{ .seconds = seconds, .fraction = fraction };
-                    if (rd.isInfinite()) return null;
-                    return rd.toDuration().toNs();
-                }
-            }
-        }
-        return null;
     }
 
     /// Resolve the effective 16-byte key hash for a received change.
@@ -3902,12 +3869,12 @@ pub const DomainParticipantImpl = struct {
                         !dst_prefix.eql(self.guid.prefix)) continue;
 
                     const writer_guid = Guid{ .prefix = src_prefix, .entity_id = d.writer_entity_id };
-                    const kind = decodeChangeKind(d.inline_qos);
+                    const kind = reassembly_mod.changeKindFromInlineQos(d.inline_qos);
                     const key_hash = decodeKeyHash(d.inline_qos);
                     const coherent_set_sn = decodeCoherentSetSn(d.inline_qos, d.isLittleEndian());
                     const group_seq_num = decodeGroupSeqNum(d.inline_qos, d.isLittleEndian());
                     const group_coherent_sn = decodeGroupCoherentSn(d.inline_qos, d.isLittleEndian());
-                    const lifespan_ns = decodeLifespan(d.inline_qos, d.isLittleEndian());
+                    const lifespan_ns = reassembly_mod.lifespanFromInlineQos(d.inline_qos, d.isLittleEndian());
 
                     if (d.inline_qos) |iq| {
                         if (iq.get(.directed_write)) |dw_bytes| {
@@ -6362,7 +6329,7 @@ pub const DomainParticipantImpl = struct {
         handle: DDS.InstanceHandle_t,
         type_name: []const u8,
         notify_ctx: *anyopaque,
-        refresh_fn: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter) void,
+        refresh_fn: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter, history_mod.KeyHashers) void,
     ) void {
         const self = cast(ctx);
         self.mu.lock();
@@ -6379,11 +6346,9 @@ pub const DomainParticipantImpl = struct {
         // to assign -- see ParticipantCbs.register_get_field_refresh's doc
         // comment for why these must not be two separate lock acquisitions,
         // and why this must not be a return value assigned outside them.
-        const current: ?filter_mod.CdrFieldGetter = if (self.type_support_registry.get(type_name)) |ts|
-            ts.fieldGetter()
-        else
-            null;
-        refresh_fn(notify_ctx, current);
+        const registered = self.type_support_registry.get(type_name);
+        const current: ?filter_mod.CdrFieldGetter = if (registered) |ts| ts.fieldGetter() else null;
+        refresh_fn(notify_ctx, current, if (registered) |ts| ts.keyHashers() else .{});
     }
 
     fn subRegisterReaderWlpAliveNotify(

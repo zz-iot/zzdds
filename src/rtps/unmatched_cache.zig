@@ -52,7 +52,7 @@ pub const Limits = struct {
 
 /// Computes a sample's key hash from its serialized payload: what a reader
 /// uses for a held sample that arrived without PID_KEY_HASH.
-pub const KeyHashFn = *const fn (ctx: *anyopaque, payload: []const u8) [16]u8;
+pub const KeyHashFn = history_mod.KeyHashFn;
 
 /// A newly matched writer's held data, for one reader: passed with the
 /// match (protocol.MatchedWriterInfo.prematch) for the reader to collect
@@ -184,7 +184,7 @@ pub const UnmatchedCache = struct {
                 if (s.change.sequence_number == sn and s.target.eql(target)) return;
             }
             for (w.partials.items, 0..) |p, i| {
-                if (p.sn == sn and p.target.eql(target)) return self.receiveFragLocked(writer, w, i, df);
+                if (p.sn == sn and p.target.eql(target)) return self.receiveFragLocked(writer, w, i, df, source_timestamp);
             }
         }
         if (df.data_size > self.limits.max_bytes) return;
@@ -204,14 +204,13 @@ pub const UnmatchedCache = struct {
             return;
         };
         self.bytes += df.data_size;
-        self.receiveFragLocked(writer, w, w.partials.items.len - 1, df);
+        self.receiveFragLocked(writer, w, w.partials.items.len - 1, df, source_timestamp);
     }
 
     /// Adds `df` to `w.partials[idx]`, which becomes a sample once complete.
-    fn receiveFragLocked(self: *Self, writer: Guid, w: *Writer, idx: usize, df: msg.submessage.DataFragSubmessage) void {
+    fn receiveFragLocked(self: *Self, writer: Guid, w: *Writer, idx: usize, df: msg.submessage.DataFragSubmessage, source_timestamp: time_mod.RtpsTimestamp) void {
         const p = &w.partials.items[idx];
-        p.entry.captureInlineQos(df);
-        p.entry.receiveFrag(df);
+        p.entry.receiveFrag(df, source_timestamp);
         if (!p.entry.isComplete()) return;
 
         var done = w.partials.orderedRemove(idx);
@@ -223,21 +222,9 @@ pub const UnmatchedCache = struct {
             return;
         };
         self.appendSampleLocked(w, .{
-            .change = .{
-                .kind = .alive,
-                .writer_guid = writer,
-                .sequence_number = done.sn,
-                .source_timestamp = done.entry.source_timestamp,
-                .instance_handle = history_mod.INSTANCE_HANDLE_NIL,
-                .key_hash = done.entry.key_hash,
-                .data = assembled.bytes,
-                .owner = assembled.owner,
-                .coherent_set_sn = done.entry.coherent_set_sn,
-                .group_seq_num = done.entry.group_seq_num,
-                .group_coherent_sn = done.entry.group_coherent_sn,
-            },
-            // A reassembled sample's key hash is fragment 1's PID_KEY_HASH or
-            // zero, as for one reassembled after the match.
+            .change = done.entry.change(writer, done.sn, assembled),
+            // Without PID_KEY_HASH, the change says so, and the DCPS reader
+            // hashes it (CacheChange.key_hash_absent), as after the match.
             .has_key_hash = true,
             .target = done.target,
             .expires_ns = done.expires_ns,
