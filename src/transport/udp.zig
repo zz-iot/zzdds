@@ -732,6 +732,7 @@ pub const UdpTransport = struct {
     locator_change_handler: ?LocatorChangeHandler,
     monitor: InterfaceMonitor,
     monitor_owned: bool,
+    exact_listener: bool = false,
     closing: std.atomic.Value(bool),
     /// The shared runtime's backend, which services the sockets in place of
     /// receive threads (vtAttachBackend). Set under `mu` before the first
@@ -779,6 +780,19 @@ pub const UdpTransport = struct {
     pub const repolls_interfaces = build_opts.interface_monitor;
 
     // ── Init / deinit ─────────────────────────────────────────────────────────
+
+    /// A service listens exclusively on its supplied IP and port. It has
+    /// no participant port reservations or interface-driven socket changes.
+    pub fn initService(alloc: std.mem.Allocator, ipv6: bool) !*Self {
+        const self = try init(alloc, .{
+            .participant_id = 0,
+            .ipv4_enabled = !ipv6,
+            .ipv6_enabled = ipv6,
+            .interface_poll_interval_ms = 0,
+        }, 0, null);
+        self.exact_listener = true;
+        return self;
+    }
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -1692,7 +1706,11 @@ pub const UdpTransport = struct {
         // Its sockets receive only as sources on a backend; each failing to
         // open would be logged and skipped, leaving nothing receiving.
         if (self.backend == null) return error.NoProgressBackend;
+        if (self.exact_listener and self.port_entries.count() != 0) return error.PortConflict;
         const r = try self.port_entries.getOrPut(self.alloc, port);
+        errdefer if (!r.found_existing) {
+            _ = self.port_entries.remove(port);
+        };
         if (r.found_existing) {
             // Port already has sockets — just add the new handler to the fan-out list.
             try r.value_ptr.*.addHandler(handler);
@@ -1701,11 +1719,14 @@ pub const UdpTransport = struct {
         // New port: create the PortEntry and wire up sockets.
         const pe = try PortEntry.init(self.alloc);
         r.value_ptr.* = pe;
-        errdefer {
-            pe.unref();
-            _ = self.port_entries.remove(port);
-        }
+        errdefer pe.unref();
         try pe.addHandler(handler);
+
+        if (self.exact_listener) {
+            const wire = locator.toRtpsWire();
+            const fd = try bindUnicastSocket(wire.kind, wire.address, @intCast(port), .of(&self.config), false);
+            return self.addUnicastSocketFromFd(fd, wire.kind, wire.address, port, pe.asHandler());
+        }
 
         // If we pre-bound this port during autoAssignParticipantId, promote the
         // reservation socket to a wildcard receive socket. This holds the port
@@ -2314,10 +2335,14 @@ pub fn ipv6LoopbackAvailable() bool {
 }
 
 fn createUnicastSocket(addr_kind: i32, ip: [16]u8, port: u16, buffers: BufferSizes) !posix.socket_t {
+    return bindUnicastSocket(addr_kind, ip, port, buffers, true);
+}
+
+fn bindUnicastSocket(addr_kind: i32, ip: [16]u8, port: u16, buffers: BufferSizes, reuse: bool) !posix.socket_t {
     const family: u32 = if (addr_kind == LocatorKind.udp_v4) posix.AF.INET else posix.AF.INET6;
     const fd = try socketCreate(family, posix.SOCK.DGRAM);
     errdefer socketClose(fd);
-    try allowAddrReuse(fd);
+    if (reuse) try allowAddrReuse(fd);
     buffers.request(fd, port);
 
     if (addr_kind == LocatorKind.udp_v4) {

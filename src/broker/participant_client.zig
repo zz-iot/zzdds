@@ -939,7 +939,7 @@ pub const Client = struct {
 
 const loopback6: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 
-fn brokerLocator(address: config_mod.BrokerAddress) Locator {
+pub fn brokerLocator(address: config_mod.BrokerAddress) Locator {
     return switch (address.transport) {
         .udp => switch (address.ip) {
             .ip4 => |a| Locator.udp4(a.bytes, a.port),

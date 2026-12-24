@@ -68,7 +68,10 @@ Forward-looking only: known gaps, planned features, and open design questions.
   (`src/broker/client_admission.zig`), and broker-only discovery, whose own endpoints
   match with the broker out (`src/discovery/spdp.zig`), and topic and topic/partition
   candidate views, the broker sending each client only the endpoints that may match its
-  own (`src/broker/view_feed.zig`). This completes the first broker slice. Later: one
+  own (`src/broker/view_feed.zig`). The [standalone broker](discovery-broker.md)
+  serves one domain and tag on one listener. Next steps include automated
+  multi-process delivery and recovery tests, cross-host validation and release
+  packaging. Later: one
   topic index shared by every candidate view, rather than each session's own copy of
   the other origins' endpoints; a topic/partition view weighs each candidate against
   the session's own endpoints in turn.
@@ -76,6 +79,9 @@ Forward-looking only: known gaps, planned features, and open design questions.
   MANUAL_BY_PARTICIPANT (and idle best-effort AUTOMATIC) writers' liveliness is not
   asserted to readers here, nor ours to theirs; a later, shorter SPDP
   participant lease does not shorten an existing registration's origin lease.
+- **Broker freshness cost** — keep aggregate freshness. Once the standalone
+  broker is ready and zzest can measure broker-only and hybrid discovery,
+  [compare freshness with broker-authoritative expiry](design/concurrency-broker-status.md#deferred-investigation-broker-freshness).
 - **Path MTU discovery** — account for IP, UDP, RTPS and security overhead when
   selecting a fragment size. Keep the explicit `rtps.fragment_size` override.
   The UDP transport already limits datagrams to what its local socket can send.
@@ -276,10 +282,12 @@ Forward-looking only: known gaps, planned features, and open design questions.
   support for array subscripts. Cover missing members, invalid indices and
   short-circuit evaluation. An unknown field that reaches evaluation currently
   passes the sample through.
-- **Python payload ownership** — the Python bridge copies the payload into
-  one `bytes` object per batch. Before exposing borrowed storage, define what
-  happens if the callback retains it. See [filter field access](implementation_status.md#filter-field-access)
-  for the existing single-pass path and its limits.
+- **Python and Java payload copies** — the bridges copy the serialized sample
+  once per batch. Plan to avoid these copies through optional
+  [serialized DynamicData access](#serialized-dynamicdata-for-filtering).
+  Keep the [generated accessors](implementation_status.md#filter-field-access)
+  available. Python callbacks can retain their arguments, so they must never
+  receive a view that outlives its backing storage.
 
 ### Other DCPS gaps
 
@@ -592,6 +600,32 @@ Its Topic rules replace two of DDS 1.4's, which zzdds follows until then:
 - **Topics of one name**: a participant may have several, provided their types are subsets
   of one network topic and their QoS consistent (§7.6.4.1), and `lookup_topicdescription`
   takes an index (§7.6.4.2). zzdds refuses a name already taken.
+
+#### Serialized DynamicData for filtering
+
+Design DynamicData to support a read-only view over serialized CDR. For
+ContentFilteredTopic and QueryCondition, borrow the payload only during
+evaluation. Use DynamicType to extract selected fields in zzdds without
+copying the whole payload, materializing the sample, calling into Python or
+Java, or requiring users to compile native code for each IDL type.
+
+- Reuse [`CdrFieldGetter`](../src/dcps/filter.zig) and the existing expression
+  evaluator. Resolve names to members against the current type support,
+  invalidate cached mappings on replacement and preserve single-pass batch
+  extraction. Test both single-field and repeated-field expressions.
+- Allow type support to prefer either path. Use dynamic access only when
+  enabled at build time and runtime. Local metadata should suffice for
+  same-type samples with TypeLookup disabled. Keep generated extraction for
+  unavailable metadata, unsupported encodings or types, and bindings where
+  it performs better.
+- Check both paths against the same filters, including short-circuiting,
+  missing fields and malformed payloads. Treat decoding errors separately
+  from unavailable capabilities. For assignable writer and reader types,
+  verify that absent members and defaults agree with the reader's view.
+- Before choosing defaults, benchmark both paths by binding with small and
+  large skipped fields, matching samples and early rejections. Verify that
+  temporary storage for dynamic extraction stays independent of skipped
+  payload size and that field extraction makes no binding callbacks.
 
 ### Configurable allocation for embedded/real-time targets
 

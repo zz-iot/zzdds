@@ -152,6 +152,40 @@ startup readiness and recovery convergence, alongside bytes, CPU, peak memory, t
 count and configuration/hardware. For concurrency, report uncontended and overloaded
 latency, handoffs and queue depth. Do not replace measurements with asymptotic claims.
 
+## Deferred investigation: broker freshness
+
+Keep [ordered aggregate freshness](broker/protocol.md#ordered-aggregate-freshness)
+and the current expiry rules. Revisit this decision once a standalone broker
+can serve independent applications and zzest can measure discovery in both
+broker-only and hybrid (broker plus direct SPDP/SEDP) deployments.
+
+**Question.** How much do per-observer freshness queries, marker computation
+and client expiry tracking cost? Would making the broker authoritative for
+participant expiry materially improve discovery performance at an acceptable
+cost in stale matches?
+
+1. Measure the existing implementation first. Run the same workload in both
+   modes using the scale, transport and view matrix above. Separate steady
+   state from startup, churn and recovery. Attribute messages, bytes and CPU
+   to freshness queries and markers separately from origin lease renewal,
+   view updates and direct discovery. Report broker and client costs, peak
+   memory, match latency and time to converge on the expected associations.
+2. If those measurements justify a prototype, repeat the runs with the broker
+   tracking origin leases and sending withdrawals. Clients would trust a
+   synchronized view while the ordered STATE stream demonstrably progresses,
+   then retain entries for a bounded interval if synchronization is lost.
+   Include the cost of proving stream progress. A responsive CONTROL stream
+   alone cannot establish that discovery changes have arrived.
+3. In both modes, stop and restart the broker, stall STATE while CONTROL
+   remains responsive, and lose an origin just before a late joiner receives
+   its cached record. Change endpoint matching criteria or remove endpoints
+   during an outage. Measure unnecessary unmatches, how long stale matches
+   survive beyond the origin lease or withdrawal, and recovery time. In
+   hybrid mode distinguish matches sustained by independent SPDP/SEDP evidence.
+
+Weigh measured savings against stale membership and recovery behaviour before
+proposing a policy change. Application traffic cannot renew discovery evidence.
+
 ## Evidence
 
 [The evidence inventory](probes/README.md) records executed checks, counts, fixture sizes

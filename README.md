@@ -31,5 +31,6 @@ zig build test  # unit and integration tests
 See [`docs/overview.md`](docs/overview.md) for the full documentation index.
 
 Quick links:
+- [Standalone discovery broker](docs/discovery-broker.md)
 - [Architecture](docs/architecture.md) · [Implementation status](docs/implementation_status.md)
 - [Testing](docs/testing.md) · [Roadmap](docs/roadmap.md)

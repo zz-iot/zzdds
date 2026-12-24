@@ -10,6 +10,10 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-24
 
+- Build the [standalone discovery broker](docs/discovery-broker.md) with
+  `zig build broker`. It serves one domain and tag over a configured UDP or TCP
+  listener on IPv4 or IPv6.
+
 - Data-representation matching follows XTypes 1.3 §7.6.3.1.1.
   - A DataWriter offers the first entry of its `DATA_REPRESENTATION`, else of its
     Topic's, else XCDR1, and announces that alone. A default writer offers XCDR1, where

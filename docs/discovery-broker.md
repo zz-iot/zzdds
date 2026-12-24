@@ -1,0 +1,82 @@
+# Standalone discovery broker
+
+`zzdds-broker` distributes participant and endpoint discovery metadata. Matched
+peers exchange application data directly, so they still need a mutually
+reachable data transport. Use a trusted network. The broker protocol is
+provisional and provides no authenticated or encrypted discovery.
+
+## Run locally
+
+Build from the zzdds repository root with `zig build broker`. Save the following
+as `broker.toml` and start `zig-out/bin/zzdds-broker --config broker.toml`.
+
+```toml
+listen = "tcp://127.0.0.1:7500"
+domain_id = 0
+domain_tag = ""
+max_clients = 64
+```
+
+Only `listen` is required. The other values shown are defaults. Each process
+serves one domain ID and tag on one unicast address. Choose a local numeric
+IPv4 or bracketed IPv6 address and a nonzero port, e.g. `udp://[::1]:7500`.
+The listener binds that address specifically. Pick a port outside the ports
+used by your DDS participants. Use a reachable interface address for remote
+clients. Running separate processes at different addresses creates independent
+discovery stores, even when both have the same domain ID and tag.
+
+The broker logs its listener after binding. Use a client's discovery readiness
+to check admission and synchronization. Stop with Ctrl+C, SIGTERM on POSIX or
+Ctrl+Break on Windows. The broker stops receiving, releases sessions and logs
+the cumulative number of confirmed sessions, including reconnections. It
+doesn't persist the store or wait for clients to acknowledge shutdown.
+Invalid configuration exits with status 2 and a bind failure with status 1.
+
+## Connect applications
+
+For applications loading a **process** configuration, save this separately as
+`client.toml`. Both clients must use the broker's domain ID and tag.
+
+```toml
+[default_participant_config.discovery]
+kind = "DISCOVERY_BROKER"
+
+[default_participant_config.discovery.broker]
+addresses = ["tcp://127.0.0.1:7500"]
+startup = "BROKER_REQUIRE_READY"
+```
+
+For a participant configuration, omit the `default_participant_config.`
+prefix. To keep direct SPDP/SEDP discovery alongside the broker, change
+`kind` to `"DISCOVERY_SPDP"` and set `enabled = true` in the broker table.
+See [discovery configuration](architecture.md) for view and timing options.
+
+To try two separate processes, build the [Shape example](../examples/zig/shape)
+with `(cd examples/zig/shape && zig build)`. Run these commands from the
+repository root in separate terminals with the broker running.
+
+```sh
+examples/zig/shape/zig-out/bin/shape_main -S --config client.toml
+examples/zig/shape/zig-out/bin/shape_main -P --config client.toml
+```
+
+The subscriber should print BLUE Square samples. The broker carries discovery
+only. If the broker stops, clients retry admission. Remote associations survive
+while their freshness grants hold or another discovery source sustains them.
+The next session uploads a fresh inventory and synchronizes a new view.
+
+## First release limits
+
+- `max_clients` (1–65535) sizes each of the pending challenge, introduction
+  and registration tables at startup. It counts participant sessions, not
+  processes. It does not bound total memory or unauthenticated TCP connections.
+- The broker accepts up to 256 records per origin inventory, 32 KiB per record
+  and 1 MiB per inventory, subject to negotiated frame and client view limits.
+  Registration leases range from 1 to 30 seconds, capped at admission by the
+  advertised participant lease. A participant lease below 1 second is refused.
+- One listener keeps every registration in the same driver and store.
+  Multiple listeners sharing an authority, administrative inspection, bounded
+  session draining and SDK release packaging remain future work.
+- Broker-only peers currently lack direct WLP associations. Verify workloads
+  requiring remote TypeLookup separately. See the
+  [implementation status](implementation_status.md#discovery).
