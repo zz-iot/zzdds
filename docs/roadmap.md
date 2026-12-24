@@ -69,9 +69,9 @@ Forward-looking only: known gaps, planned features, and open design questions.
   match with the broker out (`src/discovery/spdp.zig`), and topic and topic/partition
   candidate views, the broker sending each client only the endpoints that may match its
   own (`src/broker/view_feed.zig`). The [standalone broker](discovery-broker.md)
-  serves one domain and tag on one listener. Next steps include automated
-  multi-process delivery and recovery tests, cross-host validation and release
-  packaging. Later: one
+  serves one domain and tag on one listener. [Process tests](testing.md#standalone-broker-processes)
+  cover broker-only delivery on loopback. Next steps include outage and recovery
+  tests, cross-host validation and release packaging. Later: one
   topic index shared by every candidate view, rather than each session's own copy of
   the other origins' endpoints; a topic/partition view weighs each candidate against
   the session's own endpoints in turn.

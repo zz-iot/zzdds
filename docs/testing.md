@@ -150,6 +150,26 @@ See `docs/design/testing-strategy.md` for the tier model, clock abstraction rati
 and notes on what we are *not* building (spec conformance harness, network simulation,
 formal verification).
 
+## Standalone broker processes
+
+Run the Linux CI scenario from the repository root on a POSIX host.
+
+```sh
+zig build broker
+(cd examples/zig/shape && zig build -Dlog-level=info)
+python3 integration-tests/interop/broker_process_test.py
+```
+
+Each case starts a [broker](discovery-broker.md) on loopback. A client with
+a different domain tag must fail the readiness check before creating a reader.
+Two independent Shape processes with the correct tag must then match and
+deliver a valid sample with peer discovery disabled. The test checks clean
+SIGINT shutdown and prints process logs on failure.
+
+The matrix varies the broker connection over UDP and TCP on IPv4 and IPv6.
+Hosts without IPv6 loopback report those cases as skipped. The Shape clients
+use the default direct data transport in all cases.
+
 ## Broker wire-format checks
 
 `zig build test-design-models` checks the discovery-broker schema's identifier registry,
