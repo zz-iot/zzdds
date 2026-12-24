@@ -553,7 +553,7 @@ pub const Gate = struct {
                 // Already installed endpoints may be waiting on a type.
                 // With unchanged locators there is no replay to retry them.
                 if (gained_server and self.type_lookup != null) {
-                    if (down.on_types_judged) |retry| retry(down.ctx, data.guid.prefix);
+                    if (down.on_type_server_available) |retry| retry(down.ctx, data.guid.prefix);
                 }
             },
             .uninstall => self.participantGone(down, data.guid),
@@ -754,7 +754,7 @@ const Harness = struct {
             .on_reader_discovered = onReader,
             .on_reader_lost = onReaderLost,
             .on_wlp_alive = onAlive,
-            .on_types_judged = onTypesJudged,
+            .on_type_server_available = onServerAvailable,
             .on_endpoint_dropped = onDropped,
         };
         self.up = self.gate.start(&self.down);
@@ -893,7 +893,7 @@ const Harness = struct {
     fn onReaderLost(ctx: *anyopaque, _: Guid) void {
         of(ctx).heard.readers_lost += 1;
     }
-    fn onTypesJudged(ctx: *anyopaque, _: GuidPrefix) void {
+    fn onServerAvailable(ctx: *anyopaque, _: GuidPrefix) void {
         of(ctx).heard.rejudged += 1;
     }
     fn onAlive(ctx: *anyopaque, _: GuidPrefix, _: u8) void {

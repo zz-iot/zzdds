@@ -481,6 +481,8 @@ pub const Callbacks = struct {
     /// A newly discovered remote endpoint was dropped by the discovery layer
     /// because `max_remote_endpoints` was reached.
     on_endpoint_dropped: ?*const fn (ctx: *anyopaque, guid: Guid, is_writer: bool) void = null,
+    /// A known participant now serves types. Retry its unresolved pairs.
+    on_type_server_available: ?*const fn (ctx: *anyopaque, prefix: GuidPrefix) void = null,
     /// XTypes: the types of endpoints of the participant `prefix` were
     /// judged (see `Discovery.typeJudgement`): their pairs that waited can
     /// be decided.
