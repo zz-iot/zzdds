@@ -1549,14 +1549,18 @@ test "an unresolved comparison can run when the peer starts serving types" {
     try testRegister(alloc, &p.reg_b, "T", &.{ long, long });
     const peer = testPeer(2, advertised_endpoints);
     p.a.unmatchWithdrawn(peer.guid.prefix, server_endpoints);
+    // The same question about a different peer stays unresolved.
+    const info = p.reg_b.typeInformation("T").?;
+    try testing.expectEqual(null, p.askOf(3, "T", true, info, .{}));
     p.want("T", true);
     _ = p.a.step(0);
-    try testing.expectEqualSlices(Judgement, &.{.unresolved}, p.a.judged.items);
+    try testing.expectEqualSlices(Judgement, &.{ .unresolved, .unresolved }, p.a.judged.items);
     TypeLookupEndpoints.onParticipantDiscovered(p.a, &peer);
+    try testing.expectEqual(@as(?Judgement, .unresolved), p.askOf(3, "T", true, info, .{}));
     p.want("T", true);
     p.exchange(0);
     _ = p.a.step(0);
-    try testing.expectEqualSlices(Judgement, &.{ .unresolved, .assignable }, p.a.judged.items);
+    try testing.expectEqualSlices(Judgement, &.{ .unresolved, .unresolved, .assignable }, p.a.judged.items);
 }
 
 test "a peer withdrawing only its client still answers an in-flight type request" {
