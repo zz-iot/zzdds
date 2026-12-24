@@ -11,9 +11,19 @@ surface; this README covers build/run and the Zig-specific bits.
 
 `dds_impl.zig` implements the small "dds" vendor-shim contract
 `shape_main.zig` expects (participant bootstrap, QoS status/listener glue,
-nil-handle checks), plus one addition: `configureFromFile`, below. CDR
+nil-handle checks), configuration loading and discovery reporting. CDR
 serialization/key-hashing is handled by the zidl-generated `shape_gen`
 module, built at `zig build` time from `idl/shape.idl`.
+
+## Discovery diagnostics
+
+Pass `--report-discovery` to print changes in broker readiness, session
+presence and the first endpoint's current and cumulative match counts.
+For example, `Discovery ready=false session=false matches=1 total=1`
+means the endpoint still has its first match without a broker session.
+The example polls once per read or write iteration. A rematch between
+polls increments the cumulative count. See the
+[broker restart tests](../../../docs/testing.md#standalone-broker-processes).
 
 ## Prerequisites
 

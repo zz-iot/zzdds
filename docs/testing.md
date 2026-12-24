@@ -160,7 +160,7 @@ zig build broker
 python3 integration-tests/interop/broker_process_test.py
 ```
 
-Each case starts a [broker](discovery-broker.md) on loopback. A client with
+Each initial delivery case starts a [broker](discovery-broker.md) on loopback. A client with
 a different domain tag must fail the readiness check before creating a reader.
 Two independent Shape processes with the correct tag must then match and
 deliver a valid sample with peer discovery disabled. The test checks clean
@@ -169,6 +169,23 @@ SIGINT shutdown and prints process logs on failure.
 The matrix varies the broker connection over UDP and TCP on IPv4 and IPv6.
 Hosts without IPv6 loopback report those cases as skipped. The Shape clients
 use the default direct data transport in all cases.
+
+The restart cases use IPv4 loopback with both broker transports. They stop
+the broker during active publication and start a fresh broker on the same
+address without restarting either Shape process. The publisher increments
+the shape size on every write. The subscriber must receive new values after
+shutdown and after recovery, so a queued sample cannot prove delivery.
+
+- **Broker only** — both clients must lose their sessions and unmatch after
+  freshness expires. The publisher keeps writing while unmatched. Both
+  endpoints must match a second time after the broker returns.
+- **Hybrid** — the clients also exchange direct unicast SPDP/SEDP using
+  participant IDs 0 and 1 on domain 57. Both must remain matched and deliver
+  new samples beyond a full participant lease with the broker down. The
+  cumulative match count must stay at one through reconnection.
+
+Run a single case by appending, for example,
+`BrokerProcesses.test_tcp_hybrid_continuity` to the Python command.
 
 ## Broker wire-format checks
 

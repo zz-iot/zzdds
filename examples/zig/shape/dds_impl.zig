@@ -26,6 +26,26 @@ pub const Participant = struct {
     }
 };
 
+/// Poll the public discovery and match statuses together for the Shape
+/// diagnostic output. The cumulative count exposes a rematch between polls.
+pub const DiscoveryReport = struct {
+    ready: bool,
+    session: bool,
+    current: i32,
+    total: i32,
+
+    pub fn read(dp: DDS.DomainParticipant, endpoint: anytype) !DiscoveryReport {
+        const participant = zzdds.asZzddsDomainParticipant(dp) orelse return error.NotZzdds;
+        var status: zzdds.ZZDDS.DiscoveryStatus = .{};
+        if (participant.get_discovery_status(&status) != DDS.RETCODE_OK) return error.DiscoveryStatusFailed;
+        const writer = @TypeOf(endpoint) == DDS.DataWriter;
+        var matched: if (writer) DDS.PublicationMatchedStatus else DDS.SubscriptionMatchedStatus = .{};
+        const rc = if (writer) endpoint.get_publication_matched_status(&matched) else endpoint.get_subscription_matched_status(&matched);
+        if (rc != DDS.RETCODE_OK) return error.MatchStatusFailed;
+        return .{ .ready = status.ready, .session = status.has_session, .current = matched.current_count, .total = matched.total_count };
+    }
+};
+
 /// Resolves `path` as a zzdds TOML config file and installs it as the
 /// process-wide config, entirely through `alloc` -- must be called before
 /// createParticipant() creates the first factory in this process (see

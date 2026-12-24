@@ -53,7 +53,7 @@ jobs:
         run: zig build test-design-models
 
   broker-processes:
-    name: Broker-only discovery / independent processes
+    name: Broker discovery and recovery / independent processes
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -65,7 +65,7 @@ jobs:
         run: |
           zig build broker
           (cd examples/zig/shape && zig build -Dlog-level=info)
-      - name: Match and exchange samples through broker-only discovery
+      - name: Check delivery, broker restart and hybrid discovery continuity
         run: python3 integration-tests/interop/broker_process_test.py
 
   # ── Unit tests: Linux x86_64 (gates the jobs below) ───────────────────────
@@ -155,18 +155,10 @@ jobs:
             os: windows-11-arm
 
     runs-on: ${{ matrix.os }}
-    # No platform here has ever legitimately taken more than ~8 minutes; a
-    # hang defaults to GitHub's 360-minute job cap otherwise, which is what
-    # let a stuck Windows run burn ~58 minutes before it got noticed and
-    # cancelled by hand. 20 minutes was generous headroom for the bare `zig
-    # build test` step alone; bumped to 40 now that this job also builds the
-    # DebugAllocator lane and C/C++/Java binding smoke tests -- starting
-    # budget, expected to need tuning down once real run times are observed.
-    # (macOS TSan was tried and deferred -- see docs/roadmap.md item 3 --
-    # so it's not a factor here.)
-    # `macos-15-intel` needs ~45 min on cold Zig rebuilds across debug,
-    # DebugAllocator, and all 4 language binding smoke tests.
-    timeout-minutes: 60
+    # Intel Mac cold builds reached the 60-minute cap during binding
+    # smoke tests or cache cleanup on #321 and #323. Keep the individual
+    # Zig test deadlines below unchanged.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 75 || 60 }}
 
     steps:
       - uses: actions/checkout@v7

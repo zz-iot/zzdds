@@ -86,6 +86,7 @@ const win_console = struct {
 // ── Options ───────────────────────────────────────────────────────────────────
 
 const Options = struct {
+    report_discovery: bool = false,
     publish: bool = false,
     subscribe: bool = false,
     domain_id: u32 = 0,
@@ -346,6 +347,13 @@ fn createExtraTopics(
     return et;
 }
 
+fn reportDiscovery(previous: *?dds.DiscoveryReport, dp: DDS.DomainParticipant, endpoint: anytype) !void {
+    const report = try dds.DiscoveryReport.read(dp, endpoint);
+    if (previous.*) |last| if (std.meta.eql(last, report)) return;
+    previous.* = report;
+    stdoutPrint("Discovery ready={} session={} matches={d} total={d}\n", .{ report.ready, report.session, report.current, report.total });
+}
+
 // ── Publisher ─────────────────────────────────────────────────────────────────
 
 fn runPublisher(
@@ -442,10 +450,12 @@ fn runPublisher(
     const sc: u32 = if (opts.coherent_sample_count > 0) opts.coherent_sample_count else 1;
     const use_coherent_gating = opts.coherent_access or opts.ordered_access;
 
+    var previous: ?dds.DiscoveryReport = null;
     var iteration: i64 = 0;
     while (!g_all_done.load(.acquire)) {
         if (opts.num_iterations >= 0 and iteration >= opts.num_iterations) break;
 
+        if (opts.report_discovery) try reportDiscovery(&previous, dp, dw_handles[0]);
         if (!printed_matched) {
             var pm_status: DDS.PublicationMatchedStatus = .{};
             _ = dw_handles[0].get_publication_matched_status(&pm_status);
@@ -651,10 +661,12 @@ fn runSubscriber(
     var ih_to_color = std.AutoHashMap(i32, ShapeColor).init(alloc);
     defer ih_to_color.deinit();
 
+    var previous: ?dds.DiscoveryReport = null;
     var iteration: i64 = 0;
     while (!g_all_done.load(.acquire)) {
         if (opts.num_iterations >= 0 and iteration >= opts.num_iterations) break;
 
+        if (opts.report_discovery) try reportDiscovery(&previous, dp, dr_handles[0]);
         // Begin access window for GROUP/TOPIC_PRESENTATION coherent or ordered access.
         if (use_access) {
             if (opts.coherent_access)
@@ -910,6 +922,8 @@ fn parseArgs(it: *std.process.Args.Iterator) !Options {
         } else if (std.mem.eql(u8, arg, "--periodic-announcement")) {
             const v = it.next() orelse return error.MissingValue;
             opts.periodic_announcement_ms = std.fmt.parseInt(u32, v, 10) catch 0;
+        } else if (std.mem.eql(u8, arg, "--report-discovery")) {
+            opts.report_discovery = true;
         } else if (std.mem.eql(u8, arg, "--config")) {
             opts.config_path = it.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, arg, "-Z") or std.mem.eql(u8, arg, "--datafrag-size")) {
@@ -976,6 +990,7 @@ fn parseArgs(it: *std.process.Args.Iterator) !Options {
                 \\                                (0 = use zzdds's own default)
                 \\  -Z, --datafrag-size <bytes>  DATA_FRAG fragment size in bytes, <= 65535
                 \\                                (0 = use zzdds's own default)
+                \\  --report-discovery  Print changes in broker status and first endpoint match counts
                 \\  --config <path>     Load a zzdds.toml-style config file as the process-wide
                 \\                      default participant config before creating the factory
                 \\                      (see zzdds-examples/config/ for example scenarios)
