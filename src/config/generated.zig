@@ -23,6 +23,8 @@ pub fn toRuntimeConfig(allocator: std.mem.Allocator, cfg: *const ext.DomainParti
     runtime.participant.name = try dupeString(allocator, cfg.participant.name);
     runtime.participant.lease_duration_ms = cfg.participant.lease_duration_ms;
     runtime.participant.announcement_period_ms = cfg.participant.announcement_period_ms;
+    runtime.participant.initial_burst_extra_count = cfg.participant.initial_burst_extra_count;
+    runtime.participant.initial_burst_period_ms = cfg.participant.initial_burst_period_ms;
     runtime.participant.guid_strategy = toGuidStrategy(cfg.participant.guid_strategy);
     runtime.transport.udp = try toUdpConfig(allocator, &cfg.transport.udp);
     runtime.transport.tcp.enabled = cfg.transport.tcp.enabled;
@@ -367,6 +369,8 @@ test "generated DomainParticipantConfig adapter maps overrides" {
     generated.domain.id = 42;
     generated.domain.tag = "production";
     generated.participant.guid_strategy = .GUID_HOST_BASED;
+    generated.participant.initial_burst_extra_count = 0;
+    generated.participant.initial_burst_period_ms = 50;
     generated.discovery.kind = .DISCOVERY_STATIC;
     generated.qos.reliability_kind = .RELIABLE_RELIABILITY_QOS;
     generated.qos.history_depth = 8;
@@ -376,6 +380,8 @@ test "generated DomainParticipantConfig adapter maps overrides" {
     try std.testing.expectEqual(@as(u32, 42), runtime.domain.id);
     try std.testing.expectEqualStrings("production", runtime.domain.tag);
     try std.testing.expectEqual(schema.GuidStrategy.host_based, runtime.participant.guid_strategy);
+    try std.testing.expectEqual(@as(u32, 0), runtime.participant.initial_burst_extra_count);
+    try std.testing.expectEqual(@as(u32, 50), runtime.participant.initial_burst_period_ms);
     try std.testing.expectEqual(schema.DiscoveryKind.static, runtime.discovery.kind);
     try std.testing.expectEqual(schema.ReliabilityKind.reliable, runtime.qos.reliability_kind);
     try std.testing.expectEqual(@as(i32, 8), runtime.qos.history_depth);

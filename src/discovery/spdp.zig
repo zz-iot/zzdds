@@ -180,6 +180,13 @@ pub const SpdpEndpoints = struct {
     unsupported_locator_kinds: std.AutoHashMap(i32, void),
 
     announcement_period_ms: u32,
+    initial_burst_extra_count: u32 = DEFAULT_INITIAL_BURST_EXTRA_COUNT,
+    initial_burst_period_ms: u32 = DEFAULT_INITIAL_BURST_PERIOD_MS,
+    /// Guarded by `mu`. Remaining extra startup resends before switching to the
+    /// steady-state / fast-announce periodic schedule.
+    startup_burst_remaining: u32 = 0,
+    /// Guarded by `mu`. Lightweight xorshift64 PRNG state for ±25% burst jitter.
+    jitter_state: u64 = 0,
 
     /// With a runtime (`attachRuntime`), received datagrams are queued for a
     /// runtime context, and announcements and lease checks are timers in a
@@ -298,6 +305,18 @@ pub const SpdpEndpoints = struct {
             .data_reachable = null,
         };
         return self;
+    }
+
+    pub const DEFAULT_INITIAL_BURST_EXTRA_COUNT: u32 = 2;
+    pub const DEFAULT_INITIAL_BURST_PERIOD_MS: u32 = 100;
+
+    /// Configure the extra startup SPDP announcement burst (must be called before `start`).
+    /// `extra_count = 0` disables the startup burst.
+    pub fn setInitialBurst(self: *Self, extra_count: u32, period_ms: u32) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.initial_burst_extra_count = extra_count;
+        self.initial_burst_period_ms = period_ms;
     }
 
     pub fn deinit(self: *Self) void {
@@ -581,6 +600,8 @@ pub const SpdpEndpoints = struct {
             self.mu.lock();
             defer self.mu.unlock();
             self.last_announce_ns = rt.clock.nowNs();
+            self.startup_burst_remaining = self.initial_burst_extra_count;
+            self.jitter_state = seedJitter(local.guid.prefix.bytes, self.last_announce_ns);
             if (!self.timers_stopping) _ = rt.armTimer(&self.announce_timer, self.nextAnnounceNs(self.last_announce_ns));
         };
     }
@@ -607,6 +628,18 @@ pub const SpdpEndpoints = struct {
         self.announce_mu.lock();
         defer self.announce_mu.unlock();
         self.writeAnnouncementLocked();
+    }
+
+    /// Resends the currently cached SPDP announcement without advancing the
+    /// writer sequence number. Used by the startup burst so peers that missed
+    /// the first datagram discover immediately, while peers that already
+    /// received it see `same_sn` (leaving their observed interval EMA and
+    /// liveness-probe trigger untouched).
+    fn resendCurrentAnnouncement(self: *Self) void {
+        self.mu.lock();
+        const w_opt = self.writer;
+        self.mu.unlock();
+        if (w_opt) |w| w.sendAll();
     }
 
     /// Writes `local_payload` with a fresh sequence number, and sends it.
@@ -1165,20 +1198,64 @@ pub const SpdpEndpoints = struct {
 
     // ── Timer thread ──────────────────────────────────────────────────────────
 
-    /// When the announcement after one sent at `last_ns` is due: half a
-    /// period later while announcing fast, else a whole one. At least 1 ms
-    /// later, so a zero period cannot spin.
+    /// When the announcement after one sent at `last_ns` is due: during the
+    /// startup burst, `initial_burst_period_ms` with ±25% jitter (capped at
+    /// `announcement_period_ms`); otherwise half a period while announcing fast,
+    /// else a whole one. Always at least 1 ms later so a zero period cannot spin.
+    /// Caller holds `mu`.
     fn nextAnnounceNs(self: *Self, last_ns: i64) i64 {
+        if (self.startup_burst_remaining > 0) {
+            const capped_ms = if (self.announcement_period_ms > 0)
+                @min(self.initial_burst_period_ms, self.announcement_period_ms)
+            else
+                self.initial_burst_period_ms;
+            const base_ns = @max(@as(i64, capped_ms), 1) * std.time.ns_per_ms;
+            const permille: i64 = @intCast(750 + (nextRandU64(&self.jitter_state) % 501)); // [750, 1250]
+            const jittered_ns = @divTrunc(base_ns * permille, 1000);
+            return last_ns + @max(jittered_ns, std.time.ns_per_ms);
+        }
         const half_ns = @divTrunc(@as(i64, self.announcement_period_ms), 2) * std.time.ns_per_ms;
         const fast = last_ns + half_ns < self.fast_announce_until_ns.load(.acquire);
         const period_ns = if (fast) half_ns else @as(i64, self.announcement_period_ms) * std.time.ns_per_ms;
         return last_ns + @max(period_ns, std.time.ns_per_ms);
     }
 
+    fn seedJitter(prefix: [12]u8, now_ns: i64) u64 {
+        var h: u64 = 0xcbf29ce484222325 ^ @as(u64, @bitCast(now_ns));
+        for (prefix) |b| {
+            h ^= b;
+            h *%= 0x100000001b3;
+        }
+        return if (h == 0) 0x9e3779b97f4a7c15 else h;
+    }
+
+    fn nextRandU64(state: *u64) u64 {
+        var x = state.*;
+        if (x == 0) x = 0x9e3779b97f4a7c15;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        state.* = x;
+        return x;
+    }
+
     /// Announces again, and re-arms itself for the next announcement.
     fn onAnnounceTimer(t: *runtime_mod.Timer, turn: *runtime_mod.Turn) void {
         const self: *Self = @fieldParentPtr("announce_timer", t);
-        self.reannounce();
+        const is_burst = blk: {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (self.startup_burst_remaining > 0) {
+                self.startup_burst_remaining -= 1;
+                break :blk true;
+            }
+            break :blk false;
+        };
+        if (is_burst) {
+            self.resendCurrentAnnouncement();
+        } else {
+            self.reannounce();
+        }
         self.mu.lock();
         defer self.mu.unlock();
         self.last_announce_ns = turn.now_ns;
@@ -1937,4 +2014,58 @@ test "a participant's locators of zzdds's vendor-specific kinds are its transpor
         try std.testing.expect(got == .custom);
         try std.testing.expectEqual(sent.toRtpsWire(), got.toRtpsWire());
     }
+}
+
+test "SPDP startup burst schedules jittered intervals, resends same SN, and disables at count=0" {
+    const alloc = std.testing.allocator;
+    const mock = @import("../transport/mock.zig");
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt = try mock.MockTransport.init(alloc, net, &.{});
+    defer mt.deinit();
+
+    // 1. Default burst (count=2, period=100ms) schedules ±25% jittered intervals
+    //    in [75ms, 125ms], then falls back to announcement_period_ms (3000ms).
+    const spdp = try SpdpEndpoints.init(alloc, mt.transport(), 0, 3_000);
+    defer spdp.deinit();
+    try std.testing.expectEqual(@as(u32, 2), spdp.initial_burst_extra_count);
+    try std.testing.expectEqual(@as(u32, 100), spdp.initial_burst_period_ms);
+
+    spdp.mu.lock();
+    spdp.startup_burst_remaining = spdp.initial_burst_extra_count;
+    spdp.jitter_state = SpdpEndpoints.seedJitter(@splat(0x42), 1_000_000);
+    const t0: i64 = 10 * std.time.ns_per_s;
+    const t1 = spdp.nextAnnounceNs(t0);
+    try std.testing.expect(t1 - t0 >= 75 * std.time.ns_per_ms);
+    try std.testing.expect(t1 - t0 <= 125 * std.time.ns_per_ms);
+
+    spdp.startup_burst_remaining = 1;
+    const t2 = spdp.nextAnnounceNs(t1);
+    try std.testing.expect(t2 - t1 >= 75 * std.time.ns_per_ms);
+    try std.testing.expect(t2 - t1 <= 125 * std.time.ns_per_ms);
+
+    spdp.startup_burst_remaining = 0;
+    const t3 = spdp.nextAnnounceNs(t2);
+    try std.testing.expectEqual(3_000 * std.time.ns_per_ms, t3 - t2);
+    spdp.mu.unlock();
+
+    // 2. count=0 disables the startup burst completely.
+    spdp.setInitialBurst(0, 100);
+    spdp.mu.lock();
+    spdp.startup_burst_remaining = spdp.initial_burst_extra_count;
+    const t_disabled = spdp.nextAnnounceNs(t0);
+    spdp.mu.unlock();
+    try std.testing.expectEqual(3_000 * std.time.ns_per_ms, t_disabled - t0);
+
+    // 3. Burst period is capped at announcement_period_ms and floored at 1ms.
+    const spdp_short = try SpdpEndpoints.init(alloc, mt.transport(), 0, 40);
+    defer spdp_short.deinit();
+    spdp_short.setInitialBurst(1, 200);
+    spdp_short.mu.lock();
+    spdp_short.startup_burst_remaining = 1;
+    spdp_short.jitter_state = SpdpEndpoints.seedJitter(@splat(0x77), 0);
+    const dt_capped = spdp_short.nextAnnounceNs(t0) - t0;
+    spdp_short.mu.unlock();
+    try std.testing.expect(dt_capped >= 30 * std.time.ns_per_ms);
+    try std.testing.expect(dt_capped <= 50 * std.time.ns_per_ms);
 }

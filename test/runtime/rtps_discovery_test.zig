@@ -377,6 +377,7 @@ test "SPDP announces once a period on the runtime clock, and every half period w
     var p: Pair = undefined;
     try p.init(1_000);
     defer p.deinit();
+    p.a.disc.setInitialBurst(0, 100);
     try p.a.create(&p.runtime, 10_000);
 
     // Alone: the announcement at start, then one each period.
@@ -399,6 +400,39 @@ test "SPDP announces once a period on the runtime clock, and every half period w
     const after = p.a.gate.announcements;
     try p.driveTo(fast_from + 6 * SEC);
     try testing.expectEqual(after + 4, p.a.gate.announcements);
+}
+
+test "SPDP startup burst sends extra jittered resends on the runtime clock without distorting peer EMA" {
+    const prev = quietLogs();
+    defer std.testing.log_level = prev;
+    var p: Pair = undefined;
+    try p.init(1_000);
+    defer p.deinit();
+
+    // Default initial_burst_extra_count = 2, initial_burst_period_ms = 100 (±25% jitter):
+    // 1 initial announcement at t=0, 2 extra resends within 300ms, then 1 per second.
+    try p.a.create(&p.runtime, 10_000);
+    const start = p.now();
+    try testing.expectEqual(@as(u32, 1), p.a.gate.announcements);
+    try p.driveTo(start + 350 * MS);
+    try testing.expectEqual(@as(u32, 3), p.a.gate.announcements);
+    try p.driveTo(start + 10 * SEC + 500 * MS);
+    try testing.expectEqual(@as(u32, 13), p.a.gate.announcements);
+
+    // A peer that hears all 3 startup copies (same SN) must not seed a ~100ms
+    // observed_interval_ns that would trigger premature liveness probes.
+    try p.b.create(&p.runtime, 10_000);
+    p.release();
+    const t_join = p.now();
+    try testing.expect(try p.driveUntil(t_join + 500 * MS, &p, Pair.bothDiscovered));
+    try p.driveTo(t_join + 400 * MS);
+    p.a.disc.spdp.mu.lock();
+    defer p.a.disc.spdp.mu.unlock();
+    var it = p.a.disc.spdp.known.valueIterator();
+    if (it.next()) |kp| {
+        try testing.expect(!kp.probe_active);
+        try testing.expectEqual(@as(i64, 0), kp.observed_interval_ns);
+    }
 }
 
 test "a participant that falls silent is lost when its lease expires, on the runtime clock" {

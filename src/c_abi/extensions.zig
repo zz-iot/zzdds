@@ -426,6 +426,10 @@ const ParticipantStack = struct {
             config.participant.announcement_period_ms,
         );
         errdefer discovery.deinit();
+        discovery.setInitialBurst(
+            config.participant.initial_burst_extra_count,
+            config.participant.initial_burst_period_ms,
+        );
 
         const factory = try DomainParticipantFactoryImpl.init(
             alloc,
