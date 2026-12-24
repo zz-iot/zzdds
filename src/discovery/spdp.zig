@@ -196,8 +196,10 @@ pub const SpdpEndpoints = struct {
     rx: QueuedReceive = undefined,
     announce_timer: runtime_mod.Timer = undefined,
     lease_timer: runtime_mod.Timer = undefined,
-    /// Guarded by `mu`. When the last periodic announcement went out.
+    /// Guarded by `mu`. When the last announcement (regular or startup burst) went out.
     last_announce_ns: i64 = 0,
+    /// Guarded by `mu`. When the last fresh-SN regular announcement went out.
+    last_regular_announce_ns: i64 = 0,
     /// Guarded by `mu`. Set by `stop`, after which nothing re-arms.
     timers_stopping: bool = false,
 
@@ -600,6 +602,7 @@ pub const SpdpEndpoints = struct {
             self.mu.lock();
             defer self.mu.unlock();
             self.last_announce_ns = rt.clock.nowNs();
+            self.last_regular_announce_ns = self.last_announce_ns;
             self.startup_burst_remaining = self.initial_burst_extra_count;
             self.jitter_state = seedJitter(local.guid.prefix.bytes, self.last_announce_ns);
             if (!self.timers_stopping) _ = rt.armTimer(&self.announce_timer, self.nextAnnounceNs(self.last_announce_ns));
@@ -1198,26 +1201,34 @@ pub const SpdpEndpoints = struct {
 
     // ── Timer thread ──────────────────────────────────────────────────────────
 
+    /// When the next fresh-SN regular announcement after `last_regular_ns` is due:
+    /// half a period while announcing fast, else a whole period (floored at 1 ms).
+    fn nextRegularAnnounceNs(self: *Self, last_regular_ns: i64) i64 {
+        const half_ns = @divTrunc(@as(i64, self.announcement_period_ms), 2) * std.time.ns_per_ms;
+        const fast = last_regular_ns + half_ns < self.fast_announce_until_ns.load(.acquire);
+        const period_ns = if (fast) half_ns else @as(i64, self.announcement_period_ms) * std.time.ns_per_ms;
+        return last_regular_ns + @max(period_ns, std.time.ns_per_ms);
+    }
+
     /// When the announcement after one sent at `last_ns` is due: during the
-    /// startup burst, `initial_burst_period_ms` with ±25% jitter (capped at
-    /// `announcement_period_ms`); otherwise half a period while announcing fast,
-    /// else a whole one. Always at least 1 ms later so a zero period cannot spin.
+    /// startup burst, `initial_burst_period_ms` with ±25% jitter clamped to
+    /// `[1 ms, announcement_period_ms]` and never later than the next regular
+    /// fresh-SN announcement; otherwise the regular schedule.
     /// Caller holds `mu`.
     fn nextAnnounceNs(self: *Self, last_ns: i64) i64 {
+        const regular_due = self.nextRegularAnnounceNs(if (self.last_regular_announce_ns != 0) self.last_regular_announce_ns else last_ns);
         if (self.startup_burst_remaining > 0) {
-            const capped_ms = if (self.announcement_period_ms > 0)
-                @min(self.initial_burst_period_ms, self.announcement_period_ms)
+            const cap_ns = if (self.announcement_period_ms > 0)
+                @max(@as(i64, self.announcement_period_ms) * std.time.ns_per_ms, std.time.ns_per_ms)
             else
-                self.initial_burst_period_ms;
-            const base_ns = @max(@as(i64, capped_ms), 1) * std.time.ns_per_ms;
+                std.math.maxInt(i64);
+            const base_ns = @min(@max(@as(i64, self.initial_burst_period_ms), 1) * std.time.ns_per_ms, cap_ns);
             const permille: i64 = @intCast(750 + (nextRandU64(&self.jitter_state) % 501)); // [750, 1250]
             const jittered_ns = @divTrunc(base_ns * permille, 1000);
-            return last_ns + @max(jittered_ns, std.time.ns_per_ms);
+            const burst_due = last_ns + @min(@max(jittered_ns, std.time.ns_per_ms), cap_ns);
+            return @min(burst_due, regular_due);
         }
-        const half_ns = @divTrunc(@as(i64, self.announcement_period_ms), 2) * std.time.ns_per_ms;
-        const fast = last_ns + half_ns < self.fast_announce_until_ns.load(.acquire);
-        const period_ns = if (fast) half_ns else @as(i64, self.announcement_period_ms) * std.time.ns_per_ms;
-        return last_ns + @max(period_ns, std.time.ns_per_ms);
+        return regular_due;
     }
 
     fn seedJitter(prefix: [12]u8, now_ns: i64) u64 {
@@ -1245,6 +1256,12 @@ pub const SpdpEndpoints = struct {
         const is_burst = blk: {
             self.mu.lock();
             defer self.mu.unlock();
+            const regular_due = self.nextRegularAnnounceNs(self.last_regular_announce_ns);
+            if (turn.now_ns >= regular_due) {
+                // Regular fresh-SN announcement takes precedence so a long
+                // startup burst can never postpone lease/EMA refreshes.
+                break :blk false;
+            }
             if (self.startup_burst_remaining > 0) {
                 self.startup_burst_remaining -= 1;
                 break :blk true;
@@ -1259,6 +1276,7 @@ pub const SpdpEndpoints = struct {
         self.mu.lock();
         defer self.mu.unlock();
         self.last_announce_ns = turn.now_ns;
+        if (!is_burst) self.last_regular_announce_ns = turn.now_ns;
         if (!self.timers_stopping) _ = self.runtime.?.armTimer(&self.announce_timer, self.nextAnnounceNs(turn.now_ns));
     }
 
@@ -2057,15 +2075,26 @@ test "SPDP startup burst schedules jittered intervals, resends same SN, and disa
     spdp.mu.unlock();
     try std.testing.expectEqual(3_000 * std.time.ns_per_ms, t_disabled - t0);
 
-    // 3. Burst period is capped at announcement_period_ms and floored at 1ms.
+    // 3. Burst period is clamped to announcement_period_ms even after +25% jitter.
     const spdp_short = try SpdpEndpoints.init(alloc, mt.transport(), 0, 40);
     defer spdp_short.deinit();
     spdp_short.setInitialBurst(1, 200);
     spdp_short.mu.lock();
+    spdp_short.last_regular_announce_ns = t0;
     spdp_short.startup_burst_remaining = 1;
     spdp_short.jitter_state = SpdpEndpoints.seedJitter(@splat(0x77), 0);
     const dt_capped = spdp_short.nextAnnounceNs(t0) - t0;
     spdp_short.mu.unlock();
     try std.testing.expect(dt_capped >= 30 * std.time.ns_per_ms);
-    try std.testing.expect(dt_capped <= 50 * std.time.ns_per_ms);
+    try std.testing.expect(dt_capped <= 40 * std.time.ns_per_ms);
+
+    // 4. Long burst cannot postpone the next regular fresh-SN announcement.
+    spdp.setInitialBurst(10, 1_000);
+    spdp.mu.lock();
+    spdp.last_regular_announce_ns = t0;
+    spdp.startup_burst_remaining = 10;
+    const near_regular = t0 + 2_700 * std.time.ns_per_ms;
+    const due = spdp.nextAnnounceNs(near_regular);
+    spdp.mu.unlock();
+    try std.testing.expectEqual(t0 + 3_000 * std.time.ns_per_ms, due);
 }
