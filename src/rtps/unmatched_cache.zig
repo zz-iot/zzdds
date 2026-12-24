@@ -52,7 +52,7 @@ pub const Limits = struct {
 
 /// Computes a sample's key hash from its serialized payload: what a reader
 /// uses for a held sample that arrived without PID_KEY_HASH.
-pub const KeyHashFn = *const fn (ctx: *anyopaque, payload: []const u8) [16]u8;
+pub const KeyHashFn = reassembly_mod.KeyHashFn;
 
 /// A newly matched writer's held data, for one reader: passed with the
 /// match (protocol.MatchedWriterInfo.prematch) for the reader to collect
@@ -210,8 +210,7 @@ pub const UnmatchedCache = struct {
     /// Adds `df` to `w.partials[idx]`, which becomes a sample once complete.
     fn receiveFragLocked(self: *Self, writer: Guid, w: *Writer, idx: usize, df: msg.submessage.DataFragSubmessage, source_timestamp: time_mod.RtpsTimestamp) void {
         const p = &w.partials.items[idx];
-        p.entry.captureFirst(df, source_timestamp);
-        p.entry.receiveFrag(df);
+        p.entry.receiveFrag(df, source_timestamp);
         if (!p.entry.isComplete()) return;
 
         var done = w.partials.orderedRemove(idx);
@@ -224,9 +223,8 @@ pub const UnmatchedCache = struct {
         };
         self.appendSampleLocked(w, .{
             .change = done.entry.change(writer, done.sn, assembled),
-            // A reassembled sample's key hash is fragment 1's PID_KEY_HASH or
-            // zero, as for one reassembled after the match.
-            .has_key_hash = true,
+            // Without PID_KEY_HASH, the reader's hashes it (Prematch.collect).
+            .has_key_hash = done.entry.has_key_hash,
             .target = done.target,
             .expires_ns = done.expires_ns,
         });

@@ -10,6 +10,12 @@ const time_mod = @import("../util/time.zig");
 const SequenceNumber = sn_mod.SequenceNumber;
 const ChangeKind = history_mod.ChangeKind;
 
+/// Whether a DATA or DATA_FRAG's inline QoS carries a PID_KEY_HASH.
+fn hasKeyHash(inline_qos: ?msg.submessage.InlineQos) bool {
+    const kh = (inline_qos orelse return false).get(.key_hash) orelse return false;
+    return kh.len == 16;
+}
+
 /// The PID_KEY_HASH of a DATA or DATA_FRAG's inline QoS, or all zeroes when
 /// it carries none.
 pub fn keyHashFromInlineQos(inline_qos: ?msg.submessage.InlineQos) [16]u8 {
@@ -20,6 +26,26 @@ pub fn keyHashFromInlineQos(inline_qos: ?msg.submessage.InlineQos) [16]u8 {
     }
     return std.mem.zeroes([16]u8);
 }
+
+/// Hashes a change's payload into its key hash.
+pub const KeyHashFn = *const fn (ctx: *anyopaque, payload: []const u8) [16]u8;
+
+/// A reader's key-hash functions, for a change that arrived without
+/// PID_KEY_HASH: `alive` hashes a complete sample, and `key_only` the
+/// key-only payload of a dispose or unregister. Without one, the key hash
+/// stays zero.
+pub const KeyHashers = struct {
+    ctx: *anyopaque = undefined,
+    alive: ?KeyHashFn = null,
+    key_only: ?KeyHashFn = null,
+
+    /// The key hash of a `kind` change carrying `payload`, or null with no
+    /// function for it.
+    pub fn hash(self: KeyHashers, kind: ChangeKind, payload: []const u8) ?[16]u8 {
+        const f = (if (kind == .alive) self.alive else self.key_only) orelse return null;
+        return f(self.ctx, payload);
+    }
+};
 
 /// The change kind a DATA or DATA_FRAG's PID_STATUS_INFO says, or alive when
 /// it carries none.
@@ -82,9 +108,12 @@ pub const ReassemblyEntry = struct {
     /// MD5 key hash from PID_KEY_HASH inline QoS: fragment 1's, else that of
     /// the first fragment to arrive, else zero.
     key_hash: [16]u8,
+    /// Whether a fragment carried PID_KEY_HASH: without one, the reader
+    /// hashes the completed payload (KeyHashers).
+    has_key_hash: bool,
     /// The inline QoS below only fragment 1 carries (RTPS 2.5 §8.7.6,
     /// §9.6.3). Fragments can arrive in any order, so it is captured
-    /// whenever fragment 1 does. Its PID_STATUS_INFO: a dispose or unregister
+    /// when fragment 1's bytes are first taken. Its PID_STATUS_INFO: a dispose or unregister
     /// past a fragment is reassembled too.
     kind: ChangeKind = .alive,
     /// Its PID_LIFESPAN, in nanoseconds (lifespanFromInlineQos).
@@ -114,6 +143,7 @@ pub const ReassemblyEntry = struct {
             .received = try std.DynamicBitSet.initEmpty(alloc, total_frags),
             .source_timestamp = source_timestamp,
             .key_hash = keyHashFromInlineQos(df.inline_qos),
+            .has_key_hash = hasKeyHash(df.inline_qos),
         };
     }
 
@@ -153,16 +183,16 @@ pub const ReassemblyEntry = struct {
         };
     }
 
-    /// Record fragment 1's source timestamp and inline QoS, if `df` carries
-    /// fragment 1.
-    pub fn captureFirst(self: *ReassemblyEntry, df: msg.submessage.DataFragSubmessage, source_timestamp: time_mod.RtpsTimestamp) void {
-        if (df.fragment_starting_num != 1) return;
+    /// Record fragment 1's source timestamp and inline QoS from `df`, which
+    /// carries it.
+    fn captureFirst(self: *ReassemblyEntry, df: msg.submessage.DataFragSubmessage, source_timestamp: time_mod.RtpsTimestamp) void {
         self.source_timestamp = source_timestamp;
         const iq = df.inline_qos orelse return;
         const le = df.isLittleEndian();
-        if (iq.get(.key_hash)) |kh| if (kh.len == 16) {
-            self.key_hash = kh[0..16].*;
-        };
+        if (hasKeyHash(iq)) {
+            self.key_hash = keyHashFromInlineQos(iq);
+            self.has_key_hash = true;
+        }
         self.kind = changeKindFromInlineQos(iq);
         self.inline_lifespan_ns = lifespanFromInlineQos(iq, le);
         // Non-positive PID_COHERENT_SET values (SEQUENCENUMBER_UNKNOWN) mark
@@ -176,12 +206,15 @@ pub const ReassemblyEntry = struct {
         }
     }
 
-    /// Copy fragment bytes into the buffer and mark received.
+    /// Copy fragment bytes into the buffer and mark received. Fragment 1,
+    /// the first time its bytes are taken, also gives the sample its
+    /// `source_timestamp` and inline QoS (captureFirst): a repair, sent
+    /// without INFO_TS, changes neither.
     /// Handles fragments_in_submessage > 1 (multiple fragments per DATA_FRAG).
     /// A fragment laid out otherwise than the sample's first is dropped: a
     /// writer whose path to the reader changed mid-sample resends it at the
     /// new path's fragment size, and its pieces don't fit this one.
-    pub fn receiveFrag(self: *ReassemblyEntry, df: msg.submessage.DataFragSubmessage) void {
+    pub fn receiveFrag(self: *ReassemblyEntry, df: msg.submessage.DataFragSubmessage, source_timestamp: time_mod.RtpsTimestamp) void {
         if (df.fragment_size != self.fragment_size or df.data_size != self.data_size) return;
         // Fragment numbers start at 1 (RTPS 2.5 §8.3.7.3); a peer may
         // declare any, so 0 and those past the last are dropped, and the
@@ -208,6 +241,7 @@ pub const ReassemblyEntry = struct {
             if (src_offset + frag_len > payload.len) break;
             @memcpy(self.data[data_offset..][0..frag_len], payload[src_offset..][0..frag_len]);
             self.received.set(frag_idx);
+            if (frag_idx == 0) self.captureFirst(df, source_timestamp);
         }
     }
 };
@@ -232,12 +266,12 @@ test "fragment numbers a peer declares are bounded: none is 0 or past the last" 
     for ([_]u32{ 0, 3, std.math.maxInt(u32) }) |num| {
         df.fragment_starting_num = num;
         df.fragments_in_submessage = std.math.maxInt(u16);
-        entry.receiveFrag(df);
+        entry.receiveFrag(df, std.mem.zeroes(time_mod.RtpsTimestamp));
         try std.testing.expectEqual(@as(usize, 0), entry.received.count());
     }
     // The last fragment, claiming more after it.
     df.fragment_starting_num = 2;
-    entry.receiveFrag(df);
+    entry.receiveFrag(df, std.mem.zeroes(time_mod.RtpsTimestamp));
     try std.testing.expectEqual(@as(usize, 1), entry.received.count());
     try std.testing.expect(entry.received.isSet(1));
 }

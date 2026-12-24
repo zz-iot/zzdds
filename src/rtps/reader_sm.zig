@@ -42,6 +42,7 @@ pub const RtpsTimestamp = time_mod.RtpsTimestamp;
 pub const Transport = iface.Transport;
 pub const Locator = iface.Locator;
 pub const ReassemblyEntry = reassembly_mod.ReassemblyEntry;
+pub const KeyHashers = reassembly_mod.KeyHashers;
 pub const ReassemblyLimits = reassembly_mod.Limits;
 
 /// What a reliable reader holds per writer, received out of order and
@@ -763,6 +764,12 @@ pub const StatefulReader = struct {
     /// reassembly buffer; delivers the complete change once all fragments arrive.
     /// Fragments from a writer not yet matched are ignored, as in handleData.
     pub fn handleDataFrag(self: *Self, writer_guid: Guid, source_timestamp: time_mod.RtpsTimestamp, df: msg.submessage.DataFragSubmessage) !void {
+        return self.handleDataFragHashed(writer_guid, source_timestamp, df, .{});
+    }
+
+    /// handleDataFrag, with the key hash of a sample no fragment of which
+    /// carries PID_KEY_HASH computed by `hashers`, as a DATA's is.
+    pub fn handleDataFragHashed(self: *Self, writer_guid: Guid, source_timestamp: time_mod.RtpsTimestamp, df: msg.submessage.DataFragSubmessage, hashers: KeyHashers) !void {
         self.mu.lock();
         // As in handleGap.
         var samples_lost: i32 = 0;
@@ -808,8 +815,7 @@ pub const StatefulReader = struct {
         }
 
         const entry = wp.?.reassembly.getPtr(sn).?;
-        entry.captureFirst(df, source_timestamp);
-        entry.receiveFrag(df);
+        entry.receiveFrag(df, source_timestamp);
 
         if (!entry.isComplete()) return;
 
@@ -819,7 +825,10 @@ pub const StatefulReader = struct {
         // buffer, and a keeper copies it.
         const assembled = PayloadRef.adopt(self.alloc, entry.data, .@"1", entry.data.len) catch
             PayloadRef.borrowed(entry.data);
-        const change = entry.change(writer_guid, sn, assembled);
+        var change = entry.change(writer_guid, sn, assembled);
+        if (!entry.has_key_hash) if (hashers.hash(change.kind, change.data)) |kh| {
+            change.key_hash = kh;
+        };
         // Retire the completed buffer even when validation/admission fails. A
         // retransmission may rebuild it; no stale completed buffer pins memory.
         defer {
@@ -2349,11 +2358,41 @@ test "StatefulReader DATA_FRAG: source_timestamp and key_hash preserved through 
     try testing.expectEqual(expected_kh, ctx.kh);
 }
 
-/// Delivers one fragmented sample to `reader`, fragment 2 first, with
-/// fragment 1 carrying `kind`'s PID_STATUS_INFO, a key hash, a lifespan and
-/// its INFO_TS: matched, or held from before the match and then matched.
-/// Returns what the reader delivered.
-fn reassembleOutOfOrder(kind: ChangeKind, held_first: bool) !CacheChange {
+/// How reassembleOutOfOrder sends a fragmented sample.
+const FragCase = struct {
+    kind: ChangeKind,
+    /// Held from before the match, then matched; else matched first.
+    held_first: bool,
+    /// Fragment 1 carries PID_KEY_HASH; else the reader's key-hash
+    /// functions hash the payload.
+    with_key_hash: bool = true,
+    /// Fragment 1 arrives again, as a repair without INFO_TS or inline QoS,
+    /// before fragment 2.
+    repaired: bool = false,
+};
+
+const test_inline_kh = [16]u8{ 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF };
+
+/// The hashes test key-hash functions give: one for a complete sample, one
+/// for a key-only payload.
+const TestHashers = struct {
+    var unused: u8 = 0;
+    const alive_kh: [16]u8 = @splat(0xA1);
+    const key_only_kh: [16]u8 = @splat(0xB2);
+    fn alive(_: *anyopaque, _: []const u8) [16]u8 {
+        return alive_kh;
+    }
+    fn keyOnly(_: *anyopaque, _: []const u8) [16]u8 {
+        return key_only_kh;
+    }
+    const hashers: KeyHashers = .{ .ctx = &unused, .alive = alive, .key_only = keyOnly };
+};
+
+/// Delivers one fragmented sample to a reader as `case` says, fragment 2
+/// first or last, with fragment 1 carrying `case.kind`'s PID_STATUS_INFO,
+/// a lifespan and its INFO_TS. Returns what the reader delivered, after
+/// checking its timestamp and lifespan are fragment 1's.
+fn reassembleOutOfOrder(case: FragCase) !CacheChange {
     var null_ctx: TestNullCtx = .{};
     const null_transport = Transport{ .ctx = &null_ctx, .vtable = &test_null_vtable };
     const reader = try StatefulReader.init(testing.allocator, makeGuid(32, 0xC7), null_transport, true);
@@ -2372,15 +2411,16 @@ fn reassembleOutOfOrder(kind: ChangeKind, held_first: bool) !CacheChange {
     var ctx = Ctx{};
     reader.setCallback(.{ .ctx = &ctx, .on_data = Ctx.onData });
 
-    var kh = [16]u8{ 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF };
+    var kh = test_inline_kh;
     var status: [4]u8 = undefined;
-    std.mem.writeInt(u32, &status, @backingInt(kind), .big);
+    std.mem.writeInt(u32, &status, @backingInt(case.kind), .big);
     var lifespan = [_]u8{ 2, 0, 0, 0, 0, 0, 0, 0 }; // 2 s, little-endian
-    const params = [_]msg.submessage.InlineQosParam{
-        .{ .pid = .key_hash, .value = &kh },
+    const all_params = [_]msg.submessage.InlineQosParam{
         .{ .pid = .status_info, .value = &status },
         .{ .pid = .lifespan, .value = &lifespan },
+        .{ .pid = .key_hash, .value = &kh },
     };
+    const params = if (case.with_key_hash) all_params[0..] else all_params[0..2];
     var frag1_bytes = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
     var frag2_bytes = [_]u8{ 0x55, 0x66, 0x77, 0x88 };
     var frag = std.mem.zeroes(msg.submessage.DataFragSubmessage);
@@ -2391,32 +2431,49 @@ fn reassembleOutOfOrder(kind: ChangeKind, held_first: bool) !CacheChange {
     var frag1 = frag;
     frag1.flags = msg.submessage.DataFragFlags.inline_qos | msg.submessage.DataFragFlags.endianness;
     frag1.fragment_starting_num = 1;
-    frag1.inline_qos = .{ .params = @constCast(&params) };
+    frag1.inline_qos = .{ .params = @constCast(params) };
     frag1.serialized_payload = &frag1_bytes;
+    // A repair is sent with neither INFO_TS nor inline QoS.
+    var repair = frag;
+    repair.fragment_starting_num = 1;
+    repair.serialized_payload = &frag1_bytes;
     var frag2 = frag;
     frag2.fragment_starting_num = 2;
     frag2.serialized_payload = &frag2_bytes;
     const frag1_ts = time_mod.RtpsTimestamp{ .seconds = 4242, .fraction = 7 };
-    // Fragment 2 has no INFO_TS: it gets its receive time.
-    const frag2_ts = time_mod.RtpsTimestamp{ .seconds = 9999, .fraction = 1 };
+    // Fragments without INFO_TS get their receive time.
+    const later_ts = time_mod.RtpsTimestamp{ .seconds = 9999, .fraction = 1 };
+
+    // Fragment 2 first, unless fragment 1 is repaired before it.
+    var sends: [3]struct { df: msg.submessage.DataFragSubmessage, ts: time_mod.RtpsTimestamp } = undefined;
+    var n: usize = 0;
+    if (case.repaired) {
+        sends[0] = .{ .df = frag1, .ts = frag1_ts };
+        sends[1] = .{ .df = repair, .ts = later_ts };
+        sends[2] = .{ .df = frag2, .ts = later_ts };
+        n = 3;
+    } else {
+        sends[0] = .{ .df = frag2, .ts = later_ts };
+        sends[1] = .{ .df = frag1, .ts = frag1_ts };
+        n = 2;
+    }
 
     const wguid = makeGuid(32, 0xC2);
-    if (held_first) {
+    const h = TestHashers.hashers;
+    if (case.held_first) {
         var held = UnmatchedCache.init(testing.allocator, test_unmatched_limits);
         defer held.deinit();
-        held.putFrag(wguid, guid_mod.EntityIds.unknown, frag2, frag2_ts, 0, std.time.ns_per_s);
-        held.putFrag(wguid, guid_mod.EntityIds.unknown, frag1, frag1_ts, 0, std.time.ns_per_s);
+        for (sends[0..n]) |x| held.putFrag(wguid, guid_mod.EntityIds.unknown, x.df, x.ts, 0, std.time.ns_per_s);
         const proxy = try WriterProxy.init(testing.allocator, wguid, &.{}, &.{}, true);
-        _ = try reader.addOrRefreshMatchedWriterWith(proxy, &.{ .cache = &held }, null);
+        const prematch = Prematch{ .cache = &held, .key_hash_ctx = h.ctx, .key_hash_fn = h.alive, .key_hash_only_fn = h.key_only };
+        _ = try reader.addOrRefreshMatchedWriterWith(proxy, &prematch, null);
     } else {
         const proxy = try WriterProxy.init(testing.allocator, wguid, &.{}, &.{}, true);
         try reader.addMatchedWriter(proxy);
-        try reader.handleDataFrag(wguid, frag2_ts, frag2);
-        try reader.handleDataFrag(wguid, frag1_ts, frag1);
+        for (sends[0..n]) |x| try reader.handleDataFragHashed(wguid, x.ts, x.df, h);
     }
     const got = ctx.got orelse return error.NotDelivered;
     try testing.expectEqual(frag1_ts, got.source_timestamp);
-    try testing.expectEqual(kh, got.key_hash);
     try testing.expectEqual(@as(?i64, 2 * std.time.ns_per_s), got.inline_lifespan_ns);
     return got;
 }
@@ -2426,9 +2483,33 @@ test "StatefulReader DATA_FRAG: a reassembled change keeps fragment 1's status i
     // an alive sample of its key-only payload (RTPS 2.5 §8.7.6, §9.6.3).
     for ([_]bool{ false, true }) |held_first| {
         for ([_]ChangeKind{ .alive, .not_alive_disposed, .not_alive_unregistered, .not_alive_disposed_unregistered }) |kind| {
-            const got = try reassembleOutOfOrder(kind, held_first);
+            const got = try reassembleOutOfOrder(.{ .kind = kind, .held_first = held_first });
             try testing.expectEqual(kind, got.kind);
+            try testing.expectEqual(test_inline_kh, got.key_hash);
         }
+    }
+}
+
+test "StatefulReader DATA_FRAG: a reassembled change without PID_KEY_HASH is hashed from its payload, as a DATA is" {
+    // Its complete sample, or the key-only payload of a dispose or
+    // unregister: not a zero hash, which names another instance.
+    for ([_]bool{ false, true }) |held_first| {
+        for ([_]ChangeKind{ .alive, .not_alive_disposed, .not_alive_unregistered }) |kind| {
+            const got = try reassembleOutOfOrder(.{ .kind = kind, .held_first = held_first, .with_key_hash = false });
+            try testing.expectEqual(kind, got.kind);
+            const want = if (kind == .alive) TestHashers.alive_kh else TestHashers.key_only_kh;
+            try testing.expectEqual(want, got.key_hash);
+        }
+    }
+}
+
+test "StatefulReader DATA_FRAG: a repair of fragment 1 keeps the sample's timestamp and inline QoS" {
+    // A NACK_FRAG repair goes without INFO_TS or inline QoS: the sample
+    // keeps what fragment 1 first gave it.
+    for ([_]bool{ false, true }) |held_first| {
+        const got = try reassembleOutOfOrder(.{ .kind = .not_alive_disposed, .held_first = held_first, .repaired = true });
+        try testing.expectEqual(ChangeKind.not_alive_disposed, got.kind);
+        try testing.expectEqual(test_inline_kh, got.key_hash);
     }
 }
 

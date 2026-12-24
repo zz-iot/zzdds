@@ -14,7 +14,9 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   timestamp, in any arrival order. A fragmented dispose or unregister from another
   implementation, which used to arrive as an alive sample of its key, now disposes or
   unregisters its instance. The sample's PID_LIFESPAN and fragment 1's key hash also
-  apply now. Each fragment from a matched writer counts toward its liveliness, as a DATA
+  apply now, and a repair of fragment 1 changes none of them. A sample whose fragments
+  carry no PID_KEY_HASH is hashed from its payload, as a DATA is, where it used to get a
+  zero hash. Each fragment from a matched writer counts toward its liveliness, as a DATA
   does.
 
 - Build the [standalone discovery broker](docs/discovery-broker.md) with

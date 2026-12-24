@@ -150,7 +150,7 @@ const noop_pr_vtable = proto.ProtocolReader.Vtable{
         fn f(_: *anyopaque, _: proto.Guid, _: proto.EntityId, _: proto.SequenceNumber, _: proto.SequenceNumber, _: i32, _: bool, _: bool) void {}
     }.f,
     .handle_data_frag = struct {
-        fn f(_: *anyopaque, _: proto.Guid, _: proto.RtpsTimestamp, _: proto.DataFragSubmessage) void {}
+        fn f(_: *anyopaque, _: proto.Guid, _: proto.RtpsTimestamp, _: proto.DataFragSubmessage, _: proto.KeyHashers) void {}
     }.f,
     .handle_heartbeat_frag = struct {
         fn f(_: *anyopaque, _: proto.Guid, _: proto.SequenceNumber, _: u32, _: i32) void {}
@@ -3490,6 +3490,9 @@ pub const DomainParticipantImpl = struct {
     pub const PinnedReader = struct {
         proto: proto.ProtocolReader,
         key_hash: [16]u8 = std.mem.zeroes([16]u8),
+        /// Its type's key-hash functions, for a sample reassembled without
+        /// PID_KEY_HASH. Used past self.mu, as a prematch's are.
+        key_hashers: proto.KeyHashers = .{},
     };
 
     /// What dispatchToReaders needs to resolve each reader's key hash for a DATA.
@@ -3646,7 +3649,11 @@ pub const DomainParticipantImpl = struct {
     fn pinReaderLocked(ar: *ActiveReader, data: ?DataKeyArgs) ?PinnedReader {
         if (!ar.proto.quiesceAcquire()) return null;
         const kh = if (data) |d| resolveKeyHash(d.key_hash, ar, d.payload, d.kind) else std.mem.zeroes([16]u8);
-        return .{ .proto = ar.proto, .key_hash = kh };
+        return .{ .proto = ar.proto, .key_hash = kh, .key_hashers = .{
+            .ctx = ar.key_hash_ctx,
+            .alive = ar.key_hash_fn,
+            .key_only = ar.key_hash_only_fn,
+        } };
     }
 
     /// Under self.mu: the active writer with `writer_entity_id`, pinned for
@@ -3950,7 +3957,7 @@ pub const DomainParticipantImpl = struct {
                         ts: time_mod.RtpsTimestamp,
                         df: @TypeOf(df),
                         fn deliver(c: @This(), t: PinnedReader) void {
-                            t.proto.handleDataFrag(c.writer_guid, c.ts, c.df);
+                            t.proto.handleDataFrag(c.writer_guid, c.ts, c.df, t.key_hashers);
                         }
                         pub fn hold(c: @This(), cache: *unmatched_mod.UnmatchedCache, target: EntityId, now_ns: i64, ttl_ns: i64) void {
                             cache.putFrag(c.writer_guid, target, c.df, c.ts, now_ns, ttl_ns);

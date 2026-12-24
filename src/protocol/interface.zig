@@ -19,6 +19,7 @@ const iface = @import("../transport/interface.zig");
 const guid_mod = @import("../rtps/guid.zig");
 const history_mod = @import("../rtps/history.zig");
 const unmatched_mod = @import("../rtps/unmatched_cache.zig");
+pub const KeyHashers = @import("../rtps/reassembly.zig").KeyHashers;
 const submsg_mod = @import("../rtps/message/submessage.zig");
 pub const waiter = @import("waiter.zig");
 pub const ack_wait = @import("ack_wait.zig");
@@ -767,11 +768,14 @@ pub const ProtocolReader = struct {
 
         /// Called when a DATA_FRAG submessage arrives. Accumulates fragments;
         /// delivers the reassembled change when all fragments have been received.
+        /// `hashers` hash a sample no fragment of which carries
+        /// PID_KEY_HASH.
         handle_data_frag: *const fn (
             ctx: *anyopaque,
             writer_guid: Guid,
             source_timestamp: RtpsTimestamp,
             df: DataFragSubmessage,
+            hashers: KeyHashers,
         ) void,
 
         /// Called when a HEARTBEAT_FRAG submessage arrives. Sends NACK_FRAG
@@ -905,8 +909,9 @@ pub const ProtocolReader = struct {
         writer_guid: Guid,
         source_timestamp: RtpsTimestamp,
         df: DataFragSubmessage,
+        hashers: KeyHashers,
     ) void {
-        self.vtable.handle_data_frag(self.ctx, writer_guid, source_timestamp, df);
+        self.vtable.handle_data_frag(self.ctx, writer_guid, source_timestamp, df, hashers);
     }
 
     pub fn handleHeartbeatFrag(
