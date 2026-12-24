@@ -151,6 +151,9 @@ const Judge = struct {
     /// How often `dp_b` asked: in all, and of pairs in encoding version 1.
     var asked_b: u32 = 0;
     var asked_b_v1: u32 = 0;
+    /// The readers' policies `dp_b` asked with, in order.
+    var policies_b: [16]zzdds.discovery.TypeConsistency = undefined;
+    var policies_b_len: usize = 0;
     var vtable: zzdds.discovery.Discovery.Vtable = undefined;
 
     fn reset() void {
@@ -160,6 +163,13 @@ const Judge = struct {
         answer_b_v2 = null;
         asked_b = 0;
         asked_b_v1 = 0;
+        policies_b_len = 0;
+    }
+
+    /// Whether `dp_b` asked with `policy`.
+    fn askedWith(policy: zzdds.discovery.TypeConsistency) bool {
+        for (policies_b[0..policies_b_len]) |p| if (std.meta.eql(p, policy)) return true;
+        return false;
     }
 
     fn discovery(d: *zzdds.intraprocess.DirectDiscovery, with_judge: bool) zzdds.discovery.Discovery {
@@ -174,6 +184,10 @@ const Judge = struct {
         if (a != null and ctx == @as(*anyopaque, @ptrCast(a.?))) return answer_a;
         asked_b += 1;
         if (!q.encoding_version_2) asked_b_v1 += 1;
+        if (policies_b_len < policies_b.len) {
+            policies_b[policies_b_len] = q.consistency;
+            policies_b_len += 1;
+        }
         if (q.encoding_version_2) if (answer_b_v2) |v2| return v2;
         return answer_b;
     }
@@ -491,6 +505,154 @@ test "a pair matched by type name waits, unmatched, once a type registered gives
     try testing.expectEqual(@as(i32, 1), publicationsMatched(b.dw));
     try testing.expectEqual(@as(i32, 1), subscriptionsMatched(b.dr));
     try testing.expectEqual(@as(i32, 0), statusOf(b.topic).total_count);
+}
+
+test "a local reader's TYPE_CONSISTENCY judges the remote writers it pairs with, and is what TypeLookup compares by" {
+    if (comptime !@hasField(DDS.DataReaderQos, "type_consistency")) return error.SkipZigTest;
+    if (!typeLookupBuilt()) return error.SkipZigTest;
+    var fx = try Fixture.initJudged(testing.allocator);
+    defer fx.deinit();
+    const one = try metadata(1);
+    defer one.deinit(testing.allocator);
+    const two = try metadata(2);
+    defer two.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeB", one.type_information, one.type_objects);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", two.type_information, two.type_objects);
+    Judge.answer_b = .assignable;
+
+    const topic = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    const td = @as(*TopicImpl, @ptrCast(@alignCast(topic.ptr))).toTopicDescription();
+    const sub_ = fx.dp_b.create_subscriber(.{}, null, 0);
+    var rq = DDS.DataReaderQos{};
+    rq.reliability.kind = .BEST_EFFORT_RELIABILITY_QOS;
+    const allow = sub_.create_datareader(td, rq, null, 0);
+    rq.type_consistency.kind = .DISALLOW_TYPE_COERCION;
+    const disallow = sub_.create_datareader(td, rq, null, 0);
+    rq.type_consistency = .{ .ignore_member_names = true, .prevent_type_widening = true };
+    const strict_names = sub_.create_datareader(td, rq, null, 0);
+    fx.mr.settle();
+    _ = fx.endpointsOfType("TypeB");
+
+    // The identifiers differ: ALLOW asks for the types to be compared, by
+    // the reader's own flags, and matches the assignable writer; DISALLOW
+    // needs them equal, whatever the comparison would say.
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(allow));
+    try testing.expectEqual(@as(i32, 0), subscriptionsMatched(disallow));
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(strict_names));
+    try testing.expect(Judge.askedWith(.{}));
+    try testing.expect(Judge.askedWith(.{ .ignore_member_names = true, .prevent_type_widening = true }));
+    for (Judge.policies_b[0..Judge.policies_b_len]) |p| try testing.expect(p.allow_type_coercion);
+    // The Topic counts by the 1.3 defaults, which find them assignable.
+    try testing.expectEqual(@as(i32, 0), statusOf(topic).total_count);
+}
+
+test "readers of one Topic whose policies judge a writer differently each count its incompatible QoS once" {
+    if (comptime !@hasField(DDS.DataReaderQos, "type_consistency")) return error.SkipZigTest;
+    if (!typeLookupBuilt()) return error.SkipZigTest;
+    var fx = try Fixture.initJudged(testing.allocator);
+    defer fx.deinit();
+    const one = try metadata(1);
+    defer one.deinit(testing.allocator);
+    const two = try metadata(2);
+    defer two.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeB", one.type_information, one.type_objects);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", two.type_information, two.type_objects);
+    Judge.answer_b = .assignable;
+
+    const topic_b = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    const td = @as(*TopicImpl, @ptrCast(@alignCast(topic_b.ptr))).toTopicDescription();
+    const sub_b = fx.dp_b.create_subscriber(.{}, null, 0);
+    // RELIABLE, against a best-effort writer: incompatible, once its types
+    // are found assignable.
+    var rq = DDS.DataReaderQos{};
+    rq.reliability.kind = .RELIABLE_RELIABILITY_QOS;
+    const reliable = sub_b.create_datareader(td, rq, null, 0);
+    // Best effort, compatible, until it asks for a deadline the writer
+    // doesn't offer.
+    rq.reliability.kind = .BEST_EFFORT_RELIABILITY_QOS;
+    const best_effort = sub_b.create_datareader(td, rq, null, 0);
+    // Differing identifiers are inconsistent with DISALLOW.
+    rq.type_consistency.kind = .DISALLOW_TYPE_COERCION;
+    _ = sub_b.create_datareader(td, rq, null, 0);
+    fx.mr.settle();
+
+    const topic_a = fx.dp_a.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    var wq = DDS.DataWriterQos{};
+    wq.reliability.kind = .BEST_EFFORT_RELIABILITY_QOS;
+    const dw_a = fx.dp_a.create_publisher(.{}, null, 0).create_datawriter(topic_a, wq, null, 0);
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 1), try requestedIncompatibleCount(reliable));
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(best_effort));
+
+    // The writer announces itself again: nothing new is incompatible.
+    const again = "again";
+    wq.user_data.value = .{ ._buffer = @constCast(again.ptr), ._length = again.len, ._maximum = again.len, ._release = false };
+    try testing.expectEqual(DDS.RETCODE_OK, dw_a.set_qos(wq));
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 1), try requestedIncompatibleCount(reliable));
+
+    // The reader's own change makes the writer incompatible.
+    var deadline = rq;
+    deadline.type_consistency = .{};
+    deadline.deadline.period = .{ .sec = 1, .nanosec = 0 };
+    try testing.expectEqual(DDS.RETCODE_OK, best_effort.set_qos(deadline));
+    fx.mr.settle();
+    try testing.expectEqual(@as(i32, 1), try requestedIncompatibleCount(best_effort));
+}
+
+test "a reader's TYPE_CONSISTENCY reaches the remote writers that judge it" {
+    if (comptime !@hasField(DDS.DataReaderQos, "type_consistency")) return error.SkipZigTest;
+    if (!typeLookupBuilt()) return error.SkipZigTest;
+    var fx = try Fixture.initJudged(testing.allocator);
+    defer fx.deinit();
+    const one = try metadata(1);
+    defer one.deinit(testing.allocator);
+    const two = try metadata(2);
+    defer two.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_a, "TypeB", one.type_information, one.type_objects);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", two.type_information, two.type_objects);
+    Judge.answer_b = .assignable;
+    const topic_b = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    var wq = DDS.DataWriterQos{};
+    wq.reliability.kind = .BEST_EFFORT_RELIABILITY_QOS;
+    const dw_b = fx.dp_b.create_publisher(.{}, null, 0).create_datawriter(topic_b, wq, null, 0);
+    fx.mr.settle();
+
+    const topic_a = fx.dp_a.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    const td = @as(*TopicImpl, @ptrCast(@alignCast(topic_a.ptr))).toTopicDescription();
+    const sub_a = fx.dp_a.create_subscriber(.{}, null, 0);
+    var rq = DDS.DataReaderQos{};
+    rq.type_consistency.kind = .DISALLOW_TYPE_COERCION;
+    _ = sub_a.create_datareader(td, rq, null, 0);
+    fx.mr.settle();
+    // DISALLOW, with differing identifiers: dp_b's writer doesn't match it.
+    try testing.expectEqual(@as(i32, 0), publicationsMatched(dw_b));
+    _ = sub_a.create_datareader(td, .{}, null, 0);
+    fx.mr.settle();
+    // ALLOW, the default, and the Judge finds them assignable.
+    try testing.expectEqual(@as(i32, 1), publicationsMatched(dw_b));
+}
+
+test "a local reader that forces type validation matches no writer without type information" {
+    if (comptime !@hasField(DDS.DataReaderQos, "type_consistency")) return error.SkipZigTest;
+    var fx = try Fixture.init(testing.allocator, .{});
+    defer fx.deinit();
+    const ours = try metadata(1);
+    defer ours.deinit(testing.allocator);
+    try zzdds.registerTypeMetadata(fx.dp_b, "TypeB", ours.type_information, ours.type_objects);
+    const topic = fx.dp_b.create_topic(TOPIC, "TypeB", .{}, null, 0);
+    const td = @as(*TopicImpl, @ptrCast(@alignCast(topic.ptr))).toTopicDescription();
+    const sub_ = fx.dp_b.create_subscriber(.{}, null, 0);
+    var rq = DDS.DataReaderQos{};
+    rq.reliability.kind = .BEST_EFFORT_RELIABILITY_QOS;
+    const plain = sub_.create_datareader(td, rq, null, 0);
+    rq.type_consistency.force_type_validation = true;
+    const forced = sub_.create_datareader(td, rq, null, 0);
+    fx.mr.settle();
+    // dp_a registered no type information: its writer has only a name.
+    _ = fx.endpointsOfType("TypeB");
+    try testing.expectEqual(@as(i32, 1), subscriptionsMatched(plain));
+    try testing.expectEqual(@as(i32, 0), subscriptionsMatched(forced));
 }
 
 test "a waiting pair's incompatible QoS counts while it waits, and not again once its types are found assignable" {

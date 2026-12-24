@@ -71,7 +71,8 @@ const writer_immutable = .{
     "data_representation",
 };
 
-/// `writer_immutable`, for a DataReader.
+/// `writer_immutable`, for a DataReader, and its TYPE_CONSISTENCY, which
+/// judges the writers it matches (DDS-XTypes 1.3 §7.6.3.4: not changeable).
 const reader_immutable = .{
     "durability",
     "liveliness",
@@ -81,6 +82,7 @@ const reader_immutable = .{
     "resource_limits",
     "ownership",
     "data_representation",
+    "type_consistency",
 };
 
 /// Policies of a Topic that cannot change once it is enabled (DDS 1.4

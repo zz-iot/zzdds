@@ -505,6 +505,21 @@ pub const TypeConsistency = struct {
 
     pub const pid: u16 = 0x0074;
 
+    /// A local DataReader's policy: its QoS's TYPE_CONSISTENCY, or the 1.3
+    /// defaults without XTypes.
+    pub fn ofReaderQos(qos: *const DDS.DataReaderQos) TypeConsistency {
+        if (comptime !@hasField(DDS.DataReaderQos, "type_consistency")) return .{};
+        const p = qos.type_consistency;
+        return .{
+            .allow_type_coercion = p.kind != .DISALLOW_TYPE_COERCION,
+            .ignore_sequence_bounds = p.ignore_sequence_bounds,
+            .ignore_string_bounds = p.ignore_string_bounds,
+            .ignore_member_names = p.ignore_member_names,
+            .prevent_type_widening = p.prevent_type_widening,
+            .force_type_validation = p.force_type_validation,
+        };
+    }
+
     /// A remote reader that announces none: the 1.3 defaults when it
     /// announces TypeInformation, else DISALLOW_TYPE_COERCION, as 1.3 says
     /// for a reader without XTypes. 1.3 §7.6.3.4.1 says DISALLOW for both;

@@ -755,9 +755,12 @@ fn earlier(a: ?i64, b: ?i64) ?i64 {
 /// Callback registered by DataReaderImpl so that registerTypeSupport()'s
 /// replacement path can push a freshly-registered get_field getter into a
 /// reader that cached the old one -- see reader.zig's refreshGetFieldFn.
+/// Not registered while `refresh` is null: a nullable pointer, not an
+/// optional struct, keeps ActiveReader within its size budget (see the
+/// "first allocation fits a 4 KiB block" test).
 const RefreshGetField = struct {
-    ctx: *anyopaque,
-    refresh: *const fn (ctx: *anyopaque, new_get_field: ?filter_mod.CdrFieldGetter, key_hashers: history_mod.KeyHashers) void,
+    ctx: *anyopaque = undefined,
+    refresh: ?*const fn (ctx: *anyopaque, new_get_field: ?filter_mod.CdrFieldGetter, key_hashers: history_mod.KeyHashers) void = null,
 };
 
 /// Callback registered by DataWriterImpl so that the participant can assert
@@ -778,9 +781,10 @@ const LivelinessQuery = struct {
 /// Callback registered by DataReaderImpl so the participant can forward an
 /// incoming WLP ParticipantMessageData (see wlpAliveFromDiscovery) straight
 /// into DataReaderImpl.onParticipantAliveCb.
+/// Not registered while `notify_fn` is null, as RefreshGetField.
 const WlpAliveNotify = struct {
-    ctx: *anyopaque,
-    notify_fn: *const fn (ctx: *anyopaque, prefix: GuidPrefix, kind: u8) void,
+    ctx: *anyopaque = undefined,
+    notify_fn: ?*const fn (ctx: *anyopaque, prefix: GuidPrefix, kind: u8) void = null,
 };
 
 const DiscoveredParticipant = struct {
@@ -893,10 +897,11 @@ const DiscoveredWriter = struct {
     inconsistent_counted: bool = false,
     /// Its pairs' TypeLookup answers, once had.
     type_answers: TypeAnswers = .{ null, null },
-    /// Whether its QoS was checked against the announced local endpoints on
-    /// its topic: not while their types were inconsistent. Only a QoS
-    /// checked can have counted as incompatible already.
-    qos_checked: bool = true,
+    /// The announced local readers on its topic its QoS wasn't checked
+    /// against, as their types were inconsistent with it. Only a QoS checked
+    /// can have counted as incompatible already. Kept for each reader, as
+    /// each judges types by its own TYPE_CONSISTENCY.
+    unchecked: UncheckedReaders = .{},
 
     /// Borrows from the record.
     fn view(self: *const DiscoveredWriter) disc.WriterData {
@@ -921,6 +926,40 @@ const DiscoveredWriter = struct {
         alloc.free(self.unicast_locators);
         alloc.free(self.multicast_locators);
         alloc.free(self.type_information);
+        self.unchecked.deinit(alloc);
+    }
+};
+
+/// `DiscoveredWriter.unchecked`: local readers by entity ID.
+const UncheckedReaders = struct {
+    ids: std.ArrayListUnmanaged(EntityId) = .empty,
+    /// Out of memory recording one, every reader is taken as unchecked:
+    /// a later incompatibility counts again rather than not at all.
+    all: bool = false,
+
+    fn has(self: *const UncheckedReaders, id: EntityId) bool {
+        if (self.all) return true;
+        for (self.ids.items) |i| if (i.eql(id)) return true;
+        return false;
+    }
+
+    fn set(self: *UncheckedReaders, alloc: std.mem.Allocator, id: EntityId, unchecked: bool) void {
+        for (self.ids.items, 0..) |i, n| if (i.eql(id)) {
+            if (!unchecked) _ = self.ids.swapRemove(n);
+            return;
+        };
+        if (unchecked) self.ids.append(alloc, id) catch {
+            self.all = true;
+        };
+    }
+
+    fn clone(self: *const UncheckedReaders, alloc: std.mem.Allocator) UncheckedReaders {
+        const ids = self.ids.clone(alloc) catch return .{ .all = true };
+        return .{ .ids = ids, .all = self.all };
+    }
+
+    fn deinit(self: *UncheckedReaders, alloc: std.mem.Allocator) void {
+        self.ids.deinit(alloc);
     }
 };
 
@@ -1119,8 +1158,8 @@ const ActiveReader = struct {
     key_hash_ctx: *anyopaque = undefined,
     key_hash_fn: ?*const fn (*anyopaque, []const u8) [16]u8 = null,
     key_hash_only_fn: ?*const fn (*anyopaque, []const u8) [16]u8 = null,
-    refresh_get_field: ?RefreshGetField = null,
-    wlp_alive: ?WlpAliveNotify = null,
+    refresh_get_field: RefreshGetField = .{},
+    wlp_alive: WlpAliveNotify = .{},
 };
 
 const cloneUserData = disc.cloneUserData;
@@ -2613,9 +2652,9 @@ pub const DomainParticipantImpl = struct {
                     // ctx until the next reader/filter is created, and a
                     // CFT/QueryCondition evaluation in between dereferences
                     // freed memory once the deinit below runs.
-                    if (ar.refresh_get_field) |rf| {
+                    if (ar.refresh_get_field.refresh) |refresh| {
                         const new_get_field = ts.fieldGetter();
-                        rf.refresh(rf.ctx, new_get_field, ts.keyHashers());
+                        refresh(ar.refresh_get_field.ctx, new_get_field, ts.keyHashers());
                     }
                 }
             }
@@ -3310,6 +3349,9 @@ pub const DomainParticipantImpl = struct {
         type_information: []const u8,
         /// A remote reader's PID_TYPE_CONSISTENCY; null when it sent none.
         consistency: ?disc.TypeConsistency = null,
+        /// For a remote writer, the policy of the local reader it is paired
+        /// with (`against`); the 1.3 defaults for a Topic's count.
+        reader_policy: disc.TypeConsistency = .{},
         /// Whether the pair's data is encoding version 2: what the writer
         /// offers is anything but XCDR, which a writer that announces none
         /// offers. Appendable types are delimited only in version 2
@@ -3327,6 +3369,14 @@ pub const DomainParticipantImpl = struct {
         /// Paired with a local writer offering `offer`.
         fn ofReader(data: *const disc.ReaderData, offer: i16) RemoteType {
             return .{ .guid = data.guid, .is_writer = false, .type_name = data.type_name, .type_information = data.type_object, .consistency = data.type_consistency, .encoding_version_2 = offer != qm_mod.XCDR };
+        }
+
+        /// A remote writer paired with a local reader of `qos`, whose
+        /// TYPE_CONSISTENCY judges it.
+        fn against(self: RemoteType, qos: *const DDS.DataReaderQos) RemoteType {
+            var out = self;
+            out.reader_policy = disc.TypeConsistency.ofReaderQos(qos);
+            return out;
         }
 
         /// A remote reader paired instead with a local writer offering
@@ -3361,15 +3411,17 @@ pub const DomainParticipantImpl = struct {
     /// endpoint's record (`TypeAnswer`). Without the TypeLookup service
     /// (`type_lookup`), their type names decide. Otherwise the type names must be
     /// equal, unless the reader forces type validation. A local reader
-    /// takes the 1.3 defaults; a remote reader that sent no policy, too,
-    /// when it sent type information (`TypeConsistency.ofAbsent`). Without
+    /// judges by its TYPE_CONSISTENCY (`RemoteType.against`), and a Topic's
+    /// count by the 1.3 defaults; a remote reader that sent no policy takes
+    /// the defaults too, when it sent type information
+    /// (`TypeConsistency.ofAbsent`). Without
     /// XTypes, type names decide. Caller holds self.mu: discovery only
     /// queues a fetch.
     fn typeVerdictLocked(self: *Self, local_type_name: []const u8, remote: RemoteType) TypeVerdict {
         const same_name = std.mem.eql(u8, local_type_name, remote.type_name);
         if (!build_opts.xtypes) return if (same_name) .consistent else .inconsistent;
         const has_info = remote.type_information.len != 0;
-        const policy: disc.TypeConsistency = if (remote.is_writer) .{} else remote.consistency orelse disc.TypeConsistency.ofAbsent(has_info);
+        const policy: disc.TypeConsistency = if (remote.is_writer) remote.reader_policy else remote.consistency orelse disc.TypeConsistency.ofAbsent(has_info);
         const local = self.type_metadata.minimalKey(local_type_name);
         const remote_key = if (has_info) xtypes.metadata.minimalKeyOf(remote.type_information) else null;
         if (local == null or remote_key == null) {
@@ -4291,10 +4343,10 @@ pub const DomainParticipantImpl = struct {
             defer self.mu.unlock();
             var ar_it = self.active_readers.valueIterator();
             while (ar_it.next()) |ar| {
-                if (ar.wlp_alive) |cb| due.append(self.alloc, cb) catch {};
+                if (ar.wlp_alive.notify_fn != null) due.append(self.alloc, ar.wlp_alive) catch {};
             }
         }
-        for (due.items) |cb| cb.notify_fn(cb.ctx, prefix, kind);
+        for (due.items) |cb| cb.notify_fn.?(cb.ctx, prefix, kind);
     }
 
     /// RTPS wire `Duration_t` → nanoseconds; 0 for INFINITE / absent (the
@@ -4542,10 +4594,11 @@ pub const DomainParticipantImpl = struct {
         const gen = self.newDiscoveryGenLocked(data.guid);
         // A writer already discovered was checked against every announced
         // reader then, at its announcement or at the reader's own, unless
-        // their types were inconsistent (`qos_checked`).
-        const prev_qos = if (self.discovered_writers.getPtr(data.guid)) |dw| (if (dw.qos_checked) &dw.qos else null) else null;
-        // Whether this checks its QoS against the announced readers, if any.
-        var qos_checked: ?bool = null;
+        // their types were inconsistent (`unchecked`).
+        const prev = self.discovered_writers.getPtr(data.guid);
+        // Which announced readers this checks its QoS against.
+        var unchecked: UncheckedReaders = if (prev) |dw| dw.unchecked.clone(self.alloc) else .{};
+        defer unchecked.deinit(self.alloc);
         var unrecorded: TypeAnswers = .{ null, null };
         var remote = RemoteType.ofWriter(data);
         remote.unrecorded = &unrecorded;
@@ -4564,9 +4617,9 @@ pub const DomainParticipantImpl = struct {
         var ar_it = self.active_readers.valueIterator();
         while (ar_it.next()) |ar| {
             if (!std.mem.eql(u8, ar.topic_name, data.topic_name)) continue;
-            const verdict = self.typeVerdictLocked(ar.type_name, remote);
+            const verdict = self.typeVerdictLocked(ar.type_name, remote.against(&ar.qos));
             if (verdict == .inconsistent) {
-                if (ar.announced) qos_checked = false;
+                if (ar.announced) unchecked.set(self.alloc, ar.guid.entity_id, true);
                 if (can_unmatch) unmatchWriterLocked(ar, data.guid, &removed);
                 continue;
             }
@@ -4586,7 +4639,8 @@ pub const DomainParticipantImpl = struct {
             if (!dr_ptr.enabled.load(.acquire)) continue;
             const local_rd = disc_adapter.readerDiscoveredData(ar.qos, ar.presentation);
             const result = qm_mod.checkDiscovered(data.qos, &local_rd);
-            if (ar.announced and qos_checked == null) qos_checked = true;
+            const prev_qos = if (prev) |dw| (if (dw.unchecked.has(ar.guid.entity_id)) null else &dw.qos) else null;
+            if (ar.announced) unchecked.set(self.alloc, ar.guid.entity_id, false);
             if (!result.isCompatible()) {
                 // Not yet announced, its first announcement counts this
                 // writer: it checks every writer discovered by then. A
@@ -4640,7 +4694,7 @@ pub const DomainParticipantImpl = struct {
         if (how == .announced) upsertDiscoveredWriter(self, data);
         if (self.discovered_writers.getPtr(data.guid)) |dw| {
             if (inconsistent) dw.inconsistent_counted = true;
-            if (qos_checked) |c| dw.qos_checked = c;
+            std.mem.swap(UncheckedReaders, &dw.unchecked, &unchecked);
             keepAnswers(&dw.type_answers, unrecorded);
         }
         if (how == .announced) if (self.builtin_sub) |bs| {
@@ -5220,7 +5274,7 @@ pub const DomainParticipantImpl = struct {
         if (r.found_existing) {
             fresh.inconsistent_counted = r.value_ptr.inconsistent_counted;
             fresh.type_answers = r.value_ptr.type_answers;
-            fresh.qos_checked = r.value_ptr.qos_checked;
+            std.mem.swap(UncheckedReaders, &fresh.unchecked, &r.value_ptr.unchecked);
             r.value_ptr.deinit(self.alloc);
         }
         r.value_ptr.* = fresh;
@@ -5765,8 +5819,8 @@ pub const DomainParticipantImpl = struct {
     /// has, not with what it gets. Matched or not, as partitions, and types
     /// still being compared, decide matching, not compatibility; not one
     /// whose types were inconsistent until now, counted once they are
-    /// decided (`qos_checked`). Returns whether it recorded any. Must be
-    /// called with self.mu held.
+    /// decided (`DiscoveredWriter.unchecked`, `DiscoveredReader.qos_checked`).
+    /// Returns whether it recorded any. Must be called with self.mu held.
     fn recordNewlyIncompatibleLocked(self: *Self, comptime kind: EndpointKind, ep: anytype, qos: *const QosOf(kind), presentation: DDS.PresentationQosPolicy) bool {
         var any = false;
         switch (kind) {
@@ -5776,8 +5830,8 @@ pub const DomainParticipantImpl = struct {
                 for (self.discovered_writers.values()) |*dw| {
                     if (!std.mem.eql(u8, dw.topic_name, ep.topic_name)) continue;
                     // One whose types were inconsistent until now counts once
-                    // decided (`qos_checked`).
-                    if (!dw.qos_checked or self.typeVerdictLocked(ep.type_name, RemoteType.ofWriter(&dw.view())) == .inconsistent) continue;
+                    // decided (`DiscoveredWriter.unchecked`).
+                    if (dw.unchecked.has(ep.guid.entity_id) or self.typeVerdictLocked(ep.type_name, RemoteType.ofWriter(&dw.view()).against(&ep.qos)) == .inconsistent) continue;
                     if (self.ignoredRemoteLocked(.writer, dw.guid, dw.topic_name)) continue;
                     if (!qm_mod.checkDiscovered(&dw.qos, &before).isCompatible()) continue;
                     const result = qm_mod.checkDiscovered(&dw.qos, &after);
@@ -6098,9 +6152,9 @@ pub const DomainParticipantImpl = struct {
                         if (std.mem.eql(u8, n, dw.topic_name)) continue :writer_scan;
                     }
                     if (!std.mem.eql(u8, dw.topic_name, ar.topic_name)) continue;
-                    const verdict = self.typeVerdictLocked(ar.type_name, RemoteType.ofWriter(&dw.view()));
+                    const verdict = self.typeVerdictLocked(ar.type_name, RemoteType.ofWriter(&dw.view()).against(&ar.qos));
                     if (verdict == .inconsistent) {
-                        dw.qos_checked = false;
+                        dw.unchecked.set(self.alloc, ar.guid.entity_id, true);
                         if (can_unmatch) _ = removed.unmatchWriterLocked(ar, dw.guid);
                         continue;
                     }
@@ -6108,7 +6162,7 @@ pub const DomainParticipantImpl = struct {
                     // A refresh counts nothing (below): one whose types were
                     // inconsistent until now leaves that to the writer's
                     // `rejudge`.
-                    if (!refresh) dw.qos_checked = true;
+                    if (!refresh) dw.unchecked.set(self.alloc, ar.guid.entity_id, false);
                     if (!result.isCompatible()) {
                         // Mirrors onWriterDiscovered's live-discovery path below --
                         // without this, a writer whose (incompatible) SEDP

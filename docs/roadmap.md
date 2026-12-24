@@ -574,9 +574,8 @@ Generated type supports register their type's metadata, which is announced in
 `PID_TYPE_INFORMATION` on writers and readers and served by a TypeLookup server (getTypes,
 getTypeDependencies). A TypeLookup client fetches remote types that differ from local
 ones, and matching decides each pair under the assignability rules
-(`src/xtypes/assignability.zig`) rather than by type name. Left:
-TypeConsistencyEnforcementQosPolicy in DataReaderQos, so applications can choose a
-policy other than 1.3's defaults. The client is also the clean long-term fix for the
+(`src/xtypes/assignability.zig`) rather than by type name, under each reader's
+TypeConsistencyEnforcementQosPolicy. The client is also the clean long-term fix for the
 keyed-instance-NIL gap above.
 
 **XTypes feature flags.** `-Dxtypes` is the group flag over all of it, and `-Dtype-lookup`

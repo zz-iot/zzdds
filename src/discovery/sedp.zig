@@ -178,8 +178,7 @@ pub fn encodeReaderData(alloc: std.mem.Allocator, ann: *const ReaderAnnouncement
     }
 
     // PID_TYPE_INFORMATION, as for writers. With XTypes, the reader checks
-    // types when matching, at the 1.3 defaults (PID_TYPE_CONSISTENCY):
-    // DataReaderQos has no TypeConsistencyEnforcementQosPolicy yet.
+    // types when matching by its TYPE_CONSISTENCY (PID_TYPE_CONSISTENCY).
     var uparams: [3]zidl_cdr.RawParam = undefined;
     var un: usize = 0;
     if (build_opts.xtypes and ann.type_info_cdr.len > 0) {
@@ -188,7 +187,7 @@ pub fn encodeReaderData(alloc: std.mem.Allocator, ann: *const ReaderAnnouncement
     }
     var consistency: [8]u8 = undefined;
     if (build_opts.xtypes) {
-        consistency = TypeConsistency.encode(.{}, true);
+        consistency = TypeConsistency.encode(TypeConsistency.ofReaderQos(&ann.qos), true);
         uparams[un] = .{ .pid = TypeConsistency.pid, .bytes = &consistency };
         un += 1;
     }
@@ -1878,6 +1877,41 @@ test "decodeEndpointT / typeInfoBlob: a decoded PID_TYPE_INFORMATION blob round-
     var ep = try decodeEndpointT(Disc.DiscoveredWriterData, a, w.bytes(), true);
     defer ep.deinit();
     try testing.expectEqualSlices(u8, &blob, typeInfoBlob(ep.data.unknown_params));
+}
+
+test "a reader announces its TYPE_CONSISTENCY as PID_TYPE_CONSISTENCY" {
+    if (comptime !@hasField(iface.DDS.DataReaderQos, "type_consistency")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const Policy = @FieldType(iface.DDS.DataReaderQos, "type_consistency");
+    const Case = struct { set: Policy, read: TypeConsistency };
+    const cases = [_]Case{
+        .{
+            .set = .{ .ignore_sequence_bounds = false, .ignore_member_names = true, .prevent_type_widening = true, .force_type_validation = true },
+            .read = .{ .ignore_sequence_bounds = false, .ignore_member_names = true, .prevent_type_widening = true, .force_type_validation = true },
+        },
+        // DISALLOW is read with its own options (`decode`), and the
+        // reader's force_type_validation.
+        .{
+            .set = .{ .kind = .DISALLOW_TYPE_COERCION, .force_type_validation = true },
+            .read = .{ .allow_type_coercion = false, .ignore_sequence_bounds = false, .ignore_string_bounds = false, .prevent_type_widening = true, .force_type_validation = true },
+        },
+    };
+    for (cases) |c| {
+        var qos: iface.DDS.DataReaderQos = .{};
+        qos.type_consistency = c.set;
+        const r = try encodeReaderData(a, &.{
+            .guid = .{ .prefix = .{ .bytes = @splat(0x45) }, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x07 } },
+            .participant_guid = .{ .prefix = .{ .bytes = @splat(0x45) }, .entity_id = EntityIds.participant },
+            .topic_name = "T",
+            .type_name = "Ty",
+            .qos = qos,
+            .type_info_cdr = &.{},
+        });
+        defer a.free(r);
+        var ep = try decodeEndpointT(Disc.DiscoveredReaderData, a, r, true);
+        defer ep.deinit();
+        try testing.expectEqual(@as(?TypeConsistency, c.read), typeConsistencyOf(ep.data.unknown_params, ep.little_endian));
+    }
 }
 
 test "a reader announces PID_TYPE_CONSISTENCY at the 1.3 defaults, and a received one is read in its byte order" {
