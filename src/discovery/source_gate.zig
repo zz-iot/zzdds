@@ -23,7 +23,8 @@
 //! lock, since decoding takes SPDP's.
 
 const WlpEndpoints = @import("wlp.zig").WlpEndpoints;
-const TypeLookupEndpoints = @import("type_lookup.zig").TypeLookupEndpoints;
+const tl_mod = @import("type_lookup.zig");
+const TypeLookupEndpoints = tl_mod.TypeLookupEndpoints;
 const std = @import("std");
 const builtin = @import("builtin");
 const iface = @import("interface.zig");
@@ -530,9 +531,15 @@ pub const Gate = struct {
             .install, .refresh => {
                 // matchRemote refreshes advertised proxies. Retire any
                 // withdrawn capabilities before matching the new set.
+                var gained_server = false;
                 if (self.locators.get(data.guid.prefix.bytes)) |old| {
+                    gained_server = old.builtins & tl_mod.server_endpoints != tl_mod.server_endpoints and
+                        data.builtin_endpoint_set & tl_mod.server_endpoints == tl_mod.server_endpoints;
                     const removed = old.builtins & ~data.builtin_endpoint_set;
-                    if (removed != 0) self.dropServices(data.guid.prefix, removed);
+                    if (removed != 0) {
+                        if (self.wlp) |w| w.pair.unmatchWithdrawn(data.guid.prefix, removed);
+                        if (self.type_lookup) |t| t.unmatchWithdrawn(data.guid.prefix, removed);
+                    }
                 }
                 // Install services before replaying endpoints. A match may
                 // immediately need to fetch a type from this participant.
@@ -543,6 +550,11 @@ pub const Gate = struct {
                 // The broker's endpoints of it, which its view does not
                 // repeat.
                 self.replay(down, data.guid.prefix.bytes, moved);
+                // Already installed endpoints may be waiting on a type.
+                // With unchanged locators there is no replay to retry them.
+                if (gained_server and self.type_lookup != null) {
+                    if (down.on_types_judged) |retry| retry(down.ctx, data.guid.prefix);
+                }
             },
             .uninstall => self.participantGone(down, data.guid),
             .none, .conflict => {},
@@ -650,22 +662,12 @@ pub const Gate = struct {
         if (self.table.withdraw(p, source) == .uninstall) self.participantGone(down, guidOf(p));
     }
 
-    fn dropServices(self: *Gate, prefix: GuidPrefix, removed: u32) void {
-        if (self.wlp) |w| {
-            if (removed & (w.pair.remote_writer_bit | w.pair.remote_reader_bit) != 0)
-                WlpEndpoints.onParticipantLost(w, prefix);
-        }
-        if (self.type_lookup) |t| {
-            if (removed & @import("type_lookup.zig").advertised_endpoints != 0)
-                TypeLookupEndpoints.onParticipantLost(t, prefix);
-        }
-    }
-
     /// The participant is uninstalled: told, and its endpoints with it.
     fn participantGone(self: *Gate, down: Callbacks, guid: Guid) void {
         self.table.uninstallParticipant(guid.prefix.bytes);
         if (self.locators.fetchRemove(guid.prefix.bytes)) |kv| kv.value.data.deinit(self.alloc);
-        self.dropServices(guid.prefix, std.math.maxInt(u32));
+        if (self.wlp) |w| WlpEndpoints.onParticipantLost(w, guid.prefix);
+        if (self.type_lookup) |t| TypeLookupEndpoints.onParticipantLost(t, guid.prefix);
         down.on_participant_lost(down.ctx, guid);
         // Room, perhaps, for one waiting.
         if (self.waiting.count() != 0) self.room = true;
@@ -725,6 +727,7 @@ const Harness = struct {
         readers: u32 = 0,
         readers_lost: u32 = 0,
         alive: u32 = 0,
+        rejudged: u32 = 0,
         dropped: u32 = 0,
     };
 
@@ -751,6 +754,7 @@ const Harness = struct {
             .on_reader_discovered = onReader,
             .on_reader_lost = onReaderLost,
             .on_wlp_alive = onAlive,
+            .on_types_judged = onTypesJudged,
             .on_endpoint_dropped = onDropped,
         };
         self.up = self.gate.start(&self.down);
@@ -889,6 +893,9 @@ const Harness = struct {
     fn onReaderLost(ctx: *anyopaque, _: Guid) void {
         of(ctx).heard.readers_lost += 1;
     }
+    fn onTypesJudged(ctx: *anyopaque, _: GuidPrefix) void {
+        of(ctx).heard.rejudged += 1;
+    }
     fn onAlive(ctx: *anyopaque, _: GuidPrefix, _: u8) void {
         of(ctx).heard.alive += 1;
     }
@@ -904,7 +911,7 @@ test "a TypeLookup server survives loss of either source until the participant o
     const tl = try TypeLookupEndpoints.init(testing.allocator, h.mt.transport());
     defer tl.deinit();
     h.gate.type_lookup = tl;
-    const bits = @import("type_lookup.zig").advertised_endpoints;
+    const bits = tl_mod.advertised_endpoints;
     const record = try Harness.recordWithBuiltins(7400, bits);
     defer testing.allocator.free(record);
     const plain = try Harness.participantRecord(7400);
@@ -931,6 +938,10 @@ test "a TypeLookup server survives loss of either source until the participant o
     h.up.on_participant_routes_changed.?(h.up.ctx, &peer.data);
     try testing.expectEqual(heard, h.heard.participants);
     try testing.expectEqual(0, tl.servers.items.len);
+    try testing.expectEqual(0, h.heard.rejudged);
+    h.brokerParticipant(3, record);
+    try testing.expectEqual(1, tl.servers.items.len);
+    try testing.expectEqual(1, h.heard.rejudged);
 }
 
 test "a participant installed again brings back the broker's endpoints of it" {
