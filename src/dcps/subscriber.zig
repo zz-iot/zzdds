@@ -549,6 +549,32 @@ pub const SubscriberImpl = struct {
         dr.timers_changed = self.cbs.timers_changed;
         if (self.cbs.key_projection) |f| dr.key_projection = f(self.cbs.ctx, a_topic.get_type_name());
         if (self.cbs.listener_group) |g| dr.listeners.attach(g);
+        // Record the ContentFilteredTopic association (if any) before the
+        // get_field registration below, so its synchronous initial refresh
+        // (which runs refreshGetFieldFn) can build cft_filter from it.
+        if (topic_mod.asCft(a_topic)) |cft| {
+            dr.cft_ptr = cft;
+        }
+        // Wire up get_field_fn (and cft_filter, via cft_ptr above) for
+        // QueryCondition/CFT evaluation, and the key-hash functions for a
+        // sample reassembled without PID_KEY_HASH, before the reader can
+        // match (register_matched_notify below): a writer matched first
+        // could replay such a sample. Arm this reader for a later
+        // TypeSupport re-registration to refresh them instead of leaving
+        // them pointing at a freed ctx -- see reader.zig's refreshGetFieldFn.
+        // Both the registration and the initial refresh happen in one call
+        // (one participant-lock critical section, refresh_fn invoked
+        // synchronously) so a concurrent registerTypeSupport() can never
+        // land in between and have its own refresh overwritten by a stale
+        // value here -- see ParticipantCbs.register_get_field_refresh's doc
+        // comment.
+        self.cbs.register_get_field_refresh(
+            self.cbs.ctx,
+            subscription_handle,
+            type_name,
+            dr,
+            reader_mod.DataReaderImpl.refreshGetFieldFn,
+        );
         self.cbs.register_incompat_qos(
             self.cbs.ctx,
             subscription_handle,
@@ -569,29 +595,6 @@ pub const SubscriberImpl = struct {
             reader_mod.DataReaderImpl.nextTimerDueFn,
             reader_mod.DataReaderImpl.quiesceAcquireFn,
             reader_mod.DataReaderImpl.quiesceReleaseFn,
-        );
-        // Record the ContentFilteredTopic association (if any) before the
-        // get_field registration below, so its synchronous initial refresh
-        // (which runs refreshGetFieldFn) can build cft_filter from it.
-        if (topic_mod.asCft(a_topic)) |cft| {
-            dr.cft_ptr = cft;
-        }
-        // Wire up get_field_fn (and cft_filter, via cft_ptr above) for
-        // QueryCondition/CFT evaluation, and arm this reader for a later
-        // TypeSupport re-registration to refresh them instead of leaving
-        // them pointing at a freed ctx -- see reader.zig's refreshGetFieldFn.
-        // Both the registration and the initial refresh happen in one call
-        // (one participant-lock critical section, refresh_fn invoked
-        // synchronously) so a concurrent registerTypeSupport() can never
-        // land in between and have its own refresh overwritten by a stale
-        // value here -- see ParticipantCbs.register_get_field_refresh's doc
-        // comment.
-        self.cbs.register_get_field_refresh(
-            self.cbs.ctx,
-            subscription_handle,
-            type_name,
-            dr,
-            reader_mod.DataReaderImpl.refreshGetFieldFn,
         );
         self.cbs.register_wlp_alive_notify(
             self.cbs.ctx,
