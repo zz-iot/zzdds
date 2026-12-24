@@ -162,7 +162,7 @@ int main(int argc, char **argv) {
     }
 
     CftEventDataWriter writer;
-    CftEventDataWriter_init(&writer, dw, ZIDL_XCDR1);
+    CftEventDataWriter_init(&writer, dw);
     CftEventDataReader go_reader;
     CftEventDataReader_init(&go_reader, go_dr);
 

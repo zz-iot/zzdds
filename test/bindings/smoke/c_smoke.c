@@ -24,6 +24,19 @@ static size_t kept(DDS_DataWriter dw, DDS_InstanceHandle_t h, uint8_t *buf, size
     return len;
 }
 
+/* A writer whose DATA_REPRESENTATION is `version` alone. The wrapper writes
+ * what it offers. */
+static DDS_DataWriter writer_of(DDS_Publisher pub, DDS_Topic topic, int version) {
+    DDS_DataWriterQos qos;
+    assert(DDS_Publisher_get_default_datawriter_qos(pub, &qos) == DDS_RETCODE_OK);
+    DDS_DataRepresentationId_t id = version == ZIDL_XCDR2 ? DDS_XCDR2_DATA_REPRESENTATION : DDS_XCDR_DATA_REPRESENTATION;
+    qos.data_representation.value = (DDS_DataRepresentationIdSeq){ 1, 1, &id, false };
+    DDS_DataWriter dw = DDS_Publisher_create_datawriter(pub, topic, &qos, NULL, 0);
+    assert(dw != NULL);
+    assert(DDS_DataWriter_get_data_representation(dw) == id);
+    return dw;
+}
+
 /* Mutable topics through the wrappers: XCDR1 encodes them as PL_CDR, XCDR2
  * as PL_CDR2 (XTypes 1.3 §7.4.1.2, §7.4.3.5.3), in samples and in the
  * key-only form that register_instance and dispose send. */
@@ -38,8 +51,8 @@ static void mutable_topics(DDS_Publisher pub, DDS_Topic topic, DDS_Topic keyless
     size_t len;
 
     BindingSmokeMutableDataWriter writer;
-    BindingSmokeMutableDataWriter_init(&writer, DDS_Publisher_create_datawriter(pub, topic, NULL, NULL, 0), version);
-    assert(writer.writer != NULL);
+    BindingSmokeMutableDataWriter_init(&writer, writer_of(pub, topic, version));
+    assert(writer.xcdr_version == version);
 
     BindingSmokeMutable key;
     memset(&key, 0, sizeof(key));
@@ -74,8 +87,8 @@ static void mutable_topics(DDS_Publisher pub, DDS_Topic topic, DDS_Topic keyless
     assert(holder.id == 10u && strcmp(holder.label, "kept") == 0);
 
     BindingSmokeMutableKeylessDataWriter keyless;
-    BindingSmokeMutableKeylessDataWriter_init(&keyless, DDS_Publisher_create_datawriter(pub, keyless_topic, NULL, NULL, 0), version);
-    assert(keyless.writer != NULL);
+    BindingSmokeMutableKeylessDataWriter_init(&keyless, writer_of(pub, keyless_topic, version));
+    assert(keyless.xcdr_version == version);
     BindingSmokeMutableKeyless none;
     memset(&none, 0, sizeof(none));
     h = BindingSmokeMutableKeylessDataWriter_register_instance(&keyless, &none);
@@ -138,7 +151,9 @@ int main(void) {
 
     DDS_DataWriter null_writer = NULL;
     BindingSmokeStatusDataWriter typed_writer;
-    BindingSmokeStatusDataWriter_init(&typed_writer, null_writer, ZIDL_XCDR1);
+    /* No writer offers nothing: it writes nothing either. */
+    assert(DDS_DataWriter_get_data_representation(null_writer) == -1);
+    BindingSmokeStatusDataWriter_init(&typed_writer, null_writer);
     assert(typed_writer.xcdr_version == ZIDL_XCDR1);
 
     DDS_DataReader null_reader = NULL;

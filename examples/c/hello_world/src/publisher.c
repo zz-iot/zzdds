@@ -152,7 +152,7 @@ int main(int argc, char **argv) {
     printf("Create writer for topic: HelloWorld\n");
 
     HelloWorldDataWriter writer;
-    HelloWorldDataWriter_init(&writer, dw, ZIDL_XCDR1);
+    HelloWorldDataWriter_init(&writer, dw);
 
     /* Wait for a reliable reader to complete the AckNack/Heartbeat handshake
      * before writing anything -- the whole point of the extension. */

@@ -172,8 +172,8 @@ int main(int argc, char **argv) {
     if (!manual_dw) return 1;
 
     LivelinessEventDataWriter auto_writer, manual_writer;
-    LivelinessEventDataWriter_init(&auto_writer, auto_dw, ZIDL_XCDR1);
-    LivelinessEventDataWriter_init(&manual_writer, manual_dw, ZIDL_XCDR1);
+    LivelinessEventDataWriter_init(&auto_writer, auto_dw);
+    LivelinessEventDataWriter_init(&manual_writer, manual_dw);
 
     for (int waited_ms = 0; atomic_load(&auto_state.matched_current_count) < 1 || atomic_load(&manual_state.matched_current_count) < 1; waited_ms += POLL_PERIOD_MS) {
         if (waited_ms >= MATCH_TIMEOUT_MS) {

@@ -430,6 +430,18 @@ public class JavaSmoke {
                 new byte[] { 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 });
     }
 
+    /** A writer whose DATA_REPRESENTATION is {@code version} alone. The
+     *  wrapper writes what it offers. */
+    static Dcps.DDS.DataWriter writerOf(Dcps.DDS.Publisher publisher, Dcps.DDS.Topic topic, int version) {
+        Dcps.DDS.DataWriterQos qos = new Dcps.DDS.DataWriterQos();
+        check(publisher.get_default_datawriter_qos(qos) == Dcps.DDS.RETCODE_OK.value, "get_default_datawriter_qos()");
+        short id = version == BindingSmokeMutableDataWriter.XCDR2 ? Dcps.DDS.XCDR2_DATA_REPRESENTATION.value : Dcps.DDS.XCDR_DATA_REPRESENTATION.value;
+        qos.get_data_representation().set_value(java.util.Collections.singletonList(id));
+        Dcps.DDS.DataWriter raw = publisher.create_datawriter(topic, qos, null, 0);
+        check(raw != null && raw.get_data_representation() == id, "create_datawriter offers its DATA_REPRESENTATION");
+        return raw;
+    }
+
     /** Mutable topics through the wrappers: XCDR1 encodes them as PL_CDR, XCDR2
      *  as PL_CDR2 (XTypes 1.3 §7.4.1.2, §7.4.3.5.3), in the key-only form that
      *  register_instance sends and in the key a written instance keeps, which
@@ -443,9 +455,10 @@ public class JavaSmoke {
         check(BindingSmokeMutableTypeSupport.register(dp, null) == 0, "TypeSupport.register (mutable)");
         check(BindingSmokeMutableKeylessTypeSupport.register(dp, null) == 0, "TypeSupport.register (mutable keyless)");
         Dcps.DDS.Topic topic = dp.create_topic("JavaSmokeMutable" + suffix, "BindingSmokeMutable", null, null, 0);
-        Dcps.DDS.DataWriter raw = publisher.create_datawriter(topic, null, null, 0);
-        check(topic != null && raw != null, "create_topic/create_datawriter (mutable" + suffix + ")");
-        BindingSmokeMutableDataWriter writer = new BindingSmokeMutableDataWriter(raw, version);
+        check(topic != null, "create_topic (mutable" + suffix + ")");
+        Dcps.DDS.DataWriter raw = writerOf(publisher, topic, version);
+        BindingSmokeMutableDataWriter writer = new BindingSmokeMutableDataWriter(raw);
+        check(writer.xcdrVersion() == version, "the wrapper writes its writer's offer" + suffix);
 
         Binding_smoke.BindingSmokeMutable key = new Binding_smoke.BindingSmokeMutable();
         key.set_id(9);
@@ -470,9 +483,10 @@ public class JavaSmoke {
                 "mutable get_key_value() filled the key, and only the key" + suffix);
 
         Dcps.DDS.Topic keylessTopic = dp.create_topic("JavaSmokeMutableKeyless" + suffix, "BindingSmokeMutableKeyless", null, null, 0);
-        Dcps.DDS.DataWriter keylessRaw = publisher.create_datawriter(keylessTopic, null, null, 0);
-        check(keylessTopic != null && keylessRaw != null, "create_topic/create_datawriter (mutable keyless" + suffix + ")");
-        BindingSmokeMutableKeylessDataWriter keyless = new BindingSmokeMutableKeylessDataWriter(keylessRaw, version);
+        check(keylessTopic != null, "create_topic (mutable keyless" + suffix + ")");
+        Dcps.DDS.DataWriter keylessRaw = writerOf(publisher, keylessTopic, version);
+        BindingSmokeMutableKeylessDataWriter keyless = new BindingSmokeMutableKeylessDataWriter(keylessRaw);
+        check(keyless.xcdrVersion() == version, "the keyless wrapper writes its writer's offer" + suffix);
         long only = keyless.register_instance(new Binding_smoke.BindingSmokeMutableKeyless());
         check(only != 0, "mutable keyless register_instance()" + suffix);
         check(io.zzdds.runtime.ZzddsRuntime.getKeyValueWriter(keylessRaw, only, out, keyOnly) == ok, "mutable keyless getKeyValueWriter()" + suffix);

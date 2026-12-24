@@ -82,6 +82,8 @@ int main(void) {
     DDS_Publisher_get_default_datawriter_qos(pub, &dw_qos);
     dw_qos.reliability.kind = DDS_ReliabilityQosPolicyKind_RELIABLE_RELIABILITY_QOS;
     dw_qos.history.kind = DDS_HistoryQosPolicyKind_KEEP_ALL_HISTORY_QOS;
+    DDS_DataRepresentationId_t xcdr2 = DDS_XCDR2_DATA_REPRESENTATION;
+    dw_qos.data_representation.value = (DDS_DataRepresentationIdSeq){ 1, 1, &xcdr2, false };
     DDS_DataWriter dw = DDS_Publisher_create_datawriter(pub, topic, &dw_qos, NULL, 0);
     assert(dw != NULL);
 
@@ -105,7 +107,8 @@ int main(void) {
     sample.payload = (uint8_t_seq){ 64, 64, payload, false };
     sample.samples = (double_seq){ 3, 3, samples, false };
     ViewSmokeFrameDataWriter writer;
-    ViewSmokeFrameDataWriter_init(&writer, dw, ZIDL_XCDR2);
+    ViewSmokeFrameDataWriter_init(&writer, dw);
+    assert(writer.xcdr_version == ZIDL_XCDR2);
     assert(ViewSmokeFrameDataWriter_write(&writer, &sample, DDS_HANDLE_NIL) == DDS_RETCODE_OK);
 
     /* Exercise the generated batch callback through the live reader. Both

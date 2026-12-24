@@ -289,7 +289,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     IgnoreEventDataWriter sub_ignored_writer;
-    IgnoreEventDataWriter_init(&sub_ignored_writer, sub_ignored_dw, ZIDL_XCDR1);
+    IgnoreEventDataWriter_init(&sub_ignored_writer, sub_ignored_dw);
     for (int seq = 0; seq < SAMPLE_COUNT; seq++) {
         IgnoreEvent ev;
         memset(&ev, 0, sizeof(ev));

@@ -411,7 +411,7 @@ static int run_publisher(DDS_DomainParticipant dp, DDS_Topic base_topic, const O
             extra_topics_free(&et);
             return 1;
         }
-        ShapeTypeDataWriter_init(&typed_writers[i], dw_handles[i], (opts->data_representation == 2) ? ZIDL_XCDR2 : ZIDL_XCDR1);
+        ShapeTypeDataWriter_init(&typed_writers[i], dw_handles[i]);
         printf("Create writer for topic: %s color: %s\n", tn, base_color);
     }
 

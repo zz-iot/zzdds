@@ -76,12 +76,19 @@ def mutable_topics(dp_w, dp_r, pub, sub, wq, rq) -> None:
         topic_w = dp_w.create_topic(name, type_name, None, None, 0)
         topic_r = dp_r.create_topic(name, type_name, None, None, 0)
         check(topic_w is not None and topic_r is not None, f"created {name} topics")
-        raw_w = pub.create_datawriter(topic_w, wq, None, 0)
         raw_r = sub.create_datareader(topic_r, rq, None, 0)
-        check(raw_w is not None and raw_r is not None, f"created {name} writer and reader")
+        check(raw_r is not None, f"created {name} reader")
         reader = reader_cls(raw_r)
         for version, encap in ((1, b"\x00\x03"), (2, b"\x00\x0b")):
-            writer = writer_cls(raw_w, version)
+            # A writer whose DATA_REPRESENTATION is this version alone: the
+            # wrapper writes what it offers.
+            offer = DDS.XCDR2_DATA_REPRESENTATION if version == 2 else DDS.XCDR_DATA_REPRESENTATION
+            wq.data_representation.value = [offer]
+            raw_w = pub.create_datawriter(topic_w, wq, None, 0)
+            wq.data_representation.value = []
+            check(raw_w is not None and raw_w.get_data_representation() == offer, f"created {name} XCDR{version} writer")
+            writer = writer_cls(raw_w)
+            check(writer.xcdr_version == version, f"{name} wrapper writes XCDR{version}")
             if writer_cls is BindingSmokeMutableDataWriter:
                 sample = BindingSmokeMutable(id=10 + version, label=f"mutable-x{version}")
                 payload = writer._to_payload(sample, False)

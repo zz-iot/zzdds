@@ -455,8 +455,14 @@ fn emitDataWriter(
         \\    private final {[wi]s} writer;
         \\    private final int xcdrVersion;
         \\
-        \\    public {[c]s}DataWriter({[wi]s} writer) {{ this(writer, XCDR1); }}
-        \\    public {[c]s}DataWriter({[wi]s} writer, int xcdrVersion) {{ this.writer = writer; this.xcdrVersion = xcdrVersion; }}
+        \\    /** Writes what {{@code writer}} offers, fixed at its creation: 2 is XCDR2_DATA_REPRESENTATION. */
+        \\    public {[c]s}DataWriter({[wi]s} writer) {{
+        \\        this.writer = writer;
+        \\        this.xcdrVersion = writer != null && writer.get_data_representation() == 2 ? XCDR2 : XCDR1;
+        \\    }}
+        \\
+        \\    /** The XCDR version it writes: XCDR2 if its writer offers XCDR2, else XCDR1. */
+        \\    public int xcdrVersion() {{ return xcdrVersion; }}
         \\
         \\    private byte[] toPayload({[t]s} value, boolean keyOnly) {{
         \\        int _cap = 256;

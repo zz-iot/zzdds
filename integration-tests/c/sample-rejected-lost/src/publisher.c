@@ -175,7 +175,7 @@ int main(int argc, char **argv) {
     printf("Create writer for topic: LostTopic\n");
 
     StatusEventDataWriter lost_writer;
-    StatusEventDataWriter_init(&lost_writer, lost_dw, ZIDL_XCDR1);
+    StatusEventDataWriter_init(&lost_writer, lost_dw);
     for (int seq = 0; seq < 5; seq++) {
         StatusEvent ev;
         memset(&ev, 0, sizeof(ev));
@@ -223,7 +223,7 @@ int main(int argc, char **argv) {
     }
 
     StatusEventDataWriter rejected_writer;
-    StatusEventDataWriter_init(&rejected_writer, rejected_dw, ZIDL_XCDR1);
+    StatusEventDataWriter_init(&rejected_writer, rejected_dw);
     /* The subscriber deliberately does not drain RejectedTopic until it has
      * confirmed rejection happened, so no reader-side consumption race is
      * possible here regardless of exact write timing. */
@@ -239,7 +239,7 @@ int main(int argc, char **argv) {
     printf("Publisher: wrote 5 samples on RejectedTopic (up to 2 expected rejected).\n");
 
     StatusEventDataWriter sync_writer;
-    StatusEventDataWriter_init(&sync_writer, sync_dw, ZIDL_XCDR1);
+    StatusEventDataWriter_init(&sync_writer, sync_dw);
     StatusEvent sync_ev;
     memset(&sync_ev, 0, sizeof(sync_ev));
     if (StatusEventDataWriter_write(&sync_writer, &sync_ev, DDS_HANDLE_NIL) != 0) {

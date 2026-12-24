@@ -797,14 +797,21 @@ fn main() {
         let tr = dp_r.create_topic(name, type_name, &topic_qos, None, 0).expect("mutable topic_r");
         (tw, sub.create_datareader(&tr, &rq, None, 0).expect("mutable reader"))
     });
-    let m_w = pub_.create_datawriter(&m_tw, &wq, None, 0).expect("mutable writer");
     let m_reader = BindingSmokeMutableDataReader::new(m_r);
     let k_reader = BindingSmokeMutableKeylessDataReader::new(k_r);
     for (version, encap, empty) in [
         (XcdrVersion::Xcdr1, 0x03u8, [0x00u8, 0x03, 0x00, 0x00, 0x02, 0x7f, 0x00, 0x00]),
         (XcdrVersion::Xcdr2, 0x0b, [0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
     ] {
-        let writer = BindingSmokeMutableDataWriter::with_xcdr_version(m_w.clone(), version);
+        // Writers whose DATA_REPRESENTATION is this version alone: the
+        // wrappers write what they offer.
+        let mut v_wq = wq.clone();
+        let offer = if version == XcdrVersion::Xcdr2 { DDS::XCDR2_DATA_REPRESENTATION } else { DDS::XCDR_DATA_REPRESENTATION };
+        v_wq.data_representation.value = vec![offer];
+        let m_w = pub_.create_datawriter(&m_tw, &v_wq, None, 0).expect("mutable writer");
+        assert_eq!(m_w.get_data_representation(), offer);
+        let writer = BindingSmokeMutableDataWriter::new(m_w.clone());
+        assert_eq!(writer.xcdr_version(), version);
         let key = BindingSmokeMutable { id: 20 + encap as u32, label: String::new() };
         let h = writer.register_instance(&key);
         assert_ne!(h, DDS::HANDLE_NIL);
@@ -822,8 +829,9 @@ fn main() {
         assert_eq!((holder.id, holder.label.as_str()), (sample.id, "kept"));
 
         // A keyless writer's one instance keeps its first key: a writer each.
-        let k_w = pub_.create_datawriter(&k_tw, &wq, None, 0).expect("keyless writer");
-        let keyless = BindingSmokeMutableKeylessDataWriter::with_xcdr_version(k_w.clone(), version);
+        let k_w = pub_.create_datawriter(&k_tw, &v_wq, None, 0).expect("keyless writer");
+        let keyless = BindingSmokeMutableKeylessDataWriter::new(k_w.clone());
+        assert_eq!(keyless.xcdr_version(), version);
         let h = keyless.register_instance(&BindingSmokeMutableKeyless::default());
         assert_ne!(h, DDS::HANDLE_NIL);
         assert_eq!(runtime::get_key_value_writer_raw(&k_w, h).expect("keyless key"), (empty.to_vec(), true));

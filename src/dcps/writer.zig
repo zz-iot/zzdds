@@ -1571,6 +1571,7 @@ pub const DataWriterImpl = struct {
         .loan_raw = vtLoanRaw,
         .publish_loan_raw = vtPublishLoanRaw,
         .return_loan_raw = vtReturnLoanRaw,
+        .get_data_representation = vtGetDataRepresentation,
         .deinit = vtDeinit,
         .get_c_abi_handle = vtGetCAbiHandle,
         .get_allocator = vtGetAllocator,
@@ -2126,6 +2127,13 @@ pub const DataWriterImpl = struct {
         self.proto_writer.quiesceRelease();
         self.releaseQuiesce();
         return DDS.RETCODE_OK;
+    }
+
+    /// Its offer, which it writes (`representation`); -1 once deleted.
+    fn vtGetDataRepresentation(ctx: *anyopaque) i16 {
+        const self = cast(ctx);
+        if (self.deleted()) return -1;
+        return self.representation;
     }
 
     fn vtDeinit(ctx: *anyopaque) void {

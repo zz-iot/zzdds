@@ -330,7 +330,6 @@ int run_publisher(std::shared_ptr<::DDS::DomainParticipant> dp, std::shared_ptr<
     }
 
     auto dw_qos = build_writer_qos(pub.get(), opts);
-    int xcdr_version = (opts.data_representation == 2) ? ZIDL_XCDR2 : ZIDL_XCDR1;
 
     std::vector<std::shared_ptr<::DDS::DataWriter>> dw_handles(n);
     std::vector<std::unique_ptr<ShapeTypeDataWriter>> typed_writers(n);
@@ -357,7 +356,7 @@ int run_publisher(std::shared_ptr<::DDS::DomainParticipant> dp, std::shared_ptr<
             std::fprintf(stderr, "FAIL: create_datawriter returned null\n");
             return 1;
         }
-        typed_writers[i] = std::make_unique<ShapeTypeDataWriter>(dw_handles[i], xcdr_version);
+        typed_writers[i] = std::make_unique<ShapeTypeDataWriter>(dw_handles[i]);
         std::printf("Create writer for topic: %s color: %s\n", tn.c_str(), base_color.c_str());
     }
 

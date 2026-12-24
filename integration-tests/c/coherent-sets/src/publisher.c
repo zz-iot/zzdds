@@ -175,9 +175,9 @@ int main(int argc, char **argv) {
     }
 
     PositionDataWriter position_writer;
-    PositionDataWriter_init(&position_writer, position_dw, ZIDL_XCDR1);
+    PositionDataWriter_init(&position_writer, position_dw);
     VelocityDataWriter velocity_writer;
-    VelocityDataWriter_init(&velocity_writer, velocity_dw, ZIDL_XCDR1);
+    VelocityDataWriter_init(&velocity_writer, velocity_dw);
 
     for (int group_id = 0; group_id < GROUP_COUNT; group_id++) {
         if (DDS_Publisher_begin_coherent_changes(pub) != DDS_RETCODE_OK) {

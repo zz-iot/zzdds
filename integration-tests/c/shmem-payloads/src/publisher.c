@@ -113,7 +113,7 @@ int main(int argc, char **argv) {
     printf("Create writer for topic: PayloadFrame\n");
     fflush(stdout);
     PayloadFrameDataWriter writer;
-    PayloadFrameDataWriter_init(&writer, dw, ZIDL_XCDR1);
+    PayloadFrameDataWriter_init(&writer, dw);
 
     for (int waited_ms = 0; writer_matched(dw) < 1; waited_ms += POLL_PERIOD_MS) {
         if (waited_ms >= MATCH_TIMEOUT_MS) {

@@ -188,7 +188,6 @@ def run_publisher(dp: DDS.DomainParticipant, base_topic: DDS.Topic, opts: Option
         return 1
 
     dw_qos = build_writer_qos(pub, opts)
-    xcdr_version = ShapeTypeDataWriter.XCDR2 if opts.data_representation == 2 else ShapeTypeDataWriter.XCDR1
     dw_mask = DDS.OFFERED_INCOMPATIBLE_QOS_STATUS | DDS.OFFERED_DEADLINE_MISSED_STATUS
 
     writers: list[DDS.DataWriter] = []
@@ -218,7 +217,7 @@ def run_publisher(dp: DDS.DomainParticipant, base_topic: DDS.Topic, opts: Option
             print("FAIL: create_datawriter returned None", file=sys.stderr)
             return 1
         writers.append(dw)
-        typed_writers.append(ShapeTypeDataWriter(dw, xcdr_version))
+        typed_writers.append(ShapeTypeDataWriter(dw))
         print(f"Create writer for topic: {tn} color: {base_color}")
 
     extra_payload = b""

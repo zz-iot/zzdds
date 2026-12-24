@@ -86,7 +86,7 @@ fn emitHeader(
             \\
             \\{[em]s}{[sp]s}bool {[c]s}_get_field_from_cdr(const uint8_t *_payload, size_t _payload_len, const char *_field, size_t _field_len, zzdds_filter_value *_out, uint8_t *_scratch, size_t _scratch_len);
             \\{[em]s}{[sp]s}int {[c]s}TypeSupport_register(DDS_DomainParticipant participant, const char *type_name);
-            \\{[em]s}{[sp]s}void {[c]s}DataWriter_init({[c]s}DataWriter *self, DDS_DataWriter writer, int xcdr_version);
+            \\{[em]s}{[sp]s}void {[c]s}DataWriter_init({[c]s}DataWriter *self, DDS_DataWriter writer);
             \\{[em]s}{[sp]s}int {[c]s}DataWriter_write({[c]s}DataWriter *self, const {[c]s} *value, DDS_InstanceHandle_t handle);
             \\{[em]s}{[sp]s}int {[c]s}DataWriter_dispose({[c]s}DataWriter *self, const {[c]s} *key, DDS_InstanceHandle_t handle);
             \\{[em]s}{[sp]s}int {[c]s}DataWriter_unregister({[c]s}DataWriter *self, const {[c]s} *key, DDS_InstanceHandle_t handle);
@@ -617,9 +617,10 @@ fn emitSource(
 
         // DataWriter
         try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
-            \\void {[c]s}DataWriter_init({[c]s}DataWriter *self, DDS_DataWriter writer, int xcdr_version) {{
+            \\void {[c]s}DataWriter_init({[c]s}DataWriter *self, DDS_DataWriter writer) {{
             \\    self->writer = writer;
-            \\    self->xcdr_version = xcdr_version;
+            \\    /* What the writer offers, fixed at its creation: 2 is XCDR2_DATA_REPRESENTATION. */
+            \\    self->xcdr_version = DDS_DataWriter_get_data_representation(writer) == 2 ? ZIDL_XCDR2 : ZIDL_XCDR1;
             \\}}
             \\
             \\static int {[c]s}DataWriter_write_kind_w_timestamp({[c]s}DataWriter *self, DDS_WriteKind kind, const {[c]s} *value, int key_only, DDS_InstanceHandle_t handle, DDS_Time_t timestamp) {{

@@ -254,8 +254,8 @@ int main(int argc, char **argv) {
     }
 
     SessionEventDataWriter out1_writer, out2_writer;
-    SessionEventDataWriter_init(&out1_writer, out1_dw, ZIDL_XCDR1);
-    SessionEventDataWriter_init(&out2_writer, out2_dw, ZIDL_XCDR1);
+    SessionEventDataWriter_init(&out1_writer, out1_dw);
+    SessionEventDataWriter_init(&out2_writer, out2_dw);
     SessionEventDataReader in_reader;
     SessionEventDataReader_init(&in_reader, in_dr);
 

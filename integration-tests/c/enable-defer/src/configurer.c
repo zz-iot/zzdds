@@ -180,7 +180,7 @@ int main(int argc, char **argv) {
     }
 
     ConfigEventDataWriter writer;
-    ConfigEventDataWriter_init(&writer, dw, ZIDL_XCDR1);
+    ConfigEventDataWriter_init(&writer, dw);
 
     /* Core assertion #1: write() on a still-disabled writer must fail with
      * NOT_ENABLED, not silently succeed. */

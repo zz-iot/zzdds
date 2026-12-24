@@ -128,7 +128,7 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     TimestampEventDataWriter writer;
-    TimestampEventDataWriter_init(&writer, dw, ZIDL_XCDR1);
+    TimestampEventDataWriter_init(&writer, dw);
 
     for (int waited_ms = 0; atomic_load(&state.matched_current_count) < 1; waited_ms += POLL_PERIOD_MS) {
         if (waited_ms >= MATCH_TIMEOUT_MS) {

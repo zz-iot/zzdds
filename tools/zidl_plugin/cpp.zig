@@ -177,8 +177,11 @@ const Generator = struct {
 
         try self.print("class {s}{s}{s}DataWriter {{\n", .{ api, if (api.len == 0) "" else " ", class_name });
         try self.write("public:\n");
-        try self.print("    {s}DataWriter(DDS_DataWriter writer, int xcdr_version = ZIDL_XCDR1) : writer_(writer), xcdr_version_(xcdr_version) {{}}\n", .{class_name});
-        try self.print("    explicit {s}DataWriter(std::shared_ptr<::DDS::DataWriter> writer, int xcdr_version = ZIDL_XCDR1) : writer_object_(std::move(writer)), xcdr_version_(xcdr_version) {{}}\n", .{class_name});
+        // Each writes what its writer offers, fixed at the writer's creation.
+        try self.print("    {s}DataWriter(DDS_DataWriter writer) : writer_(writer), xcdr_version_(offerOf(writerHandle())) {{}}\n", .{class_name});
+        try self.print("    explicit {s}DataWriter(std::shared_ptr<::DDS::DataWriter> writer) : writer_object_(std::move(writer)), xcdr_version_(offerOf(writerHandle())) {{}}\n", .{class_name});
+        try self.write("    /* The XCDR version it writes: ZIDL_XCDR2 if its writer offers XCDR2, else ZIDL_XCDR1. */\n");
+        try self.write("    int xcdr_version() const noexcept { return xcdr_version_; }\n");
         try self.print("    DDS_InstanceHandle_t register_instance(const {s}& key);\n", .{cpp_qname});
         try self.print("    DDS_InstanceHandle_t register_instance_w_timestamp(const {s}& key, DDS_Time_t timestamp);\n", .{cpp_qname});
         try self.print("    int write(const {s}& value);\n", .{cpp_qname});
@@ -236,6 +239,8 @@ const Generator = struct {
         }
         try self.write("private:\n");
         try self.write("    DDS_DataWriter writerHandle() const noexcept { return writer_object_ ? writer_object_->_zidl_handle_DDS_DataWriter() : writer_; }\n");
+        try self.write("    /* 2 is XCDR2_DATA_REPRESENTATION. */\n");
+        try self.write("    static int offerOf(DDS_DataWriter writer) noexcept { return DDS_DataWriter_get_data_representation(writer) == 2 ? ZIDL_XCDR2 : ZIDL_XCDR1; }\n");
         try self.write("    DDS_DataWriter writer_ = nullptr;\n");
         try self.write("    std::shared_ptr<::DDS::DataWriter> writer_object_;\n");
         try self.write("    int xcdr_version_;\n");

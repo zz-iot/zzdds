@@ -651,6 +651,11 @@ var nil_datawriter_vtable = DDS.DataWriter.Vtable{
             return DDS.RETCODE_ERROR;
         }
     }.f,
+    .get_data_representation = struct {
+        fn f(_: *anyopaque) i16 {
+            return -1;
+        }
+    }.f,
     .deinit = nilDeinit,
     .get_c_abi_handle = nilDatawriterGetCAbiHandle,
     .get_allocator = nilGetAllocator,

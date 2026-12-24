@@ -208,13 +208,20 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\    _TIME_INVALID_SEC: ClassVar[int] = -1
         \\    _TIME_INVALID_NSEC: ClassVar[int] = 0xFFFFFFFF
         \\
-        \\    def __init__(self, writer: Any, xcdr_version: int = 1) -> None:
+        \\    def __init__(self, writer: Any) -> None:
         \\        self._writer = writer
-        \\        self._xcdr_version = zidl_cdr.XcdrVersion(xcdr_version)
+        \\        # What the writer offers, fixed at its creation: 2 is XCDR2_DATA_REPRESENTATION.
+        \\        offer = writer.get_data_representation() if writer is not None else -1
+        \\        self._xcdr_version = zidl_cdr.XcdrVersion(self.XCDR2 if offer == 2 else self.XCDR1)
         \\
         \\    @property
         \\    def writer(self) -> Any:
         \\        return self._writer
+        \\
+        \\    @property
+        \\    def xcdr_version(self) -> int:
+        \\        """The XCDR version it writes: XCDR2 if its writer offers XCDR2, else XCDR1."""
+        \\        return int(self._xcdr_version)
         \\
         \\    def _to_payload(self, value: {[pt]s}, key_only: bool) -> bytes:
         \\        _w = zidl_cdr.CdrWriter(version=self._xcdr_version, order=zidl_cdr.ByteOrder.LITTLE)

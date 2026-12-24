@@ -248,7 +248,6 @@ public class ShapeMain {
         }
 
         Dcps.DDS.DataWriterQos dwQos = buildWriterQos(pub, opts);
-        int xcdrVersion = (opts.dataRepresentation == 2) ? ShapeTypeDataWriter.XCDR2 : ShapeTypeDataWriter.XCDR1;
         int dwMask = Dcps.DDS.OFFERED_INCOMPATIBLE_QOS_STATUS.value | Dcps.DDS.OFFERED_DEADLINE_MISSED_STATUS.value;
 
         List<String> topicNames = new ArrayList<>();
@@ -278,7 +277,7 @@ public class ShapeMain {
                 return 1;
             }
             writers.add(dw);
-            typedWriters.add(new ShapeTypeDataWriter(dw, xcdrVersion));
+            typedWriters.add(new ShapeTypeDataWriter(dw));
             System.out.println("Create writer for topic: " + tn + " color: " + baseColor);
         }
 
