@@ -352,6 +352,25 @@ test "DataReader: set_qos / get_qos round-trip" {
     try testing.expectEqual(DDS.RETCODE_IMMUTABLE_POLICY, dr.set_qos(qos));
 }
 
+test "DataReader: TYPE_CONSISTENCY is immutable" {
+    if (comptime !@hasField(DDS.DataReaderQos, "type_consistency")) return error.SkipZigTest;
+    var fx = try SingleFixture.init(testing.allocator);
+    defer fx.deinit();
+    const dr = fx.makeReader(nil.nil_dr_listener, 0);
+    defer _ = fx.sub.vtable.delete_datareader(fx.sub.ptr, dr);
+    var got: DDS.DataReaderQos = undefined;
+    try testing.expectEqual(DDS.RETCODE_OK, dr.vtable.get_qos(dr.ptr, &got));
+    try testing.expectEqual(DDS.TypeConsistencyKind.ALLOW_TYPE_COERCION, got.type_consistency.kind);
+    try testing.expect(got.type_consistency.ignore_sequence_bounds and got.type_consistency.ignore_string_bounds);
+
+    var qos = DDS.DataReaderQos{};
+    qos.type_consistency.kind = .DISALLOW_TYPE_COERCION;
+    try testing.expectEqual(DDS.RETCODE_IMMUTABLE_POLICY, dr.set_qos(qos));
+    qos = .{};
+    qos.type_consistency.force_type_validation = true;
+    try testing.expectEqual(DDS.RETCODE_IMMUTABLE_POLICY, dr.set_qos(qos));
+}
+
 test "DataReader: set_listener / get_listener round-trip" {
     const alloc = testing.allocator;
     var fx = try SingleFixture.init(alloc);

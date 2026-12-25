@@ -10,6 +10,12 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-24
 
+- DataReaderQos has `type_consistency`, XTypes 1.3's TypeConsistencyEnforcementQosPolicy
+  (§7.6.3.4), in every binding. Its defaults are 1.3's: ALLOW_TYPE_COERCION, with sequence
+  and string bounds ignored. A reader announces it in `PID_TYPE_CONSISTENCY` and judges
+  the writers it pairs with by it, where readers used to use the defaults. It can't change
+  once the reader is enabled.
+
 - Participants discovered only through the broker now exchange writer
   liveliness assertions and TypeLookup messages directly. Hybrid discovery
   keeps these services while either source sustains the participant record.

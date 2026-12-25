@@ -14,8 +14,8 @@ Status: accepted 2026-12-20; phases 1 (assignability) and 2 (TypeLookup client) 
   registry, and fetch peers' types.
 - Matching decides each writer and reader pair on their types (section 3), and counts
   INCONSISTENT_TOPIC from that.
-- DataReaderQos has no TypeConsistencyEnforcementQosPolicy: local readers use 1.3's
-  defaults.
+- DataReaderQos's `type_consistency` (TypeConsistencyEnforcementQosPolicy) is each local
+  reader's policy, at 1.3's defaults unless set.
 
 ## What 1.3 asks for
 
@@ -131,9 +131,12 @@ invalid past either, so a peer's types can't exhaust the stack or the CPU.
 
 ### 3. Matching
 
-- **Readers announce `PID_TYPE_CONSISTENCY`** (0x0074) with XTypes, at the 1.3 defaults:
-  ALLOW_TYPE_COERCION, `ignore_sequence_bounds` and `ignore_string_bounds` true,
-  everything else false. Its value is a short kind and the five booleans, 8 bytes with
+- **Readers announce `PID_TYPE_CONSISTENCY`** (0x0074) with XTypes: their QoS's
+  `type_consistency`, by default 1.3's ALLOW_TYPE_COERCION, with `ignore_sequence_bounds`
+  and `ignore_string_bounds` true and everything else false. A local reader judges the
+  remote writers it pairs with by the same policy. It can't change once the reader is
+  enabled (§7.6.3.4: not changeable). A Topic counts INCONSISTENT_TOPIC by the defaults,
+  as it has no reader's policy to use. Its value is a short kind and the five booleans, 8 bytes with
   padding. Remote readers' values are parsed: a value with only the kind takes that
   kind's defaults, and an unknown kind is taken as DISALLOW_TYPE_COERCION, the stricter.
   DISALLOW_TYPE_COERCION sets the four assignability options (§7.6.3.4.1), but keeps the
@@ -230,7 +233,7 @@ This is one active PR per repo, in order:
 
 ### Not in scope
 
-- **TypeConsistencyEnforcementQosPolicy in the DCPS API** (DataReaderQos in `dcps.idl`
-  and every binding). Defaults are used until then.
+- **TypeConsistencyEnforcementQosPolicy in QoS profiles.** It's set in code only, until
+  XML profiles.
 - **Several Topics of one name with different types in a participant** (§7.6.4).
 - **Using fetched TypeObjects to compute key hashes** for the keyed-instance NIL gap.

@@ -629,6 +629,7 @@ fn makeReaderData(
         .unicast_locators = data_locs,
         .multicast_locators = &.{},
         .type_object = ann.type_info_cdr,
+        .type_consistency = disc_iface.TypeConsistency.ofReaderQos(&ann.qos),
     };
 }
 
