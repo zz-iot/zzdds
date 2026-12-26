@@ -6348,6 +6348,8 @@ pub const DomainParticipantImpl = struct {
     /// A local reader's `get_matched_publication_data`: the DCPSPublication
     /// value of `guid`, a writer it matched.
     fn matchedPublicationData(ctx: *anyopaque, guid: Guid, out: *DDS.PublicationBuiltinTopicData) DDS.ReturnCode_t {
+        // The copy is the caller's, in std.heap.c_allocator: none without libc.
+        if (comptime builtin.os.tag == .freestanding) return DDS.RETCODE_UNSUPPORTED;
         const self = cast(ctx);
         self.mu.lock();
         defer self.mu.unlock();
@@ -6364,6 +6366,8 @@ pub const DomainParticipantImpl = struct {
     /// A local writer's `get_matched_subscription_data`: the DCPSSubscription
     /// value of `guid`, a reader it matched.
     fn matchedSubscriptionData(ctx: *anyopaque, guid: Guid, out: *DDS.SubscriptionBuiltinTopicData) DDS.ReturnCode_t {
+        // The copy is the caller's, in std.heap.c_allocator: none without libc.
+        if (comptime builtin.os.tag == .freestanding) return DDS.RETCODE_UNSUPPORTED;
         const self = cast(ctx);
         self.mu.lock();
         defer self.mu.unlock();
