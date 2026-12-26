@@ -821,6 +821,56 @@ test "DCPS: get_discovered_topic_data has a topic's QoS: a discovered one's as i
     try testing.expectEqual(@as(u32, 3), seen);
 }
 
+test "DCPS: a topic discovered before its local Topic is created has the local Topic's policies, under the same handle" {
+    var h = try Harness.init(0x1D);
+    defer h.deinit();
+
+    const alloc = testing.allocator;
+    const dpf = h.factory.toDDSFactory();
+    const dp = dpf.create_participant(test_domain.get(), .{}, null, 0);
+    defer _ = dpf.delete_participant(dp);
+    defer _ = dp.vtable.delete_contained_entities(dp.ptr);
+    const dp_impl: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
+
+    fireRemoteWriter(dp_impl, "LaterTopic", "LaterType");
+    var handles = DDS.InstanceHandleSeq{};
+    defer if (handles._release) {
+        if (handles._buffer) |b| alloc.free(b[0..handles._length]);
+    };
+    try testing.expectEqual(DDS.RETCODE_OK, dp.vtable.get_discovered_topics(dp.ptr, &handles));
+    try testing.expectEqual(@as(u32, 1), handles._length);
+    const handle = handles._buffer.?[0];
+
+    var tq = DDS.TopicQos{};
+    tq.deadline.period = .{ .sec = 9, .nanosec = 0 };
+    tq.transport_priority.value = 3;
+    const topic = dp.create_topic("LaterTopic", "LaterType", tq, null, 0);
+    try testing.expectEqual(handle, topic.vtable.get_instance_handle(topic.ptr));
+
+    var data = DDS.TopicBuiltinTopicData{};
+    defer data.deinit(std.heap.c_allocator);
+    try testing.expectEqual(DDS.RETCODE_OK, dp.vtable.get_discovered_topic_data(dp.ptr, &data, handle));
+    try testing.expectEqualStrings("LaterTopic", data.name);
+    try testing.expectEqualStrings("LaterType", data.type_name);
+    try testing.expectEqual(DDS.Duration_t{ .sec = 9, .nanosec = 0 }, data.deadline.period);
+    try testing.expectEqual(@as(i32, 3), data.transport_priority.value);
+    // The remote writer's TRANSIENT_LOCAL is replaced too.
+    try testing.expectEqual(DDS.DurabilityQosPolicyKind.VOLATILE_DURABILITY_QOS, data.durability.kind);
+
+    // Still one topic, found by its name and type.
+    var again = DDS.InstanceHandleSeq{};
+    defer if (again._release) {
+        if (again._buffer) |b| alloc.free(b[0..again._length]);
+    };
+    try testing.expectEqual(DDS.RETCODE_OK, dp.vtable.get_discovered_topics(dp.ptr, &again));
+    try testing.expectEqual(@as(u32, 1), again._length);
+    fireRemoteWriter(dp_impl, "LaterTopic", "LaterType");
+    var after = DDS.TopicBuiltinTopicData{};
+    defer after.deinit(std.heap.c_allocator);
+    try testing.expectEqual(DDS.RETCODE_OK, dp.vtable.get_discovered_topic_data(dp.ptr, &after, handle));
+    try testing.expectEqual(DDS.Duration_t{ .sec = 9, .nanosec = 0 }, after.deadline.period);
+}
+
 test "DCPS: get_discovered_topics deduplicates same topic from multiple writers" {
     var h = try Harness.init(0x0D);
     defer h.deinit();

@@ -6907,8 +6907,19 @@ pub const DomainParticipantImpl = struct {
         // work for locally-created topics.  The same (topic_name, type_name) dedup key used
         // by the SEDP callbacks prevents a duplicate entry when the topic later appears on wire.
         new_dt: {
-            if (self.discovered_topics.get(.{ .topic_name = tn_s, .type_name = tt_s })) |dt| {
+            if (self.discovered_topics.getPtr(.{ .topic_name = tn_s, .type_name = tt_s })) |dt| {
                 t.instance_handle = dt.handle;
+                // Its policies are now the local Topic's, as its DCPSTopic
+                // sample below has them, not the endpoint's it was first
+                // discovered by. Its name and type stay: its key holds them.
+                // Out of memory, they stay the endpoint's.
+                if (builtin_data.topicOfQos(dt.data.name, dt.data.type_name, qos).clone(self.alloc)) |local| {
+                    var replaced = dt.data;
+                    dt.data = local;
+                    std.mem.swap([]const u8, &dt.data.name, &replaced.name);
+                    std.mem.swap([]const u8, &dt.data.type_name, &replaced.type_name);
+                    replaced.deinit(self.alloc);
+                } else |_| {}
                 break :new_dt;
             }
             var dt = DiscoveredTopic{
