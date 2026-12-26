@@ -527,14 +527,37 @@ fn pushBuiltinTopicCdr(
     v: DDS.TopicBuiltinTopicData,
     handle: DDS.InstanceHandle_t,
 ) void {
-    const bytes = builtinCdr(DDS.TopicBuiltinTopicData, alloc, v) catch return;
-    defer alloc.free(bytes);
-    // A topic's key is its name's; its handle is the one
-    // get_discovered_topics gives it, for its name and type.
-    var key_hash = std.mem.zeroes([16]u8);
-    @memcpy(key_hash[0..@sizeOf(DDS.BuiltinTopicKey_t)], std.mem.asBytes(&v.key));
-    dr.pushBuiltinCdr(bytes, key_hash, handle, .alive);
+    const sample = TopicSample.make(alloc, v, handle) orelse return;
+    defer sample.deinit(alloc);
+    sample.push(dr);
 }
+
+/// A DCPSTopic sample, serialized. A discovered topic's is made while
+/// `mu` is held, as a local Topic created meanwhile may replace the
+/// policies its entry lends, and pushed once it is released.
+const TopicSample = struct {
+    bytes: []u8,
+    key_hash: [16]u8,
+    handle: DDS.InstanceHandle_t,
+
+    /// Null out of memory: no sample is pushed.
+    fn make(alloc: std.mem.Allocator, v: DDS.TopicBuiltinTopicData, handle: DDS.InstanceHandle_t) ?TopicSample {
+        // A topic's key is its name's; its handle is the one
+        // get_discovered_topics gives it, for its name and type.
+        var key_hash = std.mem.zeroes([16]u8);
+        @memcpy(key_hash[0..@sizeOf(DDS.BuiltinTopicKey_t)], std.mem.asBytes(&v.key));
+        const bytes = builtinCdr(DDS.TopicBuiltinTopicData, alloc, v) catch return null;
+        return .{ .bytes = bytes, .key_hash = key_hash, .handle = handle };
+    }
+
+    fn push(self: TopicSample, dr: *reader_mod.DataReaderImpl) void {
+        dr.pushBuiltinCdr(self.bytes, self.key_hash, self.handle, .alive);
+    }
+
+    fn deinit(self: TopicSample, alloc: std.mem.Allocator) void {
+        alloc.free(self.bytes);
+    }
+};
 
 // ── Per-writer / per-reader tracking ─────────────────────────────────────────
 
@@ -4622,7 +4645,8 @@ pub const DomainParticipantImpl = struct {
             push_dr = bs.pub_dr;
         };
         // Register newly-seen topic in the discovered-topic registry.
-        var new_topic: ?DiscoveredTopic = null;
+        var topic_sample: ?TopicSample = null;
+        defer if (topic_sample) |ts| ts.deinit(self.alloc);
         var push_topic_dr: ?*reader_mod.DataReaderImpl = null;
         known: {
             if (how != .announced) break :known;
@@ -4635,8 +4659,10 @@ pub const DomainParticipantImpl = struct {
                 dt.data.deinit(self.alloc);
                 break :known;
             };
-            new_topic = dt;
-            if (self.builtin_sub) |bs| push_topic_dr = bs.topic_dr;
+            if (self.builtin_sub) |bs| {
+                push_topic_dr = bs.topic_dr;
+                topic_sample = TopicSample.make(self.alloc, dt.data, dt.handle);
+            }
         }
         self.mu.unlock();
         fireRemovedWriterJobs(removed.items, data.guid);
@@ -4661,7 +4687,7 @@ pub const DomainParticipantImpl = struct {
         self.mu.unlock();
         if (inconsistent) self.raiseInconsistentTopics();
         if (push_dr) |dr| pushBuiltinPublicationCdr(self.alloc, dr, data, pub_handle);
-        if (push_topic_dr) |dr| if (new_topic) |dt| pushBuiltinTopicCdr(self.alloc, dr, dt.data, dt.handle);
+        if (push_topic_dr) |dr| if (topic_sample) |ts| ts.push(dr);
     }
 
     const RemovedWriterJob = struct {
@@ -4948,7 +4974,8 @@ pub const DomainParticipantImpl = struct {
             push_dr = bs.sub_dr;
         };
         // Register newly-seen topic in the discovered-topic registry.
-        var new_topic: ?DiscoveredTopic = null;
+        var topic_sample: ?TopicSample = null;
+        defer if (topic_sample) |ts| ts.deinit(self.alloc);
         var push_topic_dr: ?*reader_mod.DataReaderImpl = null;
         known: {
             if (how != .announced) break :known;
@@ -4961,8 +4988,10 @@ pub const DomainParticipantImpl = struct {
                 dt.data.deinit(self.alloc);
                 break :known;
             };
-            new_topic = dt;
-            if (self.builtin_sub) |bs| push_topic_dr = bs.topic_dr;
+            if (self.builtin_sub) |bs| {
+                push_topic_dr = bs.topic_dr;
+                topic_sample = TopicSample.make(self.alloc, dt.data, dt.handle);
+            }
         }
         self.mu.unlock();
         fireRemovedReaderJobs(removed.items, data.guid);
@@ -4980,7 +5009,7 @@ pub const DomainParticipantImpl = struct {
         }
         if (inconsistent) self.raiseInconsistentTopics();
         if (push_dr) |dr| pushBuiltinSubscriptionCdr(self.alloc, dr, data, sub_handle);
-        if (push_topic_dr) |dr| if (new_topic) |dt| pushBuiltinTopicCdr(self.alloc, dr, dt.data, dt.handle);
+        if (push_topic_dr) |dr| if (topic_sample) |ts| ts.push(dr);
     }
 
     const RemovedReaderJob = struct {

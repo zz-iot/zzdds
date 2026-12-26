@@ -821,6 +821,17 @@ test "DCPS: get_discovered_topic_data has a topic's QoS: a discovered one's as i
     try testing.expectEqual(@as(u32, 3), seen);
 }
 
+/// The next DCPSTopic sample `dr` holds, decoded and owned.
+fn takeTopicSample(alloc: std.mem.Allocator, dr: anytype) !DDS.TopicBuiltinTopicData {
+    const sample = dr.takeRaw() orelse return error.NoSample;
+    defer alloc.free(sample.data);
+    var cdr = try zzdds.zidl_cdr.CdrReader.init(sample.data);
+    var v: DDS.TopicBuiltinTopicData = .{};
+    errdefer v.deinit(alloc);
+    try DDS.TopicBuiltinTopicData.deserializeInto(&v, &cdr, alloc);
+    return v;
+}
+
 test "DCPS: a topic discovered before its local Topic is created has the local Topic's policies, under the same handle" {
     var h = try Harness.init(0x1D);
     defer h.deinit();
@@ -833,6 +844,14 @@ test "DCPS: a topic discovered before its local Topic is created has the local T
     const dp_impl: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
 
     fireRemoteWriter(dp_impl, "LaterTopic", "LaterType");
+    const topic_dr = dp_impl.builtin_sub.?.topic_dr;
+    {
+        // Its DCPSTopic sample has the writer's policies.
+        var sample = try takeTopicSample(alloc, topic_dr);
+        defer sample.deinit(alloc);
+        try testing.expectEqualStrings("LaterTopic", sample.name);
+        try testing.expectEqual(DDS.DurabilityQosPolicyKind.TRANSIENT_LOCAL_DURABILITY_QOS, sample.durability.kind);
+    }
     var handles = DDS.InstanceHandleSeq{};
     defer if (handles._release) {
         if (handles._buffer) |b| alloc.free(b[0..handles._length]);
@@ -846,6 +865,11 @@ test "DCPS: a topic discovered before its local Topic is created has the local T
     tq.transport_priority.value = 3;
     const topic = dp.create_topic("LaterTopic", "LaterType", tq, null, 0);
     try testing.expectEqual(handle, topic.vtable.get_instance_handle(topic.ptr));
+    {
+        var sample = try takeTopicSample(alloc, topic_dr);
+        defer sample.deinit(alloc);
+        try testing.expectEqual(DDS.Duration_t{ .sec = 9, .nanosec = 0 }, sample.deadline.period);
+    }
 
     var data = DDS.TopicBuiltinTopicData{};
     defer data.deinit(std.heap.c_allocator);
