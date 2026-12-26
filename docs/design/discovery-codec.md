@@ -356,10 +356,11 @@ versus `sedp.zig` today:
   read). `SPDPdiscoveredParticipantData.defaultUnicastLocatorList` is `@id(0x002F)` —
   `0x002F` is the *endpoint* unicast PID; SPDP default unicast is `PID_DEFAULT_UNICAST_LOCATOR`
   `0x0031`.
-* **Lower priority / not emitted today anyway:** `PID_DURABILITY_SERVICE` (0x001E),
-  `PID_TIME_BASED_FILTER` (0x0004), `PID_RESOURCE_LIMITS` (0x0041),
+* **Lower priority / not emitted today anyway:** `PID_RESOURCE_LIMITS` (0x0041) and
   `PID_TRANSPORT_PRIORITY` (0x0049). These now round-trip via retention (§3.3) whether or
   not they get modelled fields; modelling them is independent follow-up.
+  `PID_DURABILITY_SERVICE` (0x001E, writers) and `PID_TIME_BASED_FILTER` (0x0004, readers)
+  are modelled and emitted when set, for the built-in topic data.
 * **SPDP:** mostly complete. Audit `PID_PARTICIPANT_MANUAL_LIVELINESS_COUNT` (0x0034);
   `builtinEndpointQos` (0x0077) is present.
 

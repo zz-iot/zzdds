@@ -119,6 +119,8 @@ pub const ParticipantCbs = struct {
     /// Given to each DataReaderImpl: run when something may fall due sooner than
     /// the participant's timer checks are armed for.
     timers_changed: ?Hook = null,
+    /// Given to each DataReaderImpl, for `get_matched_publication_data`.
+    matched_publication_data: ?reader_mod.MatchedPublicationData = null,
 
     /// The participant's listener group on a shared runtime: each
     /// DataReaderImpl runs its listeners on its own context in it. Null runs them
@@ -547,6 +549,7 @@ pub const SubscriberImpl = struct {
         };
         dr.topic_use = topic_use;
         dr.timers_changed = self.cbs.timers_changed;
+        dr.matched_publication_data = self.cbs.matched_publication_data;
         if (self.cbs.key_projection) |f| dr.key_projection = f(self.cbs.ctx, a_topic.get_type_name());
         if (self.cbs.listener_group) |g| dr.listeners.attach(g);
         // Record the ContentFilteredTopic association (if any) before the

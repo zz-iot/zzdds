@@ -8,6 +8,19 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-26
+
+- DCPSPublication and DCPSSubscription samples carry every policy their endpoint
+  announces, where several were left at their defaults, and so do
+  `get_matched_publication_data` and `get_matched_subscription_data`, which used to give
+  only the key and names. A discovered topic's DCPSTopic sample and
+  `get_discovered_topic_data` carry its first endpoint's policies, and a local topic's
+  carry all of its own. With XTypes, each also has XTypes 1.3 Annex D's `representation`,
+  and a subscription its `type_consistency`.
+- Endpoints announce their LATENCY_BUDGET, their RELIABILITY `max_blocking_time` (it was
+  always zero), a writer's DURABILITY_SERVICE and a reader's TIME_BASED_FILTER, each
+  omitted at its default.
+
 ## 2026-12-24
 
 - DataReaderQos has `type_consistency`, XTypes 1.3's TypeConsistencyEnforcementQosPolicy
