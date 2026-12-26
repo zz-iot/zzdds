@@ -72,6 +72,17 @@
 // PID_HISTORY (0x0040): kind (0=KEEP_LAST, 1=KEEP_ALL) + depth. 8 bytes.
 @final struct HistoryWire { unsigned long kind; long depth; };
 
+// PID_DURABILITY_SERVICE (0x001E): service_cleanup_delay, history kind
+// (0=KEEP_LAST, 1=KEEP_ALL) and depth, then the three resource limits. 28 bytes.
+@final struct DurabilityServiceWire {
+    Duration_t    service_cleanup_delay;
+    unsigned long history_kind;
+    long          history_depth;
+    long          max_samples;
+    long          max_instances;
+    long          max_samples_per_instance;
+};
+
 // ── SPDPdiscoveredParticipantData (§8.5.3.2, §9.6.2.1) ─────────────────────
 //
 // Carried in DATA submessages on the SPDP built-in endpoints.
@@ -127,13 +138,14 @@ struct DiscoveredWriterData {
     @id(0x001D)           unsigned long     durabilityKind;
     @id(0x0021) @optional PresentationWire  presentation;       // omitted at spec default
     @id(0x0023) @optional Duration_t        deadline;           // omitted when INFINITE
-    @id(0x0027) @optional Duration_t        latencyBudget;      // decode only; never emitted
+    @id(0x0027) @optional Duration_t        latencyBudget;      // omitted when zero
     @id(0x001B) @optional LivelinessWire    liveliness;         // omitted at AUTOMATIC + INFINITE
     @id(0x001F)           unsigned long     ownershipKind;
     @id(0x0006) @optional long             ownershipStrength;   // omitted when ownershipKind == SHARED
     @id(0x0025)           unsigned long     destinationOrder;
     @id(0x0040)           HistoryWire       history;
     @id(0x002B) @optional Duration_t        lifespan;           // omitted when INFINITE
+    @id(0x001E) @optional DurabilityServiceWire durabilityService; // omitted at its default
     @id(0x0073)           sequence<short>   dataRepresentation; // a writer's offer alone ([0]=XCDR1, [2]=XCDR2)
     @id(0x0029) @optional sequence<string>  partition;          // PID_PARTITION; omitted when empty
     @id(0x002D) @optional sequence<octet>   groupData;          // PID_GROUP_DATA (Publisher/Subscriber); omitted when empty
@@ -165,8 +177,9 @@ struct DiscoveredReaderData {
     @id(0x0021) @optional PresentationWire  presentation;       // omitted at spec default
     @id(0x0073)           sequence<short>   dataRepresentation; // every representation a reader accepts
     @id(0x0023) @optional Duration_t        deadline;           // omitted when INFINITE
-    @id(0x0027) @optional Duration_t        latencyBudget;      // decode only; never emitted
+    @id(0x0027) @optional Duration_t        latencyBudget;      // omitted when zero
     @id(0x001B) @optional LivelinessWire    liveliness;         // omitted at AUTOMATIC + INFINITE
+    @id(0x0004) @optional Duration_t        timeBasedFilter;    // omitted when zero
     @id(0x0029) @optional sequence<string>  partition;          // PID_PARTITION; omitted when empty
     @id(0x002D) @optional sequence<octet>   groupData;          // PID_GROUP_DATA (Publisher/Subscriber); omitted when empty
     @id(0x002E) @optional sequence<octet>   topicData;          // PID_TOPIC_DATA (the endpoint's Topic); omitted when empty

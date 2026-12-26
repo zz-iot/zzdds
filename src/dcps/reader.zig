@@ -44,6 +44,14 @@ const listener_lane = @import("listener_lane.zig");
 const extensions_mod = @import("../c_abi/extensions.zig");
 
 const Guid = proto.Guid;
+
+/// A matched writer's DCPSPublication value, as its participant knows it:
+/// `get` replaces `out` with a copy in std.heap.c_allocator, or returns
+/// BAD_PARAMETER when it knows no such writer.
+pub const MatchedPublicationData = struct {
+    ctx: *anyopaque,
+    get: *const fn (ctx: *anyopaque, guid: Guid, out: *DDS.PublicationBuiltinTopicData) DDS.ReturnCode_t,
+};
 const GuidPrefix = proto.GuidPrefix;
 
 const PendingPeerEvent = struct {
@@ -565,6 +573,9 @@ pub const DataReaderImpl = struct {
     /// The participant's, run when a deadline or lease may now fall due
     /// sooner than its checks are armed for. Set once, at creation.
     timers_changed: ?Hook = null,
+    /// The participant's, for `get_matched_publication_data`. Set once, at
+    /// creation.
+    matched_publication_data: ?MatchedPublicationData = null,
 
     /// What is read of `qos`'s changeable policies without `qos_mu`, by the
     /// timer checks and the receive path: `set_qos` swaps those policies in
@@ -4669,6 +4680,13 @@ pub const DataReaderImpl = struct {
         for (guids.items) |guid| {
             if (self.publicationHandle(guid) == handle) {
                 if (comptime builtin.os.tag == .freestanding) return DDS.RETCODE_UNSUPPORTED;
+                // As DCPSPublication has it. The participant knows every
+                // writer discovery matched; one matched otherwise, as tests
+                // do, gets its key and names alone.
+                if (self.matched_publication_data) |m| {
+                    const rc = m.get(m.ctx, guid, data);
+                    if (rc != DDS.RETCODE_BAD_PARAMETER) return rc;
+                }
                 // topic_name/type_name must be duped into fresh, caller-owned
                 // storage here, not aliased to topic_desc's own strings directly
                 // -- see DomainParticipantImpl.vtGetDiscoveredTopicData's matching

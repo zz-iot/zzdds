@@ -1879,6 +1879,70 @@ test "decodeEndpointT / typeInfoBlob: a decoded PID_TYPE_INFORMATION blob round-
     try testing.expectEqualSlices(u8, &blob, typeInfoBlob(ep.data.unknown_params));
 }
 
+test "an endpoint announces its LATENCY_BUDGET, RELIABILITY max_blocking_time, DURABILITY_SERVICE and TIME_BASED_FILTER, and omits them unset" {
+    const a = testing.allocator;
+    const prefix: GuidPrefix = .{ .bytes = @splat(0x46) };
+    const Ds = iface.DDS.DurabilityServiceQosPolicy;
+    const spec_default: Ds = .{ .history_depth = 1, .max_samples = -1, .max_instances = -1, .max_samples_per_instance = -1 };
+    for ([_]bool{ true, false }) |set| {
+        var wq: iface.DDS.DataWriterQos = .{};
+        var rq: iface.DDS.DataReaderQos = .{};
+        if (set) {
+            wq.latency_budget.duration = .{ .sec = 1, .nanosec = 0 };
+            wq.reliability.max_blocking_time = .{ .sec = 0, .nanosec = 500_000_000 };
+            wq.durability_service = .{ .service_cleanup_delay = .{ .sec = 2, .nanosec = 0 }, .history_kind = .KEEP_ALL_HISTORY_QOS, .history_depth = 3, .max_samples = 30, .max_instances = 4, .max_samples_per_instance = 10 };
+            rq.latency_budget.duration = .{ .sec = 3, .nanosec = 0 };
+            rq.time_based_filter.minimum_separation = .{ .sec = 0, .nanosec = 250_000_000 };
+        } else {
+            // DDS 1.4's default DURABILITY_SERVICE is omitted as an unset one.
+            wq.durability_service = spec_default;
+        }
+        const w = try encodeWriterData(a, &.{
+            .guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } },
+            .participant_guid = .{ .prefix = prefix, .entity_id = EntityIds.participant },
+            .topic_name = "T",
+            .type_name = "Ty",
+            .qos = wq,
+            .type_object = &.{},
+            .type_info_cdr = &.{},
+        });
+        defer a.free(w);
+        var wd = try decodeEndpointT(Disc.DiscoveredWriterData, a, w, true);
+        defer wd.deinit();
+        const r = try encodeReaderData(a, &.{
+            .guid = .{ .prefix = prefix, .entity_id = .{ .entity_key = .{ 0, 0, 2 }, .entity_kind = 0x07 } },
+            .participant_guid = .{ .prefix = prefix, .entity_id = EntityIds.participant },
+            .topic_name = "T",
+            .type_name = "Ty",
+            .qos = rq,
+            .type_info_cdr = &.{},
+        });
+        defer a.free(r);
+        var rd = try decodeEndpointT(Disc.DiscoveredReaderData, a, r, true);
+        defer rd.deinit();
+        if (!set) {
+            try testing.expectEqual(@as(?Disc.Duration_t, null), wd.data.latencyBudget);
+            try testing.expectEqual(@as(?Disc.DurabilityServiceWire, null), wd.data.durabilityService);
+            try testing.expectEqual(Disc.Duration_t{ .seconds = 0, .fraction = 0 }, wd.data.reliability.max_blocking_time);
+            try testing.expectEqual(@as(?Disc.Duration_t, null), rd.data.latencyBudget);
+            try testing.expectEqual(@as(?Disc.Duration_t, null), rd.data.timeBasedFilter);
+            continue;
+        }
+        try testing.expectEqual(@as(?Disc.Duration_t, .{ .seconds = 1, .fraction = 0 }), wd.data.latencyBudget);
+        try testing.expectEqual(Disc.Duration_t{ .seconds = 0, .fraction = 0x8000_0000 }, wd.data.reliability.max_blocking_time);
+        try testing.expectEqual(@as(?Disc.DurabilityServiceWire, .{
+            .service_cleanup_delay = .{ .seconds = 2, .fraction = 0 },
+            .history_kind = 1,
+            .history_depth = 3,
+            .max_samples = 30,
+            .max_instances = 4,
+            .max_samples_per_instance = 10,
+        }), wd.data.durabilityService);
+        try testing.expectEqual(@as(?Disc.Duration_t, .{ .seconds = 3, .fraction = 0 }), rd.data.latencyBudget);
+        try testing.expectEqual(@as(?Disc.Duration_t, .{ .seconds = 0, .fraction = 0x4000_0000 }), rd.data.timeBasedFilter);
+    }
+}
+
 test "a reader announces its TYPE_CONSISTENCY as PID_TYPE_CONSISTENCY" {
     if (comptime !@hasField(iface.DDS.DataReaderQos, "type_consistency")) return error.SkipZigTest;
     const a = testing.allocator;

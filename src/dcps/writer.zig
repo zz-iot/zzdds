@@ -40,6 +40,14 @@ const extensions_mod = @import("../c_abi/extensions.zig");
 
 const Guid = proto.Guid;
 
+/// A matched reader's DCPSSubscription value, as its participant knows it:
+/// `get` replaces `out` with a copy in std.heap.c_allocator, or returns
+/// BAD_PARAMETER when it knows no such reader.
+pub const MatchedSubscriptionData = struct {
+    ctx: *anyopaque,
+    get: *const fn (ctx: *anyopaque, guid: Guid, out: *DDS.SubscriptionBuiltinTopicData) DDS.ReturnCode_t,
+};
+
 fn durationIsActive(d: DDS.Duration_t) bool {
     if (d.sec == 0 and d.nanosec == 0) return false;
     if (d.sec == DDS.DURATION_INFINITE_SEC and d.nanosec == DDS.DURATION_INFINITE_NSEC) return false;
@@ -280,6 +288,9 @@ pub const DataWriterImpl = struct {
     /// The participant's, run when a deadline may now fall due sooner than
     /// its checks are armed for. Set once, at creation.
     timers_changed: ?Hook = null,
+    /// The participant's, for `get_matched_subscription_data`. Set once, at
+    /// creation.
+    matched_subscription_data: ?MatchedSubscriptionData = null,
 
     /// What is read of `qos`'s changeable policies without `qos_mu`, by the
     /// timer checks and unregistration: `set_qos` swaps those policies in
@@ -1895,6 +1906,13 @@ pub const DataWriterImpl = struct {
         for (guids.items) |guid| {
             if (self.subscriptionHandle(guid) == handle) {
                 if (comptime builtin.os.tag == .freestanding) return DDS.RETCODE_UNSUPPORTED;
+                // As DCPSSubscription has it. The participant knows every
+                // reader discovery matched; one matched otherwise, as tests
+                // do, gets its key and names alone.
+                if (self.matched_subscription_data) |m| {
+                    const rc = m.get(m.ctx, guid, data);
+                    if (rc != DDS.RETCODE_BAD_PARAMETER) return rc;
+                }
                 // topic_name/type_name must be duped into fresh, caller-owned
                 // storage here, not aliased to self.topic_name/self.type_name
                 // directly -- see DomainParticipantImpl.vtGetDiscoveredTopicData's

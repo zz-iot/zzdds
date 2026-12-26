@@ -765,3 +765,158 @@ test "intraprocess: zzdds.takeRaw refuses pending data once teardown has begun, 
     // delete_datareader() has already returned to the deleting thread).
     dr_impl.releaseQuiesce();
 }
+
+/// The last DCPSPublication or DCPSSubscription value `dr` holds (`T` its
+/// type), owned, after taking them all; null with none.
+fn lastBuiltin(comptime T: type, alloc: std.mem.Allocator, dr: *DataReaderImpl) !?T {
+    var last: ?T = null;
+    errdefer if (last) |*l| l.deinit(alloc);
+    while (dr.takeRaw()) |sample| {
+        defer alloc.free(sample.data);
+        if (!sample.info.valid_data) continue;
+        var cdr = try zzdds.zidl_cdr.CdrReader.init(sample.data);
+        var v: T = .{};
+        errdefer v.deinit(alloc);
+        try T.deserializeInto(&v, &cdr, alloc);
+        if (last) |*l| l.deinit(alloc);
+        last = v;
+    }
+    return last;
+}
+
+fn names(seq: DDS.StringSeq) []const [*:0]const u8 {
+    return if (seq._buffer) |b| b[0..seq._length] else &.{};
+}
+
+fn ids(seq: DDS.DataRepresentationIdSeq) []const i16 {
+    return if (seq._buffer) |b| b[0..seq._length] else &.{};
+}
+
+fn expectPublication(v: *const DDS.PublicationBuiltinTopicData) !void {
+    try testing.expectEqualStrings("IPTopic", v.topic_name);
+    try testing.expectEqualStrings("IPType", v.type_name);
+    try testing.expect(!std.meta.eql(v.participant_key, DDS.BuiltinTopicKey_t{}));
+    try testing.expect(!std.meta.eql(v.participant_key, v.key));
+    try testing.expectEqual(DDS.ReliabilityQosPolicyKind.RELIABLE_RELIABILITY_QOS, v.reliability.kind);
+    try testing.expectEqual(DDS.Duration_t{ .sec = 0, .nanosec = 250_000_000 }, v.reliability.max_blocking_time);
+    try testing.expectEqual(DDS.Duration_t{ .sec = 5, .nanosec = 0 }, v.deadline.period);
+    try testing.expectEqual(DDS.Duration_t{ .sec = 1, .nanosec = 0 }, v.latency_budget.duration);
+    try testing.expectEqual(DDS.Duration_t{ .sec = 3, .nanosec = 0 }, v.liveliness.lease_duration);
+    try testing.expectEqual(DDS.Duration_t{ .sec = 7, .nanosec = 0 }, v.lifespan.duration);
+    try testing.expectEqual(DDS.OwnershipQosPolicyKind.EXCLUSIVE_OWNERSHIP_QOS, v.ownership.kind);
+    try testing.expectEqual(@as(i32, 9), v.ownership_strength.value);
+    try testing.expectEqual(DDS.DestinationOrderQosPolicyKind.BY_SOURCE_TIMESTAMP_DESTINATIONORDER_QOS, v.destination_order.kind);
+    try testing.expectEqual(DDS.Duration_t{ .sec = 2, .nanosec = 0 }, v.durability_service.service_cleanup_delay);
+    try testing.expectEqual(@as(i32, 4), v.durability_service.history_depth);
+    try testing.expectEqual(@as(i32, 40), v.durability_service.max_samples);
+    try testing.expectEqual(@as(i32, 2), v.durability_service.max_instances);
+    try testing.expectEqual(@as(i32, 20), v.durability_service.max_samples_per_instance);
+    try testing.expectEqual(@as(usize, 1), names(v.partition.name).len);
+    try testing.expectEqualStrings("part-a", std.mem.span(names(v.partition.name)[0]));
+    if (comptime @hasField(DDS.PublicationBuiltinTopicData, "representation")) {
+        // A default writer offers XCDR1 alone.
+        try testing.expectEqualSlices(i16, &.{DDS.XCDR_DATA_REPRESENTATION}, ids(v.representation.value));
+    }
+}
+
+fn expectSubscription(v: *const DDS.SubscriptionBuiltinTopicData) !void {
+    try testing.expectEqualStrings("IPTopic", v.topic_name);
+    try testing.expectEqualStrings("IPType", v.type_name);
+    try testing.expect(!std.meta.eql(v.participant_key, DDS.BuiltinTopicKey_t{}));
+    try testing.expect(!std.meta.eql(v.participant_key, v.key));
+    try testing.expectEqual(DDS.ReliabilityQosPolicyKind.RELIABLE_RELIABILITY_QOS, v.reliability.kind);
+    try testing.expectEqual(DDS.Duration_t{ .sec = 10, .nanosec = 0 }, v.deadline.period);
+    try testing.expectEqual(DDS.Duration_t{ .sec = 2, .nanosec = 0 }, v.latency_budget.duration);
+    try testing.expectEqual(DDS.Duration_t{ .sec = 4, .nanosec = 0 }, v.liveliness.lease_duration);
+    try testing.expectEqual(DDS.OwnershipQosPolicyKind.EXCLUSIVE_OWNERSHIP_QOS, v.ownership.kind);
+    try testing.expectEqual(DDS.Duration_t{ .sec = 0, .nanosec = 500_000_000 }, v.time_based_filter.minimum_separation);
+    try testing.expectEqual(@as(usize, 1), names(v.partition.name).len);
+    try testing.expectEqualStrings("part-a", std.mem.span(names(v.partition.name)[0]));
+    if (comptime @hasField(DDS.SubscriptionBuiltinTopicData, "representation")) {
+        // A default reader accepts XCDR2, then XCDR1.
+        try testing.expectEqualSlices(i16, &.{ DDS.XCDR2_DATA_REPRESENTATION, DDS.XCDR_DATA_REPRESENTATION }, ids(v.representation.value));
+        const tc = v.type_consistency;
+        try testing.expectEqual(DDS.TypeConsistencyKind.ALLOW_TYPE_COERCION, tc.kind);
+        try testing.expect(tc.ignore_sequence_bounds and tc.ignore_string_bounds);
+        try testing.expect(tc.ignore_member_names and tc.prevent_type_widening);
+        try testing.expect(!tc.force_type_validation);
+    }
+}
+
+test "intraprocess: DCPSPublication, DCPSSubscription and get_matched_*_data carry each endpoint's policies" {
+    const alloc = testing.allocator;
+    var fx = try Fixture.init(alloc, "IPTopic", "IPType");
+    defer fx.deinit();
+    const ParticipantImpl = zzdds.dcps.DomainParticipantImpl;
+    const pub_seen = @as(*ParticipantImpl, @ptrCast(@alignCast(fx.dp_r.ptr))).builtin_sub.?.pub_dr;
+    const sub_seen = @as(*ParticipantImpl, @ptrCast(@alignCast(fx.dp_w.ptr))).builtin_sub.?.sub_dr;
+
+    var part = [_][*:0]const u8{"part-a"};
+    const partition: DDS.PartitionQosPolicy = .{ .name = .{ ._maximum = 1, ._length = 1, ._buffer = &part, ._release = false } };
+    try testing.expectEqual(DDS.RETCODE_OK, fx.pub_w.set_qos(.{ .partition = partition }));
+    try testing.expectEqual(DDS.RETCODE_OK, fx.sub_r.set_qos(.{ .partition = partition }));
+
+    var wq = DDS.DataWriterQos{};
+    wq.reliability = .{ .kind = .RELIABLE_RELIABILITY_QOS, .max_blocking_time = .{ .sec = 0, .nanosec = 250_000_000 } };
+    wq.deadline.period = .{ .sec = 5, .nanosec = 0 };
+    wq.latency_budget.duration = .{ .sec = 1, .nanosec = 0 };
+    wq.liveliness.lease_duration = .{ .sec = 3, .nanosec = 0 };
+    wq.lifespan.duration = .{ .sec = 7, .nanosec = 0 };
+    wq.ownership.kind = .EXCLUSIVE_OWNERSHIP_QOS;
+    wq.ownership_strength.value = 9;
+    wq.destination_order.kind = .BY_SOURCE_TIMESTAMP_DESTINATIONORDER_QOS;
+    wq.durability_service = .{
+        .service_cleanup_delay = .{ .sec = 2, .nanosec = 0 },
+        .history_kind = .KEEP_LAST_HISTORY_QOS,
+        .history_depth = 4,
+        .max_samples = 40,
+        .max_instances = 2,
+        .max_samples_per_instance = 20,
+    };
+    var rq = DDS.DataReaderQos{};
+    rq.reliability.kind = .RELIABLE_RELIABILITY_QOS;
+    rq.deadline.period = .{ .sec = 10, .nanosec = 0 };
+    rq.latency_budget.duration = .{ .sec = 2, .nanosec = 0 };
+    rq.liveliness.lease_duration = .{ .sec = 4, .nanosec = 0 };
+    rq.ownership.kind = .EXCLUSIVE_OWNERSHIP_QOS;
+    rq.time_based_filter.minimum_separation = .{ .sec = 0, .nanosec = 500_000_000 };
+    if (comptime @hasField(DDS.DataReaderQos, "type_consistency")) {
+        rq.type_consistency.ignore_member_names = true;
+        rq.type_consistency.prevent_type_widening = true;
+    }
+    const ep = fx.makeWriterReader(wq, rq);
+    const dr = ep.dr.toDDSDataReader();
+    const dw = ep.dw.toDDSDataWriter();
+
+    var pubs = DDS.InstanceHandleSeq{};
+    defer if (pubs._release) {
+        if (pubs._buffer) |b| alloc.free(b[0..pubs._length]);
+    };
+    try testing.expectEqual(DDS.RETCODE_OK, dr.vtable.get_matched_publications(dr.ptr, &pubs));
+    try testing.expectEqual(@as(u32, 1), pubs._length);
+    var pub_data: DDS.PublicationBuiltinTopicData = .{};
+    defer pub_data.deinit(std.heap.c_allocator);
+    try testing.expectEqual(DDS.RETCODE_OK, dr.vtable.get_matched_publication_data(dr.ptr, &pub_data, pubs._buffer.?[0]));
+    try expectPublication(&pub_data);
+
+    var subs = DDS.InstanceHandleSeq{};
+    defer if (subs._release) {
+        if (subs._buffer) |b| alloc.free(b[0..subs._length]);
+    };
+    try testing.expectEqual(DDS.RETCODE_OK, dw.vtable.get_matched_subscriptions(dw.ptr, &subs));
+    try testing.expectEqual(@as(u32, 1), subs._length);
+    var sub_data: DDS.SubscriptionBuiltinTopicData = .{};
+    defer sub_data.deinit(std.heap.c_allocator);
+    try testing.expectEqual(DDS.RETCODE_OK, dw.vtable.get_matched_subscription_data(dw.ptr, &sub_data, subs._buffer.?[0]));
+    try expectSubscription(&sub_data);
+
+    // The built-in topics have the same values.
+    var seen_pub = (try lastBuiltin(DDS.PublicationBuiltinTopicData, alloc, pub_seen)) orelse return error.NoSample;
+    defer seen_pub.deinit(alloc);
+    try expectPublication(&seen_pub);
+    try testing.expectEqual(pub_data.key, seen_pub.key);
+    var seen_sub = (try lastBuiltin(DDS.SubscriptionBuiltinTopicData, alloc, sub_seen)) orelse return error.NoSample;
+    defer seen_sub.deinit(alloc);
+    try expectSubscription(&seen_sub);
+    try testing.expectEqual(sub_data.key, seen_sub.key);
+}

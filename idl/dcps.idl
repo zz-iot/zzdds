@@ -695,6 +695,9 @@ module DDS {
 
     // -----------------------------------------------------------------------
     // Built-in topic data structs
+    //
+    // With XTypes, each carries the members DDS-XTypes 1.3 Annex D adds to
+    // it, named as there.
 
     struct ParticipantBuiltinTopicData {
         BuiltinTopicKey_t   key;
@@ -718,6 +721,9 @@ module DDS {
         ResourceLimitsQosPolicy     resource_limits;
         OwnershipQosPolicy          ownership;
         TopicDataQosPolicy          topic_data;
+#ifdef ZZDDS_XTYPES
+        DataRepresentationQosPolicy representation;
+#endif
     };
 
     struct PublicationBuiltinTopicData {
@@ -740,6 +746,9 @@ module DDS {
         PartitionQosPolicy          partition;
         TopicDataQosPolicy          topic_data;
         GroupDataQosPolicy          group_data;
+#ifdef ZZDDS_XTYPES
+        DataRepresentationQosPolicy representation;
+#endif
     };
 
     struct SubscriptionBuiltinTopicData {
@@ -760,6 +769,10 @@ module DDS {
         PartitionQosPolicy          partition;
         TopicDataQosPolicy          topic_data;
         GroupDataQosPolicy          group_data;
+#ifdef ZZDDS_XTYPES
+        DataRepresentationQosPolicy representation;
+        TypeConsistencyEnforcementQosPolicy type_consistency;
+#endif
     };
 
     // -----------------------------------------------------------------------

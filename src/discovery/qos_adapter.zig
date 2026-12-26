@@ -48,6 +48,32 @@ fn durUnset(sec: i32, nanosec: u32) bool {
     return false;
 }
 
+/// LATENCY_BUDGET and TIME_BASED_FILTER, whose default is zero: omitted
+/// then, as RTPS 2.5 §8.5.4.4 allows for a default value.
+fn zeroOmitted(d: DDS.Duration_t) ?wire.Duration_t {
+    if (d.sec == 0 and d.nanosec == 0) return null;
+    return rtpsDur(d.sec, d.nanosec);
+}
+
+/// DURABILITY_SERVICE, omitted at its default: unset (all zero) or
+/// DDS 1.4 §2.2.3's (no cleanup delay, KEEP_LAST 1, unlimited).
+fn durabilityServiceWire(ds: DDS.DurabilityServiceQosPolicy) ?wire.DurabilityServiceWire {
+    const no_delay = ds.service_cleanup_delay.sec == 0 and ds.service_cleanup_delay.nanosec == 0;
+    const keep_last = ds.history_kind == .KEEP_LAST_HISTORY_QOS;
+    const unset = ds.history_depth == 0 and ds.max_samples == 0 and ds.max_instances == 0 and ds.max_samples_per_instance == 0;
+    const spec_default = ds.history_depth == 1 and ds.max_samples == DDS.LENGTH_UNLIMITED and
+        ds.max_instances == DDS.LENGTH_UNLIMITED and ds.max_samples_per_instance == DDS.LENGTH_UNLIMITED;
+    if (no_delay and keep_last and (unset or spec_default)) return null;
+    return .{
+        .service_cleanup_delay = rtpsDur(ds.service_cleanup_delay.sec, ds.service_cleanup_delay.nanosec),
+        .history_kind = @backingInt(ds.history_kind),
+        .history_depth = ds.history_depth,
+        .max_samples = ds.max_samples,
+        .max_instances = ds.max_instances,
+        .max_samples_per_instance = ds.max_samples_per_instance,
+    };
+}
+
 fn idsOf(policy: DDS.DataRepresentationQosPolicy) []const i16 {
     if (policy.value._buffer) |b| return b[0..policy.value._length];
     return &.{};
@@ -147,7 +173,7 @@ pub fn writerDiscoveredData(
     return .{
         .reliability = .{
             .kind = if (reliable) 2 else 1,
-            .max_blocking_time = .{ .seconds = 0, .fraction = 0 },
+            .max_blocking_time = rtpsDur(qos.reliability.max_blocking_time.sec, qos.reliability.max_blocking_time.nanosec),
         },
         .durabilityKind = @backingInt(qos.durability.kind),
         .userData = if (ud.len > 0) octetSeq(@FieldType(wire.DiscoveredWriterData, "userData"), ud) else null,
@@ -156,6 +182,7 @@ pub fn writerDiscoveredData(
             null
         else
             rtpsDur(qos.deadline.period.sec, qos.deadline.period.nanosec),
+        .latencyBudget = zeroOmitted(qos.latency_budget.duration),
         .liveliness = livelinessWire(
             @backingInt(qos.liveliness.kind),
             qos.liveliness.lease_duration.sec,
@@ -176,6 +203,7 @@ pub fn writerDiscoveredData(
             null
         else
             rtpsDur(qos.lifespan.duration.sec, qos.lifespan.duration.nanosec),
+        .durabilityService = durabilityServiceWire(qos.durability_service),
         .dataRepresentation = reprSeq(@FieldType(wire.DiscoveredWriterData, "dataRepresentation"), repr_xcdr2),
     };
 }
@@ -196,7 +224,7 @@ pub fn readerDiscoveredData(
     return .{
         .reliability = .{
             .kind = if (reliable) 2 else 1,
-            .max_blocking_time = .{ .seconds = 0, .fraction = 0 },
+            .max_blocking_time = rtpsDur(qos.reliability.max_blocking_time.sec, qos.reliability.max_blocking_time.nanosec),
         },
         .durabilityKind = @backingInt(qos.durability.kind),
         .ownershipKind = @backingInt(qos.ownership.kind),
@@ -209,11 +237,13 @@ pub fn readerDiscoveredData(
             null
         else
             rtpsDur(qos.deadline.period.sec, qos.deadline.period.nanosec),
+        .latencyBudget = zeroOmitted(qos.latency_budget.duration),
         .liveliness = livelinessWire(
             @backingInt(qos.liveliness.kind),
             qos.liveliness.lease_duration.sec,
             qos.liveliness.lease_duration.nanosec,
         ),
+        .timeBasedFilter = zeroOmitted(qos.time_based_filter.minimum_separation),
         .dataRepresentation = readerReprSeq(@FieldType(wire.DiscoveredReaderData, "dataRepresentation"), repr_ids),
     };
 }

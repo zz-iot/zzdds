@@ -123,6 +123,8 @@ pub const ParticipantCbs = struct {
     /// Given to each DataWriterImpl: run when something may fall due sooner than
     /// the participant's timer checks are armed for.
     timers_changed: ?Hook = null,
+    /// Given to each DataWriterImpl, for `get_matched_subscription_data`.
+    matched_subscription_data: ?writer_mod.MatchedSubscriptionData = null,
 
     /// The participant's listener group on a shared runtime: each
     /// DataWriterImpl runs its listeners on its own context in it. Null runs them
@@ -577,6 +579,7 @@ pub const PublisherImpl = struct {
         dw.topic_use = parts.topic_use;
         dw.representation = parts.representation;
         dw.timers_changed = self.cbs.timers_changed;
+        dw.matched_subscription_data = self.cbs.matched_subscription_data;
         if (self.cbs.key_projection) |f| dw.key_projection = f(self.cbs.ctx, a_topic.get_type_name());
         if (self.cbs.listener_group) |g| dw.listeners.attach(g);
         self.cbs.register_incompat_qos(

@@ -70,6 +70,7 @@ const qm_mod = @import("qos_match.zig");
 const disc_adapter = @import("../discovery/qos_adapter.zig");
 const reader_mod = @import("reader.zig");
 const writer_mod = @import("writer.zig");
+const builtin_data = @import("builtin_topic_data.zig");
 const handle_registry = @import("handle_registry.zig");
 
 /// What a participant's entity registry knows an entity by: its GUID, or,
@@ -483,67 +484,15 @@ fn pushBuiltinParticipantCdr(
     dr.pushBuiltinCdr(bytes, guidKeyHash(data.guid), handle, .alive);
 }
 
-fn qosReliability(kind: u8) DDS.ReliabilityQosPolicy {
-    return .{ .kind = if (kind == 1) .RELIABLE_RELIABILITY_QOS else .BEST_EFFORT_RELIABILITY_QOS };
-}
-fn qosDurability(kind: u8) DDS.DurabilityQosPolicy {
-    return .{ .kind = @fromBackingInt(@intCast(kind)) };
-}
-fn qosLiveliness(kind: u8) DDS.LivelinessQosPolicy {
-    return .{ .kind = @fromBackingInt(@intCast(kind)) };
-}
-fn qosOwnership(kind: u8) DDS.OwnershipQosPolicy {
-    return .{ .kind = if (kind == 1) .EXCLUSIVE_OWNERSHIP_QOS else .SHARED_OWNERSHIP_QOS };
-}
-fn qosDestOrder(kind: u8) DDS.DestinationOrderQosPolicy {
-    return .{ .kind = if (kind == 1) .BY_SOURCE_TIMESTAMP_DESTINATIONORDER_QOS else .BY_RECEPTION_TIMESTAMP_DESTINATIONORDER_QOS };
-}
-
 fn pushBuiltinPublicationCdr(
     alloc: std.mem.Allocator,
     dr: *reader_mod.DataReaderImpl,
     data: *const disc.WriterData,
     handle: DDS.InstanceHandle_t,
 ) void {
-    const v = DDS.PublicationBuiltinTopicData{
-        .key = writer_mod.guidToBuiltinKey(data.guid),
-        .participant_key = writer_mod.guidToBuiltinKey(data.participant_guid),
-        .topic_name = data.topic_name,
-        .type_name = data.type_name,
-        .reliability = qosReliability(disc.discReliabilityKind(data.qos)),
-        .durability = qosDurability(disc.discDurabilityKind(data.qos)),
-        .liveliness = qosLiveliness(disc.discLivelinessKind(data.qos)),
-        .ownership = qosOwnership(disc.discOwnershipKind(data.qos)),
-        .destination_order = qosDestOrder(disc.discDestOrderKind(data.qos)),
-        .user_data = .{ .value = blk: {
-            const _ud = disc.discUserData(data.qos);
-            break :blk .{
-                ._maximum = @intCast(_ud.len),
-                ._length = @intCast(_ud.len),
-                ._buffer = @constCast(_ud.ptr),
-                ._release = false,
-            };
-        } },
-        .group_data = .{ .value = blk: {
-            const _gd = disc.discGroupData(data.qos);
-            break :blk .{
-                ._maximum = @intCast(_gd.len),
-                ._length = @intCast(_gd.len),
-                ._buffer = @constCast(_gd.ptr),
-                ._release = false,
-            };
-        } },
-        .topic_data = .{ .value = blk: {
-            const _td = disc.discTopicData(data.qos);
-            break :blk .{
-                ._maximum = @intCast(_td.len),
-                ._length = @intCast(_td.len),
-                ._buffer = @constCast(_td.ptr),
-                ._release = false,
-            };
-        } },
-    };
-    const bytes = builtinCdr(DDS.PublicationBuiltinTopicData, alloc, v) catch return;
+    var partition = builtin_data.Partition.init(alloc, data.partition_names) catch return;
+    defer partition.deinit(alloc);
+    const bytes = builtinCdr(DDS.PublicationBuiltinTopicData, alloc, builtin_data.publication(data, &partition)) catch return;
     defer alloc.free(bytes);
     dr.pushBuiltinCdr(bytes, guidKeyHash(data.guid), handle, .alive);
 }
@@ -554,45 +503,9 @@ fn pushBuiltinSubscriptionCdr(
     data: *const disc.ReaderData,
     handle: DDS.InstanceHandle_t,
 ) void {
-    const v = DDS.SubscriptionBuiltinTopicData{
-        .key = writer_mod.guidToBuiltinKey(data.guid),
-        .participant_key = writer_mod.guidToBuiltinKey(data.participant_guid),
-        .topic_name = data.topic_name,
-        .type_name = data.type_name,
-        .reliability = qosReliability(disc.discReliabilityKind(data.qos)),
-        .durability = qosDurability(disc.discDurabilityKind(data.qos)),
-        .liveliness = qosLiveliness(disc.discLivelinessKind(data.qos)),
-        .ownership = qosOwnership(disc.discOwnershipKind(data.qos)),
-        .destination_order = qosDestOrder(disc.discDestOrderKind(data.qos)),
-        .user_data = .{ .value = blk: {
-            const _ud = disc.discUserData(data.qos);
-            break :blk .{
-                ._maximum = @intCast(_ud.len),
-                ._length = @intCast(_ud.len),
-                ._buffer = @constCast(_ud.ptr),
-                ._release = false,
-            };
-        } },
-        .group_data = .{ .value = blk: {
-            const _gd = disc.discGroupData(data.qos);
-            break :blk .{
-                ._maximum = @intCast(_gd.len),
-                ._length = @intCast(_gd.len),
-                ._buffer = @constCast(_gd.ptr),
-                ._release = false,
-            };
-        } },
-        .topic_data = .{ .value = blk: {
-            const _td = disc.discTopicData(data.qos);
-            break :blk .{
-                ._maximum = @intCast(_td.len),
-                ._length = @intCast(_td.len),
-                ._buffer = @constCast(_td.ptr),
-                ._release = false,
-            };
-        } },
-    };
-    const bytes = builtinCdr(DDS.SubscriptionBuiltinTopicData, alloc, v) catch return;
+    var partition = builtin_data.Partition.init(alloc, data.partition_names) catch return;
+    defer partition.deinit(alloc);
+    const bytes = builtinCdr(DDS.SubscriptionBuiltinTopicData, alloc, builtin_data.subscription(data, &partition)) catch return;
     defer alloc.free(bytes);
     dr.pushBuiltinCdr(bytes, guidKeyHash(data.guid), handle, .alive);
 }
@@ -621,22 +534,6 @@ fn pushBuiltinTopicCdr(
     var key_hash = std.mem.zeroes([16]u8);
     @memcpy(key_hash[0..@sizeOf(DDS.BuiltinTopicKey_t)], std.mem.asBytes(&v.key));
     dr.pushBuiltinCdr(bytes, key_hash, handle, .alive);
-}
-
-/// Deterministic BuiltinTopicKey_t derived from the topic name.
-/// Three independent FNV-1a passes with different initial values.
-fn topicNameToKey(topic_name: []const u8) DDS.BuiltinTopicKey_t {
-    const ivs = [3]u32{ 0xd95c1265, 0x811c9dc5, 0x40503259 };
-    var vals: [3]i32 = undefined;
-    for (&vals, ivs) |*v, iv| {
-        var h: u32 = iv;
-        for (topic_name) |b| {
-            h ^= b;
-            h *%= 16777619;
-        }
-        v.* = @bitCast(h);
-    }
-    return .{ .value = vals };
 }
 
 // ── Per-writer / per-reader tracking ─────────────────────────────────────────
@@ -811,17 +708,13 @@ const UNMATCHED_LIMITS = unmatched_mod.Limits{
 const UNMATCHED_MAX_TTL_NS: i64 = 300 * std.time.ns_per_s;
 
 const DiscoveredTopic = struct {
-    topic_name: []const u8, // owned (heap-allocated)
-    type_name: []const u8, // owned (heap-allocated)
     handle: DDS.InstanceHandle_t,
-    reliability_kind: u8,
-    durability_kind: u8,
-    liveliness_kind: u8,
-    ownership_kind: u8,
-    dest_order_kind: u8,
+    /// Its DCPSTopic value, owned: as the local Topic's QoS, or the first
+    /// endpoint of it discovered (`builtin_data`).
+    data: DDS.TopicBuiltinTopicData,
 
     fn key(self: DiscoveredTopic) TopicKey {
-        return .{ .topic_name = self.topic_name, .type_name = self.type_name };
+        return .{ .topic_name = self.data.name, .type_name = self.data.type_name };
     }
 };
 
@@ -2588,10 +2481,7 @@ pub const DomainParticipantImpl = struct {
         self.ignored_topic_names.deinit(self.alloc);
         self.ignored_publications.deinit(self.alloc);
         self.ignored_subscriptions.deinit(self.alloc);
-        for (self.discovered_topics.values()) |dt| {
-            self.alloc.free(dt.topic_name);
-            self.alloc.free(dt.type_name);
-        }
+        for (self.discovered_topics.values()) |*dt| dt.data.deinit(self.alloc);
         self.discovered_topics.deinit(self.alloc);
         for (self.discovered_writers.values()) |*dw| dw.deinit(self.alloc);
         self.discovered_writers.deinit(self.alloc);
@@ -4737,24 +4627,12 @@ pub const DomainParticipantImpl = struct {
         known: {
             if (how != .announced) break :known;
             if (self.discovered_topics.contains(.{ .topic_name = data.topic_name, .type_name = data.type_name })) break :known;
-            const tn = self.alloc.dupe(u8, data.topic_name) catch break :known;
-            const tt = self.alloc.dupe(u8, data.type_name) catch {
-                self.alloc.free(tn);
-                break :known;
-            };
-            const dt = DiscoveredTopic{
-                .topic_name = tn,
-                .type_name = tt,
+            var dt = DiscoveredTopic{
                 .handle = self.nextHandleLocked(),
-                .reliability_kind = disc.discReliabilityKind(data.qos),
-                .durability_kind = disc.discDurabilityKind(data.qos),
-                .liveliness_kind = disc.discLivelinessKind(data.qos),
-                .ownership_kind = disc.discOwnershipKind(data.qos),
-                .dest_order_kind = disc.discDestOrderKind(data.qos),
+                .data = builtin_data.topicOfWriter(data).clone(self.alloc) catch break :known,
             };
             self.discovered_topics.put(self.alloc, dt.key(), dt) catch {
-                self.alloc.free(tn);
-                self.alloc.free(tt);
+                dt.data.deinit(self.alloc);
                 break :known;
             };
             new_topic = dt;
@@ -4783,16 +4661,7 @@ pub const DomainParticipantImpl = struct {
         self.mu.unlock();
         if (inconsistent) self.raiseInconsistentTopics();
         if (push_dr) |dr| pushBuiltinPublicationCdr(self.alloc, dr, data, pub_handle);
-        if (push_topic_dr) |dr| if (new_topic) |dt| pushBuiltinTopicCdr(self.alloc, dr, .{
-            .key = topicNameToKey(dt.topic_name),
-            .name = dt.topic_name,
-            .type_name = dt.type_name,
-            .reliability = qosReliability(dt.reliability_kind),
-            .durability = qosDurability(dt.durability_kind),
-            .liveliness = qosLiveliness(dt.liveliness_kind),
-            .ownership = qosOwnership(dt.ownership_kind),
-            .destination_order = qosDestOrder(dt.dest_order_kind),
-        }, dt.handle);
+        if (push_topic_dr) |dr| if (new_topic) |dt| pushBuiltinTopicCdr(self.alloc, dr, dt.data, dt.handle);
     }
 
     const RemovedWriterJob = struct {
@@ -5084,24 +4953,12 @@ pub const DomainParticipantImpl = struct {
         known: {
             if (how != .announced) break :known;
             if (self.discovered_topics.contains(.{ .topic_name = data.topic_name, .type_name = data.type_name })) break :known;
-            const tn = self.alloc.dupe(u8, data.topic_name) catch break :known;
-            const tt = self.alloc.dupe(u8, data.type_name) catch {
-                self.alloc.free(tn);
-                break :known;
-            };
-            const dt = DiscoveredTopic{
-                .topic_name = tn,
-                .type_name = tt,
+            var dt = DiscoveredTopic{
                 .handle = self.nextHandleLocked(),
-                .reliability_kind = disc.discReliabilityKind(data.qos),
-                .durability_kind = disc.discDurabilityKind(data.qos),
-                .liveliness_kind = disc.discLivelinessKind(data.qos),
-                .ownership_kind = disc.discOwnershipKind(data.qos),
-                .dest_order_kind = disc.discDestOrderKind(data.qos),
+                .data = builtin_data.topicOfReader(data).clone(self.alloc) catch break :known,
             };
             self.discovered_topics.put(self.alloc, dt.key(), dt) catch {
-                self.alloc.free(tn);
-                self.alloc.free(tt);
+                dt.data.deinit(self.alloc);
                 break :known;
             };
             new_topic = dt;
@@ -5123,16 +4980,7 @@ pub const DomainParticipantImpl = struct {
         }
         if (inconsistent) self.raiseInconsistentTopics();
         if (push_dr) |dr| pushBuiltinSubscriptionCdr(self.alloc, dr, data, sub_handle);
-        if (push_topic_dr) |dr| if (new_topic) |dt| pushBuiltinTopicCdr(self.alloc, dr, .{
-            .key = topicNameToKey(dt.topic_name),
-            .name = dt.topic_name,
-            .type_name = dt.type_name,
-            .reliability = qosReliability(dt.reliability_kind),
-            .durability = qosDurability(dt.durability_kind),
-            .liveliness = qosLiveliness(dt.liveliness_kind),
-            .ownership = qosOwnership(dt.ownership_kind),
-            .destination_order = qosDestOrder(dt.dest_order_kind),
-        }, dt.handle);
+        if (push_topic_dr) |dr| if (new_topic) |dt| pushBuiltinTopicCdr(self.alloc, dr, dt.data, dt.handle);
     }
 
     const RemovedReaderJob = struct {
@@ -6490,10 +6338,43 @@ pub const DomainParticipantImpl = struct {
             .timer_clock = self.timer_clock,
             .register_timer_notify = pubRegisterWriterTimerNotify,
             .timers_changed = .{ .ctx = self, .run = timersChanged },
+            .matched_subscription_data = .{ .ctx = self, .get = matchedSubscriptionData },
             .listener_group = self.listenerGroup(),
             .register_liveliness_assert = pubRegisterWriterLivelinessAssert,
             .register_liveliness_query = pubRegisterWriterLivelinessQuery,
         };
+    }
+
+    /// A local reader's `get_matched_publication_data`: the DCPSPublication
+    /// value of `guid`, a writer it matched.
+    fn matchedPublicationData(ctx: *anyopaque, guid: Guid, out: *DDS.PublicationBuiltinTopicData) DDS.ReturnCode_t {
+        const self = cast(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        const dw = self.discovered_writers.getPtr(guid) orelse return DDS.RETCODE_BAD_PARAMETER;
+        const v = dw.view();
+        var partition = builtin_data.Partition.init(self.alloc, v.partition_names) catch return DDS.RETCODE_OUT_OF_RESOURCES;
+        defer partition.deinit(self.alloc);
+        const copy = builtin_data.publication(&v, &partition).clone(std.heap.c_allocator) catch return DDS.RETCODE_OUT_OF_RESOURCES;
+        out.deinit(std.heap.c_allocator);
+        out.* = copy;
+        return DDS.RETCODE_OK;
+    }
+
+    /// A local writer's `get_matched_subscription_data`: the DCPSSubscription
+    /// value of `guid`, a reader it matched.
+    fn matchedSubscriptionData(ctx: *anyopaque, guid: Guid, out: *DDS.SubscriptionBuiltinTopicData) DDS.ReturnCode_t {
+        const self = cast(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        const dr = self.discovered_readers.getPtr(guid) orelse return DDS.RETCODE_BAD_PARAMETER;
+        const v = dr.view();
+        var partition = builtin_data.Partition.init(self.alloc, v.partition_names) catch return DDS.RETCODE_OUT_OF_RESOURCES;
+        defer partition.deinit(self.alloc);
+        const copy = builtin_data.subscription(&v, &partition).clone(std.heap.c_allocator) catch return DDS.RETCODE_OUT_OF_RESOURCES;
+        out.deinit(std.heap.c_allocator);
+        out.* = copy;
+        return DDS.RETCODE_OK;
     }
 
     fn makeSubCbs(self: *Self) subscriber_mod.ParticipantCbs {
@@ -6512,6 +6393,7 @@ pub const DomainParticipantImpl = struct {
             .timer_clock = self.timer_clock,
             .register_timer_notify = subRegisterReaderTimerNotify,
             .timers_changed = .{ .ctx = self, .run = timersChanged },
+            .matched_publication_data = .{ .ctx = self, .get = matchedPublicationData },
             .listener_group = self.listenerGroup(),
             .register_get_field_refresh = subRegisterReaderGetFieldRefresh,
             .register_wlp_alive_notify = subRegisterReaderWlpAliveNotify,
@@ -7025,25 +6907,13 @@ pub const DomainParticipantImpl = struct {
                 t.instance_handle = dt.handle;
                 break :new_dt;
             }
-            const tn = self.alloc.dupe(u8, tn_s) catch break :new_dt;
-            const tt = self.alloc.dupe(u8, tt_s) catch {
-                self.alloc.free(tn);
-                break :new_dt;
-            };
-            const dt = DiscoveredTopic{
-                .topic_name = tn,
-                .type_name = tt,
+            var dt = DiscoveredTopic{
                 .handle = self.nextHandleLocked(),
-                .reliability_kind = if (qos.reliability.kind == .RELIABLE_RELIABILITY_QOS) @as(u8, 1) else 0,
-                .durability_kind = @as(u8, @intCast(@backingInt(qos.durability.kind))),
-                .liveliness_kind = @as(u8, @intCast(@backingInt(qos.liveliness.kind))),
-                .ownership_kind = if (qos.ownership.kind == .EXCLUSIVE_OWNERSHIP_QOS) @as(u8, 1) else 0,
-                .dest_order_kind = if (qos.destination_order.kind == .BY_SOURCE_TIMESTAMP_DESTINATIONORDER_QOS) @as(u8, 1) else 0,
+                .data = builtin_data.topicOfQos(tn_s, tt_s, qos).clone(self.alloc) catch break :new_dt,
             };
             t.instance_handle = dt.handle;
             self.discovered_topics.put(self.alloc, dt.key(), dt) catch {
-                self.alloc.free(tn);
-                self.alloc.free(tt);
+                dt.data.deinit(self.alloc);
                 break :new_dt;
             };
         }
@@ -7056,23 +6926,7 @@ pub const DomainParticipantImpl = struct {
             t.raiseInconsistent();
             t.release();
         }
-        if (maybe_topic_dr) |dr| pushBuiltinTopicCdr(self.alloc, dr, .{
-            .key = topicNameToKey(tn_s),
-            .name = tn_s,
-            .type_name = tt_s,
-            .durability = qos.durability,
-            .durability_service = qos.durability_service,
-            .deadline = qos.deadline,
-            .latency_budget = qos.latency_budget,
-            .liveliness = qos.liveliness,
-            .reliability = qos.reliability,
-            .transport_priority = qos.transport_priority,
-            .lifespan = qos.lifespan,
-            .destination_order = qos.destination_order,
-            .history = qos.history,
-            .resource_limits = qos.resource_limits,
-            .ownership = qos.ownership,
-        }, t.instance_handle);
+        if (maybe_topic_dr) |dr| pushBuiltinTopicCdr(self.alloc, dr, builtin_data.topicOfQos(tn_s, tt_s, qos), t.instance_handle);
         return t.toDDSTopic();
     }
 
@@ -7527,7 +7381,7 @@ pub const DomainParticipantImpl = struct {
         if (found_name == null) {
             for (self.discovered_topics.values()) |dt| {
                 if (dt.handle == handle) {
-                    found_name = dt.topic_name;
+                    found_name = dt.data.name;
                     break;
                 }
             }
@@ -7732,44 +7586,14 @@ pub const DomainParticipantImpl = struct {
         for (self.discovered_topics.values()) |dt| {
             if (dt.handle != handle) continue;
             if (comptime builtin.os.tag == .freestanding) return DDS.RETCODE_UNSUPPORTED;
-            // name/type_name must be duped into fresh, caller-owned storage here,
-            // not aliased to dt.topic_name/dt.type_name directly: the C-ABI export
-            // of this call (DDS_DomainParticipant_get_discovered_topic_data) always
-            // frees whatever ends up in *data via std.heap.c_allocator (both the
-            // generated wrapper's own cleanup and TopicBuiltinTopicData_free on the
-            // caller side), and callers -- including this vtable's own pure-Zig
-            // callers, see zig/discovery -- deinit() the result the same way. If
-            // these fields aliased the DiscoveredTopic entry's storage instead,
-            // that free would double-free memory the participant's own
-            // discovered_topics list still owns and frees again at teardown.
-            // Always c_allocator, decoupling this from self.alloc, matching
-            // factoryGetDefaultParticipantConfig's identical reasoning.
-            //
-            // Duped into locals first, not directly into the struct literal
-            // below: a struct literal only commits once every field has been
-            // evaluated, so if the type_name dupe failed after the name dupe
-            // already succeeded, returning from inside the literal would both
-            // leak that first allocation and leave *data's old (about-to-be
-            // freed) content undisturbed but never actually freed. Freeing
-            // *data's prior content is deferred until both dupes have
-            // succeeded, for the same reason: an early OOM return must leave
-            // *data exactly as the caller last saw it, not half-freed.
-            const name = std.heap.c_allocator.dupe(u8, dt.topic_name) catch return DDS.RETCODE_OUT_OF_RESOURCES;
-            const type_name = std.heap.c_allocator.dupe(u8, dt.type_name) catch {
-                std.heap.c_allocator.free(name);
-                return DDS.RETCODE_OUT_OF_RESOURCES;
-            };
+            // A copy the caller owns, in std.heap.c_allocator: the C-ABI export
+            // of this call (DDS_DomainParticipant_get_discovered_topic_data)
+            // and Zig callers (see zig/discovery) free *data with it, while
+            // the entry keeps its own. *data's old content is freed only once
+            // the copy is made, so out of memory leaves it as it was.
+            const copy = dt.data.clone(std.heap.c_allocator) catch return DDS.RETCODE_OUT_OF_RESOURCES;
             data.deinit(std.heap.c_allocator);
-            data.* = .{
-                .key = topicNameToKey(dt.topic_name),
-                .name = name,
-                .type_name = type_name,
-                .reliability = qosReliability(dt.reliability_kind),
-                .durability = qosDurability(dt.durability_kind),
-                .liveliness = qosLiveliness(dt.liveliness_kind),
-                .ownership = qosOwnership(dt.ownership_kind),
-                .destination_order = qosDestOrder(dt.dest_order_kind),
-            };
+            data.* = copy;
             return DDS.RETCODE_OK;
         }
         return DDS.RETCODE_BAD_PARAMETER;
