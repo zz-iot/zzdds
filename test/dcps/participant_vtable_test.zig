@@ -927,7 +927,16 @@ test "createParticipantWithConfig: TCP enabled with empty bind_address fails cle
     try testing.expect(dp.ptr == nil.NIL_PTR);
 }
 
-test "createParticipantWithConfig: TCP enabled with a concrete bind_address succeeds and binds a real port" {
+test "createParticipantWithConfig: TCP advertises the configured IPv4 address and bound port" {
+    try checkTcpListener("127.0.0.1", Locator.tcp4(.{ 127, 0, 0, 1 }, 0));
+}
+
+test "createParticipantWithConfig: TCP advertises the configured IPv6 address and bound port" {
+    if (!zzdds.udp_transport.ipv6LoopbackAvailable()) return error.SkipZigTest;
+    try checkTcpListener("::1", Locator.tcp6(std.Io.net.Ip6Address.loopback(0).bytes, 0));
+}
+
+fn checkTcpListener(address: []const u8, expected: Locator) !void {
     const net = try MockNetwork.init(testing.allocator);
     defer net.deinit();
     const loc = Locator.udp4(.{ 127, 0, 0, 0x91 }, 7991);
@@ -945,7 +954,7 @@ test "createParticipantWithConfig: TCP enabled with a concrete bind_address succ
 
     var config = config_mod.Config{};
     config.transport.tcp.enabled = true;
-    config.transport.tcp.bind_address = "127.0.0.1";
+    config.transport.tcp.bind_address = address;
 
     const qos = DDS.DomainParticipantQos{};
     const dp = factory.createParticipantWithConfig(test_domain.get(), &qos, null, 0, config);
@@ -960,6 +969,16 @@ test "createParticipantWithConfig: TCP enabled with a concrete bind_address succ
     try testing.expect(dp.ptr != nil.NIL_PTR);
     const impl: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
     try testing.expect(impl.data_listen_port != 0);
+    var locators: std.ArrayList(Locator) = .empty;
+    defer locators.deinit(testing.allocator);
+    try impl.transport.unicastLocators(&locators, testing.allocator);
+    try testing.expectEqual(1, locators.items.len);
+    const bound = switch (expected) {
+        .tcp_v4 => |v| Locator.tcp4(v.addr, impl.data_listen_port),
+        .tcp_v6 => |v| Locator.tcp6(v.addr, impl.data_listen_port),
+        else => unreachable,
+    };
+    try testing.expect(bound.eql(locators.items[0]));
 }
 
 // ── config.qos (QosDefaults) actually reaching real entities ──────────────────

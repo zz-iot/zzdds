@@ -1828,12 +1828,10 @@ pub const DomainParticipantImpl = struct {
         var mc_locs_buf: [1]Locator = undefined;
         var mc_locs: []const Locator = &.{};
         if (self.config.transport.tcp.enabled) {
-            const tcp_cfg = &self.config.transport.tcp;
-            const bind_addr = if (tcp_cfg.bind_address.len > 0)
-                try parseIpv4(tcp_cfg.bind_address)
-            else
-                [4]u8{ 0, 0, 0, 0 };
-            const ephemeral = Locator.tcp4(bind_addr, 0);
+            const ephemeral = switch (try std.Io.net.IpAddress.parse(self.config.transport.tcp.bind_address, 0)) {
+                .ip4 => |ip| Locator.tcp4(ip.bytes, 0),
+                .ip6 => |ip| Locator.tcp6(ip.bytes, 0),
+            };
             // Bind now (rather than in the generic listen block below) so the
             // real, OS-assigned address/port is known in time to announce it.
             // On a runtime, frames go through ingress as datagrams do.
