@@ -696,7 +696,7 @@ jobs:
         run: python -m unittest discover -s scripts -p "test_build_python_wheel.py"
 
       - name: Build install tree (as package-libs)
-        run: zig build ${{ matrix.zig_target }} -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Drust-binding=true -Doptimize=ReleaseSafe install
+        run: zig build ${{ matrix.zig_target }} -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Drust-binding=true -Doptimize=ReleaseSafe install broker
 
       - name: Check Linux x86_64 SDK binaries for AVX instructions
         if: matrix.name == 'linux-x86_64'

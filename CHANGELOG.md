@@ -10,6 +10,9 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-27
 
+- Platform SDK archives now include `bin/zzdds-broker` (`.exe` on Windows)
+  and a loopback configuration at `share/zzdds/broker.example.toml`.
+
 - Broker CI now exercises three separate Linux network stacks and checks
   recovery after a live broker loses and regains network access.
 

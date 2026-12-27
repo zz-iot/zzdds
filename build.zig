@@ -2302,7 +2302,9 @@ pub fn build(b: *std.Build) void {
         });
         const broker = b.addExecutable(.{ .name = "zzdds-broker", .root_module = broker_mod });
         const install_broker = b.addInstallArtifact(broker, .{});
-        b.step("broker", "Build and install the standalone discovery broker").dependOn(&install_broker.step);
+        const broker_step = b.step("broker", "Install the standalone discovery broker and example configuration");
+        broker_step.dependOn(&install_broker.step);
+        broker_step.dependOn(&b.addInstallFile(b.path("tools/broker.example.toml"), "share/zzdds/broker.example.toml").step);
         const broker_tests = b.addTest(.{ .name = "broker_tool_test", .root_module = broker_mod });
         test_step.dependOn(&b.addRunArtifact(broker_tests).step);
         test_step.dependOn(&broker.step);

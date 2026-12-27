@@ -73,8 +73,9 @@ Forward-looking only: known gaps, planned features, and open design questions.
   cover broker-only delivery, restart and hybrid continuity using UDP or TCP
   broker connections with direct UDP, TCP/IPv4 and TCP/IPv6 data.
   [Linux network namespaces](testing.md#separate-network-stacks-on-linux)
-  also exercise a live broker losing and regaining network access. Next steps
-  include validation on separate machines and release packaging. Later: one
+  also exercise a live broker losing and regaining network access. The platform
+  SDKs include the broker and its example configuration. Validation on
+  separate machines remains open. Later: one
   topic index shared by every candidate view, rather than each session's own copy of
   the other origins' endpoints; a topic/partition view weighs each candidate against
   the session's own endpoints in turn.

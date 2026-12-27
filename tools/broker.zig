@@ -134,7 +134,8 @@ fn serve(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
     }
 }
 
-const usage = "Usage: zzdds-broker --config FILE\nExample TOML:\n  listen = \"tcp://127.0.0.1:7500\"\n  domain_id = 0\n  domain_tag = \"\"\n  max_clients = 64\n";
+const example = @embedFile("broker.example.toml");
+const usage = "Usage: zzdds-broker --config FILE\nExample TOML:\n" ++ example;
 
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
@@ -165,6 +166,15 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     };
     return 0;
+}
+
+test "the installed example configures a local TCP listener" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cfg = try Config.parse(try dds.toml.parse(arena.allocator(), example));
+    try std.testing.expectEqualStrings("tcp://127.0.0.1:7500", cfg.listen);
+    try std.testing.expectEqual(0, cfg.domain_id);
+    try std.testing.expectEqualStrings("", cfg.domain_tag);
 }
 
 test "broker configuration requires one explicit unicast listener" {
