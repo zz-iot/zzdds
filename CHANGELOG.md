@@ -10,6 +10,9 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-26
 
+- Updated zidl to 0.6.5. Generated types may now contain themselves through `@external`
+  members (XTypes 1.3 §7.2.2.4.9), held as pointers in Zig and C, `zidl::external` in
+  C++ and `Box` in Rust. Bitmask bit values take `@position`.
 - DCPSPublication and DCPSSubscription samples carry every policy their endpoint
   announces, where several were left at their defaults, and so do
   `get_matched_publication_data` and `get_matched_subscription_data`, which used to give
