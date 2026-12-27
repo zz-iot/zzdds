@@ -894,7 +894,7 @@ test "participant: get_qos returns independent clone — internal replacement do
 
 // ── TCP data transport: bind_address validation ───────────────────────────────
 
-test "createParticipantWithConfig: TCP enabled with empty bind_address fails cleanly, not silently" {
+test "createParticipantWithConfig: TCP requires a concrete bind_address" {
     const net = try MockNetwork.init(testing.allocator);
     defer net.deinit();
     const loc = Locator.udp4(.{ 127, 0, 0, 0x90 }, 7990);
@@ -912,19 +912,15 @@ test "createParticipantWithConfig: TCP enabled with empty bind_address fails cle
 
     var config = config_mod.Config{};
     config.transport.tcp.enabled = true;
-    // bind_address left at its default (""), the scenario under test — no
-    // concrete address configured for the TCP data transport to advertise.
-
     const qos = DDS.DomainParticipantQos{};
-    const dp = factory.createParticipantWithConfig(test_domain.get(), &qos, null, 0, config);
-    defer {
-        if (dp.ptr != nil.NIL_PTR) _ = factory.toDDSFactory().delete_participant(dp);
+    for ([_][]const u8{ "", "0.0.0.0", "::", "bad:address" }) |address| {
+        config.transport.tcp.bind_address = address;
+        const dp = factory.createParticipantWithConfig(test_domain.get(), &qos, null, 0, config);
+        defer if (dp.ptr != nil.NIL_PTR) {
+            _ = factory.toDDSFactory().delete_participant(dp);
+        };
+        try testing.expect(dp.ptr == nil.NIL_PTR);
     }
-
-    // A wildcard (0.0.0.0) locator is not something a remote peer can connect
-    // to. Construction must fail outright here, not silently bind/advertise
-    // the wildcard and leave discovery working while data delivery is broken.
-    try testing.expect(dp.ptr == nil.NIL_PTR);
 }
 
 test "createParticipantWithConfig: TCP advertises the configured IPv4 address and bound port" {

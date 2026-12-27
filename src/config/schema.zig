@@ -208,7 +208,7 @@ pub const TcpConfig = struct {
     /// concrete, reachable address (TCP cannot advertise a wildcard address).
     enabled: bool = false,
 
-    /// Interface address to bind the listen socket to. "" = INADDR_ANY (all interfaces).
+    /// Concrete IPv4 or unbracketed IPv6 address to bind and advertise when enabled.
     bind_address: []const u8 = "",
 
     /// When true, attempt to reuse an existing connection to a remote host even if

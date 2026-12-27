@@ -1045,6 +1045,7 @@ test "tcp transport: empty bind_address rejects wildcard advertise locator" {
         }.f,
     };
     try testing.expectError(error.WildcardAdvertiseAddress, t.listen(&Locator.tcp4(.{ 0, 0, 0, 0 }, 0), h));
+    try testing.expectError(error.WildcardAdvertiseAddress, t.listen(&Locator.tcp6(@splat(0), 0), h));
 }
 
 // ── Connection recovery: re-dial after connection close ──────────────────────
