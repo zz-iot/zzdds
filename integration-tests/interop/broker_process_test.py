@@ -29,8 +29,7 @@ SAMPLE = re.compile(r"^Square +BLUE +[0-9]{3} [0-9]{3} \[([0-9]+)\]$", re.M)
 STATUS = re.compile(r"^Discovery ready=(true|false) session=(true|false) matches=(\d+) total=(\d+)$", re.M)
 
 
-def listener(protocol: str, family: int) -> str:
-    host = "::1" if family == socket.AF_INET6 else "127.0.0.1"
+def listener(protocol: str, family: int, host: str) -> str:
     kind = socket.SOCK_STREAM if protocol == "tcp" else socket.SOCK_DGRAM
     with socket.socket(family, kind) as probe:
         probe.bind((host, 0))
@@ -43,9 +42,9 @@ def listener(protocol: str, family: int) -> str:
 class BrokerCase(unittest.TestCase):
     data_config = ""
 
-    def loopback(self, protocol, family):
+    def broker_address(self, protocol, family):
         try:
-            return listener(protocol, family)
+            return listener(protocol, family, "::1" if family == socket.AF_INET6 else "127.0.0.1")
         except OSError as exc:
             if family == socket.AF_INET6 and exc.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
                 self.skipTest(f"IPv6 loopback unavailable: {exc}")
@@ -74,8 +73,14 @@ class BrokerCase(unittest.TestCase):
         self.assertTrue(child.wait_for_output(text, timeout=15), f"missing {text!r}")
         self.assertIsNone(child.poll(), f"premature exit after {text!r}")
 
-    def config(self, address, tag, timeout_ms=10000, *, hybrid=False, participant=None):
-        name = tag if participant is None else f"client-{participant}"
+    def peer_host4(self, participant):
+        return "127.0.0.1"
+
+    def peer_host6(self, participant):
+        return "::1"
+
+    def config(self, address, tag, participant, timeout_ms=10000, *, recovery=False, hybrid=False):
+        name = f"{tag}-{participant}"
         path = self.directory / f"{name}.toml"
         text = f"""[default_participant_config.domain]
 tag = "{tag}"
@@ -89,7 +94,7 @@ startup = "BROKER_REQUIRE_READY"
 [default_participant_config.discovery.broker.bootstrap]
 startup_timeout_ms = {timeout_ms}
 """
-        if participant is not None:
+        if recovery:
             text += f"""attempt_timeout_ms = 500
 retry_min_delay_ms = 100
 retry_max_delay_ms = 500
@@ -104,9 +109,10 @@ announcement_period_ms = 300
             text += f"""
 [default_participant_config.transport.udp]
 participant_id = {participant}
-initial_peers = ["127.0.0.1:{port}"]
+initial_peers = ["{self.peer_host4(other)}:{port}"]
 """
-        path.write_text(text + self.data_config)
+        path.write_text(text + self.data_config.format(
+            ipv4=self.peer_host4(participant), ipv6=self.peer_host6(participant)))
         return path
 
     def launch_broker(self, address, name="broker"):
@@ -127,23 +133,23 @@ initial_peers = ["127.0.0.1:{port}"]
         self.assertGreaterEqual(int(stopped[1]), 2)
 
     def exercise(self, protocol, family):
-        address = self.loopback(protocol, family)
+        address = self.broker_address(protocol, family)
         broker = self.launch_broker(address)
 
         # Same domain, different tag. REQUIRE_READY must fail before the
         # application can create endpoints. Keep this client finite even
         # if a regression lets it through.
-        other = self.config(address, "other", timeout_ms=1000)
+        other = self.config(address, "other", 0, timeout_ms=1000)
         rejected = self.start("wrong-tag", SHAPE, "-S", "-d", DOMAIN, "--config", other, "-i", 1)
         self.assertEqual(rejected.wait(10), 1)
         self.assertIn("BROKER_REQUIRE_READY", rejected.log_text())
         self.assertIn("failed to create participant", rejected.log_text())
         self.assertNotIn("Create reader", rejected.log_text())
 
-        args = ["-d", DOMAIN, "--config", self.config(address, self.tag)]
-        sub = self.start("subscriber", SHAPE, "-S", *args)
+        args = ["-d", DOMAIN, "--config"]
+        sub = self.start("subscriber", SHAPE, "-S", *args, self.config(address, self.tag, 0))
         self.ready(sub, "Create reader for topic: Square")
-        pub = self.start("publisher", SHAPE, "-P", *args)
+        pub = self.start("publisher", SHAPE, "-P", *args, self.config(address, self.tag, 1))
         self.ready(pub, "matched readers 1")
         self.ready(sub, "[20]")
         # Instance state notifications contain the key too. Require valid
@@ -166,14 +172,21 @@ initial_peers = ["127.0.0.1:{port}"]
         # -z 0 makes shapesize a sequence number, also printed by -w.
         return max(map(int, SAMPLE.findall(child.log_text())), default=0)
 
+    def disconnect(self, broker):
+        self.assertEqual(broker.stop(), 0)
+
+    def reconnect(self, broker, address):
+        return self.launch_broker(address, "replacement")
+
     def recovery(self, protocol, hybrid):
-        address = listener(protocol, socket.AF_INET)
+        address = self.broker_address(protocol, socket.AF_INET)
         broker = self.launch_broker(address)
         args = ["-d", DOMAIN, "--report-discovery", "--config"]
-        sub = self.start("subscriber", SHAPE, "-S", *args, self.config(address, self.tag, hybrid=hybrid, participant=0))
+        sub_config = self.config(address, self.tag, 0, recovery=True, hybrid=hybrid)
+        pub_config = self.config(address, self.tag, 1, recovery=True, hybrid=hybrid)
+        sub = self.start("subscriber", SHAPE, "-S", *args, sub_config)
         self.ready(sub, "Create reader for topic: Square")
-        pub = self.start("publisher", SHAPE, "-P", "-w", "-z", 0, *args,
-                         self.config(address, self.tag, hybrid=hybrid, participant=1))
+        pub = self.start("publisher", SHAPE, "-P", "-w", "-z", 0, *args, pub_config)
         clients = (pub, sub)
 
         def both(connected, matches, total):
@@ -192,7 +205,7 @@ initial_peers = ["127.0.0.1:{port}"]
         self.wait_until("initial matches and broker readiness", clients, lambda: both(True, 1, 1))
         delivery()
         self.assertIsNone(broker.poll())
-        self.assertEqual(broker.stop(), 0)
+        self.disconnect(broker)
         stopped = time.monotonic()
         delivery()
         if hybrid:
@@ -207,12 +220,12 @@ initial_peers = ["127.0.0.1:{port}"]
             self.wait_until("writes while unmatched", clients, lambda: self.latest(pub) >= last + 10)
             self.assertLessEqual(self.latest(sub), last)
 
-        replacement = self.launch_broker(address, "replacement")
+        recovered = self.reconnect(broker, address)
         total = 1 if hybrid else 2
         self.wait_until("recovered sessions and matches", clients, lambda: both(True, 1, total))
         delivery()
         self.assertTrue(both(True, 1, total))
-        self.finish(pub, sub, replacement)
+        self.finish(pub, sub, recovered)
 
     def check(self, scenario, *args):
         try:
@@ -227,9 +240,7 @@ initial_peers = ["127.0.0.1:{port}"]
             raise
 
 
-class UdpData(BrokerCase):
-    """Default UDP data. The TCP subclasses repeat these cases with their own data listeners."""
-
+class RecoveryTests:
     def test_tcp_recovery(self):
         self.check(self.recovery, "tcp", False)
 
@@ -242,12 +253,8 @@ class UdpData(BrokerCase):
     def test_tcp_hybrid_continuity(self):
         self.check(self.recovery, "tcp", True)
 
-    def test_tcp4(self):
-        self.check(self.exercise, "tcp", socket.AF_INET)
 
-    def test_udp4(self):
-        self.check(self.exercise, "udp", socket.AF_INET)
-
+class Delivery6Tests:
     def test_tcp6(self):
         self.check(self.exercise, "tcp", socket.AF_INET6)
 
@@ -255,11 +262,21 @@ class UdpData(BrokerCase):
         self.check(self.exercise, "udp", socket.AF_INET6)
 
 
+class UdpData(Delivery6Tests, RecoveryTests, BrokerCase):
+    """Default UDP data. The TCP subclasses repeat these cases with their own data listeners."""
+
+    def test_tcp4(self):
+        self.check(self.exercise, "tcp", socket.AF_INET)
+
+    def test_udp4(self):
+        self.check(self.exercise, "udp", socket.AF_INET)
+
+
 class Tcp4Data(UdpData):
     data_config = """
 [default_participant_config.transport.tcp]
 enabled = true
-bind_address = "127.0.0.1"
+bind_address = "{ipv4}"
 """
 
 
@@ -267,28 +284,22 @@ class Tcp6Data(UdpData):
     data_config = """
 [default_participant_config.transport.tcp]
 enabled = true
-bind_address = "::1"
+bind_address = "{ipv6}"
 """
 
     def setUp(self):
         # Even an IPv4 broker needs IPv6 loopback for these clients.
-        self.loopback("tcp", socket.AF_INET6)
+        self.broker_address("tcp", socket.AF_INET6)
         super().setUp()
 
 
 @unittest.skipUnless(os.getenv("ZZDDS_TEST_UDP6") == "1",
                      "IPv6-only UDP needs an advertised non-loopback IPv6 address")
-class Udp6Data(BrokerCase):
+class Udp6Data(Delivery6Tests, BrokerCase):
     data_config = """
 [default_participant_config.transport.udp]
 ipv4_enabled = false
 """
-
-    def test_tcp6(self):
-        self.check(self.exercise, "tcp", socket.AF_INET6)
-
-    def test_udp6(self):
-        self.check(self.exercise, "udp", socket.AF_INET6)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,9 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-27
 
+- Broker CI now exercises three separate Linux network stacks and checks
+  recovery after a live broker loses and regains network access.
+
 - Participants can bind and advertise TCP user data on IPv6 as well as IPv4,
   independently of the broker transport. Explicit wildcard addresses (`::` and
   `0.0.0.0`) now fail TCP listener setup because peers cannot use them.

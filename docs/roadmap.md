@@ -71,8 +71,10 @@ Forward-looking only: known gaps, planned features, and open design questions.
   own (`src/broker/view_feed.zig`). The [standalone broker](discovery-broker.md)
   serves one domain and tag on one listener. [Process tests](testing.md#standalone-broker-processes)
   cover broker-only delivery, restart and hybrid continuity using UDP or TCP
-  broker connections with direct UDP, TCP/IPv4 and TCP/IPv6 data. Next steps
-  include cross-host validation and release packaging. Later: one
+  broker connections with direct UDP, TCP/IPv4 and TCP/IPv6 data.
+  [Linux network namespaces](testing.md#separate-network-stacks-on-linux)
+  also exercise a live broker losing and regaining network access. Next steps
+  include validation on separate machines and release packaging. Later: one
   topic index shared by every candidate view, rather than each session's own copy of
   the other origins' endpoints; a topic/partition view weighs each candidate against
   the session's own endpoints in turn.

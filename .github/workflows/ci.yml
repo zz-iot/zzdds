@@ -67,6 +67,8 @@ jobs:
           (cd examples/zig/shape && zig build -Dlog-level=info)
       - name: Check delivery, broker restart and hybrid discovery continuity
         run: python3 integration-tests/interop/broker_process_test.py
+      - name: Check separate network stacks and live broker isolation
+        run: unshare --user --map-root-user --net python3 integration-tests/interop/broker_netns_test.py
 
   # ── Unit tests: Linux x86_64 (gates the jobs below) ───────────────────────
   #

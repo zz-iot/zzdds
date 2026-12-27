@@ -82,7 +82,9 @@ while their freshness grants hold or another discovery source sustains them.
 The next session uploads a fresh inventory and synchronizes a new view.
 
 See [standalone broker process tests](testing.md#standalone-broker-processes)
-for an automated check of this setup.
+for an automated check of this setup. The [Linux virtual LAN tests](testing.md#separate-network-stacks-on-linux)
+also isolate the running broker from both clients while leaving the direct path
+between clients intact.
 
 Broker-only peers exchange writer liveliness assertions (WLP) and, when
 enabled, TypeLookup requests and replies directly. Allow traffic between
