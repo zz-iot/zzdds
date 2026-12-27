@@ -38,6 +38,10 @@ env:
   INTEROP_RELEASE_TAG: v2.1.2026
   # Keep the fallback below and release.yml on the same harness revision.
   INTEROP_RTPS_REF: ${{ inputs.dds_rtps_ref || 'zenzen-b5d9d72' }}
+  # Pinned zz-iot/zzest release for discovery acceptance tests in CI.
+  # Control plane (`zzest`, `zzest-node`) comes prebuilt from this release;
+  # `zzest-worker` is built from source against the candidate zzdds commit under test.
+  ZZEST_RELEASE_TAG: v0.1.0-zig.0.17.1
 
 jobs:
   design-validation:
@@ -67,6 +71,120 @@ jobs:
           (cd examples/zig/shape && zig build -Dlog-level=info)
       - name: Check delivery, broker restart and hybrid discovery continuity
         run: python3 integration-tests/interop/broker_process_test.py
+
+  # ── zzest discovery acceptance (stable zzest control <-> candidate zzdds worker) ──
+  zzest-discovery:
+    name: zzest discovery (Linux x86_64)
+    needs: [test-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out candidate zzdds
+        uses: actions/checkout@v7
+        with:
+          path: zzdds
+
+      - name: Check out zzest (${{ env.ZZEST_RELEASE_TAG }})
+        uses: actions/checkout@v7
+        with:
+          repository: zz-iot/zzest
+          ref: ${{ env.ZZEST_RELEASE_TAG }}
+          path: zzest
+
+      - name: Install Zig
+        uses: zz-iot/setup-zig@v1
+        with:
+          version: "0.17.1"
+
+      - name: Download prebuilt zzest control plane (${{ env.ZZEST_RELEASE_TAG }})
+        env:
+          ZZEST_TAG: ${{ env.ZZEST_RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          VER="${ZZEST_TAG#v}"
+          ARCHIVE="zzest-${VER}-linux-x86_64.tar.gz"
+          curl -fsSL "https://github.com/zz-iot/zzest/releases/download/${ZZEST_TAG}/${ARCHIVE}" -o "${ARCHIVE}"
+          curl -fsSL "https://github.com/zz-iot/zzest/releases/download/${ZZEST_TAG}/SHA256SUMS.txt" -o SHA256SUMS.txt
+          grep "  ${ARCHIVE}$" SHA256SUMS.txt | sha256sum -c -
+          tar -xzf "${ARCHIVE}"
+          mv "zzest-${VER}-linux-x86_64" zzest-control
+          ./zzest-control/bin/zzest --version
+          ./zzest-control/bin/zzest-node --version
+
+      - name: Build candidate zzest-worker against PR zzdds
+        run: |
+          set -euo pipefail
+          # Point zzest's worker build root at the checked-out PR zzdds tree
+          # without touching the prebuilt stable control plane.
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("zzest/worker/build.zig.zon")
+          text = p.read_text()
+          new_text, n = re.subn(
+              r'\.zzdds\s*=\s*\.\{[^}]*\}',
+              '.zzdds = .{ .path = "../../zzdds" }',
+              text,
+              count=1,
+              flags=re.DOTALL,
+          )
+          assert n == 1, "failed to rewrite .zzdds dependency in zzest/worker/build.zig.zon"
+          p.write_text(new_text)
+          PY
+          SHORT_SHA="${GITHUB_SHA:0:8}"
+          (cd zzest/worker && zig build -Doptimize=ReleaseSafe -Dcandidate-label="zzdds-pr-${SHORT_SHA}")
+
+      - name: Run discovery-join scenario (8W x 3R, 2 reps)
+        run: |
+          set -euo pipefail
+          WORKER_BIN="$(pwd)/zzest/worker/zig-out/bin/zzest-worker"
+          OUT_DIR="$(pwd)/zzest-report"
+          mkdir -p "${OUT_DIR}"
+
+          ./zzest-control/bin/zzest-node serve \
+            --label population \
+            --worker "${WORKER_BIN}" \
+            --max-lifetime-ms 300000 \
+            > "${OUT_DIR}/node-population.log" 2>&1 &
+          POP_PID=$!
+
+          ./zzest-control/bin/zzest-node serve \
+            --label arrival \
+            --worker "${WORKER_BIN}" \
+            --max-lifetime-ms 300000 \
+            > "${OUT_DIR}/node-arrival.log" 2>&1 &
+          ARR_PID=$!
+
+          cleanup() {
+            kill "${POP_PID}" "${ARR_PID}" 2>/dev/null || true
+            wait "${POP_PID}" "${ARR_PID}" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          # Wait briefly for both node daemons to advertise NODE_AVAILABLE.
+          sleep 1
+
+          ./zzest-control/bin/zzest run zzest/scenarios/discovery-join.toml \
+            --node population=population \
+            --node arrival=arrival \
+            --probe \
+            --set role.writers.count=8 \
+            --set role.joiners.count=2 \
+            --set run.repetitions=2 \
+            --artifact-dir "${OUT_DIR}"
+
+          for r in 1 2; do
+            echo "=== Repetition ${r} ==="
+            ./zzest-control/bin/zzest report "${OUT_DIR}/rep_${r}" --text
+          done
+
+      - name: Upload zzest discovery report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: zzest-discovery-report
+          path: zzest-report
+          retention-days: 7
 
   # ── Unit tests: Linux x86_64 (gates the jobs below) ───────────────────────
   #
