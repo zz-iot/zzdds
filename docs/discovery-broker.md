@@ -51,6 +51,22 @@ prefix. To keep direct SPDP/SEDP discovery alongside the broker, change
 `kind` to `"DISCOVERY_SPDP"` and set `enabled = true` in the broker table.
 See [discovery configuration](architecture.md) for view and timing options.
 
+The broker address selects the discovery connection. User data defaults to UDP.
+To use direct TCP data between two clients on this host, add the following
+to both client configurations. For IPv4 loopback use `"127.0.0.1"` instead.
+
+```toml
+[default_participant_config.transport.tcp]
+enabled = true
+bind_address = "::1"
+```
+
+For clients on different hosts, each needs its own reachable interface address.
+Use a numeric IP address without brackets or a port. The participant binds an
+ephemeral port and advertises it with that address. Both peers need compatible
+data transports. A single broker listener serves one protocol and address
+family, so all clients of that listener use the same broker transport.
+
 To try two separate processes, build the [Shape example](../examples/zig/shape)
 with `(cd examples/zig/shape && zig build)`. Run these commands from the
 repository root in separate terminals with the broker running.

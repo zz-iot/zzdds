@@ -1694,18 +1694,20 @@ fn resolveAdvertiseAddress(bind_address: []const u8, locator: *const Locator, fa
             const ip: [4]u8 = if (bind_address.len > 0)
                 try parseIpv4(bind_address)
             else switch (locator.*) {
-                .tcp_v4 => |l| if (isZeroV4(l.addr)) return error.WildcardAdvertiseAddress else l.addr,
+                .tcp_v4 => |l| l.addr,
                 else => unreachable,
             };
+            if (isZeroV4(ip)) return error.WildcardAdvertiseAddress;
             @memcpy(out[0..4], &ip);
         },
         .v6 => {
             out = if (bind_address.len > 0)
                 try parseIpv6(bind_address)
             else switch (locator.*) {
-                .tcp_v6 => |l| if (isZeroV6(l.addr)) return error.WildcardAdvertiseAddress else l.addr,
+                .tcp_v6 => |l| l.addr,
                 else => unreachable,
             };
+            if (isZeroV6(out)) return error.WildcardAdvertiseAddress;
         },
     }
     return out;
