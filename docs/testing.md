@@ -166,12 +166,26 @@ Two independent Shape processes with the correct tag must then match and
 deliver a valid sample with peer discovery disabled. The test checks clean
 SIGINT shutdown and prints process logs on failure.
 
-The matrix varies the broker connection over UDP and TCP on IPv4 and IPv6.
-Hosts without IPv6 loopback report those cases as skipped. The Shape clients
-use the default direct data transport in all cases.
+The broker listener and the direct data path are independent. Each row
+runs with default UDP data, TCP data on `127.0.0.1`, and TCP data on `::1`.
+Hosts without IPv6 loopback skip cases that require it.
 
-The restart cases use IPv4 loopback with both broker transports. They stop
-the broker during active publication and start a fresh broker on the same
+| Scenario | Broker listeners | Cases |
+| --- | --- | --- |
+| Initial delivery and tag rejection | UDP and TCP over IPv4 and IPv6 | 12 |
+| Broker-only restart | UDP and TCP over IPv4 | 6 |
+| Hybrid continuity | UDP and TCP over IPv4 | 6 |
+
+Two additional cases force IPv6-only UDP data with IPv6 broker listeners.
+UDP discovery can contact a broker at `::1`, but the UDP transport excludes
+that address from peer advertisements. On a host with a usable non-loopback
+global or unique-local IPv6 address, run them with
+
+```sh
+ZZDDS_TEST_UDP6=1 python3 integration-tests/interop/broker_process_test.py Udp6Data
+```
+
+The restart cases stop the broker during active publication and start a fresh broker on the same
 address without restarting either Shape process. The publisher increments
 the shape size on every write. The subscriber must receive new values after
 shutdown and after recovery, so a queued sample cannot prove delivery.
@@ -185,7 +199,8 @@ shutdown and after recovery, so a queued sample cannot prove delivery.
   cumulative match count must stay at one through reconnection.
 
 Run a single case by appending, for example,
-`BrokerProcesses.test_tcp_hybrid_continuity` to the Python command.
+`Tcp6Data.test_tcp_hybrid_continuity` to the Python command. This case uses
+a TCP/IPv4 broker and TCP/IPv6 application data.
 
 ## Broker wire-format checks
 

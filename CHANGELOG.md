@@ -8,6 +8,12 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-27
+
+- Participants can bind and advertise TCP user data on IPv6 as well as IPv4,
+  independently of the broker transport. Explicit wildcard addresses (`::` and
+  `0.0.0.0`) now fail TCP listener setup because peers cannot use them.
+
 ## 2026-12-26
 
 - Updated zidl to 0.6.5. Generated types may now contain themselves through `@external`

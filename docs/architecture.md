@@ -266,8 +266,8 @@ send_buffer_size = 0          # bytes; 0 = OS default, grown to 64 KiB if smalle
 interface_poll_interval_ms = 5000
 
 [transport.tcp]
-enabled = false               # user data over TCP; discovery stays on UDP
-bind_address = ""             # needs a concrete, reachable address when enabled
+enabled = false               # TCP user data, independent of broker transport
+bind_address = ""             # concrete IPv4 or unbracketed IPv6 address when enabled
 reuse_connection_by_host = false
 no_delay = true               # TCP_NODELAY: send each RTPS message at once, without Nagle
 recv_buffer_size = 0          # bytes, per connection; 0 = OS default, which grows as needed

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Exercise standalone broker discovery with two independent Zig Shape clients.
 
-Build the broker and Shape example first (docs/testing.md). The address matrix
-selects discovery transports only. User samples travel directly between peers.
+Build the broker and Shape example first (docs/testing.md). Each data transport
+runs independently of the listener chosen for broker discovery.
 """
 from __future__ import annotations
 
 import errno
+import os
 import re
 import secrets
 import socket
@@ -39,7 +40,17 @@ def listener(protocol: str, family: int) -> str:
 
 
 @unittest.skipIf(sys.platform == "win32", "requires POSIX SIGINT shutdown")
-class BrokerProcesses(unittest.TestCase):
+class BrokerCase(unittest.TestCase):
+    data_config = ""
+
+    def loopback(self, protocol, family):
+        try:
+            return listener(protocol, family)
+        except OSError as exc:
+            if family == socket.AF_INET6 and exc.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+                self.skipTest(f"IPv6 loopback unavailable: {exc}")
+            raise
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -95,7 +106,7 @@ announcement_period_ms = 300
 participant_id = {participant}
 initial_peers = ["127.0.0.1:{port}"]
 """
-        path.write_text(text)
+        path.write_text(text + self.data_config)
         return path
 
     def launch_broker(self, address, name="broker"):
@@ -116,12 +127,7 @@ initial_peers = ["127.0.0.1:{port}"]
         self.assertGreaterEqual(int(stopped[1]), 2)
 
     def exercise(self, protocol, family):
-        try:
-            address = listener(protocol, family)
-        except OSError as exc:
-            if family == socket.AF_INET6 and exc.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
-                self.skipTest(f"IPv6 loopback unavailable: {exc}")
-            raise
+        address = self.loopback(protocol, family)
         broker = self.launch_broker(address)
 
         # Same domain, different tag. REQUIRE_READY must fail before the
@@ -220,6 +226,10 @@ initial_peers = ["127.0.0.1:{port}"]
                 print(f"--- {name} (exit {child.poll()}) ---\n{child.log_text()[-4096:]}", file=sys.stderr)
             raise
 
+
+class UdpData(BrokerCase):
+    """Default UDP data. The TCP subclasses repeat these cases with their own data listeners."""
+
     def test_tcp_recovery(self):
         self.check(self.recovery, "tcp", False)
 
@@ -237,6 +247,42 @@ initial_peers = ["127.0.0.1:{port}"]
 
     def test_udp4(self):
         self.check(self.exercise, "udp", socket.AF_INET)
+
+    def test_tcp6(self):
+        self.check(self.exercise, "tcp", socket.AF_INET6)
+
+    def test_udp6(self):
+        self.check(self.exercise, "udp", socket.AF_INET6)
+
+
+class Tcp4Data(UdpData):
+    data_config = """
+[default_participant_config.transport.tcp]
+enabled = true
+bind_address = "127.0.0.1"
+"""
+
+
+class Tcp6Data(UdpData):
+    data_config = """
+[default_participant_config.transport.tcp]
+enabled = true
+bind_address = "::1"
+"""
+
+    def setUp(self):
+        # Even an IPv4 broker needs IPv6 loopback for these clients.
+        self.loopback("tcp", socket.AF_INET6)
+        super().setUp()
+
+
+@unittest.skipUnless(os.getenv("ZZDDS_TEST_UDP6") == "1",
+                     "IPv6-only UDP needs an advertised non-loopback IPv6 address")
+class Udp6Data(BrokerCase):
+    data_config = """
+[default_participant_config.transport.udp]
+ipv4_enabled = false
+"""
 
     def test_tcp6(self):
         self.check(self.exercise, "tcp", socket.AF_INET6)
