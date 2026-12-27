@@ -1,0 +1,4 @@
+listen = "tcp://127.0.0.1:7500"
+domain_id = 0
+domain_tag = ""
+max_clients = 64

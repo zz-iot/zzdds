@@ -7,8 +7,20 @@ provisional and provides no authenticated or encrypted discovery.
 
 ## Run locally
 
-Build from the zzdds repository root with `zig build broker`. Save the following
-as `broker.toml` and start `zig-out/bin/zzdds-broker --config broker.toml`.
+Platform SDK archives built after v0.4.3 include the broker and a loopback example. From the
+extracted directory, run
+
+```sh
+bin/zzdds-broker --config share/zzdds/broker.example.toml
+```
+
+On Windows use `bin\zzdds-broker.exe`. The Python wheel and standalone Java
+JAR do not include the broker.
+
+For a source build, run `zig build broker` from the zzdds repository root.
+Then run the command above from `zig-out/` to start the server. To customize it,
+copy the example to `broker.toml`, edit it and pass its path to `--config`.
+The example uses these settings.
 
 ```toml
 listen = "tcp://127.0.0.1:7500"
@@ -101,5 +113,5 @@ addresses. Reaching the broker alone does not establish either path.
   Registration leases range from 1 to 30 seconds, capped at admission by the
   advertised participant lease. A participant lease below 1 second is refused.
 - One listener keeps every registration in the same driver and store.
-  Multiple listeners sharing an authority, administrative inspection, bounded
-  session draining and SDK release packaging remain future work.
+  Multiple listeners sharing an authority, administrative inspection and
+  bounded session draining remain future work.

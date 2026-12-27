@@ -20,6 +20,7 @@ Steps:
   2. Relocatability -- `zzdds.pc` and `zzdds-config.cmake` derive their prefix
      from their own location, with no absolute build path baked in.
   3. The bundled `bin/zidl` finds and runs its sibling `zidl-gen-zzdds` plugin.
+     The broker runs and prints the same example configuration the SDK ships.
   4. `find_package(ZZDDS)` resolves from the relocated prefix and its imported
      targets are usable -- `test/release-bundle/cmake_consumer` (fast, no
      codegen) then the real `examples/<lang>/hello_world` downstream CMake
@@ -123,13 +124,14 @@ def check_structure(prefix: Path) -> None:
         "lib/pkgconfig/zzdds.pc",
         "lib/cmake/ZZDDS/zzdds-config.cmake",
         "src/dcps_impl.cpp", "src/zzdds_impl.cpp",
+        "share/zzdds/broker.example.toml",
     ]
     missing = [rel for rel in required if not (prefix / rel).is_file()]
     if missing:
         fail("bundle is missing required files:\n  " + "\n  ".join(missing))
 
     suffix = ".exe" if sys.platform == "win32" else ""
-    for tool in ("zidl", "zidl-gen-zzdds"):
+    for tool in ("zidl", "zidl-gen-zzdds", "zzdds-broker"):
         if not (prefix / "bin" / (tool + suffix)).is_file():
             fail(f"bundle has no bin/{tool}{suffix}")
 
@@ -204,6 +206,17 @@ def check_zidl_runs(prefix: Path) -> None:
         fail(f"bundled `{zidl.name} --version` exited {proc.returncode}:\n{proc.stdout}")
     check_plugin(zidl)
     log(f"zidl: bundled generator runs -- {proc.stdout.strip()}")
+
+
+def check_broker(prefix: Path) -> None:
+    broker = prefix / "bin" / ("zzdds-broker.exe" if sys.platform == "win32" else "zzdds-broker")
+    example = (prefix / "share/zzdds/broker.example.toml").read_text(encoding="utf-8").strip()
+    proc = run([str(broker.resolve()), "--help"], cwd=prefix, capture=True, timeout=15)
+    if proc.returncode or "Usage: zzdds-broker --config FILE" not in proc.stdout:
+        fail(f"bundled broker --help exited {proc.returncode}:\n{proc.stdout}")
+    if not example or proc.stdout.partition("Example TOML:")[2].strip() != example:
+        fail("bundled broker help differs from share/zzdds/broker.example.toml")
+    log("broker: executable runs and example configuration matches")
 
 
 # ── step 4/5: CMake consumers ───────────────────────────────────────────────
@@ -894,6 +907,7 @@ def main() -> int:
         check_structure(prefix)
         check_relocatable(prefix)
         check_zidl_runs(prefix)
+        check_broker(prefix)
 
         cc_build = work / "cmake_consumer_build"
         cmake_configure(REPO_ROOT / "test/release-bundle/cmake_consumer", cc_build, prefix)
