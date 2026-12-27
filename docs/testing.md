@@ -214,7 +214,9 @@ unshare --user --map-root-user --net python3 integration-tests/interop/broker_ne
 This requires Python 3.12 or newer, util-linux (`unshare`, `nsenter`), iproute2,
 and kernel support for unprivileged user and network namespaces, veth pairs,
 bridges and IPv6. The process has root privileges inside its new user namespace
-only. The test creates no named namespaces or routes on the host. Errors
+only. On hosted Ubuntu, CI uses `sudo` for namespace setup and maps the
+runner's host UID and GID to root inside the namespace. The test creates
+no named namespaces or routes on the host. Errors
 creating the topology fail the run.
 
 Each process has its own loopback interface, routing table and socket ports.
