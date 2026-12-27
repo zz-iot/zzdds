@@ -202,6 +202,46 @@ Run a single case by appending, for example,
 `Tcp6Data.test_tcp_hybrid_continuity` to the Python command. This case uses
 a TCP/IPv4 broker and TCP/IPv6 application data.
 
+### Separate network stacks on Linux
+
+The same CI job runs the standalone broker and each Shape client in separate
+Linux network namespaces. Build both binaries as above, then run
+
+```sh
+unshare --user --map-root-user --net python3 integration-tests/interop/broker_netns_test.py
+```
+
+This requires Python 3.12 or newer, util-linux (`unshare`, `nsenter`), iproute2,
+and kernel support for unprivileged user and network namespaces, veth pairs,
+bridges and IPv6. The process has root privileges inside its new user namespace
+only. On hosted Ubuntu, CI uses `sudo` for namespace setup and maps the
+runner's host UID and GID to root inside the namespace. The test creates
+no named namespaces or routes on the host. Errors
+creating the topology fail the run.
+
+Each process has its own loopback interface, routing table and socket ports.
+A fourth namespace bridges the three virtual Ethernet interfaces on one LAN.
+
+| Role | IPv4 | IPv6 |
+| --- | --- | --- |
+| Broker | `192.0.2.1` | `fd57::1` |
+| Subscriber | `192.0.2.2` | `fd57::2` |
+| Publisher | `192.0.2.3` | `fd57::3` |
+
+All 26 cases above run here, including IPv6-only UDP without an opt-in:
+the virtual LAN supplies the required addresses. Hybrid clients use each
+other's IPv4 addresses for unicast SPDP seeds.
+
+Four additional cases detach the broker's port from the bridge and reattach
+it while all three processes stay up. Both broker protocols run with default
+UDP data in broker-only and hybrid modes. They must meet the same expiry,
+continuity and recovery checks as a broker restart. Append `BrokerPartition`
+to run only these four cases.
+
+This checks communication between independent network stacks on one kernel.
+Physical hosts, routed networks, NAT and firewall traversal remain untested
+by this suite.
+
 ## Broker wire-format checks
 
 `zig build test-design-models` checks the discovery-broker schema's identifier registry,

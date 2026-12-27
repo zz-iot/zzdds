@@ -71,6 +71,12 @@ jobs:
           (cd examples/zig/shape && zig build -Dlog-level=info)
       - name: Check delivery, broker restart and hybrid discovery continuity
         run: python3 integration-tests/interop/broker_process_test.py
+      - name: Check separate network stacks and live broker isolation
+        # Hosted Ubuntu restricts unprivileged user namespace mappings.
+        # Map root inside the private namespace to the runner on the host.
+        run: |
+          sudo unshare --user --net --map-users="0:$(id -u):1" --map-groups="0:$(id -g):1" \
+            --setgid 0 --setuid 0 python3 integration-tests/interop/broker_netns_test.py
 
   # ── zzest discovery acceptance (stable zzest control <-> candidate zzdds worker) ──
   zzest-discovery:
