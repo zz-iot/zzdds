@@ -482,4 +482,3 @@ test "a value lends the TypeInformation its endpoint announced, and a clone keep
     try testing.expect(bad.value == null);
     try testing.expect(publication(&w, &none, &bad).type_information == null);
 }
-

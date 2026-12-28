@@ -1008,4 +1008,3 @@ test "intraprocess: an endpoint whose type has no XTypes metadata has no TypeInf
     defer seen_pub.deinit(alloc);
     try testing.expect(seen_pub.type_information == null);
 }
-

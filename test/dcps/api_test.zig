@@ -393,6 +393,87 @@ fn fireRemoteReader(dp_impl: *DomainParticipantImpl, topic: []const u8, type_nam
     dp_impl.disc_callbacks.on_reader_discovered(dp_impl.disc_callbacks.ctx, &data);
 }
 
+/// A topic `fire` discovers first, through a remote endpoint announcing
+/// `type_information`, has it in its DCPSTopic sample and `get_discovered_topic_data`.
+fn expectRemoteTopicTypeInformation(dp: anytype, dp_impl: *DomainParticipantImpl, fire: enum { writer, reader }, topic: []const u8, type_information: []const u8, key: zzdds.xtypes.TypeKey) !void {
+    const alloc = testing.allocator;
+    const pfx = GuidPrefix{ .bytes = .{ 0xE1, @backingInt(fire), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } };
+    switch (fire) {
+        .writer => {
+            var q = iface.DiscoveredWriterData{ .reliability = .{ .kind = 2, .max_blocking_time = .{} }, .durabilityKind = 1, .history = .{ .kind = 0, .depth = 1 } };
+            const data = iface.WriterData{
+                .guid = .{ .prefix = pfx, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x02 } },
+                .participant_guid = .{ .prefix = pfx, .entity_id = EntityIds.participant },
+                .topic_name = topic,
+                .type_name = "TIType",
+                .qos = &q,
+                .unicast_locators = &.{},
+                .multicast_locators = &.{},
+                .type_object = type_information,
+            };
+            dp_impl.disc_callbacks.on_writer_discovered(dp_impl.disc_callbacks.ctx, &data);
+        },
+        .reader => {
+            var q = iface.DiscoveredReaderData{ .reliability = .{ .kind = 2, .max_blocking_time = .{} } };
+            const data = iface.ReaderData{
+                .guid = .{ .prefix = pfx, .entity_id = .{ .entity_key = .{ 0, 0, 4 }, .entity_kind = 0x07 } },
+                .participant_guid = .{ .prefix = pfx, .entity_id = EntityIds.participant },
+                .topic_name = topic,
+                .type_name = "TIType",
+                .qos = &q,
+                .unicast_locators = &.{},
+                .multicast_locators = &.{},
+                .type_object = type_information,
+            };
+            dp_impl.disc_callbacks.on_reader_discovered(dp_impl.disc_callbacks.ctx, &data);
+        },
+    }
+    const Expect = struct {
+        fn info(v: ?DDS.XTypes.TypeInformation, k: zzdds.xtypes.TypeKey) !void {
+            const ti = v orelse return error.NoTypeInformation;
+            const id = ti.minimal.typeid_with_size.type_id;
+            try testing.expectEqual(zzdds.xtypes.wire.EK_MINIMAL, id._d);
+            try testing.expectEqualSlices(u8, k.hash[1..], &id._u.equivalence_hash);
+        }
+    };
+
+    const sample = dp_impl.builtin_sub.?.topic_dr.takeRaw() orelse return error.NoSample;
+    defer alloc.free(sample.data);
+    var cdr = try zzdds.zidl_cdr.CdrReader.init(sample.data);
+    var seen: DDS.TopicBuiltinTopicData = .{};
+    defer seen.deinit(alloc);
+    try DDS.TopicBuiltinTopicData.deserializeInto(&seen, &cdr, alloc);
+    try testing.expectEqualStrings(topic, seen.name);
+    try Expect.info(seen.type_information, key);
+
+    var data = DDS.TopicBuiltinTopicData{};
+    defer data.deinit(std.heap.c_allocator);
+    try testing.expectEqual(DDS.RETCODE_OK, dp.vtable.get_discovered_topic_data(dp.ptr, &data, sample.info.instance_handle));
+    try testing.expectEqualStrings(topic, data.name);
+    try Expect.info(data.type_information, key);
+}
+
+test "DCPS: a topic discovered first through a remote writer or reader has the TypeInformation it announced" {
+    if (comptime !@hasField(DDS.TopicBuiltinTopicData, "type_information")) return error.SkipZigTest;
+    var h = try Harness.init(0x1E);
+    defer h.deinit();
+
+    const alloc = testing.allocator;
+    const xtypes = zzdds.xtypes;
+    const minimal = xtypes.metadata.testHash(xtypes.wire.EK_MINIMAL, 7);
+    const md = try xtypes.metadata.TestMetadata.build(alloc, &.{
+        .{ .key = minimal, .object = "topic type" },
+    }, &.{.{ .key = xtypes.metadata.testHash(xtypes.wire.EK_COMPLETE, 7), .object = "complete" }});
+    defer md.deinit(alloc);
+
+    const dpf = h.factory.toDDSFactory();
+    const dp = dpf.create_participant(test_domain.get(), .{}, null, 0);
+    defer _ = dpf.delete_participant(dp);
+    const dp_impl: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
+    try expectRemoteTopicTypeInformation(dp, dp_impl, .writer, "TIWriterTopic", md.type_information, minimal);
+    try expectRemoteTopicTypeInformation(dp, dp_impl, .reader, "TIReaderTopic", md.type_information, minimal);
+}
+
 test "DCPS: get_discovered_topics returns handle for a SEDP-discovered reader's topic" {
     // Mirrors the writer-side test above, but the topic is *first* established
     // by a discovered reader — covers onReaderDiscovered's own "register
