@@ -38,10 +38,10 @@ env:
   INTEROP_RELEASE_TAG: v2.1.2026
   # Keep the fallback below and release.yml on the same harness revision.
   INTEROP_RTPS_REF: ${{ inputs.dds_rtps_ref || 'zenzen-b5d9d72' }}
-  # Pinned zz-iot/zzest release for discovery acceptance tests in CI.
+  # Pinned zz-iot/zzest release for discovery, broker, and data-plane acceptance tests in CI.
   # Control plane (`zzest`, `zzest-node`) comes prebuilt from this release;
-  # `zzest-worker` is built from source against the candidate zzdds commit under test.
-  ZZEST_RELEASE_TAG: v0.1.0-zig.0.17.1
+  # `zzest-worker` and `zzdds-broker` are built from source against the candidate zzdds commit under test.
+  ZZEST_RELEASE_TAG: v0.2.0-zig.0.17.1
 
 jobs:
   design-validation:
@@ -78,12 +78,12 @@ jobs:
           sudo unshare --user --net --map-users="0:$(id -u):1" --map-groups="0:$(id -g):1" \
             --setgid 0 --setuid 0 python3 integration-tests/interop/broker_netns_test.py
 
-  # ── zzest discovery acceptance (stable zzest control <-> candidate zzdds worker) ──
+  # ── zzest acceptance (stable zzest control <-> candidate zzdds worker + broker) ──
   zzest-discovery:
-    name: zzest discovery (Linux x86_64)
+    name: zzest acceptance (Linux x86_64)
     needs: [test-linux]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Check out candidate zzdds
@@ -118,9 +118,10 @@ jobs:
           ./zzest-control/bin/zzest --version
           ./zzest-control/bin/zzest-node --version
 
-      - name: Build candidate zzest-worker against PR zzdds
+      - name: Build candidate zzdds-broker and zzest-worker against PR zzdds
         run: |
           set -euo pipefail
+          (cd zzdds && zig build broker -Doptimize=ReleaseSafe)
           # Point zzest's worker build root at the checked-out PR zzdds tree
           # without touching the prebuilt stable control plane.
           python3 - <<'PY'
@@ -140,55 +141,108 @@ jobs:
           SHORT_SHA="${GITHUB_SHA:0:8}"
           (cd zzest/worker && zig build -Doptimize=ReleaseSafe -Dcandidate-label="zzdds-pr-${SHORT_SHA}")
 
-      - name: Run discovery-join scenario (8W x 3R, 2 reps)
+      - name: Run discovery, broker, and data-plane (DATA & DATA_FRAG) scenarios
         run: |
           set -euo pipefail
           WORKER_BIN="$(pwd)/zzest/worker/zig-out/bin/zzest-worker"
+          BROKER_BIN="$(pwd)/zzdds/zig-out/bin/zzdds-broker"
           OUT_DIR="$(pwd)/zzest-report"
           mkdir -p "${OUT_DIR}"
 
           ./zzest-control/bin/zzest-node serve \
-            --label population \
+            --label node-a \
             --worker "${WORKER_BIN}" \
-            --max-lifetime-ms 300000 \
-            > "${OUT_DIR}/node-population.log" 2>&1 &
-          POP_PID=$!
+            --broker "${BROKER_BIN}" \
+            --max-lifetime-ms 600000 \
+            > "${OUT_DIR}/node-a.log" 2>&1 &
+          NODE_A_PID=$!
 
           ./zzest-control/bin/zzest-node serve \
-            --label arrival \
+            --label node-b \
             --worker "${WORKER_BIN}" \
-            --max-lifetime-ms 300000 \
-            > "${OUT_DIR}/node-arrival.log" 2>&1 &
-          ARR_PID=$!
+            --max-lifetime-ms 600000 \
+            > "${OUT_DIR}/node-b.log" 2>&1 &
+          NODE_B_PID=$!
 
           cleanup() {
-            kill "${POP_PID}" "${ARR_PID}" 2>/dev/null || true
-            wait "${POP_PID}" "${ARR_PID}" 2>/dev/null || true
+            kill "${NODE_A_PID}" "${NODE_B_PID}" 2>/dev/null || true
+            wait "${NODE_A_PID}" "${NODE_B_PID}" 2>/dev/null || true
           }
           trap cleanup EXIT
 
           # Wait briefly for both node daemons to advertise NODE_AVAILABLE.
           sleep 1
 
+          echo "=== 1/7: SPDP discovery-join (8W x 3R, 2 reps) ==="
           ./zzest-control/bin/zzest run zzest/scenarios/discovery-join.toml \
-            --node population=population \
-            --node arrival=arrival \
+            --node population=node-a \
+            --node arrival=node-b \
             --probe \
             --set role.writers.count=8 \
             --set role.joiners.count=2 \
             --set run.repetitions=2 \
-            --artifact-dir "${OUT_DIR}"
-
+            --artifact-dir "${OUT_DIR}/discovery-spdp"
           for r in 1 2; do
-            echo "=== Repetition ${r} ==="
-            ./zzest-control/bin/zzest report "${OUT_DIR}/rep_${r}" --text
+            ./zzest-control/bin/zzest report "${OUT_DIR}/discovery-spdp/rep_${r}" --text
           done
 
-      - name: Upload zzest discovery report
+          echo "=== 2/7: Managed broker discovery (TCP, 8W x 3R) ==="
+          ./zzest-control/bin/zzest run zzest/scenarios/discovery-broker-tcp.toml \
+            --node population=node-a \
+            --node arrival=node-b \
+            --probe \
+            --set role.writers.count=8 \
+            --set role.joiners.count=2 \
+            --set run.repetitions=1 \
+            --artifact-dir "${OUT_DIR}/discovery-broker-tcp"
+          ./zzest-control/bin/zzest report "${OUT_DIR}/discovery-broker-tcp" --text
+
+          echo "=== 3/7: Managed broker discovery (UDP, 8W x 3R) ==="
+          ./zzest-control/bin/zzest run zzest/scenarios/discovery-broker-udp.toml \
+            --node population=node-a \
+            --node arrival=node-b \
+            --probe \
+            --set role.writers.count=8 \
+            --set role.joiners.count=2 \
+            --set run.repetitions=1 \
+            --artifact-dir "${OUT_DIR}/discovery-broker-udp"
+          ./zzest-control/bin/zzest report "${OUT_DIR}/discovery-broker-udp" --text
+
+          echo "=== 4/7: Data-plane throughput (DATA, 256 B) ==="
+          ./zzest-control/bin/zzest run zzest/scenarios/dataplane-throughput-data.toml \
+            --node writers_node=node-a \
+            --node readers_node=node-b \
+            --probe \
+            --artifact-dir "${OUT_DIR}/dataplane-throughput-data"
+          ./zzest-control/bin/zzest report "${OUT_DIR}/dataplane-throughput-data" --text
+
+          echo "=== 5/7: Data-plane throughput (DATA_FRAG, 64 KiB) ==="
+          ./zzest-control/bin/zzest run zzest/scenarios/dataplane-throughput-frag.toml \
+            --node writers_node=node-a \
+            --node readers_node=node-b \
+            --probe \
+            --artifact-dir "${OUT_DIR}/dataplane-throughput-frag"
+          ./zzest-control/bin/zzest report "${OUT_DIR}/dataplane-throughput-frag" --text
+
+          echo "=== 6/7: Data-plane RTT echo (DATA 128 B + DATA_FRAG 16 KiB) ==="
+          ./zzest-control/bin/zzest run zzest/scenarios/dataplane-rtt-echo.toml \
+            --node ping_node=node-a \
+            --node echo_node=node-b \
+            --artifact-dir "${OUT_DIR}/dataplane-rtt-echo"
+          ./zzest-control/bin/zzest report "${OUT_DIR}/dataplane-rtt-echo" --text
+
+          echo "=== 7/7: Data-plane TRANSIENT_LOCAL catch-up (DATA_FRAG 16 KiB) ==="
+          ./zzest-control/bin/zzest run zzest/scenarios/dataplane-catchup-frag.toml \
+            --node writers_node=node-a \
+            --node readers_node=node-b \
+            --artifact-dir "${OUT_DIR}/dataplane-catchup-frag"
+          ./zzest-control/bin/zzest report "${OUT_DIR}/dataplane-catchup-frag" --text
+
+      - name: Upload zzest acceptance report
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: zzest-discovery-report
+          name: zzest-acceptance-report
           path: zzest-report
           retention-days: 7
 
