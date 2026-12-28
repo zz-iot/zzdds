@@ -13,19 +13,19 @@ const testing = std.testing;
 const alloc = testing.allocator;
 
 fn key(comptime X: type) xtypes.TypeKey {
-    return xtypes.metadata.minimalKeyOf(X.type_information).?;
+    return xtypes.metadata.minimalKeyOf(X._xtypes.type_information).?;
 }
 
 fn check(comptime R: type, comptime W: type, opts: Options) !bool {
     // Each type's TypeObjects match their identifiers, as fetched ones must,
     // and its minimal ones are what its complete ones reduce to.
-    _ = try verifyHashes(R.type_objects);
-    _ = try verifyHashes(W.type_objects);
+    _ = try verifyHashes(R._xtypes.type_objects);
+    _ = try verifyHashes(W._xtypes.type_objects);
     try verifyDerived(R);
     try verifyDerived(W);
-    var rt = try xtypes.metadata.ObjectTable.init(alloc, R.type_objects);
+    var rt = try xtypes.metadata.ObjectTable.init(alloc, R._xtypes.type_objects);
     defer rt.deinit(alloc);
-    var wt = try xtypes.metadata.ObjectTable.init(alloc, W.type_objects);
+    var wt = try xtypes.metadata.ObjectTable.init(alloc, W._xtypes.type_objects);
     defer wt.deinit(alloc);
     return assignability.isAssignable(alloc, rt.source(), key(R), wt.source(), key(W), opts);
 }
@@ -181,7 +181,7 @@ test "equivalent types need no TypeObjects; others do, and must decode" {
     const none: assignability.Source = .{ .ctx = undefined, .objectFn = Empty.object };
     try testing.expect(try assignability.isAssignable(alloc, none, key(T.A.P2), none, key(T.A.P2), .{}));
 
-    var rt = try xtypes.metadata.ObjectTable.init(alloc, T.A.P2.type_objects);
+    var rt = try xtypes.metadata.ObjectTable.init(alloc, T.A.P2._xtypes.type_objects);
     defer rt.deinit(alloc);
     try testing.expectError(error.Unresolved, assignability.isAssignable(alloc, rt.source(), key(T.A.P2), none, key(T.A.P3), .{}));
     const bad: assignability.Source = .{ .ctx = undefined, .objectFn = Empty.garbage };
@@ -200,9 +200,9 @@ test "malformed TypeObjects fail cleanly" {
         .{ T.C.MapLong, T.C.ArrFMore },
     };
     inline for (Pairs) |p| {
-        var rt = try xtypes.metadata.ObjectTable.init(alloc, p[0].type_objects);
+        var rt = try xtypes.metadata.ObjectTable.init(alloc, p[0]._xtypes.type_objects);
         defer rt.deinit(alloc);
-        const objects = p[1].type_objects;
+        const objects = p[1]._xtypes.type_objects;
         const copy = try alloc.dupe(u8, objects);
         defer alloc.free(copy);
         for (0..objects.len) |i| {
@@ -228,7 +228,7 @@ fn judge(rt: xtypes.metadata.ObjectTable, reader: xtypes.TypeKey, objects: []con
 
 test "recursive types' components match their identifiers" {
     inline for (.{ T.R1.Node, T.R2.Node, T.R3.T, T.R4.T }) |X| {
-        try testing.expect(try verifyHashes(X.type_objects) > 0);
+        try testing.expect(try verifyHashes(X._xtypes.type_objects) > 0);
     }
 }
 
@@ -245,7 +245,7 @@ test "a component's complete TypeObjects are asked for whole, and derived ones m
     const X = T.R1.Node;
     var cache = xtypes.remote_types.Cache.init(alloc, 1 << 20);
     defer cache.deinit();
-    const complete = xtypes.metadata.completeKeyOf(X.type_information).?;
+    const complete = xtypes.metadata.completeKeyOf(X._xtypes.type_information).?;
     try cache.hint(@splat(1), key(X), complete);
     var none = xtypes.remote_types.Cache.init(alloc, 0);
     defer none.deinit();
@@ -256,7 +256,7 @@ test "a component's complete TypeObjects are asked for whole, and derived ones m
     try testing.expect(out.items[0].eql(complete.component()));
 
     // A cache with room only for the complete TypeObjects.
-    var table = try xtypes.metadata.ObjectTable.init(alloc, T.D.Reading.type_objects);
+    var table = try xtypes.metadata.ObjectTable.init(alloc, T.D.Reading._xtypes.type_objects);
     defer table.deinit(alloc);
     var objects: std.ArrayList(xtypes.metadata.Object) = .empty;
     defer objects.deinit(alloc);
@@ -269,7 +269,7 @@ test "a component's complete TypeObjects are asked for whole, and derived ones m
     var small = xtypes.remote_types.Cache.init(alloc, size);
     defer small.deinit();
     _ = try small.add(@splat(1), objects.items);
-    try small.hint(@splat(1), key(T.D.Reading), xtypes.metadata.completeKeyOf(T.D.Reading.type_information).?);
+    try small.hint(@splat(1), key(T.D.Reading), xtypes.metadata.completeKeyOf(T.D.Reading._xtypes.type_information).?);
     out.clearRetainingCapacity();
     try testing.expectError(error.CacheFull, xtypes.remote_types.missing(alloc, &small, @splat(1), none.source(), key(T.D.Reading), &out));
 }
@@ -277,7 +277,7 @@ test "a component's complete TypeObjects are asked for whole, and derived ones m
 /// Derives `X`'s minimal TypeObjects from its complete ones, as from a
 /// server that sends only complete ones: the same bytes as its own.
 fn verifyDerived(comptime X: type) !void {
-    var table = try xtypes.metadata.ObjectTable.init(alloc, X.type_objects);
+    var table = try xtypes.metadata.ObjectTable.init(alloc, X._xtypes.type_objects);
     defer table.deinit(alloc);
     var complete: std.ArrayList(xtypes.metadata.Object) = .empty;
     defer complete.deinit(alloc);
@@ -292,7 +292,7 @@ fn verifyDerived(comptime X: type) !void {
     defer cache.deinit();
     const added = try cache.add(@splat(1), complete.items);
     try std.testing.expectEqual(complete.items.len, added.kept);
-    try cache.hint(@splat(1), key(X), xtypes.metadata.completeKeyOf(X.type_information).?);
+    try cache.hint(@splat(1), key(X), xtypes.metadata.completeKeyOf(X._xtypes.type_information).?);
     var none = xtypes.remote_types.Cache.init(alloc, 0);
     defer none.deinit();
     var out: std.ArrayList(xtypes.TypeKey) = .empty;
