@@ -459,12 +459,12 @@ pub const ReaderProxy = struct {
     /// Last accepted NACK_FRAG count for stale-submessage suppression (§8.3.8.12).
     /// Null until the first NACK_FRAG from this reader is accepted.
     last_nack_frag_count: ?i32,
-    /// When true, suppress all DATA sends to this proxy until it sends a
-    /// non-final ACKNACK with highest_sn >= history_floor_sn.  Cleared only
-    /// on a non-final NACK so that RTI Connext has time to flush its durability
-    /// history buffer to the DataReader before the first live sample arrives.
-    /// A final NACK means "I'm satisfied" — not "send me live data" — so it
-    /// must not clear this flag.  A BEST_EFFORT proxy has it set only while
+    /// Hold live DATA while a reliable reader has history to replay. While
+    /// that history remains, only a non-final ACKNACK covering the floor
+    /// releases the hold, giving RTI Connext time to flush its durability
+    /// buffer. Evicting the entire history also releases it (see
+    /// writeReserved and the ACKNACK handler).
+    /// A BEST_EFFORT proxy has it set only while
     /// its history replay is going out (see replayHistoryToProxyUnlocked).
     suppress_live_data: bool,
     /// Last SN of the history this proxy was matched with (lastSentSnLocked at
@@ -2731,6 +2731,17 @@ pub const StatefulWriter = struct {
         std.debug.assert(!self.coherent_active);
         const sn = self.cache.addReservedWriterChange(kind, self.guid, source_timestamp, instance_handle, key_hash, data, uses_reservation, inline_qos);
         self.last_committed_sn = sn;
+        // An SEDP disposal replaces its announcement under KEEP_LAST 1.
+        // Apply the ACKNACK handler's eviction rule before sending: the
+        // participant may stop before another heartbeat or ACKNACK.
+        // BEST_EFFORT holds protect a replay still sending outside mu.
+        if (kind == .not_alive_disposed) {
+            const first = self.cache.minSn();
+            for (self.reader_proxies.items) |*rp| {
+                if (rp.reliable and rp.suppress_live_data and first > rp.history_floor_sn)
+                    rp.suppress_live_data = false;
+            }
+        }
         if (self.cache.getChange(sn)) |ch| {
             self.sendChangeToAllLocked(ch, true);
             self.trimAckedLocked();
@@ -4446,6 +4457,34 @@ test "StatefulWriter: each reader's path sets whether a sample goes whole or in 
     try testing.expectEqual(before.heartbeats + 1, cap.countTo(tcp).heartbeats);
     _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "and after");
     try testing.expectEqual(before.heartbeats + 1, cap.countTo(tcp).heartbeats);
+}
+
+test "StatefulWriter: SEDP disposal sends immediately only past each reliable reader's replay floor" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0xc2), cap.transport(), .keep_last, 1, guid_mod.EntityIds.unknown, 16384, true);
+    defer w.deinit();
+    const a: [16]u8 = @splat(1);
+    const b: [16]u8 = @splat(2);
+    const first = Locator.udp4(.{ 10, 0, 0, 2 }, 7411);
+    const second = Locator.udp4(.{ 10, 0, 0, 3 }, 7411);
+
+    // Two announcements, with a late reader after each. Neither has ACKed.
+    try w.reserveChanges(2);
+    _ = w.writeReserved(.alive, ZERO_TS, a, a, .borrowed(&a), true, &.{});
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, makeGuid(2, 0xc7), &.{first}, &.{}, false, true));
+    _ = w.writeReserved(.alive, ZERO_TS, b, b, .borrowed(&b), true, &.{});
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, makeGuid(3, 0xc7), &.{second}, &.{}, false, true));
+    try testing.expectEqual(0, cap.countTo(first).data);
+
+    // Replacing A evicts the first reader's entire history. The second
+    // reader still has B to replay. No timer or ACKNACK drives these sends.
+    _ = w.writeReserved(.not_alive_disposed, ZERO_TS, a, a, .borrowed(&a), false, &.{});
+    try testing.expectEqual(1, cap.countTo(first).data);
+    try testing.expectEqual(0, cap.countTo(second).data);
+    _ = w.writeReserved(.not_alive_disposed, ZERO_TS, b, b, .borrowed(&b), false, &.{});
+    try testing.expectEqual(2, cap.countTo(first).data);
+    try testing.expectEqual(1, cap.countTo(second).data);
 }
 
 test "StatefulWriter: a dispose or unregister goes whole past the writer's fragment size, while its path holds it" {
