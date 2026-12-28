@@ -18,7 +18,8 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   (Publication, Subscription and Topic), in every binding and from
   `get_matched_*_data` and `get_discovered_topic_data`: the TypeInformation each
   endpoint announced, or a local Topic's type's. `dcps.idl` has Annex B's TypeObject
-  IDL (`DDS::XTypes`), the type of the member.
+  IDL (`DDS::XTypes`), the type of the member. C++ installs and release bundles
+  ship zidl's `zidl_external.hpp`, which `dcps.hpp` now includes.
 - Updated zidl to 0.6.6. Generated Zig, C++ and Python types keep their
   TypeObject constants in an `_xtypes` namespace (`T._xtypes.type_information`,
   `T::_xtypes::type_information`, `T._xtypes.TYPE_INFORMATION`), so members may
