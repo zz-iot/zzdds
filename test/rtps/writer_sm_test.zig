@@ -76,6 +76,7 @@ const Recording = struct {
     /// as another thread could while the writer has released its lock to
     /// send.
     write_on_send: ?*StatefulWriter = null,
+    dispose_on_send: ?*StatefulWriter = null,
 
     pub fn reset(self: *@This()) void {
         self.n = 0;
@@ -94,6 +95,10 @@ const Recording = struct {
         c.len = @min(data.len, MAX_BYTES);
         @memcpy(c.buf[0..c.len], data[0..c.len]);
         self.n += 1;
+        if (self.dispose_on_send) |w| {
+            self.dispose_on_send = null;
+            _ = w.writeReserved(.not_alive_disposed, ZERO_TS, NIL_IH, NIL_KH, .borrowed("disposed"), false, &.{});
+        }
         if (self.write_on_send) |w| {
             self.write_on_send = null;
             _ = w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "written mid-send") catch {};
@@ -2149,6 +2154,24 @@ test "BEST_EFFORT replay: a sample written while the history goes out follows it
     // Once the replay is done, live data flows again.
     _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "four");
     try testing.expectEqualSlices(SequenceNumber, &.{ 1, 2, 3, 4 }, collectSentSnsInOrder(&rec, &sn_buf));
+}
+
+test "BEST_EFFORT replay: an SEDP disposal during replay follows the remaining announcement" {
+    var rec: Recording = .{};
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(0x84, WRITER_EID), rec.makeTransport(), .keep_last, 1, READER_EID, rtps.writer_sm.DEFAULT_FRAG_SIZE, true);
+    defer w.deinit();
+    const other: [16]u8 = @splat(2);
+    try w.reserveChanges(2);
+    _ = w.writeReserved(.alive, ZERO_TS, NIL_IH, NIL_KH, .borrowed("one"), true, &.{});
+    _ = w.writeReserved(.alive, ZERO_TS, other, other, .borrowed("two"), true, &.{});
+
+    // Replace SN 1 while sending it with the writer lock released.
+    rec.dispose_on_send = w;
+    const loc = Locator.udp4(.{ 127, 0, 0, 1 }, 7531);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, makeGuid(0x85, READER_EID), &.{loc}, &.{}, false, false));
+
+    var sn_buf: [8]SequenceNumber = undefined;
+    try testing.expectEqualSlices(SequenceNumber, &.{ 1, 2, 3 }, collectSentSnsInOrder(&rec, &sn_buf));
 }
 
 test "BEST_EFFORT replay: a fragmented sample goes out in its place in SN order" {
