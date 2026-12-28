@@ -27,9 +27,9 @@ fn typesFor(reg: *xtypes.Registry, key: xtypes.TypeKey) !u32 {
 test "generated metadata registers, and its types and dependencies are served" {
     var reg = xtypes.Registry.init(alloc);
     defer reg.deinit();
-    try reg.register("R::Edge", R.Edge.type_information, R.Edge.type_objects);
-    try reg.register("R::Node", R.Node.type_information, R.Node.type_objects);
-    try reg.register("R::Graph", R.Graph.type_information, R.Graph.type_objects);
+    try reg.register("R::Edge", R.Edge._xtypes.type_information, R.Edge._xtypes.type_objects);
+    try reg.register("R::Node", R.Node._xtypes.type_information, R.Node._xtypes.type_objects);
+    try reg.register("R::Graph", R.Graph._xtypes.type_information, R.Graph._xtypes.type_objects);
 
     // Edge and Node are members of one component; Graph is a plain hash.
     const edge = reg.minimalKey("R::Edge").?;

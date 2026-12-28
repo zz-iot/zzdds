@@ -39,7 +39,7 @@ int main() {
     {
         static const std::uint8_t other[1] = {0};
         assert(zzdds_register_type_metadata(dp, "ViewSmokeFrame", other, sizeof other, other, sizeof other) == DDS_RETCODE_PRECONDITION_NOT_MET);
-        assert(zzdds_register_type_metadata(dp, "ViewSmokeFrame", ViewSmokeFrame::type_information, sizeof ViewSmokeFrame::type_information, ViewSmokeFrame::type_objects, sizeof ViewSmokeFrame::type_objects) == DDS_RETCODE_OK);
+        assert(zzdds_register_type_metadata(dp, "ViewSmokeFrame", ViewSmokeFrame::_xtypes::type_information, sizeof ViewSmokeFrame::_xtypes::type_information, ViewSmokeFrame::_xtypes::type_objects, sizeof ViewSmokeFrame::_xtypes::type_objects) == DDS_RETCODE_OK);
     }
     DDS_Topic topic = DDS_DomainParticipant_create_topic(dp, "ViewSmokeCpp", "ViewSmokeFrame", nullptr, nullptr, 0);
     assert(topic != nullptr);

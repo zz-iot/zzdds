@@ -110,7 +110,7 @@ fn emitFields(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Str
 }
 
 /// `register` and `register_checked`. zidl's Python codec gives the data
-/// type `TYPE_INFORMATION`/`TYPE_OBJECTS` bytes exactly when the request sets
+/// type `_xtypes.TYPE_INFORMATION`/`_xtypes.TYPE_OBJECTS` bytes exactly when the request sets
 /// `has_type_metadata`; then a successful registration also registers them.
 fn registerMethods(alloc: std.mem.Allocator, has_type_metadata: bool) ![]const u8 {
     var out: Buffer = .empty;
@@ -126,7 +126,7 @@ fn registerMethods(alloc: std.mem.Allocator, has_type_metadata: bool) ![]const u
                 \\        rc = _zzdds_rt.{s}(participant, name, cls)
                 \\        if rc == 0:
                 \\            _zzdds_rt.register_type_metadata(
-                \\                participant, name, cls.DATA_TYPE.TYPE_INFORMATION, cls.DATA_TYPE.TYPE_OBJECTS
+                \\                participant, name, cls.DATA_TYPE._xtypes.TYPE_INFORMATION, cls.DATA_TYPE._xtypes.TYPE_OBJECTS
                 \\            )
                 \\        return rc
                 \\
@@ -653,7 +653,7 @@ test "Python register also registers type metadata when the request has it" {
             \\(participant, name, cls)
             \\        if rc == 0:
             \\            _zzdds_rt.register_type_metadata(
-            \\                participant, name, cls.DATA_TYPE.TYPE_INFORMATION, cls.DATA_TYPE.TYPE_OBJECTS
+            \\                participant, name, cls.DATA_TYPE._xtypes.TYPE_INFORMATION, cls.DATA_TYPE._xtypes.TYPE_OBJECTS
             \\            )
             \\        return rc
             \\

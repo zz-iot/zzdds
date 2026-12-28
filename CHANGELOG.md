@@ -8,6 +8,14 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-28
+
+- Updated zidl to 0.6.6. Generated Zig, C++ and Python types keep their
+  TypeObject constants in an `_xtypes` namespace (`T._xtypes.type_information`,
+  `T::_xtypes::type_information`, `T._xtypes.TYPE_INFORMATION`), so members may
+  take those names; the generated type supports register them from there.
+  Exceptions are generated as final structs in every language.
+
 ## 2026-12-27
 
 - Platform SDK archives now include `bin/zzdds-broker` (`.exe` on Windows)

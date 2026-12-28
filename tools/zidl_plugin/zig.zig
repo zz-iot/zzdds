@@ -398,10 +398,10 @@ fn emitTypeSupport(
     , .{
         .t = type_name,
         .qn = s.qualified_name,
-        // zidl's Zig codec gives the type `type_information`/`type_objects`
+        // zidl's Zig codec gives the type `_xtypes.type_information`/`type_objects`
         // exactly when the request sets `has_type_metadata`.
         .md = if (s.has_type_metadata)
-            try std.fmt.allocPrint(alloc, "        _zzdds.registerTypeMetadata(participant, _name, {0s}.type_information, {0s}.type_objects) catch {{}};\n", .{type_name})
+            try std.fmt.allocPrint(alloc, "        _zzdds.registerTypeMetadata(participant, _name, {0s}._xtypes.type_information, {0s}._xtypes.type_objects) catch {{}};\n", .{type_name})
         else
             "",
     }));
@@ -1128,7 +1128,7 @@ test "zig emitter generates companion file with TypeSupport, DataWriter, DataRea
     try std.testing.expect(std.mem.indexOf(u8, body, "_base.id") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "pub const PfxKeylessEmptyTypeSupport = struct {") != null);
     // Only KeylessEmpty sets has_type_metadata.
-    try std.testing.expect(std.mem.indexOf(u8, body, "            })) return false;\n            _zzdds.registerTypeMetadata(participant, _name, PfxKeylessEmpty.type_information, PfxKeylessEmpty.type_objects) catch {};\n            return true;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "            })) return false;\n            _zzdds.registerTypeMetadata(participant, _name, PfxKeylessEmpty._xtypes.type_information, PfxKeylessEmpty._xtypes.type_objects) catch {};\n            return true;\n") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "registerTypeMetadata"));
 
     try std.testing.expectEqual(1, std.mem.count(u8, body, "pub fn getFieldsFromCdr("));

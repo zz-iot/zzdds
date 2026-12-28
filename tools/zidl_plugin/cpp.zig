@@ -717,10 +717,10 @@ const Generator = struct {
             try self.printI("int _rc = zzdds_register_type_support(participant, _name, {s}_compute_key_hash_from_cdr, {s}_compute_key_hash_from_cdr_key_only, {s}_get_field_from_cdr);\n", .{ c_name, c_name, c_name });
         // See c.zig: without a projection, instances keep their first sample.
         try self.printI("if (_rc == 0) (void)zzdds_set_key_projection(participant, _name, {s}_project_key_from_cdr, nullptr, nullptr);\n", .{class_name});
-        // zidl's C++ codec gives the struct `type_information`/`type_objects`
-        // static members exactly when the request sets `has_type_metadata`.
+        // zidl's C++ codec gives the struct `_xtypes::type_information` and
+        // `_xtypes::type_objects` exactly when the request sets `has_type_metadata`.
         if (s.has_type_metadata)
-            try self.printI("if (_rc == 0) (void)zzdds_register_type_metadata(participant, _name, {0s}::type_information, sizeof {0s}::type_information, {0s}::type_objects, sizeof {0s}::type_objects);\n", .{cpp_qname});
+            try self.printI("if (_rc == 0) (void)zzdds_register_type_metadata(participant, _name, {0s}::_xtypes::type_information, sizeof {0s}::_xtypes::type_information, {0s}::_xtypes::type_objects, sizeof {0s}::_xtypes::type_objects);\n", .{cpp_qname});
         try self.writeI("return _rc;\n");
         try self.write("}\n\n");
 
@@ -1348,7 +1348,7 @@ test "C++ companions preserve module scope, inherited keys, filters and view hel
         try std.testing.expect(std.mem.indexOf(u8, src, needle) != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "_v.array") == null);
     // Only Plain sets has_type_metadata.
-    try std.testing.expect(std.mem.indexOf(u8, src, "if (_rc == 0) (void)zzdds_set_key_projection(participant, _name, Plain_project_key_from_cdr, nullptr, nullptr);\n    if (_rc == 0) (void)zzdds_register_type_metadata(participant, _name, ::Plain::type_information, sizeof ::Plain::type_information, ::Plain::type_objects, sizeof ::Plain::type_objects);\n    return _rc;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "if (_rc == 0) (void)zzdds_set_key_projection(participant, _name, Plain_project_key_from_cdr, nullptr, nullptr);\n    if (_rc == 0) (void)zzdds_register_type_metadata(participant, _name, ::Plain::_xtypes::type_information, sizeof ::Plain::_xtypes::type_information, ::Plain::_xtypes::type_objects, sizeof ::Plain::_xtypes::type_objects);\n    return _rc;") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "zzdds_register_type_metadata"));
 
     files.clearRetainingCapacity();
@@ -1357,7 +1357,7 @@ test "C++ companions preserve module scope, inherited keys, filters and view hel
     try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "#include \"demo_all.hpp\"") != null);
     try std.testing.expect(std.mem.startsWith(u8, files.items[0].content, "#pragma once"));
     try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "::app::A::B::Child") != null);
-    try std.testing.expect(std.mem.indexOf(u8, files.items[1].content, "sizeof ::app::Plain::type_objects);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[1].content, "sizeof ::app::Plain::_xtypes::type_objects);") != null);
     try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "take_view") == null);
     files.clearRetainingCapacity();
     req.options.no_typesupport = true;
