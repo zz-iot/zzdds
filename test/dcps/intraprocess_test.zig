@@ -71,6 +71,18 @@ const Fixture = struct {
         topic_name: [:0]const u8,
         type_name: [:0]const u8,
     ) !Fixture {
+        return initTyped(alloc, topic_name, type_name, &.{}, &.{});
+    }
+
+    /// As `init`, with the type's XTypes metadata registered with both
+    /// participants (none when `type_information` is empty).
+    fn initTyped(
+        alloc: std.mem.Allocator,
+        topic_name: [:0]const u8,
+        type_name: [:0]const u8,
+        type_information: []const u8,
+        type_objects: []const u8,
+    ) !Fixture {
         const mr = try std.heap.page_allocator.create(ManualRuntime);
         errdefer std.heap.page_allocator.destroy(mr);
         mr.init();
@@ -94,6 +106,7 @@ const Fixture = struct {
         errdefer factory_w.deinit();
         const dpf_w = factory_w.toDDSFactory();
         const dp_w = dpf_w.create_participant(test_domain.get(), .{}, null, 0);
+        if (type_information.len > 0) try zzdds.raw_ops.registerTypeMetadata(dp_w, type_name, type_information, type_objects);
         const pub_w = dp_w.create_publisher(.{}, null, 0);
         const topic_w = dp_w.create_topic(
             topic_name,
@@ -119,6 +132,7 @@ const Fixture = struct {
         errdefer factory_r.deinit();
         const dpf_r = factory_r.toDDSFactory();
         const dp_r = dpf_r.create_participant(test_domain.get(), .{}, null, 0);
+        if (type_information.len > 0) try zzdds.raw_ops.registerTypeMetadata(dp_r, type_name, type_information, type_objects);
         const sub_r = dp_r.create_subscriber(.{}, null, 0);
         const topic_r = dp_r.create_topic(
             topic_name,
@@ -920,3 +934,78 @@ test "intraprocess: DCPSPublication, DCPSSubscription and get_matched_*_data car
     try expectSubscription(&seen_sub);
     try testing.expectEqual(sub_data.key, seen_sub.key);
 }
+
+test "intraprocess: built-in data and get_matched_*_data carry the TypeInformation of each endpoint's type" {
+    if (comptime !@hasField(DDS.PublicationBuiltinTopicData, "type_information")) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const xtypes = zzdds.xtypes;
+    const minimal = xtypes.metadata.testHash(xtypes.wire.EK_MINIMAL, 3);
+    const md = try xtypes.metadata.TestMetadata.build(alloc, &.{
+        .{ .key = minimal, .object = "topic type" },
+    }, &.{.{ .key = xtypes.metadata.testHash(xtypes.wire.EK_COMPLETE, 3), .object = "complete" }});
+    defer md.deinit(alloc);
+    var fx = try Fixture.initTyped(alloc, "TITopic", "TIType", md.type_information, md.type_objects);
+    defer fx.deinit();
+    const ParticipantImpl = zzdds.dcps.DomainParticipantImpl;
+    const reader_side = @as(*ParticipantImpl, @ptrCast(@alignCast(fx.dp_r.ptr))).builtin_sub.?;
+    const sub_seen = @as(*ParticipantImpl, @ptrCast(@alignCast(fx.dp_w.ptr))).builtin_sub.?.sub_dr;
+
+    const ep = fx.makeWriterReader(.{}, .{});
+    const dr = ep.dr.toDDSDataReader();
+    const dw = ep.dw.toDDSDataWriter();
+
+    const Expect = struct {
+        fn info(v: ?DDS.XTypes.TypeInformation, key: xtypes.TypeKey) !void {
+            const ti = v orelse return error.NoTypeInformation;
+            const id = ti.minimal.typeid_with_size.type_id;
+            try testing.expectEqual(xtypes.wire.EK_MINIMAL, id._d);
+            try testing.expectEqualSlices(u8, key.hash[1..], &id._u.equivalence_hash);
+            try testing.expectEqual(xtypes.wire.EK_COMPLETE, ti.complete.typeid_with_size.type_id._d);
+        }
+    };
+
+    var pubs = DDS.InstanceHandleSeq{};
+    defer if (pubs._release) {
+        if (pubs._buffer) |b| alloc.free(b[0..pubs._length]);
+    };
+    try testing.expectEqual(DDS.RETCODE_OK, dr.vtable.get_matched_publications(dr.ptr, &pubs));
+    try testing.expectEqual(@as(u32, 1), pubs._length);
+    var pub_data: DDS.PublicationBuiltinTopicData = .{};
+    defer pub_data.deinit(std.heap.c_allocator);
+    try testing.expectEqual(DDS.RETCODE_OK, dr.vtable.get_matched_publication_data(dr.ptr, &pub_data, pubs._buffer.?[0]));
+    try Expect.info(pub_data.type_information, minimal);
+
+    var subs = DDS.InstanceHandleSeq{};
+    defer if (subs._release) {
+        if (subs._buffer) |b| alloc.free(b[0..subs._length]);
+    };
+    try testing.expectEqual(DDS.RETCODE_OK, dw.vtable.get_matched_subscriptions(dw.ptr, &subs));
+    var sub_data: DDS.SubscriptionBuiltinTopicData = .{};
+    defer sub_data.deinit(std.heap.c_allocator);
+    try testing.expectEqual(DDS.RETCODE_OK, dw.vtable.get_matched_subscription_data(dw.ptr, &sub_data, subs._buffer.?[0]));
+    try Expect.info(sub_data.type_information, minimal);
+
+    // The built-in topics: the remote endpoints', and the local Topic's.
+    var seen_pub = (try lastBuiltin(DDS.PublicationBuiltinTopicData, alloc, reader_side.pub_dr)) orelse return error.NoSample;
+    defer seen_pub.deinit(alloc);
+    try Expect.info(seen_pub.type_information, minimal);
+    var seen_sub = (try lastBuiltin(DDS.SubscriptionBuiltinTopicData, alloc, sub_seen)) orelse return error.NoSample;
+    defer seen_sub.deinit(alloc);
+    try Expect.info(seen_sub.type_information, minimal);
+    var seen_topic = (try lastBuiltin(DDS.TopicBuiltinTopicData, alloc, reader_side.topic_dr)) orelse return error.NoSample;
+    defer seen_topic.deinit(alloc);
+    try Expect.info(seen_topic.type_information, minimal);
+}
+
+test "intraprocess: an endpoint whose type has no XTypes metadata has no TypeInformation" {
+    if (comptime !@hasField(DDS.PublicationBuiltinTopicData, "type_information")) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var fx = try Fixture.init(alloc, "NoTITopic", "NoTIType");
+    defer fx.deinit();
+    const pub_seen = @as(*zzdds.dcps.DomainParticipantImpl, @ptrCast(@alignCast(fx.dp_r.ptr))).builtin_sub.?.pub_dr;
+    _ = fx.makeWriterReader(.{}, .{});
+    var seen_pub = (try lastBuiltin(DDS.PublicationBuiltinTopicData, alloc, pub_seen)) orelse return error.NoSample;
+    defer seen_pub.deinit(alloc);
+    try testing.expect(seen_pub.type_information == null);
+}
+
