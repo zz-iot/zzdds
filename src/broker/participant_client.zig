@@ -23,6 +23,7 @@ const tr = @import("../transport/interface.zig");
 const runtime_mod = @import("../runtime/core.zig");
 const log_mod = @import("../log.zig");
 const TcpTransport = if (hosted_tcp) @import("../transport/tcp.zig").TcpTransport else void;
+const Waiter = @import("../protocol/waiter.zig").Waiter;
 const Mutex = @import("../util/mutex.zig").Mutex;
 const guid_gen = @import("../util/guid_gen.zig");
 const record = @import("origin_record.zig");
@@ -115,6 +116,13 @@ pub const Client = struct {
     queue: std.ArrayList(origin_upload.Change) = .empty,
     /// More changes came than `queue` holds: the next cut covers them.
     queue_overflowed: bool = false,
+    /// From enqueue through the broker's reply. The driver's context owns
+    /// upload state. The stopping thread sees only this flag and the waiter
+    /// under mu. A false fast path avoids locking on every incoming frame.
+    removal_pending: std.atomic.Value(bool) = .init(false),
+    retirement: ?*Waiter = null,
+    /// One shutdown budget, independent of endpoint count and lease length.
+    removal_wait_ns: i64 = 100 * std.time.ns_per_ms,
     /// In the driver's context: when a failed upload is next retried with a
     /// fresh cut, and the delay after that.
     retry_at: ?u64 = null,
@@ -316,9 +324,31 @@ pub const Client = struct {
     /// Not from the driver's own context. A TCP client's transport closes
     /// here too, so that nothing it receives reaches the driver after.
     pub fn stop(self: *Client) void {
+        self.retireRemovals();
         self.driver.stop();
         if (comptime hosted_tcp) if (self.tcp) |t| t.deinit();
         self.tcp = null;
+    }
+
+    /// The endpoint observer has been detached. Give queued and in-flight
+    /// removals one shared budget before dropping the reliable streams.
+    /// A lost session or timeout leaves remote cleanup to normal expiry.
+    fn retireRemovals(self: *Client) void {
+        var waiter = Waiter.init(self.driver.pump.runtime, self.removal_wait_ns);
+        defer waiter.deinit();
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (!self.removal_pending.load(.monotonic) or !self.established.load(.acquire)) return;
+            self.retirement = &waiter;
+        }
+        // Wait outside mu. Manual runtimes drive the upload and its replies
+        // here. Detach under mu even on timeout before the waiter goes away.
+        self.driver.wake();
+        _ = waiter.wait();
+        self.mu.lock();
+        self.retirement = null;
+        self.mu.unlock();
     }
 
     pub fn destroy(self: *Client) void {
@@ -367,7 +397,10 @@ pub const Client = struct {
             self.mu.lock();
             defer self.mu.unlock();
             if (self.queue.items.len < max_held_changes) {
-                if (self.queue.append(self.alloc, c)) |_| break :blk true else |_| {}
+                if (self.queue.append(self.alloc, c)) |_| {
+                    if (c.change == .remove) self.removal_pending.store(true, .release);
+                    break :blk true;
+                } else |_| {}
             }
             self.queue_overflowed = true;
             break :blk false;
@@ -875,6 +908,18 @@ pub const Client = struct {
     fn onSettled(ctx: *anyopaque) void {
         const self: *Client = @ptrCast(@alignCast(ctx));
         self.publishStatus();
+        if (!self.removal_pending.load(.acquire)) return;
+        // An empty local queue can still mean the change is held behind an
+        // inventory or awaiting a MUTATE result. Check the entire upload in
+        // the driver context and the producer queue under mu.
+        const failed = !self.established.load(.acquire) or self.upload.state == .failed;
+        if (!failed and (self.upload.state != .committed or self.upload.held.count() != 0 or
+            self.upload.outstanding.count() != 0)) return;
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (!failed and self.queue.items.len != 0) return;
+        self.removal_pending.store(false, .monotonic);
+        if (self.retirement) |w| w.settle(if (failed) .part_failed else .satisfied);
     }
 
     fn publishStatus(self: *Client) void {
