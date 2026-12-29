@@ -8,6 +8,13 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-29
+
+- TypeLookup and participant liveliness writers now set Final on periodic
+  HEARTBEATs to caught-up readers after the reliable handshake and history
+  replay. This avoids idle ACKNACK traffic while keeping the 200 ms repair
+  interval and the existing liveliness assertions.
+
 ## 2026-12-28
 
 - Updated zidl to 0.6.9, which `dcps.idl`'s TypeObject IDL needs: C++ forwards every

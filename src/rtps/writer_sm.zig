@@ -830,6 +830,9 @@ pub const StatefulWriter = struct {
     /// Per-publisher group sequence number counter (starts at 0; first emitted GSN = 1).
     /// Incremented by N after each group coherent set of N samples is flushed.
     group_seq_num_counter: i64,
+    /// Opt in before attaching the runtime. TypeLookup and WLP can advertise
+    /// an acknowledged range without asking every idle reader to reply.
+    final_when_idle: bool = false,
     /// Drop each change once every reliable reader has acknowledged it: set
     /// for a RELIABLE VOLATILE writer, which replays nothing to readers
     /// matched later, so acknowledged changes only take RESOURCE_LIMITS space
@@ -957,13 +960,13 @@ pub const StatefulWriter = struct {
         return false;
     }
 
-    /// Sends a non-final HEARTBEAT so readers can NACK and recover anything
+    /// Advertises the range so readers can NACK and recover anything
     /// dropped, reports expired probes and repairs reconnected streams.
     /// Re-arms itself while a reliable reader remains; recurrence stops once
     /// the runtime retires.
     fn onHeartbeatTimer(t: *runtime_mod.Timer, turn: *runtime_mod.Turn) void {
         const self: *Self = @fieldParentPtr("hb_timer", t);
-        self.sendHeartbeat(false, false);
+        self.sendPeriodicHeartbeat();
         self.checkProbeDeadlines();
         self.checkConnectionGenerations();
         self.mu.lock();
@@ -2755,6 +2758,15 @@ pub const StatefulWriter = struct {
     /// Uses per-proxy start_sn as the floor for first_sn so VOLATILE readers
     /// do not see or NACK data written before they matched.
     pub fn sendHeartbeat(self: *Self, final: bool, liveliness: bool) void {
+        self.sendHeartbeats(final, liveliness);
+    }
+
+    fn sendPeriodicHeartbeat(self: *Self) void {
+        self.sendHeartbeats(null, false);
+    }
+
+    /// Only timer ticks (null) may choose Final independently for each reader.
+    fn sendHeartbeats(self: *Self, explicit_final: ?bool, liveliness: bool) void {
         self.mu.lock();
         defer self.mu.unlock();
         self.hb_count += 1;
@@ -2836,6 +2848,12 @@ pub const StatefulWriter = struct {
                 };
                 b.addGap(rp.guid.entity_id, self.guid.entity_id, rp.start_sn, gap_list);
             }
+            // Zero acknowledged samples alone cannot distinguish a new
+            // match from an idle one. Keep asking through handshake, replay,
+            // probes and any outstanding change, including the last repair.
+            const final = explicit_final orelse (self.final_when_idle and
+                rp.protocol_ready and !rp.suppress_live_data and rp.probe_deadline_ns == 0 and
+                rp.highest_acked_sn >= adj_last);
             b.addHeartbeat(
                 rp.guid.entity_id,
                 self.guid.entity_id,
@@ -2856,8 +2874,8 @@ pub const StatefulWriter = struct {
                 .flags = if (final) 2 else 0,
             } });
             const sent = if (b.checkedIovecs()) |ios| sendHeartbeatIovecs(self.transport, locs, ios) else |_| true;
-            // It asks for the acknowledgment, as solicitAckLocked would.
-            if (!liveliness) {
+            // Only a non-final heartbeat solicits a positive acknowledgment.
+            if (!liveliness and !final) {
                 rp.unasked_bytes = 0;
                 if (sent) rp.solicited = true else if (rp.reports_loss) self.oweAskLocked(rp);
             }
@@ -4272,7 +4290,7 @@ const Capture = struct {
     /// The DATA, DATA_FRAG, HEARTBEAT and HEARTBEAT_FRAG submessages sent to
     /// `loc`, the DATAs among them that carried a reference, and the largest
     /// DATA payload and fragment size.
-    fn countTo(self: *const Capture, loc: Locator) struct { data: usize = 0, frags: usize = 0, refs: usize = 0, heartbeats: usize = 0, heartbeat_frags: usize = 0, largest_data: usize = 0, frag_size: u16 = 0 } {
+    fn countTo(self: *const Capture, loc: Locator) struct { data: usize = 0, frags: usize = 0, refs: usize = 0, heartbeats: usize = 0, final_heartbeats: usize = 0, heartbeat_frags: usize = 0, largest_data: usize = 0, frag_size: u16 = 0 } {
         var out: @TypeOf(self.countTo(loc)) = .{};
         for (self.sends.items) |s| {
             if (!s.loc.eql(loc)) continue;
@@ -4288,7 +4306,10 @@ const Capture = struct {
                     out.frags += 1;
                     out.frag_size = @max(out.frag_size, f.fragment_size);
                 },
-                .heartbeat => out.heartbeats += 1,
+                .heartbeat => |hb| {
+                    out.heartbeats += 1;
+                    if (hb.isFinal()) out.final_heartbeats += 1;
+                },
                 .heartbeat_frag => out.heartbeat_frags += 1,
                 else => {},
             };
@@ -4305,6 +4326,77 @@ fn ackThrough(w: *StatefulWriter, reader: Guid, sn: SequenceNumber, count: i32) 
 /// As ackThrough, final: the reader lacks nothing, and asks for no HEARTBEAT.
 fn finalAckThrough(w: *StatefulWriter, reader: Guid, sn: SequenceNumber, count: i32) void {
     w.handleAckNack(reader, sn, .{ .base = sn + 1, .num_bits = 0, .bitmap = std.mem.zeroes([8]u32) }, count, true);
+}
+
+test "StatefulWriter: only opted-in periodic heartbeats are final for individually ready and caught-up readers" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0x02), cap.transport(), .keep_last, 16, guid_mod.EntityIds.unknown, 1024, false);
+    defer w.deinit();
+    const a = makeGuid(2, 0x07);
+    const b = makeGuid(3, 0x07);
+    const first = Locator.udp4(.{ 10, 0, 0, 2 }, 7411);
+    const second = Locator.udp4(.{ 10, 0, 0, 3 }, 7411);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, a, &.{first}, &.{}, false, true));
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, b, &.{second}, &.{}, false, true));
+    finalAckThrough(w, a, 0, 1);
+    w.sendPeriodicHeartbeat();
+    try testing.expectEqual(0, cap.countTo(first).final_heartbeats);
+
+    // A lost opening heartbeat must still be retried even on an empty writer.
+    w.final_when_idle = true;
+    const before = cap.countTo(second).heartbeats;
+    w.sendPeriodicHeartbeat();
+    try testing.expectEqual(1, cap.countTo(first).final_heartbeats);
+    try testing.expectEqual(before + 1, cap.countTo(second).heartbeats);
+    try testing.expectEqual(0, cap.countTo(second).final_heartbeats);
+    try testing.expect(!w.reader_proxies.items[0].solicited);
+    finalAckThrough(w, b, 0, 1);
+
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "sample");
+    finalAckThrough(w, a, 1, 2);
+    const sent = cap.countTo(second).heartbeats;
+    w.sendPeriodicHeartbeat();
+    try testing.expectEqual(2, cap.countTo(first).final_heartbeats);
+    try testing.expectEqual(sent + 1, cap.countTo(second).heartbeats);
+    try testing.expectEqual(0, cap.countTo(second).final_heartbeats);
+
+    // Repair a lost sample. Keep soliciting until its acknowledgment arrives.
+    var missing: msg.submessage.SequenceNumberSet = .{ .base = 1, .num_bits = 1, .bitmap = @splat(0) };
+    missing.set(1);
+    w.handleAckNack(b, 0, missing, 2, false);
+    try testing.expectEqual(2, cap.countTo(second).data);
+    w.sendPeriodicHeartbeat();
+    try testing.expectEqual(0, cap.countTo(second).final_heartbeats);
+    finalAckThrough(w, b, 1, 3);
+    w.beginProbe(a.prefix, 123);
+    w.sendPeriodicHeartbeat();
+    try testing.expectEqual(3, cap.countTo(first).final_heartbeats);
+    try testing.expectEqual(1, cap.countTo(second).final_heartbeats);
+    w.sendHeartbeat(false, false);
+    try testing.expectEqual(1, cap.countTo(second).final_heartbeats);
+}
+
+test "StatefulWriter: an acknowledged history floor alone does not finish replay" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0xc2), cap.transport(), .keep_last, 1, guid_mod.EntityIds.unknown, 1024, true);
+    defer w.deinit();
+    w.final_when_idle = true;
+    _ = try w.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "history");
+    const loc = Locator.udp4(.{ 10, 0, 0, 2 }, 7411);
+    const reader = makeGuid(2, 0xc7);
+    var rp = try ReaderProxy.init(testing.allocator, reader, &.{loc}, &.{}, false, true);
+    rp.wants_replay = true;
+    try w.addMatchedReader(rp);
+    finalAckThrough(w, reader, 1, 1);
+    const before = cap.countTo(loc);
+    w.sendPeriodicHeartbeat();
+    try testing.expectEqual(before.heartbeats + 1, cap.countTo(loc).heartbeats);
+    try testing.expectEqual(before.final_heartbeats, cap.countTo(loc).final_heartbeats);
+    ackThrough(w, reader, 1, 2);
+    w.sendPeriodicHeartbeat();
+    try testing.expectEqual(before.final_heartbeats + 1, cap.countTo(loc).final_heartbeats);
 }
 
 test "StatefulWriter: an empty writer heartbeats a loss-reporting reader until its ACKNACK, which it answers with one" {

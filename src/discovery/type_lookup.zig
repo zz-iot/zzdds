@@ -269,6 +269,7 @@ pub const TypeLookupEndpoints = struct {
         );
         // No replay: a reply is dropped once acknowledged.
         self.replies.writer.?.drop_acked = true;
+        self.replies.writer.?.final_when_idle = true;
         self.replies.writer.?.setTracer(self.tracer);
         if (self.runtime) |rt| self.replies.writer.?.attachRuntime(rt);
 
@@ -292,6 +293,7 @@ pub const TypeLookupEndpoints = struct {
             false, // VOLATILE: a request is for the servers there now
         );
         self.requests.writer.?.drop_acked = true;
+        self.requests.writer.?.final_when_idle = true;
         self.requests.writer.?.setTracer(self.tracer);
         if (self.runtime) |rt| self.requests.writer.?.attachRuntime(rt);
 

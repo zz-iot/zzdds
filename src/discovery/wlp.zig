@@ -182,6 +182,7 @@ pub const WlpEndpoints = struct {
             local.fragment_size,
             true, // TRANSIENT_LOCAL (§8.4.13.3) -- replay to late joiners.
         );
+        self.pair.writer.?.final_when_idle = true;
         self.pair.writer.?.setTracer(self.tracer);
         if (self.runtime) |rt| self.pair.writer.?.attachRuntime(rt);
 
