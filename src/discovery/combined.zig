@@ -24,6 +24,7 @@ const tr = @import("../transport/interface.zig");
 const trace = @import("../trace.zig");
 const header_mod = @import("../rtps/message/header.zig");
 const msg_submessage = @import("../rtps/message/submessage.zig");
+const writer_sm = @import("../rtps/writer_sm.zig");
 const runtime_mod = @import("../runtime/core.zig");
 const CloseLatch = @import("../runtime/close_latch.zig").CloseLatch;
 const QueuedReceive = @import("../transport/queued_receive.zig").QueuedReceive;
@@ -60,8 +61,7 @@ pub const SpdpSedpDiscovery = struct {
     announcements: sedp.LocalAnnouncements = .{},
 
     /// With a runtime (`attachRuntime`): the contexts that process received
-    /// datagrams, one at a time, and run the SPDP timers. Writers'
-    /// heartbeats run in contexts of their own.
+    /// datagrams, one at a time, and run discovery timers.
     runtime: ?*runtime_mod.Runtime = null,
     ingress: runtime_mod.Context = undefined,
     ingress_latch: CloseLatch = .{},
@@ -69,6 +69,8 @@ pub const SpdpSedpDiscovery = struct {
     ingress_budget: IngressBudget = undefined,
     timers: runtime_mod.Context = undefined,
     timers_latch: CloseLatch = .{},
+    heartbeat_timer: runtime_mod.Timer = undefined,
+    heartbeats: writer_sm.HeartbeatBatch,
     /// The plugin serves one participant at a time. Once that participant
     /// has stopped it, the next one gets fresh SPDP, SEDP and WLP state, on
     /// any runtime.
@@ -105,6 +107,7 @@ pub const SpdpSedpDiscovery = struct {
         self.* = .{
             .alloc = alloc,
             .transport = transport,
+            .heartbeats = .{ .alloc = alloc, .transport = transport },
             .domain_id = domain_id,
             .announcement_period_ms = announcement_period_ms,
             .spdp = undefined,
@@ -267,6 +270,7 @@ pub const SpdpSedpDiscovery = struct {
         // Only timer fires run here, with internal credit.
         self.timers = runtime_mod.Context.init(rt, 0);
         self.timers.on_closed = self.timers_latch.hook();
+        self.heartbeat_timer = runtime_mod.Timer.init(&self.timers, onHeartbeatTimer);
         self.ingress_budget = QueuedReceive.budgetFor(&self.ingress);
         self.spdp.attachRuntime(rt, &self.ingress, &self.ingress_budget, &self.timers);
         self.sedp.attachRuntime(rt, &self.ingress, &self.ingress_budget);
@@ -438,6 +442,12 @@ pub const SpdpSedpDiscovery = struct {
         self.gate.wlp = self.wlp;
         self.gate.type_lookup = if (type_lookup) self.type_lookup else null;
         try self.sedp.start(local, up);
+        if (self.runtime) |rt| {
+            for (self.builtinWriters()) |maybe| {
+                if (maybe) |w| w.useSharedHeartbeat();
+            }
+            _ = rt.armTimer(&self.heartbeat_timer, rt.clock.nowNs() + writer_sm.StatefulWriter.HB_INTERVAL_NS);
+        }
 
         // SPDP deliberately never "discovers" this participant itself (see
         // spdp.zig's processSpdpPayload "ignore our own announcements" check --
@@ -499,6 +509,29 @@ pub const SpdpSedpDiscovery = struct {
         try self.spdp.start(&announced, up);
     }
 
+    fn builtinWriters(self: *Self) [5]?*writer_sm.StatefulWriter {
+        return .{ self.sedp.pub_writer, self.sedp.sub_writer, self.wlp.pair.writer, self.type_lookup.requests.writer, self.type_lookup.replies.writer };
+    }
+
+    fn onHeartbeatTimer(timer: *runtime_mod.Timer, turn: *runtime_mod.Turn) void {
+        const self: *Self = @fieldParentPtr("heartbeat_timer", timer);
+        const writers = self.builtinWriters();
+        for (writers) |maybe| {
+            if (maybe) |w| w.collectPeriodicHeartbeats(&self.heartbeats);
+        }
+        self.heartbeats.flush();
+        for (writers) |maybe| {
+            if (maybe) |w| {
+                w.checkProbeDeadlines();
+                w.checkConnectionGenerations();
+            }
+        }
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.phase == .started)
+            _ = turn.runtime.armTimer(timer, turn.now_ns + writer_sm.StatefulWriter.HB_INTERVAL_NS);
+    }
+
     fn vtStop(ctx: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         self.stopParts();
@@ -525,6 +558,7 @@ pub const SpdpSedpDiscovery = struct {
                 hook(self);
             }
         }
+        if (self.runtime) |rt| rt.cancelTimer(&self.heartbeat_timer);
         self.spdp.stop();
         self.type_lookup.stop();
         self.wlp.stop();
@@ -538,6 +572,7 @@ pub const SpdpSedpDiscovery = struct {
             const ingress_closed = self.ingress_latch.close(&self.ingress, QueuedReceive.discard);
             const timers_closed = self.timers_latch.close(&self.timers, discardTimer);
             std.debug.assert(ingress_closed and timers_closed);
+            self.heartbeats.deinit();
         }
         self.mu.lock();
         defer self.mu.unlock();
