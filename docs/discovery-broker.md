@@ -115,6 +115,11 @@ addresses. Reaching the broker alone does not establish either path.
 - `max_clients` (1–65535) sizes each of the pending challenge, introduction
   and registration tables at startup. It counts participant sessions, not
   processes. It does not bound total memory or unauthenticated TCP connections.
+- UDP sessions share a receive queue. Its runtime limit is eight entries
+  per configured client, with a minimum of 64 and a maximum of 1,024.
+  One entry is reserved for work in progress. The queue allocates on demand
+  and still limits payloads to 4 MiB in total. Per-peer limits can cause
+  earlier drops during a burst.
 - The broker accepts up to 256 records per origin inventory, 32 KiB per record
   and 1 MiB per inventory, subject to negotiated frame and client view limits.
   Registration leases range from 1 to 30 seconds, capped at admission by the

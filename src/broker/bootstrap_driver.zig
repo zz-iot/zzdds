@@ -49,7 +49,18 @@ const Timer = runtime_mod.Timer;
 
 pub const Seed = [std.Random.DefaultCsprng.secret_seed_length]u8;
 
-const pending_limit: u32 = 64;
+const default_pending_limit: u32 = 64;
+
+/// All broker sessions share one receive context. At startup even one
+/// datagram per participant can overflow the client-sized queue, delaying
+/// freshness queries behind repairs. Allow a short burst per registration
+/// on UDP, capped independently of the 4 MiB payload budget. TCP can apply
+/// backpressure and keeps its existing limit.
+fn serverPendingLimit(kind: server_admission.Transport, registrations: u32) u32 {
+    if (kind == .tcp) return default_pending_limit;
+    return std.math.clamp(registrations *| 8, default_pending_limit, 1024);
+}
+
 const request_parameter_capacity = 64;
 const view_request_capacity = 256;
 /// Fits a LEASE_CHALLENGE or LEASE_PROOF Frame.
@@ -85,7 +96,7 @@ const Pump = struct {
     /// its `arm` keeps.
     woken: bool = false,
 
-    fn init(self: *Pump, alloc: std.mem.Allocator, handler: ReceiveHandler, on_timer: *const fn (*Timer, *runtime_mod.Turn) void) void {
+    fn init(self: *Pump, alloc: std.mem.Allocator, pending_limit: u32, handler: ReceiveHandler, on_timer: *const fn (*Timer, *runtime_mod.Turn) void) void {
         self.context = Context.init(self.runtime, pending_limit);
         self.context.on_closed = self.latch.hook();
         self.budget = QueuedReceive.budgetFor(&self.context);
@@ -314,7 +325,7 @@ pub const ClientDriver = struct {
         self.config.admission = admission;
         self.config.admission.client_sample = sample;
         self.client = .init(self.config.admission, self.prng.random());
-        self.pump.init(alloc, .{ .ctx = self, .on_receive = onReceive, .on_channel_closed = onChannelClosed }, onTimer);
+        self.pump.init(alloc, default_pending_limit, .{ .ctx = self, .on_receive = onReceive, .on_channel_closed = onChannelClosed }, onTimer);
         return self;
     }
 
@@ -698,7 +709,8 @@ pub const ServerDriver = struct {
         errdefer self.server.deinit();
         const participant = intro.parseParticipant(sample, config.admission.domain_id, config.admission.domain_tag, wire.schema.ROLE_SERVER) catch unreachable;
         self.local_prefix = .{ .bytes = participant.guid[0..12].* };
-        self.pump.init(alloc, .{ .ctx = self, .on_receive = onReceive, .on_channel_closed = onChannelClosed }, onTimer);
+        const limit = serverPendingLimit(config.transport_kind, config.admission.max_registrations);
+        self.pump.init(alloc, limit, .{ .ctx = self, .on_receive = onReceive, .on_channel_closed = onChannelClosed }, onTimer);
         return self;
     }
 
@@ -1439,6 +1451,51 @@ test "a client driver is admitted by a server driver over UDP loopback" {
     try admitOverUdp(&golden_client, &golden_server, 185);
 }
 
+test "only UDP brokers scale their receive queue within fixed bounds" {
+    try testing.expectEqual(64, serverPendingLimit(.udp, 4));
+    try testing.expectEqual(512, serverPendingLimit(.udp, 64));
+    try testing.expectEqual(1024, serverPendingLimit(.udp, std.math.maxInt(u32)));
+    try testing.expectEqual(64, serverPendingLimit(.tcp, 128));
+}
+
+test "a UDP broker accepts a simultaneous burst from 128 participants before its first turn" {
+    const mock = @import("../transport/mock.zig");
+    const alloc = testing.allocator;
+    const network = try mock.MockNetwork.init(alloc);
+    defer network.deinit();
+    const local = Locator.udp4(.{ 127, 0, 0, 1 }, 7501);
+    const socket = try mock.MockTransport.init(alloc, network, &.{local});
+    defer socket.deinit();
+    var sb = @import("../runtime/backend.zig").ScriptedBackend.init(0);
+    var rt = Runtime.init(sb.clock(), sb.backend(), .{ .mode = .manual });
+    defer {
+        rt.releaseOwner();
+        while (rt.getState() != .backend_stopped) _ = rt.drive(64, 0) catch unreachable;
+        rt.deinit();
+    }
+    var cfg = serverAdmission();
+    cfg.max_registrations = 128;
+    const server = try ServerDriver.create(alloc, socket.transport(), &rt, .{
+        .admission = cfg,
+        .local = local,
+        .transport_kind = .udp,
+    });
+    defer server.destroy();
+    defer server.stop();
+
+    // Exercise the actual receive budget without relying on packet timing.
+    const h = server.pump.rx.handler();
+    var packet: [20]u8 = @splat(0);
+    packet[0..4].* = "RTPS".*;
+    for (0..128) |i| {
+        packet[8] = @intCast(i);
+        h.on_receive(h.ctx, &packet, Locator.udp4(.{ 127, 0, 0, 1 }, @intCast(8000 + i)), Channel.none);
+    }
+    try testing.expectEqual(0, server.pump.rx.drops.load(.monotonic));
+    try testing.expectEqual(128, server.pump.context.pending);
+    try testing.expectEqual(QueuedReceive.byte_limit, server.pump.budget.byte_limit);
+}
+
 test "a due timer fires while received messages keep its context busy" {
     var sb = @import("../runtime/backend.zig").ScriptedBackend.init(0);
     var rt = Runtime.init(sb.clock(), sb.backend(), .{ .mode = .manual });
@@ -1459,7 +1516,7 @@ test "a due timer fires while received messages keep its context busy" {
         }
     };
     var owner: Owner = .{ .pump = .{ .runtime = &rt } };
-    owner.pump.init(testing.allocator, .{ .ctx = &owner, .on_receive = Owner.onReceive }, Owner.onTimer);
+    owner.pump.init(testing.allocator, default_pending_limit, .{ .ctx = &owner, .on_receive = Owner.onReceive }, Owner.onTimer);
     owner.pump.arm(0);
     // Messages are queued before each drive, so the fire is queued behind
     // them every time.
