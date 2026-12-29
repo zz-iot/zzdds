@@ -93,6 +93,13 @@ only. If the broker stops, clients retry admission. Remote associations survive
 while their freshness grants hold or another discovery source sustains them.
 The next session uploads a fresh inventory and synchronizes a new view.
 
+When you delete a participant with an established broker session, zzdds
+allows up to 100 ms in total for pending endpoint removals to reach the
+broker and receive a reply. Deletion can finish earlier when the upload
+completes or the session fails. This wait does not cover propagation to
+other participants. If a removal never reaches the broker, peers can
+retain the association until discovery expires or updates it.
+
 See [standalone broker process tests](testing.md#standalone-broker-processes)
 for an automated check of this setup. The [Linux virtual LAN tests](testing.md#separate-network-stacks-on-linux)
 also isolate the running broker from both clients while leaving the direct path

@@ -361,20 +361,59 @@ const OriginFixture = struct {
 
     /// After a successful `admit`.
     fn deinit(self: *OriginFixture) void {
+        self.finish(false);
+    }
+
+    fn finish(self: *OriginFixture, participant_deleted: bool) void {
         if (!self.server_stopped) self.server.stop();
         self.server.destroy();
         if (self.lossy) |l| l.deinit(testing.allocator);
         testing.allocator.free(self.sample);
         self.server_udp.deinit();
-        _ = self.factory.toDDSFactory().delete_participant(self.dp);
-        self.factory.deinit();
-        self.disc.deinit();
-        if (self.client_lossy) |l| l.deinit(testing.allocator);
-        self.udp.deinit();
-        zzdds.runtime.default_registry.global.clear();
-        self.mp.deinit();
+        self.deinitUnadmitted(participant_deleted);
     }
 };
+
+test "participant deletion gives queued and in-flight removals a bounded wait" {
+    if (!ManualPoll.supported) return error.SkipZigTest;
+    const Case = enum { queued, in_flight, silent };
+    for ([_]Case{ .queued, .in_flight, .silent }) |scenario| {
+        var gate: MarkerGate = .{ .operation = .mutate };
+        var fx: OriginFixture = undefined;
+        try fx.init(.{ .client_gate = &gate });
+        const w = fx.publisher.create_datawriter(fx.topic, .{}, null, 0);
+        try testing.expect(w.ptr != nil.NIL_PTR);
+        const held = try fx.admit(16);
+        var deleted = false;
+        defer fx.finish(deleted);
+        try driveUntil(&fx.mp, held, Held.hasWriter);
+        try testing.expectEqual(DDS.RETCODE_OK, fx.p.waitDiscoveryReady(ten_seconds));
+        // Under Memcheck even a local round trip can exceed the shutdown
+        // budget. Keep the production deadline for the timeout case.
+        if (scenario != .silent and std.valgrind.runningOnValgrind() != 0)
+            fx.p.broker_client.?.removal_wait_ns = 5 * sec;
+        if (scenario == .silent) fx.silence();
+        if (scenario == .in_flight) gate.blocked.store(true, .release);
+
+        // In the queued case no turn runs before participant teardown.
+        try testing.expectEqual(DDS.RETCODE_OK, fx.dp.vtable.delete_contained_entities(fx.dp.ptr));
+        if (scenario == .in_flight) {
+            // Drain the local queue but lose the removal on the wire.
+            // Only a repair during participant deletion can deliver it.
+            try driveUntil(&fx.mp, &gate, MarkerGate.hasDropped);
+            try testing.expect(held.hasWriter());
+            gate.blocked.store(false, .release);
+        }
+        const start = zzdds.util.time.monotonicNs();
+        try testing.expectEqual(DDS.RETCODE_OK, fx.factory.toDDSFactory().delete_participant(fx.dp));
+        deleted = true;
+        if (scenario == .silent) {
+            try testing.expect(zzdds.util.time.monotonicNs() - start < 2 * sec);
+        } else {
+            try testing.expect(held.writerRemoved());
+        }
+    }
+}
 
 test "an admitted participant's inventory reaches the broker's store, and its endpoint and USER_DATA changes follow" {
     if (!ManualPoll.supported) return error.SkipZigTest;
