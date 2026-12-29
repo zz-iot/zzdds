@@ -830,7 +830,7 @@ pub const StatefulWriter = struct {
     /// Per-publisher group sequence number counter (starts at 0; first emitted GSN = 1).
     /// Incremented by N after each group coherent set of N samples is flushed.
     group_seq_num_counter: i64,
-    /// Opt in before attaching the runtime. TypeLookup and WLP can advertise
+    /// Opt in before attaching the runtime. Built-in writers can advertise
     /// an acknowledged range without asking every idle reader to reply.
     final_when_idle: bool = false,
     /// Drop each change once every reliable reader has acknowledged it: set

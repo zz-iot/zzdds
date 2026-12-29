@@ -10,6 +10,10 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-29
 
+- SEDP publication and subscription writers now set Final on idle periodic
+  HEARTBEATs after handshake and replay. A liveness probe triggered by SPDP
+  silence still requests an ACKNACK from each matching reader.
+
 - TypeLookup and participant liveliness writers now set Final on periodic
   HEARTBEATs to caught-up readers after the reliable handshake and history
   replay. This avoids idle ACKNACK traffic while keeping the 200 ms repair
