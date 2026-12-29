@@ -75,7 +75,7 @@ fn inlineKeyHash(keyed: bool, kh: [16]u8) ?[16]u8 {
 
 /// Largest RTPS message sent over a transport without a `maxMessage` of its
 /// own (UDP). A writer sends a reader there samples of up to its
-/// `frag_size` (default 16384) whole and larger ones in DATA_FRAGs of that
+/// `frag_size` (default 1280) whole and larger ones in DATA_FRAGs of that
 /// size, well under it; a message past it fails with error.MessageTooLarge.
 /// Over shared memory and TCP, the transport's `maxMessage` sets the sizes
 /// (StatefulWriter.setPathLocked).
@@ -115,7 +115,7 @@ pub const UnmatchCommit = struct {
 pub const MatchResult = enum { added, refreshed, superseded };
 
 /// Default fragment size used when no explicit value is provided.
-pub const DEFAULT_FRAG_SIZE: u16 = 16384;
+pub const DEFAULT_FRAG_SIZE: u16 = 1280;
 
 /// The largest payload a message holds on a path whose transport gives no
 /// limit of its own: Transport.sendGather's, less room for the message's

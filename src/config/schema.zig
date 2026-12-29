@@ -134,12 +134,13 @@ pub const ParticipantConfig = struct {
 pub const RtpsConfig = struct {
     /// DATA_FRAG fragment size in bytes.  Payloads larger than this are split
     /// into multiple DATA_FRAG submessages; each fragment is sent as a separate
-    /// UDP datagram.  Set to (MTU − IP − UDP − RTPS − security header overhead)
-    /// to avoid IP-level fragmentation; MTU-aware auto-calculation is a future
-    /// feature.  Valid range: 1..65535 (fragment_size field is u16 in the spec).
+    /// UDP datagram.  Defaults to 1280 bytes so each DATA_FRAG plus IP/UDP/RTPS
+    /// headers fits within a standard 1500-byte Ethernet MTU without IP-level
+    /// fragmentation; set larger on jumbo-frame or dedicated uncongested LANs.
+    /// Valid range: 1..65535 (fragment_size field is u16 in the spec).
     /// Builtin endpoints (SEDP, WLP, TypeLookup) fragment at it too. A path
     /// whose transport sends smaller messages gets fragments that fit.
-    fragment_size: u16 = 16384,
+    fragment_size: u16 = 1280,
     /// Per matched writer, at each reader: the fragmented samples it
     /// reassembles at once, and the bytes they declare together (see
     /// rtps/reassembly.zig's Limits). 0 is no bound.
@@ -323,11 +324,13 @@ pub const UdpConfig = struct {
     // ── Misc ──────────────────────────────────────────────────────────────────
 
     /// Socket buffer sizes to request (bytes), for every socket the
-    /// transport opens. 0 = OS default; a default send buffer smaller than
-    /// 64 KiB is grown to it, since on macOS and the BSDs a datagram can't
-    /// exceed the send buffer. An OS that refuses a size is asked for less;
-    /// one that grants less logs it, at debug. On those OSes, a send buffer
-    /// set smaller bounds the datagrams sent, and writers fragment to fit.
+    /// transport opens. 0 = OS default; a default receive buffer smaller than
+    /// 1 MiB is grown toward it (avoiding UDP fragment drops on tiny OS
+    /// defaults), and a default send buffer smaller than 64 KiB is grown to it
+    /// (since on macOS and the BSDs a datagram can't exceed the send buffer).
+    /// An OS that refuses a size is asked for less; one that grants less logs
+    /// it, at debug. On those OSes, a send buffer set smaller bounds the
+    /// datagrams sent, and writers fragment to fit.
     recv_buffer_size: u32 = 0,
     send_buffer_size: u32 = 0,
 

@@ -42,10 +42,10 @@ A reliable writer, streaming to one reliable reader over any transport:
   reader, answered with an ACKNACK, whether or not the reader has anything to
   acknowledge. Only a reader in the writer's own participant that has
   acknowledged everything is skipped (`is_local`).
-- **A sample larger than `rtps.fragment_size`** (16 KiB by default): the reader
-  gets fragment 1 and a HEARTBEAT_FRAG, then NACK_FRAGs the rest. A 1 MiB
-  sample is 64 fragments and a round trip. Sending them all at once would
-  overflow a UDP receive buffer, which is why it waits.
+- **A sample larger than `rtps.fragment_size`** (1280 B by default, MTU-safe):
+  the reader gets fragment 1 and a HEARTBEAT_FRAG, then NACK_FRAGs the rest
+  (up to 256 fragments per NACK_FRAG window). Sending all fragments in the live
+  write path would risk overflowing a UDP receive buffer, which is why it waits.
 
 Over UDP each of these earns its keep: a datagram can vanish without a trace,
 and only a HEARTBEAT tells the reader what it lacks. TCP and shared memory
