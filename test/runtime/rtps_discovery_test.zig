@@ -79,14 +79,18 @@ const Endpoints = struct {
     dr: *DataReaderImpl,
 
     fn init(pub_dp: DDS.DomainParticipant, sub_dp: DDS.DomainParticipant) Endpoints {
+        return initNamed(pub_dp, sub_dp, "DiscTopic");
+    }
+
+    fn initNamed(pub_dp: DDS.DomainParticipant, sub_dp: DDS.DomainParticipant, name: [:0]const u8) Endpoints {
         var dw_qos: DDS.DataWriterQos = .{};
         dw_qos.reliability.kind = .RELIABLE_RELIABILITY_QOS;
         dw_qos.history.kind = .KEEP_ALL_HISTORY_QOS;
         var dr_qos: DDS.DataReaderQos = .{};
         dr_qos.reliability.kind = .RELIABLE_RELIABILITY_QOS;
         dr_qos.history.kind = .KEEP_ALL_HISTORY_QOS;
-        const topic_w = pub_dp.create_topic("DiscTopic", "DiscType", .{}, null, 0);
-        const topic_r = sub_dp.create_topic("DiscTopic", "DiscType", .{}, null, 0);
+        const topic_w = pub_dp.create_topic(name, "DiscType", .{}, null, 0);
+        const topic_r = sub_dp.create_topic(name, "DiscType", .{}, null, 0);
         const sub = sub_dp.create_subscriber(.{}, null, 0);
         const desc_r = @as(*TopicImpl, @ptrCast(@alignCast(topic_r.ptr))).toTopicDescription();
         const publisher = pub_dp.create_publisher(.{}, null, 0);
@@ -329,6 +333,30 @@ const Pair = struct {
         self.bus.deinit();
     }
 };
+
+test "new SEDP announcements after replay reach the peer without a heartbeat tick" {
+    const prev = quietLogs();
+    defer std.testing.log_level = prev;
+    var p: Pair = undefined;
+    try p.init(500);
+    defer p.deinit();
+    try p.create(10_000, 10_000);
+
+    // Create a publication and a subscription before driving discovery.
+    // Each participant has retained history when it matches the other.
+    var first = Endpoints.init(p.a.dp, p.b.dp);
+    try p.driveTo(p.now() + 3 * SEC);
+    try testing.expect(first.matched());
+
+    // Drain work at the current virtual time. Both new announcements must
+    // be pushed directly, without waiting for the next repair heartbeat.
+    var next = Endpoints.initNamed(p.a.dp, p.b.dp, "Next");
+    try p.driveTo(p.now());
+    try testing.expect(next.matched());
+    var status: DDS.SubscriptionMatchedStatus = undefined;
+    try testing.expectEqual(DDS.RETCODE_OK, next.dr.toDDSDataReader().get_subscription_matched_status(&status));
+    try testing.expectEqual(1, status.current_count);
+}
 
 test "on a manual runtime, participants discover each other, match and exchange reliable data on virtual time, with no thread of discovery's own" {
     const prev = quietLogs();

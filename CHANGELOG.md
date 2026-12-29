@@ -10,6 +10,11 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-29
 
+- After discovery history replay between zzdds participants, a final ACKNACK
+  covering the history now releases held live announcements. New endpoints
+  can match without waiting for the next 200 ms heartbeat. User topics and
+  readers from other vendors retain their existing replay behavior.
+
 - SEDP publication and subscription writers now set Final on idle periodic
   HEARTBEATs after handshake and replay. A liveness probe triggered by SPDP
   silence still requests an ACKNACK from each matching reader.

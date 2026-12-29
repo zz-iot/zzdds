@@ -122,6 +122,10 @@ pub const BuiltinPair = struct {
                 var rp = ReaderProxy.init(alloc, guid, uc, mc, false, self.reliable) catch return;
                 // Same self-match case as above, mirrored for the reverse direction.
                 rp.is_local = remote.guid.prefix.eql(w.guid.prefix);
+                // zzdds built-in readers set Final when no sequence numbers
+                // are missing. Waiting for a non-final ACKNACK would hold
+                // new announcements until the next periodic HEARTBEAT.
+                rp.final_ack_completes_replay = remote.vendor_id.eql(msg_mod.VENDOR_ID);
                 w.addMatchedReader(rp) catch {};
             }
         }
@@ -352,6 +356,32 @@ test "BuiltinPair.matchRemote adds a ReaderProxy when the remote advertises the 
     pair.matchRemote(alloc, &remote, &.{}, &.{});
 
     try testing.expectEqual(@as(usize, 1), pair.writer.?.reader_proxies.items.len);
+}
+
+test "only a zzdds built-in reader releases replay on a final ACKNACK covering the history" {
+    const alloc = testing.allocator;
+    var pair = try makeTestPair(alloc, testPrefix(1), true, false);
+    defer pair.deinit();
+    const writer = pair.writer.?;
+    _ = try writer.write(.alive, .{ .seconds = 0, .fraction = 0 }, history_mod.INSTANCE_HANDLE_NIL, @splat(0), "history");
+
+    var remote = testParticipantData(testPrefix(2), TEST_READER_BIT);
+    remote.vendor_id = msg_mod.VENDOR_ID;
+    pair.matchRemote(alloc, &remote, &.{}, &.{});
+    const other = testParticipantData(testPrefix(3), TEST_READER_BIT);
+    pair.matchRemote(alloc, &other, &.{}, &.{});
+    const readers = writer.reader_proxies.items;
+    try testing.expectEqual(2, readers.len);
+    for (readers) |*rp| {
+        try testing.expect(rp.suppress_live_data);
+        writer.handleAckNack(rp.guid, 0, .{ .base = 1, .num_bits = 0, .bitmap = @splat(0) }, 1, true);
+        try testing.expect(rp.suppress_live_data);
+        writer.handleAckNack(rp.guid, 1, .{ .base = 2, .num_bits = 0, .bitmap = @splat(0) }, 2, true);
+    }
+    try testing.expect(!readers[0].suppress_live_data);
+    try testing.expect(readers[1].suppress_live_data);
+    writer.handleAckNack(readers[1].guid, 1, .{ .base = 2, .num_bits = 0, .bitmap = @splat(0) }, 3, false);
+    try testing.expect(!readers[1].suppress_live_data);
 }
 
 test "BuiltinPair.matchRemote adds nothing when the remote advertises neither bit" {
