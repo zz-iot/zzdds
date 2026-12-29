@@ -906,7 +906,8 @@ pub const SedpEndpoints = struct {
 
     /// Initiate a liveness probe for the participant identified by `prefix`.
     /// Sets `probe_deadline_ns` on matching reader proxies in pub_writer and
-    /// sub_writer; the periodic heartbeat thread handles the actual probe HBs.
+    /// sub_writer. While the deadline is set, their periodic heartbeats
+    /// request an ACKNACK even from caught-up readers.
     /// Called by SPDP when announcement silence exceeds the trigger threshold.
     pub fn beginProbe(ctx: *anyopaque, prefix: GuidPrefix, deadline_ns: i64) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
@@ -948,6 +949,7 @@ pub const SedpEndpoints = struct {
             local.fragment_size,
             true, // SEDP always replays to late-joining participants
         );
+        self.pub_writer.?.final_when_idle = true;
         self.pub_writer.?.setTracer(self.tracer);
         if (self.runtime) |rt| self.pub_writer.?.attachRuntime(rt);
         if (self.probe_result_fn) |f| self.pub_writer.?.setProbeResult(self.probe_result_ctx.?, f);
@@ -971,6 +973,7 @@ pub const SedpEndpoints = struct {
             local.fragment_size,
             true, // SEDP always replays to late-joining participants
         );
+        self.sub_writer.?.final_when_idle = true;
         self.sub_writer.?.setTracer(self.tracer);
         if (self.runtime) |rt| self.sub_writer.?.attachRuntime(rt);
         if (self.probe_result_fn) |f| self.sub_writer.?.setProbeResult(self.probe_result_ctx.?, f);

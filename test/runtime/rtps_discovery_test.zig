@@ -130,6 +130,37 @@ const Gate = struct {
     silent: bool = false,
     quiet: bool = false,
     announcements: u32 = 0,
+    sedp: ?SedpHeartbeats = null,
+
+    const SedpHeartbeats = struct {
+        const Phase = enum { unseen, idle, probing, answered };
+        publications: Phase = .unseen,
+        subscriptions: Phase = .unseen,
+
+        fn observe(self: *SedpHeartbeats, data: []const u8) void {
+            const msg = zzdds.rtps.message;
+            const ids = zzdds.rtps.EntityIds;
+            var it = msg.MessageIterator.init(data) catch return;
+            var params: [16]msg.InlineQosParam = undefined;
+            while (it.next(&params) catch null) |sm| {
+                if (sm != .heartbeat) continue;
+                const hb = sm.heartbeat;
+                const phase = if (hb.writer_entity_id.eql(ids.sedp_builtin_publications_writer))
+                    &self.publications
+                else if (hb.writer_entity_id.eql(ids.sedp_builtin_subscriptions_writer))
+                    &self.subscriptions
+                else
+                    continue;
+                if (!hb.isFinal()) {
+                    phase.* = .probing;
+                } else if (phase.* == .probing) {
+                    phase.* = .answered;
+                } else if (phase.* == .unseen) {
+                    phase.* = .idle;
+                }
+            }
+        }
+    };
 
     fn policy(self: *Gate) PacketPolicy {
         return .{ .ctx = self, .should_drop = shouldDrop };
@@ -138,6 +169,7 @@ const Gate = struct {
     fn shouldDrop(ctx: *anyopaque, loc: *const Locator, data: []const u8, _: u64) bool {
         const self: *Gate = @ptrCast(@alignCast(ctx));
         if (self.silent) return true;
+        if (self.sedp) |*hbs| hbs.observe(data);
         if (self.quiet and std.mem.indexOf(u8, data, &spdp_writer) != null) return true;
         if (loc.* == .udp_v4 and loc.udp_v4.port == spdp_port) self.announcements += 1;
         return false;
@@ -268,6 +300,11 @@ const Pair = struct {
 
     fn bothDiscovered(self: *Pair) anyerror!bool {
         return try discoveredCount(self.a.dp) == 1 and try discoveredCount(self.b.dp) == 1;
+    }
+
+    fn probeSent(self: *Pair) anyerror!bool {
+        const hbs = self.a.gate.sedp.?;
+        return hbs.publications == .probing or hbs.subscriptions == .probing;
     }
 
     fn aLostB(self: *Pair) anyerror!bool {
@@ -491,9 +528,20 @@ test "a participant that answers a liveness probe is probed again once it falls 
     try testing.expect(try p.driveUntil(p.now() + 5 * SEC, &p, Pair.bothDiscovered));
     try p.driveTo(p.now() + 5 * SEC);
 
-    // `b` stops announcing, but its built-in readers still acknowledge: each
-    // probe finds it alive.
+    // Both SEDP writers keep advertising their ranges without asking
+    // caught-up readers to reply between probes.
+    p.a.gate.sedp = .{};
+    try p.driveTo(p.now() + SEC);
+    try testing.expectEqual(.idle, p.a.gate.sedp.?.publications);
+    try testing.expectEqual(.idle, p.a.gate.sedp.?.subscriptions);
+
+    // Block SPDP. Each writer must send a non-final probe and
+    // return to Final on the reader's ACKNACK alone, before the retry timeout.
     p.b.gate.quiet = true;
+    try testing.expect(try p.driveUntil(p.now() + 3 * SEC, &p, Pair.probeSent));
+    try p.driveTo(p.now() + 600 * MS);
+    try testing.expectEqual(.answered, p.a.gate.sedp.?.publications);
+    try testing.expectEqual(.answered, p.a.gate.sedp.?.subscriptions);
     try p.driveTo(p.now() + 5 * SEC);
     try testing.expectEqual(@as(usize, 1), try discoveredCount(p.a.dp));
 
