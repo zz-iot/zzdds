@@ -2299,7 +2299,10 @@ const BufferSizes = struct {
     fn request(self: BufferSizes, fd: posix.socket_t, port: u16) void {
         var buf: [32]u8 = undefined;
         const what = if (port == 0) "udp: send socket" else std.fmt.bufPrint(&buf, "udp: port {d}", .{port}) catch "udp";
-        sock.requestBufferSize(fd, .receive, self.recv, what);
+        if (self.recv == 0)
+            sock.ensureBufferSize(fd, .receive, min_recv_buffer, what)
+        else
+            sock.requestBufferSize(fd, .receive, self.recv, what);
         if (self.send == 0)
             sock.ensureBufferSize(fd, .send, min_send_buffer, what)
         else
@@ -2310,6 +2313,12 @@ const BufferSizes = struct {
 /// The largest UDP payload over IPv4: 65535 bytes less the IP and UDP
 /// headers. IPv6 allows 20 bytes more; this one limit serves both.
 pub const max_datagram: u32 = 65507;
+
+/// The receive buffer a socket left at the OS default is grown to, when its
+/// default is smaller: avoids dropping fragmented UDP bursts against tiny OS
+/// defaults (e.g. 64 KiB on Windows or 208 KiB on Linux). Clamped gracefully
+/// by the OS or halved via negotiateSize when above OS limits.
+pub const min_recv_buffer: u32 = 1024 * 1024;
 
 /// The send buffer a socket left at the OS default is grown to, when its
 /// default is smaller: where a send buffer bounds the datagrams sent from
@@ -2965,13 +2974,24 @@ test "a datagram as large as the transport's limit is sent: the largest by defau
     };
 
     // A send buffer left at the OS default is grown to fit the largest
-    // datagram, from a default as small as some OSes have.
+    // datagram, and a receive buffer left at the OS default is grown toward
+    // min_recv_buffer (clamped/halved by the OS limit).
     {
         const fd = try socketCreate(posix.AF.INET, posix.SOCK.DGRAM);
         defer socketClose(fd);
         sock.requestBufferSize(fd, .send, 9216, "test");
+        sock.requestBufferSize(fd, .receive, 8192, "test");
+        const shrunk_recv = sock.bufferSize(fd, .receive).?;
         (BufferSizes{}).request(fd, 0);
         try std.testing.expect(sock.bufferSize(fd, .send).? >= min_send_buffer);
+        try std.testing.expect(sock.bufferSize(fd, .receive).? > shrunk_recv);
+    }
+    // An explicit recv_buffer_size is honored rather than overridden by min_recv_buffer.
+    {
+        const fd = try socketCreate(posix.AF.INET, posix.SOCK.DGRAM);
+        defer socketClose(fd);
+        (BufferSizes{ .recv = 16384 }).request(fd, 0);
+        try std.testing.expect(sock.bufferSize(fd, .receive).? <= 65536);
     }
     {
         const udp = try UdpTransport.init(alloc, .{ .ipv6_enabled = false }, 0, null);

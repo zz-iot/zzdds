@@ -67,7 +67,8 @@ module zzdds {
         @optional       unsigned short data_multicast_port;
         @default(FALSE) boolean        bind_wildcard;
                         StringSeq      initial_peers;
-        // Socket buffer sizes to request, in bytes; 0 is the OS default.
+        // Socket buffer sizes to request, in bytes; 0 = OS default (grown
+        // toward 1 MiB for receive and 64 KiB for send if smaller).
         // An OS that refuses a size is asked for less.
                         unsigned long  recv_buffer_size;
                         unsigned long  send_buffer_size;
@@ -126,7 +127,7 @@ module zzdds {
     };
 
     struct RtpsConfig {
-        @default(16384) unsigned short fragment_size;
+        @default(1280) unsigned short fragment_size;
         // Per matched writer, at each reader: the fragmented samples it
         // reassembles at once, and the bytes they declare together. Past
         // either, the sample furthest from delivery waits (reliable) or is
