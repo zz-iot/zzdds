@@ -446,3 +446,113 @@ test "DATA_FRAG: multiple large samples each reassemble correctly" {
         try testing.expectEqualSlices(u8, &payloads[i], s);
     }
 }
+
+test "DATA_FRAG: >256 fragments spans multiple NACK_FRAG windows and recovers dropped frag and HEARTBEAT_FRAG" {
+    const alloc = testing.allocator;
+    // 409,600 bytes at DEFAULT_FRAG_SIZE (1280) = 320 fragments (> 256-bit NACK_FRAG window).
+    const PAYLOAD_LEN: usize = 320 * @as(usize, writer_sm_mod.DEFAULT_FRAG_SIZE);
+
+    const payload = try alloc.alloc(u8, PAYLOAD_LEN);
+    defer alloc.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate((i *% 31 +% 7) & 0xff);
+
+    const net = try MockNetwork.init(alloc);
+    defer net.deinit();
+
+    const mt_w = try MockTransport.init(alloc, net, &.{WRITER_LOC});
+    defer mt_w.deinit();
+    const mt_r = try MockTransport.init(alloc, net, &.{READER_LOC});
+    defer mt_r.deinit();
+
+    const writer = try StatefulWriter.init(
+        alloc,
+        WRITER_GUID,
+        mt_w.transport(),
+        .keep_last,
+        4,
+        READER_GUID.entity_id,
+        writer_sm_mod.DEFAULT_FRAG_SIZE,
+        false,
+    );
+    defer writer.deinit();
+    const reader = try makeReader(alloc, mt_r.transport(), true);
+    defer reader.deinit();
+
+    var col = Collector.init(alloc);
+    defer col.deinit();
+    reader.setCallback(col.callback());
+
+    // Intercepting reader dispatch that drops one mid-window DATA_FRAG and one
+    // HEARTBEAT_FRAG once each, forcing multi-window + periodic HEARTBEAT recovery.
+    const LossyReaderDispatch = struct {
+        reader: *StatefulReader,
+        frags_seen: usize = 0,
+        hb_frags_seen: usize = 0,
+        dropped_frag: bool = false,
+        dropped_hb_frag: bool = false,
+        allow_hb: bool = false,
+
+        fn makeHandler(self: *@This()) ReceiveHandler {
+            return .{ .ctx = self, .on_receive = recv };
+        }
+
+        fn recv(ctx: *anyopaque, data: []const u8, _: Locator, _: zzdds.transport.Channel) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var params: [32]InlineQosParam = undefined;
+            var it = MessageIterator.init(data) catch return;
+            const src = it.header.guid_prefix;
+            while (it.next(&params) catch null) |sub| switch (sub) {
+                .data_frag => |df| {
+                    self.frags_seen += 1;
+                    if (!self.dropped_frag and df.fragment_starting_num == 100) {
+                        self.dropped_frag = true;
+                        continue;
+                    }
+                    const wguid = Guid{ .prefix = src, .entity_id = df.writer_entity_id };
+                    self.reader.handleDataFrag(wguid, RtpsTimestamp.invalid, df) catch {};
+                },
+                .heartbeat => |hb| {
+                    if (!self.allow_hb) continue;
+                    const wguid = Guid{ .prefix = src, .entity_id = hb.writer_entity_id };
+                    self.reader.handleHeartbeat(wguid, hb.reader_entity_id, hb.first_sn, hb.last_sn, hb.count, hb.isFinal());
+                },
+                .heartbeat_frag => |hbf| {
+                    self.hb_frags_seen += 1;
+                    // Drop the second HEARTBEAT_FRAG (after the first 256-frag NACK_FRAG window)
+                    // so recovery must be driven by a subsequent periodic HEARTBEAT.
+                    if (!self.dropped_hb_frag and self.hb_frags_seen == 2) {
+                        self.dropped_hb_frag = true;
+                        continue;
+                    }
+                    const wguid = Guid{ .prefix = src, .entity_id = hbf.writer_entity_id };
+                    self.reader.handleHeartbeatFrag(wguid, hbf.writer_sn, hbf.last_fragment_num, hbf.count);
+                },
+                else => {},
+            };
+        }
+    };
+
+    var wd = WriterDispatch{ .writer = writer };
+    var rd = LossyReaderDispatch{ .reader = reader };
+    try mt_w.transport().listen(&WRITER_LOC, wd.makeHandler());
+    try mt_r.transport().listen(&READER_LOC, rd.makeHandler());
+
+    try addProxies(alloc, writer, reader, true);
+    _ = try writer.write(.alive, NIL_TS, NIL_IH, NIL_KH, payload);
+
+    // Initial frag 1 + HEARTBEAT_FRAG -> NACK_FRAG window 1 (frags 2..257),
+    // where frag 100 and the trailing HEARTBEAT_FRAG are dropped.
+    for (0..4) |_| net.deliverAll();
+    try testing.expect(rd.dropped_frag);
+    try testing.expect(rd.dropped_hb_frag);
+    try testing.expectEqual(@as(usize, 0), col.samples.items.len);
+
+    // Periodic HEARTBEAT triggers sendPartialNackFragsLocked -> recovers frag 100
+    // and advances through the remaining fragments 258..320.
+    rd.allow_hb = true;
+    writer.sendHeartbeat(false, false);
+    for (0..8) |_| net.deliverAll();
+
+    try testing.expectEqual(@as(usize, 1), col.samples.items.len);
+    try testing.expectEqualSlices(u8, payload, col.samples.items[0]);
+}
