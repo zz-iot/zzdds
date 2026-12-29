@@ -803,6 +803,13 @@ pub fn build(b: *std.Build) void {
                 "zidl_allocator_pmr.hpp",
             );
             b.getInstallStep().dependOn(&install_zidl_allocator_pmr_hpp.step);
+            // dcps.hpp includes it: `@external` members (the XTypes TypeObject IDL's).
+            const install_zidl_external_hpp = b.addInstallFileWithDir(
+                zidl_dep.path("packages/zidl-cdr/include/zidl_external.hpp"),
+                .header,
+                "zidl_external.hpp",
+            );
+            b.getInstallStep().dependOn(&install_zidl_external_hpp.step);
         }
 
         const install_zzdds_c_h = b.addInstallFileWithDir(

@@ -121,6 +121,7 @@ def check_structure(prefix: Path) -> None:
         "include/zidl_cdr.h", "include/zidl_allocator.h",
         "include/dcps.hpp", "include/dcps_impl.hpp",
         "include/zzdds.hpp", "include/zzdds_impl.hpp",
+        "include/zidl_external.hpp",
         "lib/pkgconfig/zzdds.pc",
         "lib/cmake/ZZDDS/zzdds-config.cmake",
         "src/dcps_impl.cpp", "src/zzdds_impl.cpp",

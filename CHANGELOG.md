@@ -10,6 +10,17 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-28
 
+- Updated zidl to 0.6.9, which `dcps.idl`'s TypeObject IDL needs: C++ forwards every
+  value through the C ABI (`get_matched_*_data` and `get_discovered_topic_data` would
+  otherwise be stubs with `type_information`), a C++ union's special members are in its
+  header, Zig types may hold a `long double` beside listeners, and C gives an empty
+  struct a placeholder member (MSVC refuses empty ones).
+- With XTypes, the built-in topic data have XTypes 1.3 Annex D's `type_information`
+  (Publication, Subscription and Topic), in every binding and from
+  `get_matched_*_data` and `get_discovered_topic_data`: the TypeInformation each
+  endpoint announced, or a local Topic's type's. `dcps.idl` has Annex B's TypeObject
+  IDL (`DDS::XTypes`), the type of the member. C++ installs and release bundles
+  ship zidl's `zidl_external.hpp`, which `dcps.hpp` now includes.
 - Updated zidl to 0.6.6. Generated Zig, C++ and Python types keep their
   TypeObject constants in an `_xtypes` namespace (`T._xtypes.type_information`,
   `T::_xtypes::type_information`, `T._xtypes.TYPE_INFORMATION`), so members may

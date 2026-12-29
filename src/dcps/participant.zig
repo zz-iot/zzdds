@@ -492,7 +492,9 @@ fn pushBuiltinPublicationCdr(
 ) void {
     var partition = builtin_data.Partition.init(alloc, data.partition_names) catch return;
     defer partition.deinit(alloc);
-    const bytes = builtinCdr(DDS.PublicationBuiltinTopicData, alloc, builtin_data.publication(data, &partition)) catch return;
+    var type_information = builtin_data.TypeInformation.init(alloc, data.type_object);
+    defer type_information.deinit(alloc);
+    const bytes = builtinCdr(DDS.PublicationBuiltinTopicData, alloc, builtin_data.publication(data, &partition, &type_information)) catch return;
     defer alloc.free(bytes);
     dr.pushBuiltinCdr(bytes, guidKeyHash(data.guid), handle, .alive);
 }
@@ -505,7 +507,9 @@ fn pushBuiltinSubscriptionCdr(
 ) void {
     var partition = builtin_data.Partition.init(alloc, data.partition_names) catch return;
     defer partition.deinit(alloc);
-    const bytes = builtinCdr(DDS.SubscriptionBuiltinTopicData, alloc, builtin_data.subscription(data, &partition)) catch return;
+    var type_information = builtin_data.TypeInformation.init(alloc, data.type_object);
+    defer type_information.deinit(alloc);
+    const bytes = builtinCdr(DDS.SubscriptionBuiltinTopicData, alloc, builtin_data.subscription(data, &partition, &type_information)) catch return;
     defer alloc.free(bytes);
     dr.pushBuiltinCdr(bytes, guidKeyHash(data.guid), handle, .alive);
 }
@@ -4649,9 +4653,11 @@ pub const DomainParticipantImpl = struct {
         known: {
             if (how != .announced) break :known;
             if (self.discovered_topics.contains(.{ .topic_name = data.topic_name, .type_name = data.type_name })) break :known;
+            var type_information = builtin_data.TypeInformation.init(self.alloc, data.type_object);
+            defer type_information.deinit(self.alloc);
             var dt = DiscoveredTopic{
                 .handle = self.nextHandleLocked(),
-                .data = builtin_data.topicOfWriter(data).clone(self.alloc) catch break :known,
+                .data = builtin_data.topicOfWriter(data, &type_information).clone(self.alloc) catch break :known,
             };
             self.discovered_topics.put(self.alloc, dt.key(), dt) catch {
                 dt.data.deinit(self.alloc);
@@ -4978,9 +4984,11 @@ pub const DomainParticipantImpl = struct {
         known: {
             if (how != .announced) break :known;
             if (self.discovered_topics.contains(.{ .topic_name = data.topic_name, .type_name = data.type_name })) break :known;
+            var type_information = builtin_data.TypeInformation.init(self.alloc, data.type_object);
+            defer type_information.deinit(self.alloc);
             var dt = DiscoveredTopic{
                 .handle = self.nextHandleLocked(),
-                .data = builtin_data.topicOfReader(data).clone(self.alloc) catch break :known,
+                .data = builtin_data.topicOfReader(data, &type_information).clone(self.alloc) catch break :known,
             };
             self.discovered_topics.put(self.alloc, dt.key(), dt) catch {
                 dt.data.deinit(self.alloc);
@@ -6384,7 +6392,9 @@ pub const DomainParticipantImpl = struct {
         const v = dw.view();
         var partition = builtin_data.Partition.init(self.alloc, v.partition_names) catch return DDS.RETCODE_OUT_OF_RESOURCES;
         defer partition.deinit(self.alloc);
-        const copy = builtin_data.publication(&v, &partition).clone(std.heap.c_allocator) catch return DDS.RETCODE_OUT_OF_RESOURCES;
+        var type_information = builtin_data.TypeInformation.init(self.alloc, v.type_object);
+        defer type_information.deinit(self.alloc);
+        const copy = builtin_data.publication(&v, &partition, &type_information).clone(std.heap.c_allocator) catch return DDS.RETCODE_OUT_OF_RESOURCES;
         out.deinit(std.heap.c_allocator);
         out.* = copy;
         return DDS.RETCODE_OK;
@@ -6402,7 +6412,9 @@ pub const DomainParticipantImpl = struct {
         const v = dr.view();
         var partition = builtin_data.Partition.init(self.alloc, v.partition_names) catch return DDS.RETCODE_OUT_OF_RESOURCES;
         defer partition.deinit(self.alloc);
-        const copy = builtin_data.subscription(&v, &partition).clone(std.heap.c_allocator) catch return DDS.RETCODE_OUT_OF_RESOURCES;
+        var type_information = builtin_data.TypeInformation.init(self.alloc, v.type_object);
+        defer type_information.deinit(self.alloc);
+        const copy = builtin_data.subscription(&v, &partition, &type_information).clone(std.heap.c_allocator) catch return DDS.RETCODE_OUT_OF_RESOURCES;
         out.deinit(std.heap.c_allocator);
         out.* = copy;
         return DDS.RETCODE_OK;
@@ -6930,6 +6942,9 @@ pub const DomainParticipantImpl = struct {
             t.recordInconsistent(inconsistent);
             t.pin();
         }
+        // Its type's, as registered with this participant.
+        var type_information = builtin_data.TypeInformation.init(self.alloc, self.type_metadata.typeInformation(tt_s) orelse &.{});
+        defer type_information.deinit(self.alloc);
         // Register in discovered_topics so get_discovered_topics / get_discovered_topic_data
         // work for locally-created topics.  The same (topic_name, type_name) dedup key used
         // by the SEDP callbacks prevents a duplicate entry when the topic later appears on wire.
@@ -6940,7 +6955,7 @@ pub const DomainParticipantImpl = struct {
                 // sample below has them, not the endpoint's it was first
                 // discovered by. Its name and type stay: its key holds them.
                 // Out of memory, they stay the endpoint's.
-                if (builtin_data.topicOfQos(dt.data.name, dt.data.type_name, qos).clone(self.alloc)) |local| {
+                if (builtin_data.topicOfQos(dt.data.name, dt.data.type_name, qos, &type_information).clone(self.alloc)) |local| {
                     var replaced = dt.data;
                     dt.data = local;
                     std.mem.swap([]const u8, &dt.data.name, &replaced.name);
@@ -6951,7 +6966,7 @@ pub const DomainParticipantImpl = struct {
             }
             var dt = DiscoveredTopic{
                 .handle = self.nextHandleLocked(),
-                .data = builtin_data.topicOfQos(tn_s, tt_s, qos).clone(self.alloc) catch break :new_dt,
+                .data = builtin_data.topicOfQos(tn_s, tt_s, qos, &type_information).clone(self.alloc) catch break :new_dt,
             };
             t.instance_handle = dt.handle;
             self.discovered_topics.put(self.alloc, dt.key(), dt) catch {
@@ -6968,7 +6983,7 @@ pub const DomainParticipantImpl = struct {
             t.raiseInconsistent();
             t.release();
         }
-        if (maybe_topic_dr) |dr| pushBuiltinTopicCdr(self.alloc, dr, builtin_data.topicOfQos(tn_s, tt_s, qos), t.instance_handle);
+        if (maybe_topic_dr) |dr| pushBuiltinTopicCdr(self.alloc, dr, builtin_data.topicOfQos(tn_s, tt_s, qos, &type_information), t.instance_handle);
         return t.toDDSTopic();
     }
 
