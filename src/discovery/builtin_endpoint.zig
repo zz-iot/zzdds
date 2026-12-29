@@ -229,10 +229,8 @@ pub const BuiltinPair = struct {
         }
     }
 
-    /// Join background heartbeat threads before deinit() frees anything —
-    /// same discipline as every other RTPS writer teardown in this codebase
-    /// (heartbeat threads hold raw pointers back into the owning module's
-    /// callback context, which may be freed shortly after stop() returns).
+    /// Drain writer-local work before deinit. Combined discovery drains
+    /// its shared heartbeat timer before releasing the callback context.
     pub fn stop(self: *Self) void {
         if (self.writer) |w| w.stopHeartbeat();
     }

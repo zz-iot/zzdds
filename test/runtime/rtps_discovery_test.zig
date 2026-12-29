@@ -140,14 +140,20 @@ const Gate = struct {
         const Phase = enum { unseen, idle, probing, answered };
         publications: Phase = .unseen,
         subscriptions: Phase = .unseen,
+        bundled: bool = false,
+        bundled_probe: bool = false,
 
         fn observe(self: *SedpHeartbeats, data: []const u8) void {
             const msg = zzdds.rtps.message;
             const ids = zzdds.rtps.EntityIds;
             var it = msg.MessageIterator.init(data) catch return;
             var params: [16]msg.InlineQosParam = undefined;
+            var heartbeat_count: usize = 0;
+            var final_count: usize = 0;
+            var probe = false;
             while (it.next(&params) catch null) |sm| {
                 if (sm != .heartbeat) continue;
+                heartbeat_count += 1;
                 const hb = sm.heartbeat;
                 const phase = if (hb.writer_entity_id.eql(ids.sedp_builtin_publications_writer))
                     &self.publications
@@ -156,13 +162,17 @@ const Gate = struct {
                 else
                     continue;
                 if (!hb.isFinal()) {
+                    probe = true;
                     phase.* = .probing;
                 } else if (phase.* == .probing) {
                     phase.* = .answered;
                 } else if (phase.* == .unseen) {
                     phase.* = .idle;
                 }
+                if (hb.isFinal()) final_count += 1;
             }
+            if (final_count == 2) self.bundled = true;
+            if (probe and heartbeat_count > 1) self.bundled_probe = true;
         }
     };
 
@@ -562,6 +572,7 @@ test "a participant that answers a liveness probe is probed again once it falls 
     try p.driveTo(p.now() + SEC);
     try testing.expectEqual(.idle, p.a.gate.sedp.?.publications);
     try testing.expectEqual(.idle, p.a.gate.sedp.?.subscriptions);
+    try testing.expect(p.a.gate.sedp.?.bundled);
 
     // Block SPDP. Each writer must send a non-final probe and
     // return to Final on the reader's ACKNACK alone, before the retry timeout.
@@ -570,6 +581,7 @@ test "a participant that answers a liveness probe is probed again once it falls 
     try p.driveTo(p.now() + 600 * MS);
     try testing.expectEqual(.answered, p.a.gate.sedp.?.publications);
     try testing.expectEqual(.answered, p.a.gate.sedp.?.subscriptions);
+    try testing.expect(!p.a.gate.sedp.?.bundled_probe);
     try p.driveTo(p.now() + 5 * SEC);
     try testing.expectEqual(@as(usize, 1), try discoveredCount(p.a.dp));
 
@@ -590,6 +602,7 @@ test "deleting a participant disarms its discovery's timers, and the runtime run
 
     try p.a.delete();
     try testing.expect(!p.a.disc.spdp.announce_timer.armed and !p.a.disc.spdp.lease_timer.armed);
+    try testing.expect(!p.a.disc.heartbeat_timer.armed);
     // With `a` freed, the runtime runs on past every deadline `a` had, and
     // `b` loses it.
     p.a.factory.deinit();

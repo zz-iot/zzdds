@@ -10,6 +10,9 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-29
 
+- Combined discovery now groups periodic Final HEARTBEATs from SEDP, WLP
+  and TypeLookup into one UDP datagram where possible for each remote
+  participant and unicast address. Probes and repairs still go out separately.
 - After discovery history replay between zzdds participants, a final ACKNACK
   covering the history now releases held live announcements. New endpoints
   can match without waiting for the next 200 ms heartbeat. User topics and

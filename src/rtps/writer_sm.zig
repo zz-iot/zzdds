@@ -222,6 +222,58 @@ fn sendHeartbeatIovecs(transport: Transport, locs: []const Locator, iovecs: []co
     return took or !blocked;
 }
 
+/// One discovery participant's periodic final HEARTBEATs, grouped by
+/// remote participant and UDP destination for one timer turn. Own the
+/// serialized bytes so no writer lock or reader proxy survives collection.
+pub const HeartbeatBatch = struct {
+    const Key = struct { prefix: GuidPrefix, loc: Locator };
+    // RTPS header, INFO_DST, then up to five GAP + HEARTBEAT pairs.
+    const max_bytes = 20 + 16 + 5 * (32 + 32);
+    const Packet = struct { bytes: [max_bytes]u8, len: usize };
+    const max_routes = 256;
+
+    alloc: std.mem.Allocator,
+    transport: Transport,
+    packets: std.AutoArrayHashMapUnmanaged(Key, Packet) = .empty,
+
+    pub fn deinit(self: *HeartbeatBatch) void {
+        self.packets.deinit(self.alloc);
+        self.packets = .empty;
+    }
+
+    /// The builder contains only scratch-backed control submessages.
+    /// A full batch, small transport limit or allocation failure leaves
+    /// this message to the ordinary send path.
+    fn append(self: *HeartbeatBatch, writer: *StatefulWriter, prefix: GuidPrefix, loc: Locator, bytes: []const u8, header_len: usize) bool {
+        if (writer.transport.ctx != self.transport.ctx or writer.transport.vtable != self.transport.vtable) return false;
+        if ((loc != .udp_v4 and loc != .udp_v6) or loc.isMulticast()) return false;
+        const key = Key{ .prefix = prefix, .loc = loc };
+        const limit = @min(max_bytes, writer.transport.maxMessage(&loc) orelse std.math.maxInt(usize));
+        if (bytes.len > limit) return false;
+        if (self.packets.getPtr(key)) |packet| {
+            // Only reuse an identical header and INFO_DST.
+            if (!std.mem.eql(u8, packet.bytes[0..header_len], bytes[0..header_len])) return false;
+            const tail = bytes[header_len..];
+            if (packet.len + tail.len > limit) return false;
+            @memcpy(packet.bytes[packet.len..][0..tail.len], tail);
+            packet.len += tail.len;
+        } else {
+            if (self.packets.count() >= max_routes) return false;
+            const entry = self.packets.getOrPut(self.alloc, key) catch return false;
+            @memcpy(entry.value_ptr.bytes[0..bytes.len], bytes);
+            entry.value_ptr.len = bytes.len;
+        }
+        return true;
+    }
+
+    pub fn flush(self: *HeartbeatBatch) void {
+        for (self.packets.keys(), self.packets.values()) |*key, *packet| {
+            _ = sendHeartbeatIovecs(self.transport, &.{key.loc}, &.{.{ .base = &packet.bytes, .len = packet.len }});
+        }
+        self.packets.clearRetainingCapacity();
+    }
+};
+
 // ── StatelessWriter ───────────────────────────────────────────────────────────
 
 /// Sends a DATA carrying `ref` to `loc`, and takes the reference back
@@ -774,15 +826,15 @@ pub const StatefulWriter = struct {
     replay_on_match: bool,
     /// Set by `stopHeartbeat`: nothing arms the periodic HEARTBEAT after.
     hb_stopping: std.atomic.Value(bool),
-    /// With a runtime (`attachRuntime`), the periodic HEARTBEAT is a timer
-    /// firing in a writer-local context instead of a thread
-    /// (docs/design/concurrency/runtime.md#thread-mapping). `hb_armed` is
-    /// guarded by `mu`; the rest is set once, before any reader matches.
+    /// Combined discovery supplies a shared periodic timer. Other writers
+    /// use hb_timer in their own context. Both modes use hb_ctx for resume.
+    /// mu guards hb_armed and shared_heartbeat.
     runtime: ?*runtime_mod.Runtime = null,
     hb_ctx: runtime_mod.Context = undefined,
     hb_timer: runtime_mod.Timer = undefined,
     hb_latch: CloseLatch = .{},
     hb_armed: bool = false,
+    shared_heartbeat: bool = false,
     /// With a runtime whose transport reports writability: a proxy whose
     /// send would block is held (ReaderProxy.unsent_from_sn) rather than
     /// losing the data, and `resume_timer` sends it what it was not sent
@@ -944,10 +996,20 @@ pub const StatefulWriter = struct {
         self.resume_held = self.transport.canNotifyWritable();
     }
 
+    /// Combined discovery drives these writers together. The resume timer
+    /// remains writer-local. Switch before discovery starts matching peers.
+    pub fn useSharedHeartbeat(self: *Self) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.shared_heartbeat = true;
+        if (self.hb_armed) self.runtime.?.cancelTimer(&self.hb_timer);
+        self.hb_armed = false;
+    }
+
     /// Arms the heartbeat timer if a reliable reader is matched and it is not
     /// armed already. Caller holds `mu`.
     fn armHeartbeatLocked(self: *Self, now_ns: i64) void {
-        if (self.hb_armed or self.hb_stopping.load(.acquire)) return;
+        if (self.shared_heartbeat or self.hb_armed or self.hb_stopping.load(.acquire)) return;
         if (!self.hasReliableProxyLocked()) return;
         self.hb_armed = self.runtime.?.armTimer(&self.hb_timer, now_ns + HB_INTERVAL_NS);
     }
@@ -2756,15 +2818,19 @@ pub const StatefulWriter = struct {
     /// Uses per-proxy start_sn as the floor for first_sn so VOLATILE readers
     /// do not see or NACK data written before they matched.
     pub fn sendHeartbeat(self: *Self, final: bool, liveliness: bool) void {
-        self.sendHeartbeats(final, liveliness);
+        self.sendHeartbeats(final, liveliness, null);
     }
 
     fn sendPeriodicHeartbeat(self: *Self) void {
-        self.sendHeartbeats(null, false);
+        self.sendHeartbeats(null, false, null);
+    }
+
+    pub fn collectPeriodicHeartbeats(self: *Self, batch: *HeartbeatBatch) void {
+        self.sendHeartbeats(null, false, batch);
     }
 
     /// Only timer ticks (null) may choose Final independently for each reader.
-    fn sendHeartbeats(self: *Self, explicit_final: ?bool, liveliness: bool) void {
+    fn sendHeartbeats(self: *Self, explicit_final: ?bool, liveliness: bool, batch: ?*HeartbeatBatch) void {
         self.mu.lock();
         defer self.mu.unlock();
         self.hb_count += 1;
@@ -2834,6 +2900,7 @@ pub const StatefulWriter = struct {
             if (last_sn > 0 and first_sn > last_sn + 1) continue;
             var b = MessageBuilder.init(&scratch, self.guid.prefix);
             b.addInfoDst(rp.guid.prefix);
+            const header_len = b.totalLen();
             // When KEEP_LAST eviction has moved the cache floor above the reader's
             // start_sn, send an explicit GAP so the reader permanently retires the
             // missing SNs instead of accumulating unbounded pending-SN state that
@@ -2871,7 +2938,15 @@ pub const StatefulWriter = struct {
                 .count = self.hb_count,
                 .flags = if (final) 2 else 0,
             } });
-            const sent = if (b.checkedIovecs()) |ios| sendHeartbeatIovecs(self.transport, locs, ios) else |_| true;
+            const ios = b.checkedIovecs() catch continue;
+            if (final and batch != null and ios.len == 1) {
+                for (locs) |*loc| {
+                    if (!batch.?.append(self, rp.guid.prefix, loc.*, ios[0].base[0..ios[0].len], header_len))
+                        _ = sendHeartbeatIovecs(self.transport, loc[0..1], ios);
+                }
+                continue;
+            }
+            const sent = sendHeartbeatIovecs(self.transport, locs, ios);
             // Only a non-final heartbeat solicits a positive acknowledgment.
             if (!liveliness and !final) {
                 rp.unasked_bytes = 0;
@@ -4321,6 +4396,95 @@ fn ackThrough(w: *StatefulWriter, reader: Guid, sn: SequenceNumber, count: i32) 
 /// As ackThrough, final: the reader lacks nothing, and asks for no HEARTBEAT.
 fn finalAckThrough(w: *StatefulWriter, reader: Guid, sn: SequenceNumber, count: i32) void {
     w.handleAckNack(reader, sn, .{ .base = sn + 1, .num_bits = 0, .bitmap = std.mem.zeroes([8]u32) }, count, true);
+}
+
+test "periodic final heartbeats share only the same UDP destination and retain GAPs and sequence ranges" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    var batch = HeartbeatBatch{ .alloc = testing.allocator, .transport = cap.transport() };
+    defer batch.deinit();
+    const ids = guid_mod.EntityIds;
+    const publications = ids.sedp_builtin_publications_writer;
+    const sub = ids.sedp_builtin_subscriptions_writer;
+    const src = makeGuid(1, 0xc2).prefix;
+    const first = try StatefulWriter.init(testing.allocator, .{ .prefix = src, .entity_id = publications }, cap.transport(), .keep_last, 1, ids.sedp_builtin_publications_reader, 1024, true);
+    defer first.deinit();
+    const second = try StatefulWriter.init(testing.allocator, .{ .prefix = src, .entity_id = sub }, cap.transport(), .keep_last, 1, ids.sedp_builtin_subscriptions_reader, 1024, true);
+    defer second.deinit();
+    const loc = Locator.udp4(.{ 10, 0, 0, 2 }, 7410);
+    const other = Locator.udp4(.{ 10, 0, 0, 2 }, 7412);
+    const remote = makeGuid(2, 0xc7).prefix;
+    const a = Guid{ .prefix = remote, .entity_id = first.reader_entity_id };
+    const b = Guid{ .prefix = remote, .entity_id = second.reader_entity_id };
+    for ([_]*StatefulWriter{ first, second }, [_]Guid{ a, b }) |w, reader| {
+        w.final_when_idle = true;
+        try w.addMatchedReader(try ReaderProxy.init(testing.allocator, reader, &.{loc}, &.{}, false, true));
+    }
+    _ = try first.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "old");
+    _ = try first.write(.alive, ZERO_TS, NIL_IH, NIL_KH, "new");
+    finalAckThrough(first, a, 2, 1);
+    finalAckThrough(second, b, 0, 1);
+    // A second prefix at the same address needs its own INFO_DST.
+    const c = makeGuid(3, 0xc7);
+    try first.addMatchedReader(try ReaderProxy.init(testing.allocator, c, &.{loc}, &.{}, false, true));
+    ackThrough(first, c, 2, 1);
+    // Same prefix, different UDP address.
+    const d = Guid{ .prefix = remote, .entity_id = ids.p2p_builtin_participant_message_reader };
+    try second.addMatchedReader(try ReaderProxy.init(testing.allocator, d, &.{other}, &.{}, false, true));
+    finalAckThrough(second, d, 0, 1);
+    const before = cap.sends.items.len;
+    first.collectPeriodicHeartbeats(&batch);
+    second.collectPeriodicHeartbeats(&batch);
+    try testing.expectEqual(before, cap.sends.items.len);
+    batch.flush();
+    try testing.expectEqual(before + 3, cap.sends.items.len);
+    var found = false;
+    for (cap.sends.items[before..]) |packet| {
+        if (!packet.loc.eql(loc)) continue;
+        var it = try msg.parser.MessageIterator.init(packet.bytes);
+        var params: [16]msg.submessage.InlineQosParam = undefined;
+        const dst = (try it.next(&params)).?.info_dst;
+        if (!dst.guid_prefix.eql(remote)) continue;
+        found = true;
+        try testing.expect((try it.next(&params)).?.gap.writer_entity_id.eql(publications));
+        const hb = (try it.next(&params)).?.heartbeat;
+        try testing.expect(hb.isFinal() and hb.writer_entity_id.eql(publications) and hb.reader_entity_id.eql(a.entity_id));
+        try testing.expectEqual(2, hb.first_sn);
+        try testing.expectEqual(2, hb.last_sn);
+        try testing.expectEqual(first.hb_count, hb.count);
+        const empty = (try it.next(&params)).?.heartbeat;
+        try testing.expect(empty.isFinal() and empty.writer_entity_id.eql(sub) and empty.reader_entity_id.eql(b.entity_id));
+        try testing.expectEqual(0, empty.last_sn);
+        try testing.expectEqual(second.hb_count, empty.count);
+        try testing.expect(try it.next(&params) == null);
+    }
+    try testing.expect(found);
+
+    // Each message fits separately but adding the second heartbeat would
+    // exceed the transport's bound. The batch starts empty each tick.
+    cap.udp_max = 100;
+    first.collectPeriodicHeartbeats(&batch);
+    second.collectPeriodicHeartbeats(&batch);
+    batch.flush();
+    try testing.expectEqual(before + 7, cap.sends.items.len);
+}
+
+test "a failed heartbeat batch allocation falls back to a standalone final heartbeat" {
+    var cap: Capture = .{ .alloc = testing.allocator };
+    defer cap.deinit();
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var batch = HeartbeatBatch{ .alloc = failing.allocator(), .transport = cap.transport() };
+    defer batch.deinit();
+    const w = try StatefulWriter.init(testing.allocator, makeGuid(1, 0xc2), cap.transport(), .keep_last, 1, guid_mod.EntityIds.unknown, 1024, true);
+    defer w.deinit();
+    w.final_when_idle = true;
+    const reader = makeGuid(2, 0xc7);
+    const loc = Locator.udp4(.{ 10, 0, 0, 2 }, 7410);
+    try w.addMatchedReader(try ReaderProxy.init(testing.allocator, reader, &.{loc}, &.{}, false, true));
+    finalAckThrough(w, reader, 0, 1);
+    w.collectPeriodicHeartbeats(&batch);
+    try testing.expectEqual(1, cap.countTo(loc).final_heartbeats);
+    try testing.expectEqual(0, batch.packets.count());
 }
 
 test "StatefulWriter: only opted-in periodic heartbeats are final for individually ready and caught-up readers" {
