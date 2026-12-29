@@ -459,20 +459,17 @@ pub const ReaderProxy = struct {
     /// Last accepted NACK_FRAG count for stale-submessage suppression (§8.3.8.12).
     /// Null until the first NACK_FRAG from this reader is accepted.
     last_nack_frag_count: ?i32,
-    /// Hold live DATA while a reliable reader has history to replay. While
-    /// that history remains, only a non-final ACKNACK covering the floor
-    /// releases the hold, giving RTI Connext time to flush its durability
-    /// buffer. Evicting the entire history also releases it (see
-    /// writeReserved and the ACKNACK handler).
-    /// A BEST_EFFORT proxy has it set only while
-    /// its history replay is going out (see replayHistoryToProxyUnlocked).
+    /// Hold live DATA until the reader acknowledges or the cache evicts
+    /// its history. Most readers must acknowledge with Final clear to give
+    /// RTI Connext time to flush its durability buffer.
+    /// A BEST_EFFORT proxy holds live DATA only while sending the replay.
     suppress_live_data: bool,
-    /// Last SN of the history this proxy was matched with (lastSentSnLocked at
-    /// match time), when created with suppress_live_data.  Threshold for
-    /// clearing suppress_live_data: the reader's cumulative ack must reach this
-    /// SN on a non-final NACK before live data is unblocked.  A coherent set
-    /// still open at match time is not history: it lies above this floor.
+    /// Last SN of the history at match time. A coherent set still open
+    /// then lies above this floor and is excluded from replay.
     history_floor_sn: SequenceNumber,
+    /// Only for zzdds built-in readers. Other peers can still be flushing
+    /// their durability buffers after a final ACKNACK covering the floor.
+    final_ack_completes_replay: bool = false,
     /// Non-zero while a liveness probe is active for this reader proxy.
     /// Monotonic deadline (ns): if no ACKNACK arrives before this time, the
     /// heartbeat thread fires the probe-result callback (checkProbeDeadlines).
@@ -1641,6 +1638,7 @@ pub const StatefulWriter = struct {
                 if (!rp.reliable) self.retireFromAckWaitsLocked(rp);
                 rp.expects_inline_qos = proxy.expects_inline_qos;
                 rp.wants_replay = proxy.wants_replay;
+                rp.final_ack_completes_replay = proxy.final_ack_completes_replay;
                 rp.is_local = proxy.is_local;
                 // Locators may have changed on this refresh, and — separately
                 // — a reconnect may have happened since the last periodic
@@ -2971,17 +2969,14 @@ pub const StatefulWriter = struct {
                     }
                 }
             }
-            // Clear suppress_live_data when either:
-            // (a) The reader sends a NON-FINAL NACK with cumAck >= history floor:
-            //     RTI is actively requesting live samples, meaning its DataReader
-            //     has finished flushing history.  A FINAL NACK must NOT clear
-            //     the flag because RTI may still be flushing internally then.
-            // (b) KEEP_LAST eviction has moved the entire cache past the floor:
-            //     there is no history left to protect, so suppressing live data
-            //     serves no purpose and would produce malformed capped HBs.
+            // A final ACKNACK from Connext can precede its durability
+            // buffer flush. Only zzdds built-in readers opt into releasing
+            // the hold on a final ACKNACK. Eviction still releases it for
+            // everyone once no history remains to protect.
             if (rp.suppress_live_data) {
                 const evicted_past_floor = self.cache.minSn() > rp.history_floor_sn;
-                if (evicted_past_floor or (!is_final and highest_sn >= rp.history_floor_sn)) {
+                const replay_acked = highest_sn >= rp.history_floor_sn and (!is_final or rp.final_ack_completes_replay);
+                if (evicted_past_floor or replay_acked) {
                     rp.suppress_live_data = false;
                 }
             }
