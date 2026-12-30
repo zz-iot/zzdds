@@ -49,7 +49,7 @@ bug found" below for why that distinction mattered in practice.
 `zzdds.process_config.configureFromFile` for `zig/participant-config`)
 before the factory is created, then creates the participant the plain way.
 Every port's README points this at
-`zzdds-examples/config/tcp-non-discovery.toml` — a real, concrete,
+`examples/config/tcp-non-discovery.toml` — a real, concrete,
 demoable feature (user-data traffic moves to TCP while discovery stays on
 UDP), not just a knob for its own sake.
 

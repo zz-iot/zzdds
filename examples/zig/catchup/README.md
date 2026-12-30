@@ -44,6 +44,5 @@ correctly.` Both exit 0.
 
 ## Prerequisites
 
-Same as `zig/hello_world`: Zig 0.17.1, a local `zzdds` checkout built (any
-binding flags are fine — this example only needs the native Zig API) as a
-sibling of `zzdds-examples` (`../../../zzdds`).
+Use Zig 0.17.1 in this directory. The [manifest](build.zig.zon) uses
+the enclosing zzdds source tree at `../../..` directly.

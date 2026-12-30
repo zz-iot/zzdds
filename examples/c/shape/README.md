@@ -49,4 +49,4 @@ then one line per received sample.
 
 Same mechanism as `c/custom-allocator`: `zzdds_process_configure_from_file(path, NULL)`,
 called before `zzdds_DomainParticipantFactory_create()`. See the design doc above and
-`zzdds-examples/config/` for the example scenario files.
+`examples/config/` for the example scenario files.
