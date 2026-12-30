@@ -598,15 +598,17 @@ pub const SpdpEndpoints = struct {
         new_writer.sendAll();
 
         // Without peer discovery there is no one to announce to.
-        if (self.runtime) |rt| if (local.peer_discovery) {
+        if (local.peer_discovery) {
             self.mu.lock();
             defer self.mu.unlock();
-            self.last_announce_ns = rt.clock.nowNs();
-            self.last_regular_announce_ns = self.last_announce_ns;
             self.startup_burst_remaining = self.initial_burst_extra_count;
-            self.jitter_state = seedJitter(local.guid.prefix.bytes, self.last_announce_ns);
-            if (!self.timers_stopping) _ = rt.armTimer(&self.announce_timer, self.nextAnnounceNs(self.last_announce_ns));
-        };
+            if (self.runtime) |rt| {
+                self.last_announce_ns = rt.clock.nowNs();
+                self.last_regular_announce_ns = self.last_announce_ns;
+                self.jitter_state = seedJitter(local.guid.prefix.bytes, self.last_announce_ns);
+                if (!self.timers_stopping) _ = rt.armTimer(&self.announce_timer, self.nextAnnounceNs(self.last_announce_ns));
+            }
+        }
     }
 
     /// A copy of the SPDP payload this participant announces now, exactly
@@ -899,6 +901,34 @@ pub const SpdpEndpoints = struct {
         var builtins_changed = false;
         // A known participant announcing different USER_DATA.
         var user_data_changed = false;
+        // Late-joiner unicast reply: once our own initial startup burst has
+        // finished (`startup_burst_remaining == 0`), an incoming SPDP from an
+        // unknown peer means a late joiner just arrived while our next periodic
+        // announcement may be up to `announcement_period_ms` away. Reply once
+        // directly to its metatraffic unicast locators *before* firing
+        // `on_participant_discovered_sedp` so the joiner installs our SEDP
+        // writer proxies before our SEDP replay arrives (eliminating both the
+        // fast-announce wait and the 1 s SEDP heartbeat retry). Sent with no
+        // locks held to avoid re-entrancy deadlocks on synchronous transports;
+        // skipped while `startup_burst_remaining > 0` so simultaneous cold
+        // starts rely on their multicast burst without an N^2 unicast storm.
+        {
+            self.mu.lock();
+            const within_cap = self.max_remote_participants == 0 or
+                self.known.count() < self.max_remote_participants;
+            const reply_writer = if (within_cap and
+                self.startup_burst_remaining == 0 and
+                !self.known.contains(guid_prefix))
+                self.writer
+            else
+                null;
+            self.mu.unlock();
+            if (reply_writer) |w| {
+                for (kp.data.metatraffic_unicast_locators) |loc| {
+                    w.sendToLocator(loc);
+                }
+            }
+        }
         {
             self.lifecycle_mu.lock();
             defer self.lifecycle_mu.unlock();
@@ -2103,4 +2133,153 @@ test "SPDP startup burst schedules jittered intervals, resends same SN, and disa
     const due = spdp.nextAnnounceNs(near_regular);
     spdp.mu.unlock();
     try std.testing.expectEqual(t0 + 3_000 * std.time.ns_per_ms, due);
+}
+
+test "SPDP incumbent replies immediately via unicast before SEDP; cold-start burst suppresses reply" {
+    const alloc = std.testing.allocator;
+    const mock = @import("../transport/mock.zig");
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+
+    const loc_inc = Locator.udp4(.{ 127, 0, 0, 1 }, 7410);
+    const loc_join = Locator.udp4(.{ 127, 0, 0, 1 }, 7412);
+    const mt_inc = try mock.MockTransport.init(alloc, net, &.{loc_inc});
+    defer mt_inc.deinit();
+    const mt_join = try mock.MockTransport.init(alloc, net, &.{loc_join});
+    defer mt_join.deinit();
+
+    const inc = try SpdpEndpoints.init(alloc, mt_inc.transport(), 0, 3_000);
+    defer inc.deinit();
+    const joiner = try SpdpEndpoints.init(alloc, mt_join.transport(), 0, 3_000);
+    defer joiner.deinit();
+
+    const Ctx = struct {
+        reply_queued_before_sedp: bool = false,
+        sedp_called: bool = false,
+        joiner_discovered: bool = false,
+        mt_join: *mock.MockTransport = undefined,
+
+        fn onIncSedp(ctx: *anyopaque, _: *const ParticipantData) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.sedp_called = true;
+            c.reply_queued_before_sedp = c.mt_join.queueLen() > 0;
+        }
+        fn onJoinDisc(ctx: *anyopaque, _: *const ParticipantData) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.joiner_discovered = true;
+        }
+        fn noopLost(_: *anyopaque, _: GuidPrefix) void {}
+        fn noopLostDcps(_: *anyopaque, _: Guid) void {}
+    };
+
+    const inc_guid = Guid{ .prefix = .{ .bytes = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1 } }, .entity_id = EntityIds.participant };
+    const join_guid = Guid{ .prefix = .{ .bytes = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 2 } }, .entity_id = EntityIds.participant };
+
+    var test_ctx = Ctx{ .mt_join = mt_join };
+    inc.setSedp(&test_ctx, Ctx.onIncSedp, Ctx.noopLost);
+
+    const noop_wlp = struct {
+        fn f(_: *anyopaque, _: GuidPrefix, _: u8) void {}
+    }.f;
+    const noop_cbs = Callbacks{
+        .ctx = &test_ctx,
+        .on_participant_discovered = struct {
+            fn f(_: *anyopaque, _: *const ParticipantData) void {}
+        }.f,
+        .on_participant_lost = Ctx.noopLostDcps,
+        .on_writer_discovered = struct {
+            fn f(_: *anyopaque, _: *const iface.WriterData) void {}
+        }.f,
+        .on_writer_lost = Ctx.noopLostDcps,
+        .on_reader_discovered = struct {
+            fn f(_: *anyopaque, _: *const iface.ReaderData) void {}
+        }.f,
+        .on_reader_lost = Ctx.noopLostDcps,
+        .on_wlp_alive = noop_wlp,
+    };
+    const join_cbs = Callbacks{
+        .ctx = &test_ctx,
+        .on_participant_discovered = Ctx.onJoinDisc,
+        .on_participant_lost = Ctx.noopLostDcps,
+        .on_writer_discovered = noop_cbs.on_writer_discovered,
+        .on_writer_lost = Ctx.noopLostDcps,
+        .on_reader_discovered = noop_cbs.on_reader_discovered,
+        .on_reader_lost = Ctx.noopLostDcps,
+        .on_wlp_alive = noop_wlp,
+    };
+
+    const inc_ann = ParticipantAnnouncement{
+        .guid = inc_guid,
+        .domain_id = 0,
+        .name = "",
+        .metatraffic_unicast_locators = &.{loc_inc},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{loc_inc},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+    };
+    try inc.start(&inc_ann, &noop_cbs);
+    defer inc.stop();
+    net.deliverAll();
+    inc.mu.lock();
+    inc.startup_burst_remaining = 0;
+    inc.mu.unlock();
+
+    // Feed a late joiner's SPDP payload directly into the incumbent:
+    // incumbent must queue a unicast SPDP reply to `loc_join` BEFORE `onIncSedp`.
+    const join_ann = ParticipantAnnouncement{
+        .guid = join_guid,
+        .domain_id = 0,
+        .name = "",
+        .metatraffic_unicast_locators = &.{loc_join},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{loc_join},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+    };
+    try joiner.start(&join_ann, &join_cbs);
+    defer joiner.stop();
+    const join_payload = (try joiner.copyLocalSample(alloc)).?;
+    defer alloc.free(join_payload);
+    mt_join.deliver();
+    inc.processSpdpPayload(join_guid.prefix, 1, join_payload, .{ .bytes = .{ 0x00, 0x00 } });
+
+    try std.testing.expect(test_ctx.sedp_called);
+    try std.testing.expect(test_ctx.reply_queued_before_sedp);
+    try std.testing.expectEqual(@as(usize, 1), mt_join.queueLen());
+
+    // Cold-start case: when startup_burst_remaining > 0, no immediate unicast
+    // reply is sent when a new peer arrives (multicast burst handles it).
+    const loc_cold = Locator.udp4(.{ 127, 0, 0, 1 }, 7414);
+    const mt_cold = try mock.MockTransport.init(alloc, net, &.{loc_cold});
+    defer mt_cold.deinit();
+    const cold = try SpdpEndpoints.init(alloc, mt_cold.transport(), 0, 3_000);
+    defer cold.deinit();
+    const cold_guid = Guid{ .prefix = .{ .bytes = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 3 } }, .entity_id = EntityIds.participant };
+
+    inc.mu.lock();
+    inc.startup_burst_remaining = 2;
+    inc.mu.unlock();
+
+    const cold_ann = ParticipantAnnouncement{
+        .guid = cold_guid,
+        .domain_id = 0,
+        .name = "",
+        .metatraffic_unicast_locators = &.{loc_cold},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{loc_cold},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+    };
+    try cold.start(&cold_ann, &noop_cbs);
+    defer cold.stop();
+    const cold_payload = (try cold.copyLocalSample(alloc)).?;
+    defer alloc.free(cold_payload);
+    mt_cold.deliver();
+    inc.processSpdpPayload(cold_guid.prefix, 1, cold_payload, .{ .bytes = .{ 0x00, 0x00 } });
+
+    try std.testing.expectEqual(@as(usize, 0), mt_cold.queueLen());
 }
