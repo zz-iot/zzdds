@@ -2038,6 +2038,26 @@ pub fn build(b: *std.Build) void {
         b.getInstallStep().dependOn(&install_zidl_cli.step);
         b.getInstallStep().dependOn(&install_zidl_cdr_py.step);
 
+        // Built-in types (XTypes 1.3 §7.6.5): zzdds.builtin_types and its
+        // typed wrappers, zzdds.builtin_types_zzdds.
+        var install_builtin_py: ?*std.Build.Step = null;
+        if (builtin_types) {
+            const gen_builtin_py = b.addRunArtifact(zidl_exe);
+            gen_builtin_py.addArgs(&.{ "-b", "python", "--plugin", "zzdds", "--plugin-path" });
+            gen_builtin_py.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+            gen_builtin_py.addArg("-o");
+            const gen_builtin_py_dir = gen_builtin_py.addOutputDirectoryArg("zzdds-builtin-python");
+            gen_builtin_py.addFileArg(b.path("idl/builtin_types.idl"));
+            gen_only_step.dependOn(&gen_builtin_py.step);
+            const step = b.step("install-python-builtin-types", "Install the Python built-in types modules");
+            for ([_][]const u8{ "builtin_types.py", "builtin_types_zzdds.py" }) |f| {
+                const install = b.addInstallFileWithDir(gen_builtin_py_dir.path(b, f), .{ .custom = "python/zzdds" }, f);
+                b.getInstallStep().dependOn(&install.step);
+                step.dependOn(&install.step);
+            }
+            install_builtin_py = step;
+        }
+
         const maybe_python = b.findProgram(.{ .names = &.{ "python3", "python" } });
         const py_include = if (maybe_python) |py_path| findPythonIncludeDir(b, py_path) else null;
         const py_win_lib: ?[]const u8 = if (target.result.os.tag == .windows and maybe_python != null)
@@ -2155,6 +2175,19 @@ pub fn build(b: *std.Build) void {
                 run_py_smoke.step.dependOn(&install_zidl_cdr_py.step);
                 run_py_smoke.step.dependOn(&install_zzdds_py_ext.step);
                 binding_smoke_step.dependOn(&run_py_smoke.step);
+
+                if (install_builtin_py) |install| {
+                    const run_py_builtin = b.addRunArtifact(py_launcher);
+                    run_py_builtin.addDirectoryArg2(py_lib_dir, .{ .make_absolute = true });
+                    run_py_builtin.addArgs(&.{ maybe_python.?, "-B" });
+                    run_py_builtin.addFileArg(b.path("test/bindings/smoke/python_builtin_types.py"));
+                    run_py_builtin.addDirectoryArg2(py_install_dir, .{ .make_absolute = true });
+                    run_py_builtin.step.dependOn(zzdds_lib_install_step.?);
+                    for ([_]*std.Build.Step{ &install_dcps_py.step, &install_ext_py.step, &install_init_py.step, &install_rt_py.step, &install_zidl_cdr_py.step, &install_zzdds_py_ext.step, install }) |dep| {
+                        run_py_builtin.step.dependOn(dep);
+                    }
+                    binding_smoke_step.dependOn(&run_py_builtin.step);
+                }
 
                 const py_smoke_step = b.step("test-python-smoke", "Run end-to-end Python binding smoke test");
                 py_smoke_step.dependOn(&run_py_smoke.step);
