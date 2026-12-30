@@ -372,6 +372,14 @@ test "typesupport C ABI: registration allocation failure frees each adapter and 
         for ([_]usize{ 0, 1, 2 }) |fail_index| {
             var fx = try Fixture.init(testing.allocator);
             defer fx.deinit();
+            // Fill the registry, which holds the built-in types already, so
+            // that the next registration grows the map.
+            var filler: [16]u8 = undefined;
+            var n: usize = 0;
+            while (fx.impl().type_support_registry.available > 0) : (n += 1) {
+                const name = try std.fmt.bufPrintSentinel(&filler, "Filler{d}", .{n}, 0);
+                try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, name, stubProcessSample, 0, null));
+            }
             var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
             fx.impl().alloc = failing.allocator();
             const Cleanup = struct {
@@ -388,7 +396,7 @@ test "typesupport C ABI: registration allocation failure frees each adapter and 
                 c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "FailedRegistration", stubProcessSample, 0, null);
             fx.impl().alloc = testing.allocator;
             try testing.expectEqual(@as(c_int, -1), result);
-            try testing.expectEqual(@as(u32, 0), fx.impl().type_support_registry.count());
+            try testing.expect(fx.impl().type_support_registry.get("FailedRegistration") == null);
             try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
             try testing.expectEqual(@as(usize, 0), cleanup.calls);
         }

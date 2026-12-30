@@ -235,7 +235,7 @@ test "participant pin drops only at teardown and registration OOM transfers no o
             try testing.expectEqual(before + 1, a.generation.refs.load(.acquire));
         } else |err| {
             try testing.expectEqual(error.OutOfMemory, err);
-            try testing.expectEqual(@as(u32, 0), side.impl().type_support_registry.count());
+            try testing.expect(side.impl().type_support_registry.get(a.name()) == null);
             try testing.expectEqual(before, a.generation.refs.load(.acquire));
         }
         side.deinit();

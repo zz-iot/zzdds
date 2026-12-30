@@ -1,0 +1,30 @@
+// The DDS built-in types (DDS-XTypes 1.3 §7.6.5, Annex E): registered with
+// every DomainParticipant when it is enabled, under their fully qualified
+// names DDS::String, DDS::KeyedString, DDS::Bytes and DDS::KeyedBytes.
+// The leading underscore of _String escapes the IDL keyword; it is not part
+// of the name.
+module DDS {
+    typedef sequence<octet> ByteSeq;
+
+    @extensibility(APPENDABLE)
+    struct _String {
+        string value;
+    };
+
+    @extensibility(APPENDABLE)
+    struct KeyedString {
+        @key string key;
+        string value;
+    };
+
+    @extensibility(APPENDABLE)
+    struct Bytes {
+        ByteSeq value;
+    };
+
+    @extensibility(APPENDABLE)
+    struct KeyedBytes {
+        @key string key;
+        ByteSeq value;
+    };
+};

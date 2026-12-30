@@ -125,6 +125,11 @@ pub const typesupport = if (@import("build_options").typesupport_library) @impor
 /// and DDS QoS conversion (reused by resource authoring, zzest, and future
 /// OMG DDS-XML/JSON importers).
 pub const qos_profiles = @import("resources/qos_profiles.zig");
+/// The DDS-XTypes built-in types (§7.6.5): `DDS.String`, `DDS.KeyedString`,
+/// `DDS.Bytes` and `DDS.KeyedBytes`, with their typed DataWriters and
+/// DataReaders. Every participant registers them as it is created. Empty
+/// with -Dbuiltin-types=false.
+pub const builtin_types = if (@import("build_options").builtin_types) @import("zzdds_builtin_generated") else struct {};
 /// Opt-in experimental owned resource plans and native entity construction.
 pub const resources = if (@import("build_options").resource_construction) @import("resources/root.zig") else struct {};
 

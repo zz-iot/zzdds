@@ -49,6 +49,7 @@ from it.
 | `-Dwire-trace` | false | `Tracer` is zero-size; all trace calls are dead-code eliminated. When true, each participant's `[trace]` config chooses what is traced and where (see Wire Trace) |
 | `-Dxtypes` | true | The group flag over DDS-XTypes. When false: leave `DataRepresentationQosPolicy` and `TypeConsistencyEnforcementQosPolicy` out of the QoS structs (endpoints use XCDR1), register no type metadata, send and read neither `PID_TYPE_INFORMATION` nor `PID_TYPE_CONSISTENCY`, run no TypeLookup service, and match endpoints on type names. Implies `-Dtype-lookup=false`. |
 | `-Dtype-lookup` | `-Dxtypes` | When false: leave out the TypeLookup server and client (XTypes 1.3 §7.6.3.3); endpoints whose type identifiers differ match on their type names. When true, each participant's `[xtypes]` config can still turn the service off. True with `-Dxtypes=false` is a build error. |
+| `-Dbuiltin-types` | true | When false: leave out the built-in types (XTypes 1.3 §7.6.5): `DDS::String`, `DDS::KeyedString`, `DDS::Bytes` and `DDS::KeyedBytes` are not registered, and libzzdds ships no `builtin_types.h`. |
 | `-Dcontent-subscription-profile` | true | When false: disable the ContentFilteredTopic/QueryCondition SQL parser and evaluator (DDS v1.4 Annex A). MultiTopic is not implemented. |
 
 Usage in source: `const opts = @import("build_options"); if (opts.wire_trace) { ... }`
