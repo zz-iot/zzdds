@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zidl = .{
-            .url = "https://github.com/zz-iot/zidl/archive/refs/tags/v0.6.10-zig.0.17.1.tar.gz",
-            .hash = "zidl-0.6.10-zig.0.17.1-H6NwLqVOVgCE3QTC5Fi9oEESrKejqcH-xzjwEjpdF3bZ",
+            .url = "https://github.com/zz-iot/zidl/archive/refs/tags/v0.6.11-zig.0.17.1.tar.gz",
+            .hash = "zidl-0.6.11-zig.0.17.1-H6NwLoJXVgB-J7ctdxDlC01idgBRBhXH6c0YCynICXTD",
         },
     },
     .paths = .{
