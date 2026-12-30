@@ -207,8 +207,8 @@ pub const UnmatchedCache = struct {
         };
         self.appendSampleLocked(w, .{
             .change = done.entry.change(writer, done.sn, assembled),
-            // Without PID_KEY_HASH, the change says so, and the DCPS reader
-            // hashes it (CacheChange.key_hash_absent), as after the match.
+            // Without PID_KEY_HASH, the change says so, and the sample
+            // processor hashes it (CacheChange.key_hash_absent), as after the match.
             .has_key_hash = true,
             .target = done.target,
             .expires_ns = done.expires_ns,

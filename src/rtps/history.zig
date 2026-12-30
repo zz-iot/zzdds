@@ -159,9 +159,8 @@ pub const CacheChange = struct {
     /// duration it learned for this writer via SEDP discovery.
     inline_lifespan_ns: ?i64 = null,
     /// Reader side only: reassembled from DATA_FRAGs none of which carried
-    /// PID_KEY_HASH, and not hashed by the reader's sample processor. The
-    /// DCPS reader hashes its payload with its type's key-hash functions,
-    /// as the participant does a DATA's (resolveKeyHash).
+    /// PID_KEY_HASH, and not yet hashed by the reader's sample processor,
+    /// which clears it when it supplies the hash.
     key_hash_absent: bool = false,
 
     /// The change's payload as a handle (borrowed if it has no owner).

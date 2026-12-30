@@ -88,8 +88,8 @@ pub const ReassemblyEntry = struct {
     /// MD5 key hash from PID_KEY_HASH inline QoS: fragment 1's, else that of
     /// the first fragment to arrive, else zero.
     key_hash: [16]u8,
-    /// Whether a fragment carried PID_KEY_HASH: without one, the DCPS
-    /// reader hashes the completed payload (CacheChange.key_hash_absent).
+    /// Whether a fragment carried PID_KEY_HASH: without one, the reader's
+    /// sample processor hashes the completed payload (CacheChange.key_hash_absent).
     has_key_hash: bool,
     /// The inline QoS below only fragment 1 carries (RTPS 2.5 §8.7.6,
     /// §9.6.3). Fragments can arrive in any order, so it is captured

@@ -2495,9 +2495,9 @@ test "StatefulReader DATA_FRAG: a reassembled change keeps fragment 1's status i
     }
 }
 
-test "StatefulReader DATA_FRAG: a reassembled change without PID_KEY_HASH says so, for the DCPS reader to hash" {
+test "StatefulReader DATA_FRAG: a reassembled change without PID_KEY_HASH says so, for the sample processor to hash" {
     // Not a zero hash taken for the writer's, which names another instance:
-    // the DCPS reader hashes its payload (CacheChange.key_hash_absent).
+    // the sample processor hashes its payload (CacheChange.key_hash_absent).
     for ([_]bool{ false, true }) |held_first| {
         for ([_]ChangeKind{ .alive, .not_alive_disposed }) |kind| {
             const got = try reassembleOutOfOrder(.{ .kind = kind, .held_first = held_first, .with_key_hash = false });

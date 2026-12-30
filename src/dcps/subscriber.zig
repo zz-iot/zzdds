@@ -559,12 +559,11 @@ pub const SubscriberImpl = struct {
             dr.cft_ptr = cft;
         }
         // Wire up get_field_fn (and cft_filter, via cft_ptr above) for
-        // QueryCondition/CFT evaluation, and the key-hash functions for a
-        // sample reassembled without PID_KEY_HASH, before the reader can
-        // match (register_matched_notify below): a writer matched first
-        // could replay such a sample. Arm this reader for a later
-        // TypeSupport re-registration to refresh them instead of leaving
-        // them pointing at a freed ctx -- see reader.zig's refreshGetFieldFn.
+        // QueryCondition/CFT evaluation before the reader can match
+        // (register_matched_notify below): a writer matched first could
+        // replay a sample the filter must see. Arm this reader for a later
+        // TypeSupport re-registration to refresh it instead of leaving it
+        // pointing at a freed ctx -- see reader.zig's refreshGetFieldFn.
         // Both the registration and the initial refresh happen in one call
         // (one participant-lock critical section, refresh_fn invoked
         // synchronously) so a concurrent registerTypeSupport() can never
