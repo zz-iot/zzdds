@@ -289,6 +289,16 @@ pub fn main(init: std.process.Init) !void {
     }
     std.debug.print("Session: received {d} samples from peer.\n", .{received});
 
+    // Deleting a reliable writer drops what its readers have not
+    // acknowledged: wait for the peer's acks before the teardown.
+    for ([_]DDS.DataWriter{ out1_dw, out2_dw }) |dw| {
+        const ack_rc = dw.vtable.wait_for_acknowledgments(dw.ptr, &DDS.Duration_t{ .sec = 10, .nanosec = 0 });
+        if (ack_rc != DDS.RETCODE_OK) {
+            std.debug.print("FAIL: wait_for_acknowledgments() returned {d}\n", .{ack_rc});
+            std.process.exit(1);
+        }
+    }
+
     // The core test: tear the whole tree down in one shot instead of
     // deleting out1_dw/out2_dw/in_dr/cft_dr/cft one at a time.
     phase.store(.deleting, .release);

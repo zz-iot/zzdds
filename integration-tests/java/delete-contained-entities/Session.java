@@ -276,6 +276,16 @@ public class Session {
         }
         System.out.println("Session: received " + received + " samples from peer.");
 
+        // Deleting a reliable writer drops what its readers have not
+        // acknowledged: wait for the peer's acks before the teardown.
+        for (Dcps.DDS.DataWriter dw : new Dcps.DDS.DataWriter[] {out1Dw, out2Dw}) {
+            int ackRc = dw.wait_for_acknowledgments(new Dcps.DDS.Duration_t(10, 0));
+            if (ackRc != Dcps.DDS.RETCODE_OK.value) {
+                System.err.println("FAIL: wait_for_acknowledgments() returned " + ackRc);
+                System.exit(1);
+            }
+        }
+
         // The core test: tear the whole tree down in one shot instead of
         // deleting out1Dw/out2Dw/inDr/cftDr/cft one at a time.
         phase.set(PHASE_DELETING);

@@ -291,6 +291,16 @@ int main(int argc, char **argv) {
     }
     std::printf("Session: received %d samples from peer.\n", received);
 
+    // Deleting a reliable writer drops what its readers have not
+    // acknowledged: wait for the peer's acks before the teardown.
+    for (const auto &dw : {out1_dw, out2_dw}) {
+        auto ack_rc = dw->wait_for_acknowledgments(::DDS::Duration_t{10, 0});
+        if (ack_rc != ::DDS::RETCODE_OK) {
+            std::fprintf(stderr, "FAIL: wait_for_acknowledgments() returned %d\n", static_cast<int>(ack_rc));
+            return 1;
+        }
+    }
+
     // The core test: tear the whole tree down in one shot instead of
     // deleting out1_dw/out2_dw/in_dr/cft_dr/cft one at a time.
     phase.store(PHASE_DELETING);

@@ -184,6 +184,14 @@ def main() -> int:
                 received += 1
     print(f"Session: received {received} samples from peer.")
 
+    # Deleting a reliable writer drops what its readers have not
+    # acknowledged: wait for the peer's acks before the teardown.
+    for dw in (out1_dw, out2_dw):
+        ack_rc = dw.wait_for_acknowledgments(DDS.Duration_t(sec=10, nanosec=0))
+        if ack_rc != DDS.RETCODE_OK:
+            print(f"FAIL: wait_for_acknowledgments() returned {ack_rc}", file=sys.stderr)
+            return 1
+
     phase[0] = PHASE_DELETING
     rc1 = dp.delete_contained_entities()
     if rc1 != DDS.RETCODE_OK:
