@@ -397,6 +397,19 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // ── Code generation: idl/builtin_types.idl → the built-in types ──────────
+    //
+    // DDS::String, KeyedString, Bytes and KeyedBytes (DDS-XTypes 1.3 §7.6.5),
+    // with the plugin's typed TypeSupport, DataWriter and DataReader. Each
+    // zzdds module below imports its own copy (addBuiltinTypes): the factory
+    // registers them on each participant it creates.
+    const gen_builtin = b.addRunArtifact(zidl_exe);
+    gen_builtin.addArgs(&.{ "-b", "zig", "--plugin", "zzdds", "--plugin-path" });
+    gen_builtin.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+    gen_builtin.addArg("-o");
+    const gen_builtin_dir = gen_builtin.addOutputDirectoryArg("zzdds-builtin-types");
+    gen_builtin.addFileArg(b.path("idl/builtin_types.idl"));
+
     // ── Code generation: idl/zzdds.idl → generated/zzdds.zig ─────────────────
     //
     // Generates vendor-extension types (DomainParticipantConfig, etc.).
@@ -550,6 +563,7 @@ pub fn build(b: *std.Build) void {
     const xtypes = b.option(bool, "xtypes", "Include partial DDS-XTypes support: DataRepresentationQosPolicy, PID_TYPE_INFORMATION and PID_TYPE_CONSISTENCY in SEDP, matching on types, and the TypeLookup service unless -Dtype-lookup=false (default: true)") orelse true;
     const type_lookup = b.option(bool, "type-lookup", "Include the DDS-XTypes TypeLookup service, server and client, and matching on types it fetches; each participant's config can still turn it off. Requires -Dxtypes (default: the -Dxtypes setting)") orelse xtypes;
     if (type_lookup and !xtypes) @panic("-Dtype-lookup needs -Dxtypes");
+    const builtin_types = b.option(bool, "builtin-types", "Include the DDS-XTypes built-in types DDS::String, DDS::KeyedString, DDS::Bytes and DDS::KeyedBytes, registered with every participant when it is enabled (default: true)") orelse true;
     const content_subscription_profile = b.option(bool, "content-subscription-profile", "Enable Content-Subscription profile parser/evaluator for ContentFilteredTopic and QueryCondition; MultiTopic not implemented (DDS v1.4 Annex A, default: true)") orelse true;
 
     // `build_options_lib` is `build_options` for libzzdds itself, which alone
@@ -568,6 +582,7 @@ pub fn build(b: *std.Build) void {
         opts.addOption(bool, "wire_trace", wire_trace);
         opts.addOption(bool, "xtypes", xtypes);
         opts.addOption(bool, "type_lookup", type_lookup);
+        opts.addOption(bool, "builtin_types", builtin_types);
         opts.addOption(bool, "content_subscription_profile", content_subscription_profile);
         opts.addOption(bool, "debug_allocator", debug_allocator);
         opts.addOption(bool, "debug_allocator_stack_traces", debug_allocator_stack_traces);
@@ -627,6 +642,7 @@ pub fn build(b: *std.Build) void {
     });
     zzdds_mod.addOptions("build_options", build_options);
     generated_dcps_mod.addImport("zzdds_provider", zzdds_mod);
+    if (builtin_types) addBuiltinTypes(b, gen_builtin_dir, zzdds_mod);
     generated_zzdds_mod.addImport("zzdds_provider", zzdds_mod);
     if (typesupport_mod) |ts| {
         zzdds_mod.addImport("zidl_typesupport", ts);
@@ -668,6 +684,7 @@ pub fn build(b: *std.Build) void {
     gen_only_step.dependOn(&gen_dcps.step);
     gen_only_step.dependOn(&gen_zzdds_vendor.step);
     gen_only_step.dependOn(&gen_rtps_disc.step);
+    if (builtin_types) gen_only_step.dependOn(&gen_builtin.step);
 
     // ── C language binding ────────────────────────────────────────────────────
 
@@ -761,6 +778,22 @@ pub fn build(b: *std.Build) void {
         const gen_zzdds_c_lib_dir = gen_zzdds_c_lib.addOutputDirectoryArg("zzdds-c-ext-binding-lib");
         gen_zzdds_c_lib.addFileArg(b.path("idl/zzdds.idl"));
         gen_only_step.dependOn(&gen_zzdds_c_lib.step);
+
+        // The built-in types' C codec and typed API (builtin_types.h,
+        // builtin_types_zzdds.h), compiled into libzzdds below.
+        const gen_builtin_c_dir: ?std.Build.LazyPath = if (builtin_types) blk: {
+            const gen = b.addRunArtifact(zidl_exe);
+            gen.addArgs(&.{ "-b", "c", "--plugin", "zzdds", "--plugin-path" });
+            gen.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+            gen.addArg("-o");
+            const dir = gen.addOutputDirectoryArg("zzdds-builtin-types-c");
+            gen.addFileArg(b.path("idl/builtin_types.idl"));
+            gen_only_step.dependOn(&gen.step);
+            for ([_][]const u8{ "builtin_types.h", "builtin_types_zzdds.h" }) |h| {
+                b.getInstallStep().dependOn(&b.addInstallFileWithDir(dir.path(b, h), .header, h).step);
+            }
+            break :blk dir;
+        } else null;
 
         // Install dcps.h → zig-out/include/
         const install_dcps_h = b.addInstallFileWithDir(
@@ -877,6 +910,7 @@ pub fn build(b: *std.Build) void {
         });
         zzdds_lib.root_module.addOptions("build_options", build_options_lib);
         generated_dcps_mod_lib.addImport("zzdds_provider", zzdds_lib.root_module);
+        if (builtin_types) addBuiltinTypes(b, gen_builtin_dir, zzdds_lib.root_module);
         generated_zzdds_mod_lib.addImport("zzdds_provider", zzdds_lib.root_module);
         zzdds_lib.root_module.link_libc = true;
         // Without this, only Zig's own `export fn` C-ABI surface
@@ -921,6 +955,15 @@ pub fn build(b: *std.Build) void {
         });
         zzdds_lib.root_module.addIncludePath(gen_c_lib_dir);
         zzdds_lib.root_module.addIncludePath(gen_zzdds_c_lib_dir);
+        if (gen_builtin_c_dir) |dir| {
+            for ([_][]const u8{ "builtin_types_cdr.c", "builtin_types_zzdds.c" }) |c| {
+                zzdds_lib.root_module.addCSourceFile(.{ .file = dir.path(b, c), .flags = &.{"-std=c99"} });
+            }
+            // Its headers include dcps.h and zzdds.h as installed.
+            zzdds_lib.root_module.addIncludePath(dir);
+            zzdds_lib.root_module.addIncludePath(gen_c_dir);
+            zzdds_lib.root_module.addIncludePath(gen_zzdds_c_dir);
+        }
         zzdds_lib.root_module.addIncludePath(zidl_dep.path("packages/zidl-cdr/include"));
         zzdds_lib.root_module.addIncludePath(b.path("include"));
         if (cdr_exports_in_library) {
@@ -965,6 +1008,10 @@ pub fn build(b: *std.Build) void {
             const zzdds_def = run_gen_def.addOutputFileArg("zzdds_generated.def");
             run_gen_def.addFileArg(gen_c_lib_dir.path(b, "dcps_cdr.c"));
             run_gen_def.addFileArg(gen_zzdds_c_lib_dir.path(b, "zzdds_cdr.c"));
+            if (gen_builtin_c_dir) |dir| {
+                run_gen_def.addFileArg(dir.path(b, "builtin_types_cdr.c"));
+                run_gen_def.addFileArg(dir.path(b, "builtin_types_zzdds.c"));
+            }
             // zidl-cdr's C API too, as libzzdds.so exports it elsewhere: a
             // consumer (the JNI glue, a C app) allocating what a generated
             // `_free` here frees must use this library's process-wide
@@ -1039,6 +1086,17 @@ pub fn build(b: *std.Build) void {
         c_smoke_mod.linkLibrary(zzdds_lib);
         const c_smoke = b.addExecutable(.{ .name = "zzdds_c_binding_smoke", .root_module = c_smoke_mod });
         binding_smoke_step.dependOn(&addTestRun(b, c_smoke, &dcps_test_domain).step);
+
+        // The built-in types, as libzzdds ships them.
+        if (gen_builtin_c_dir) |dir| {
+            const m = b.createModule(.{ .target = target, .optimize = .Debug, .link_libc = true });
+            m.addCSourceFiles(.{ .files = &.{"test/bindings/smoke/c_builtin_types.c"}, .flags = &.{ "-std=c99", "-Wall" } });
+            m.sanitize_thread = sanitize_thread;
+            for ([_]std.Build.LazyPath{ dir, gen_c_dir, gen_zzdds_c_dir, zidl_dep.path("packages/zidl-cdr/include"), b.path("include") }) |p| m.addIncludePath(p);
+            m.linkLibrary(zzdds_lib);
+            const exe = b.addExecutable(.{ .name = "zzdds_c_builtin_types", .root_module = m });
+            binding_smoke_step.dependOn(&addTestRun(b, exe, &dcps_test_domain).step);
+        }
 
         // Plain-C counterpart to cpp_allocator_smoke.cpp below: proves
         // zzdds_DomainParticipantFactory_create_with_allocator's C-ABI allocator injection
@@ -2621,6 +2679,7 @@ pub fn build(b: *std.Build) void {
         "test/dcps/inconsistent_topic_test.zig",
         "test/dcps/sample_rejected_test.zig",
         "test/dcps/type_support_test.zig",
+        "test/dcps/builtin_types_test.zig",
         "test/dcps/get_field_refresh_test.zig",
         "test/c_abi/typesupport_test.zig",
         "test/c_abi/bootstrap_test.zig",
@@ -2645,6 +2704,7 @@ pub fn build(b: *std.Build) void {
     const resource_test_step = b.step("test-resource-construction", "Test programmatic resource resolution and construction (requires -Dresource-construction=true)");
     for (dcps_test_files) |src| {
         if (!type_lookup and std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) continue;
+        if (!builtin_types and std.mem.eql(u8, src, "test/dcps/builtin_types_test.zig")) continue;
         const t = b.addTest(.{
             .name = std.fs.path.stem(src),
             .root_module = b.createModule(.{
@@ -2994,6 +3054,7 @@ pub fn build(b: *std.Build) void {
     });
     zzdds_mod_llvm_safe.addOptions("build_options", build_options);
     generated_dcps_mod_llvm_safe.addImport("zzdds_provider", zzdds_mod_llvm_safe);
+    if (builtin_types) addBuiltinTypes(b, gen_builtin_dir, zzdds_mod_llvm_safe);
     generated_zzdds_mod_llvm_safe.addImport("zzdds_provider", zzdds_mod_llvm_safe);
     if (resource_authoring_source) |source| zzdds_mod_llvm_safe.addImport("resource_authoring_generated", b.createModule(.{
         .root_source_file = source,
@@ -3193,6 +3254,7 @@ pub fn build(b: *std.Build) void {
 
     for (dcps_test_files) |src| {
         if (!type_lookup and std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) continue;
+        if (!builtin_types and std.mem.eql(u8, src, "test/dcps/builtin_types_test.zig")) continue;
         const t = b.addTest(.{
             .name = std.fs.path.stem(src),
             .use_llvm = true,
@@ -3326,6 +3388,7 @@ pub fn build(b: *std.Build) void {
     });
     zzdds_mod_tsan.addOptions("build_options", build_options);
     generated_dcps_mod_tsan.addImport("zzdds_provider", zzdds_mod_tsan);
+    if (builtin_types) addBuiltinTypes(b, gen_builtin_dir, zzdds_mod_tsan);
     generated_zzdds_mod_tsan.addImport("zzdds_provider", zzdds_mod_tsan);
     if (resource_authoring_source) |source| zzdds_mod_tsan.addImport("resource_authoring_generated", b.createModule(.{
         .root_source_file = source,
@@ -3409,6 +3472,7 @@ pub fn build(b: *std.Build) void {
     });
     for (dcps_test_files) |src| {
         if (!type_lookup and std.mem.eql(u8, src, "test/dcps/type_lookup_loopback_test.zig")) continue;
+        if (!builtin_types and std.mem.eql(u8, src, "test/dcps/builtin_types_test.zig")) continue;
         const t = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(src),
             .target = target,
@@ -3533,6 +3597,7 @@ pub fn build(b: *std.Build) void {
     fs_opts.addOption(bool, "wire_trace", false);
     fs_opts.addOption(bool, "xtypes", xtypes);
     fs_opts.addOption(bool, "type_lookup", type_lookup);
+    fs_opts.addOption(bool, "builtin_types", builtin_types);
     fs_opts.addOption(bool, "content_subscription_profile", false);
     fs_opts.addOption(bool, "debug_allocator", false);
     fs_opts.addOption(bool, "debug_allocator_stack_traces", false);
@@ -3622,6 +3687,7 @@ pub fn build(b: *std.Build) void {
         });
         fs_zzdds.addOptions("build_options", fs_opts);
         fs_dcps.addImport("zzdds_provider", fs_zzdds);
+        if (builtin_types) addBuiltinTypes(b, gen_builtin_dir, fs_zzdds);
         fs_ext.addImport("zzdds_provider", fs_zzdds);
 
         const fs_smoke_types = b.createModule(.{
@@ -3655,4 +3721,21 @@ pub fn build(b: *std.Build) void {
         run_check_elf.addArtifactArg(fs_exe);
     }
     check_freestanding_step.dependOn(&run_check_elf.step);
+}
+
+/// The built-in types module for `root`, a zzdds module, built with its
+/// target, codec and bindings, imported by `root` as
+/// "zzdds_builtin_generated". The generated code imports `root` as "zzdds".
+fn addBuiltinTypes(b: *std.Build, dir: std.Build.LazyPath, root: *std.Build.Module) void {
+    const m = b.createModule(.{
+        .root_source_file = dir.path(b, "builtin_types_zzdds.zig"),
+        .target = root.resolved_target,
+        .optimize = root.optimize,
+        .sanitize_thread = root.sanitize_thread,
+        .single_threaded = root.single_threaded,
+    });
+    m.addImport("zidl_cdr", root.import_table.get("zidl_cdr").?);
+    m.addImport("zidl_bindings", root.import_table.get("zidl_bindings").?);
+    m.addImport("zzdds", root);
+    root.addImport("zzdds_builtin_generated", m);
 }

@@ -378,6 +378,11 @@ pub const DomainParticipantFactoryImpl = struct {
         // Only actual reclamation releases this factory's participant pin.
         p.on_destroy = .{ .ctx = self, .run = participantDestroyed };
         p.attachRuntime(rt);
+        p.registerBuiltinTypes() catch |err| {
+            log_mod.dcps.warn("create_participant: registering the built-in types failed: {s}", .{@errorName(err)});
+            p.deinit();
+            return null;
+        };
         // The participant's own TCP and shared-memory transports run on the
         // runtime too (hosted targets only).
         if (comptime builtin.os.tag != .freestanding) {

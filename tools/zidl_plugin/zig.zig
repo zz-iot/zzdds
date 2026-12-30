@@ -747,7 +747,6 @@ fn emitDataWriter(
             \\    pub fn lookup_instance(self: @This(), instance_data: {[t]s}) _zzdds.DDS.InstanceHandle_t {{
             \\        return _zzdds.lookupInstanceWriter(self._dw, {[t]s}.computeKeyHash(&instance_data));
             \\    }}
-            \\}};
             \\
         , .{ .t = type_name }));
     } else {
@@ -756,13 +755,113 @@ fn emitDataWriter(
             \\        _ = instance_data;
             \\        return _zzdds.lookupInstanceWriter(self._dw, std.mem.zeroes([16]u8));
             \\    }}
-            \\}};
             \\
         , .{ .t = type_name }));
     }
+    if (ir.builtinKind(s)) |kind| try appendBuiltinWriterOps(alloc, kind, type_name, &buf);
+    try buf.appendSlice(alloc, "};\n");
 
     try appendIndentedLines(alloc, out, depth, buf.items);
     try out.append(alloc, '\n');
+}
+
+/// The operations DDS-XTypes 1.3 Annex E adds to a built-in type's writer,
+/// each building the sample (or key holder) and calling the writer's own.
+fn appendBuiltinWriterOps(alloc: std.mem.Allocator, kind: ir.Builtin, type_name: []const u8, buf: *std.ArrayListUnmanaged(u8)) !void {
+    if (kind.bytes_payload()) try buf.appendSlice(alloc,
+        \\    /// `bytes[offset..][0..length]`, as the `value` sequence; error.BadParameter
+        \\    /// if it is not within `bytes`. The sequence borrows the bytes.
+        \\    fn _byteSeq(bytes: []const u8, offset: i32, length: i32) !@FieldType(Sample, "value") {
+        \\        if (offset < 0 or length < 0 or @as(usize, @intCast(offset)) + @as(usize, @intCast(length)) > bytes.len) return error.BadParameter;
+        \\        const start: usize = @intCast(offset);
+        \\        return .{ ._buffer = @constCast(bytes.ptr + start), ._length = @intCast(length), ._maximum = @intCast(length) };
+        \\    }
+        \\
+    );
+    if (kind.bytes_payload() or kind.keyed()) try buf.appendSlice(alloc, try std.fmt.allocPrint(alloc,
+        \\    const Sample = {s};
+        \\
+        \\
+    , .{type_name}));
+    switch (kind) {
+        .string => {},
+        .bytes => try buf.appendSlice(alloc,
+            \\    /// Writes `bytes[offset..][0..length]` (Annex E).
+            \\    pub fn write_w_bytes(self: @This(), bytes: []const u8, offset: i32, length: i32, handle: _zzdds.DDS.InstanceHandle_t) !void {
+            \\        try self.write(.{ .value = try _byteSeq(bytes, offset, length) }, handle);
+            \\    }
+            \\
+            \\    pub fn write_w_bytes_w_timestamp(self: @This(), bytes: []const u8, offset: i32, length: i32, handle: _zzdds.DDS.InstanceHandle_t, timestamp: _zzdds.DDS.Time_t) !void {
+            \\        try self.write_w_timestamp(.{ .value = try _byteSeq(bytes, offset, length) }, handle, timestamp);
+            \\    }
+            \\
+        ),
+        .keyed_string, .keyed_bytes => {
+            try buf.appendSlice(alloc,
+                \\    /// Registers the instance of `key` (Annex E).
+                \\    pub fn register_instance_w_key(self: @This(), key: []const u8) _zzdds.DDS.InstanceHandle_t {
+                \\        return self.register_instance(.{ .key = key });
+                \\    }
+                \\
+                \\    /// As `register_instance_w_key`: registering sends nothing, so
+                \\    /// there is nothing to stamp.
+                \\    pub fn register_instance_w_key_w_timestamp(self: @This(), key: []const u8, timestamp: _zzdds.DDS.Time_t) _zzdds.DDS.InstanceHandle_t {
+                \\        _ = timestamp;
+                \\        return self.register_instance(.{ .key = key });
+                \\    }
+                \\
+                \\    pub fn unregister_instance_w_key(self: @This(), key: []const u8) !void {
+                \\        try self.unregister_instance(.{ .key = key }, _zzdds.DDS.HANDLE_NIL);
+                \\    }
+                \\
+                \\    pub fn unregister_instance_w_key_w_timestamp(self: @This(), key: []const u8, timestamp: _zzdds.DDS.Time_t) !void {
+                \\        try self.unregister_instance_w_timestamp(.{ .key = key }, _zzdds.DDS.HANDLE_NIL, timestamp);
+                \\    }
+                \\
+                \\    pub fn dispose_w_key(self: @This(), key: []const u8) !void {
+                \\        try self.dispose(.{ .key = key }, _zzdds.DDS.HANDLE_NIL);
+                \\    }
+                \\
+                \\    pub fn dispose_w_key_w_timestamp(self: @This(), key: []const u8, timestamp: _zzdds.DDS.Time_t) !void {
+                \\        try self.dispose_w_timestamp(.{ .key = key }, _zzdds.DDS.HANDLE_NIL, timestamp);
+                \\    }
+                \\
+                \\    /// Sets `key` to the key of the instance `handle`, allocated with
+                \\    /// the writer's allocator; its old value is not freed.
+                \\    pub fn get_key_value_w_key(self: @This(), key: *[]const u8, handle: _zzdds.DDS.InstanceHandle_t) !void {
+                \\        var holder: Sample = .{};
+                \\        try self.get_key_value(&holder, handle);
+                \\        key.* = holder.key;
+                \\    }
+                \\
+                \\    pub fn lookup_instance_w_key(self: @This(), key: []const u8) _zzdds.DDS.InstanceHandle_t {
+                \\        return self.lookup_instance(.{ .key = key });
+                \\    }
+                \\
+            );
+            if (kind == .keyed_string) try buf.appendSlice(alloc,
+                \\    /// Writes `str` as the instance of `key` (Annex E).
+                \\    pub fn write_string_w_key(self: @This(), key: []const u8, str: []const u8, handle: _zzdds.DDS.InstanceHandle_t) !void {
+                \\        try self.write(.{ .key = key, .value = str }, handle);
+                \\    }
+                \\
+                \\    pub fn write_string_w_key_w_timestamp(self: @This(), key: []const u8, str: []const u8, handle: _zzdds.DDS.InstanceHandle_t, timestamp: _zzdds.DDS.Time_t) !void {
+                \\        try self.write_w_timestamp(.{ .key = key, .value = str }, handle, timestamp);
+                \\    }
+                \\
+            ) else try buf.appendSlice(alloc,
+                \\    /// Writes `bytes[offset..][0..length]` as the instance of `key` (Annex E).
+                \\    pub fn write_bytes_w_key(self: @This(), key: []const u8, bytes: []const u8, offset: i32, length: i32, handle: _zzdds.DDS.InstanceHandle_t) !void {
+                \\        try self.write(.{ .key = key, .value = try _byteSeq(bytes, offset, length) }, handle);
+                \\    }
+                \\
+                \\    pub fn write_bytes_w_key_w_timestamp(self: @This(), key: []const u8, bytes: []const u8, offset: i32, length: i32, handle: _zzdds.DDS.InstanceHandle_t, timestamp: _zzdds.DDS.Time_t) !void {
+                \\        try self.write_w_timestamp(.{ .key = key, .value = try _byteSeq(bytes, offset, length) }, handle, timestamp);
+                \\    }
+                \\
+            );
+        },
+    }
 }
 
 fn appendGetKeyValueTail(
@@ -1034,6 +1133,31 @@ fn appendReaderCondBatch(
         \\    }}
         \\
     , .{ .m = method, .p = params, .rc = raw_call }));
+}
+
+test "zig emitter gives the Annex E types their writer operations" {
+    var parsed = try ir.parseRequest(std.testing.allocator, ir.annexETestRequest("zig", "builtin_types.zig"));
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    const out = files.items[0].content;
+    // Each writer's operations sit between its declaration and the next one's.
+    const Want = struct { writer: []const u8, has: []const []const u8, lacks: []const []const u8 };
+    const wants = [_]Want{
+        .{ .writer = "pub const StringDataWriter = struct", .has = &.{}, .lacks = &.{ "pub fn register_instance_w_key(", "fn _byteSeq(" } },
+        .{ .writer = "pub const KeyedStringDataWriter = struct", .has = &.{ "pub fn register_instance_w_key_w_timestamp(", "pub fn get_key_value_w_key(", "pub fn write_string_w_key_w_timestamp(" }, .lacks = &.{"fn _byteSeq("} },
+        .{ .writer = "pub const BytesDataWriter = struct", .has = &.{ "fn _byteSeq(", "pub fn write_w_bytes_w_timestamp(" }, .lacks = &.{"pub fn dispose_w_key("} },
+        .{ .writer = "pub const KeyedBytesDataWriter = struct", .has = &.{ "fn _byteSeq(", "pub fn write_bytes_w_key_w_timestamp(", "pub fn lookup_instance_w_key(" }, .lacks = &.{"pub fn write_string_w_key("} },
+    };
+    for (wants) |want| {
+        const start = std.mem.indexOf(u8, out, want.writer) orelse return error.TestUnexpectedResult;
+        const end = std.mem.indexOfPos(u8, out, start + 1, "DataReader = struct") orelse out.len;
+        const body = out[start..end];
+        for (want.has) |op| try std.testing.expect(std.mem.indexOf(u8, body, op) != null);
+        for (want.lacks) |op| try std.testing.expect(std.mem.indexOf(u8, body, op) == null);
+    }
 }
 
 test "zig emitter generates companion file with TypeSupport, DataWriter, DataReader, and views" {

@@ -144,6 +144,11 @@ fn emitHeader(
         }
     }
 
+    for (topics) |s| if (ir.builtinKind(s)) |kind| {
+        const c_name = try ir.prefixedCNameFromQualified(alloc, s.qualified_name, req.options.type_prefix);
+        try appendBuiltinC(alloc, kind, c_name, em, sp, .header, &out);
+    };
+
     try out.appendSlice(alloc,
         \\#ifdef __cplusplus
         \\}
@@ -1046,8 +1051,196 @@ fn emitSource(
             , .{ .c = c_name, .bkh = builder_kh_body, .enc = encap }));
         }
     }
+    for (topics) |s| if (ir.builtinKind(s)) |kind| {
+        const c_name = try ir.prefixedCNameFromQualified(alloc, s.qualified_name, req.options.type_prefix);
+        try appendBuiltinC(alloc, kind, c_name, "", "", .source, &out);
+    };
 
     return out.toOwnedSlice(alloc);
+}
+
+/// One C function of a built-in type's writer (DDS-XTypes 1.3 Annex E):
+/// its result type, name after `<Type>DataWriter_`, parameters after
+/// `self`, and body.
+const BuiltinCOp = struct { ret: []const u8, name: []const u8, params: []const u8, body: []const u8 };
+
+const builtin_c_keyed_ops = [_]BuiltinCOp{
+    .{ .ret = "DDS_InstanceHandle_t", .name = "register_instance_w_key", .params = "const char *key", .body =
+    \\    if (!key) return DDS_HANDLE_NIL;
+    \\    {T} _k = {{ 0 }};
+    \\    _k.key = (char *)key;
+    \\    return {T}DataWriter_register_instance(self, &_k);
+    },
+    .{ .ret = "DDS_InstanceHandle_t", .name = "register_instance_w_key_w_timestamp", .params = "const char *key, DDS_Time_t timestamp", .body =
+    \\    if (!key) return DDS_HANDLE_NIL;
+    \\    {T} _k = {{ 0 }};
+    \\    _k.key = (char *)key;
+    \\    return {T}DataWriter_register_instance_w_timestamp(self, &_k, timestamp);
+    },
+    .{ .ret = "int", .name = "unregister_instance_w_key", .params = "const char *key", .body =
+    \\    if (!key) return DDS_RETCODE_BAD_PARAMETER;
+    \\    {T} _k = {{ 0 }};
+    \\    _k.key = (char *)key;
+    \\    return {T}DataWriter_unregister(self, &_k, DDS_HANDLE_NIL);
+    },
+    .{ .ret = "int", .name = "unregister_instance_w_key_w_timestamp", .params = "const char *key, DDS_Time_t timestamp", .body =
+    \\    if (!key) return DDS_RETCODE_BAD_PARAMETER;
+    \\    {T} _k = {{ 0 }};
+    \\    _k.key = (char *)key;
+    \\    return {T}DataWriter_unregister_w_timestamp(self, &_k, DDS_HANDLE_NIL, timestamp);
+    },
+    .{ .ret = "int", .name = "dispose_w_key", .params = "const char *key", .body =
+    \\    if (!key) return DDS_RETCODE_BAD_PARAMETER;
+    \\    {T} _k = {{ 0 }};
+    \\    _k.key = (char *)key;
+    \\    return {T}DataWriter_dispose(self, &_k, DDS_HANDLE_NIL);
+    },
+    .{ .ret = "int", .name = "dispose_w_key_w_timestamp", .params = "const char *key, DDS_Time_t timestamp", .body =
+    \\    if (!key) return DDS_RETCODE_BAD_PARAMETER;
+    \\    {T} _k = {{ 0 }};
+    \\    _k.key = (char *)key;
+    \\    return {T}DataWriter_dispose_w_timestamp(self, &_k, DDS_HANDLE_NIL, timestamp);
+    },
+    .{ .ret = "DDS_ReturnCode_t", .name = "get_key_value_w_key", .params = "char **key, DDS_InstanceHandle_t handle", .body =
+    \\    if (!key) return DDS_RETCODE_BAD_PARAMETER;
+    \\    {T} _k = {{ 0 }};
+    \\    _k.key = *key;
+    \\    DDS_ReturnCode_t _rc = {T}DataWriter_get_key_value(self, &_k, handle);
+    \\    *key = _k.key;
+    \\    return _rc;
+    },
+    .{ .ret = "DDS_InstanceHandle_t", .name = "lookup_instance_w_key", .params = "const char *key", .body =
+    \\    if (!key) return DDS_HANDLE_NIL;
+    \\    {T} _k = {{ 0 }};
+    \\    _k.key = (char *)key;
+    \\    return {T}DataWriter_lookup_instance(self, &_k);
+    },
+};
+
+const builtin_c_keyed_string_ops = [_]BuiltinCOp{
+    .{ .ret = "int", .name = "write_string_w_key", .params = "const char *key, const char *str, DDS_InstanceHandle_t handle", .body =
+    \\    if (!key || !str) return DDS_RETCODE_BAD_PARAMETER;
+    \\    {T} _v = {{ (char *)key, (char *)str }};
+    \\    return {T}DataWriter_write(self, &_v, handle);
+    },
+    .{ .ret = "int", .name = "write_string_w_key_w_timestamp", .params = "const char *key, const char *str, DDS_InstanceHandle_t handle, DDS_Time_t timestamp", .body =
+    \\    if (!key || !str) return DDS_RETCODE_BAD_PARAMETER;
+    \\    {T} _v = {{ (char *)key, (char *)str }};
+    \\    return {T}DataWriter_write_w_timestamp(self, &_v, handle, timestamp);
+    },
+};
+
+const builtin_c_keyed_bytes_ops = [_]BuiltinCOp{
+    .{ .ret = "int", .name = "write_bytes_w_key", .params = "const char *key, const uint8_t *bytes, int32_t offset, int32_t length, DDS_InstanceHandle_t handle", .body =
+    \\    if (!key || !{T}_byte_window(bytes, offset, length)) return DDS_RETCODE_BAD_PARAMETER;
+    \\    {T} _v = {{ 0 }};
+    \\    _v.key = (char *)key;
+    \\    _v.value._buffer = length > 0 ? (uint8_t *)bytes + offset : NULL;
+    \\    _v.value._length = _v.value._maximum = (uint32_t)length;
+    \\    return {T}DataWriter_write(self, &_v, handle);
+    },
+    .{ .ret = "int", .name = "write_bytes_w_key_w_timestamp", .params = "const char *key, const uint8_t *bytes, int32_t offset, int32_t length, DDS_InstanceHandle_t handle, DDS_Time_t timestamp", .body =
+    \\    if (!key || !{T}_byte_window(bytes, offset, length)) return DDS_RETCODE_BAD_PARAMETER;
+    \\    {T} _v = {{ 0 }};
+    \\    _v.key = (char *)key;
+    \\    _v.value._buffer = length > 0 ? (uint8_t *)bytes + offset : NULL;
+    \\    _v.value._length = _v.value._maximum = (uint32_t)length;
+    \\    return {T}DataWriter_write_w_timestamp(self, &_v, handle, timestamp);
+    },
+};
+
+const builtin_c_bytes_ops = [_]BuiltinCOp{
+    .{ .ret = "int", .name = "write_w_bytes", .params = "const uint8_t *bytes, int32_t offset, int32_t length, DDS_InstanceHandle_t handle", .body =
+    \\    if (!{T}_byte_window(bytes, offset, length)) return DDS_RETCODE_BAD_PARAMETER;
+    \\    {T} _v = {{ 0 }};
+    \\    _v.value._buffer = length > 0 ? (uint8_t *)bytes + offset : NULL;
+    \\    _v.value._length = _v.value._maximum = (uint32_t)length;
+    \\    return {T}DataWriter_write(self, &_v, handle);
+    },
+    .{ .ret = "int", .name = "write_w_bytes_w_timestamp", .params = "const uint8_t *bytes, int32_t offset, int32_t length, DDS_InstanceHandle_t handle, DDS_Time_t timestamp", .body =
+    \\    if (!{T}_byte_window(bytes, offset, length)) return DDS_RETCODE_BAD_PARAMETER;
+    \\    {T} _v = {{ 0 }};
+    \\    _v.value._buffer = length > 0 ? (uint8_t *)bytes + offset : NULL;
+    \\    _v.value._length = _v.value._maximum = (uint32_t)length;
+    \\    return {T}DataWriter_write_w_timestamp(self, &_v, handle, timestamp);
+    },
+};
+
+/// Declares (`.header`) or defines (`.source`) the operations DDS-XTypes 1.3
+/// Annex E adds to a built-in type's writer. Keys and strings are borrowed;
+/// `get_key_value_w_key` replaces `*key` (NULL, or a string it returned
+/// before) with one `zidl_cdr_free_str` frees.
+fn appendBuiltinC(alloc: std.mem.Allocator, kind: ir.Builtin, c_name: []const u8, em: []const u8, sp: []const u8, part: enum { header, source }, out: *std.ArrayListUnmanaged(u8)) !void {
+    const groups: []const []const BuiltinCOp = switch (kind) {
+        .string => &.{},
+        .bytes => &.{&builtin_c_bytes_ops},
+        .keyed_string => &.{ &builtin_c_keyed_ops, &builtin_c_keyed_string_ops },
+        .keyed_bytes => &.{ &builtin_c_keyed_ops, &builtin_c_keyed_bytes_ops },
+    };
+    if (groups.len == 0) return;
+    if (part == .source and kind.bytes_payload()) try out.print(alloc,
+        \\/* Whether bytes[offset..offset + length] is a window the caller can give:
+        \\ * C cannot check it lies within the array. */
+        \\static int {[c]s}_byte_window(const uint8_t *bytes, int32_t offset, int32_t length) {{
+        \\    return offset >= 0 && length >= 0 && (bytes || length == 0);
+        \\}}
+        \\
+        \\
+    , .{ .c = c_name });
+    for (groups) |ops| for (ops) |op| {
+        try out.print(alloc, "{s}{s}{s} {s}DataWriter_{s}({s}DataWriter *self, {s})", .{ em, sp, op.ret, c_name, op.name, c_name, op.params });
+        if (part == .header) {
+            try out.appendSlice(alloc, ";\n");
+            continue;
+        }
+        try out.appendSlice(alloc, " {\n");
+        // `{T}` is the type's C name; `{{`/`}}` are braces.
+        var i: usize = 0;
+        while (i < op.body.len) {
+            if (std.mem.startsWith(u8, op.body[i..], "{T}")) {
+                try out.appendSlice(alloc, c_name);
+                i += 3;
+            } else if (std.mem.startsWith(u8, op.body[i..], "{{") or std.mem.startsWith(u8, op.body[i..], "}}")) {
+                try out.append(alloc, op.body[i]);
+                i += 2;
+            } else {
+                try out.append(alloc, op.body[i]);
+                i += 1;
+            }
+        }
+        try out.appendSlice(alloc, "\n}\n\n");
+    };
+    if (part == .header) try out.append(alloc, '\n');
+}
+
+test "c emitter gives the Annex E types their writer operations" {
+    var parsed = try ir.parseRequest(std.testing.allocator, ir.annexETestRequest("c", "builtin_types.h"));
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    const hdr = files.items[0].content;
+    const src = files.items[1].content;
+    for ([_][]const u8{
+        "DDS_KeyedStringDataWriter_register_instance_w_key(",
+        "DDS_KeyedStringDataWriter_get_key_value_w_key(",
+        "DDS_KeyedStringDataWriter_write_string_w_key_w_timestamp(",
+        "DDS_KeyedBytesDataWriter_write_bytes_w_key(",
+        "DDS_BytesDataWriter_write_w_bytes_w_timestamp(",
+    }) |op| {
+        try std.testing.expect(std.mem.indexOf(u8, hdr, op) != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, op) != null);
+    }
+    // String has none; KeyedBytes has no string writes, KeyedString no byte ones.
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "DDS_StringDataWriter_register_instance_w_key(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "DDS_KeyedBytesDataWriter_write_string_w_key(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "DDS_KeyedStringDataWriter_write_bytes_w_key(") == null);
+    // The bodies' `{T}` became the C name and `{{`/`}}` single braces.
+    try std.testing.expect(std.mem.indexOf(u8, src, "static int DDS_Bytes_byte_window(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "static int DDS_KeyedBytes_byte_window(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "{T}") == null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "{{") == null);
 }
 
 test "c emitter generates companion header and source for keyed, keyless, and view structs" {

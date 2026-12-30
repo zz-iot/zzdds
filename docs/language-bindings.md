@@ -268,6 +268,26 @@ width matches the real C type exactly rather than assuming a "boolean-ish"
 default; when generating a binding, prefer deriving signatures directly from
 `zzdds_c.h`/the IDL rather than a hand-maintained shadow copy.
 
+## Built-in types
+
+Every participant has the DDS-XTypes built-in types (§7.6.5) registered:
+`DDS::String`, `DDS::KeyedString`, `DDS::Bytes` and `DDS::KeyedBytes`, as Annex E
+defines them in [`idl/builtin_types.idl`](../idl/builtin_types.idl). Create a topic
+of one by name without registering anything. zzdds generates their typed writers
+and readers with `zidl-gen-zzdds` like any application type's, and the plugin adds
+the writer operations Annex E gives them, such as `write_string_w_key(key, str,
+handle)` and `write_w_bytes(bytes, offset, length, handle)`.
+
+- Zig: `zzdds.builtin_types.DDS.KeyedStringDataWriter` and the rest.
+- C: `#include "builtin_types_zzdds.h"`; the code is in libzzdds.
+  `DDS_KeyedStringDataWriter_get_key_value_w_key(&w, &key, handle)` replaces
+  `*key`, NULL or a string it returned before, with one `zidl_cdr_free_str`
+  frees.
+
+Registering one of these names again, keyed as the built-in type is, succeeds and
+changes nothing, so code that registers its own copy of the Annex E IDL keeps
+working. `-Dbuiltin-types=false` leaves them out.
+
 ## Build flags
 
 The zzdds `build.zig` controls which binding artifacts are generated and

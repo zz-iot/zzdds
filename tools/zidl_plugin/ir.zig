@@ -216,6 +216,60 @@ pub fn isTopicStruct(s: *const StructDecl) bool {
     return !s.annotations.is_nested;
 }
 
+/// The DDS-XTypes 1.3 built-in types (§7.6.5, Annex E), whose typed
+/// writers get the extra operations Annex E gives them.
+pub const Builtin = enum {
+    string,
+    keyed_string,
+    bytes,
+    keyed_bytes,
+
+    pub fn keyed(self: Builtin) bool {
+        return self == .keyed_string or self == .keyed_bytes;
+    }
+    /// Whether the payload, `value`, is a sequence of octets.
+    pub fn bytes_payload(self: Builtin) bool {
+        return self == .bytes or self == .keyed_bytes;
+    }
+};
+
+/// Which built-in type `s` is: its name and its members, `key` (an
+/// unbounded string, the key) where keyed and `value` (an unbounded string
+/// or sequence of octets), are those of Annex E.
+pub fn builtinKind(s: *const StructDecl) ?Builtin {
+    const kinds = [_]struct { []const u8, Builtin }{
+        .{ "DDS::String", .string },
+        .{ "DDS::KeyedString", .keyed_string },
+        .{ "DDS::Bytes", .bytes },
+        .{ "DDS::KeyedBytes", .keyed_bytes },
+    };
+    const kind = for (kinds) |k| {
+        if (std.mem.eql(u8, s.qualified_name, k[0])) break k[1];
+    } else return null;
+    if (s.base != null or s.has_key != kind.keyed()) return null;
+    const members = s.members;
+    if (members.len != @as(usize, if (kind.keyed()) 2 else 1)) return null;
+    for (members) |m| if (m.dimensions.len != 0) return null;
+    if (kind.keyed()) {
+        const key = members[0];
+        if (!std.mem.eql(u8, key.name, "key") or !key.annotations.is_key or !isUnboundedString(key.resolved_type)) return null;
+    }
+    const value = members[members.len - 1];
+    if (!std.mem.eql(u8, value.name, "value") or value.annotations.is_key or value.annotations.is_optional) return null;
+    const ok = if (kind.bytes_payload()) isUnboundedOctets(value.resolved_type) else isUnboundedString(value.resolved_type);
+    return if (ok) kind else null;
+}
+
+fn isUnboundedString(t: TypeRef) bool {
+    return t == .string and t.string == null;
+}
+
+fn isUnboundedOctets(t: TypeRef) bool {
+    if (t != .sequence or t.sequence.bound != null) return false;
+    const e = t.sequence.element.*;
+    return e == .base and std.mem.eql(u8, e.base, "octet");
+}
+
 /// Whether zidl's C, C++ and Java codecs give the struct the selected-field
 /// family (`field_index`, `deserialize_selected`, `KEY_FIELD_MASK`): any
 /// non-nested struct but a mutable one, as zidl's `supportsSelection`.
@@ -938,4 +992,55 @@ test "structHasHeapFields covers nested structs, unions, and zidl typedef schema
     try std.testing.expectEqualStrings("ZIDL_EXT_FINAL", encapKindC(.final));
     try std.testing.expectEqualStrings("ZIDL_EXT_APPENDABLE", encapKindC(.appendable));
     try std.testing.expectEqualStrings("ZIDL_EXT_MUTABLE", encapKindC(.mutable));
+}
+
+/// A request for DDS-XTypes 1.3 Annex E's four built-in types, for the
+/// emitters' tests.
+pub fn annexETestRequest(comptime language: []const u8, comptime core_file: []const u8) []const u8 {
+    return "{\"protocol_version\":1,\"zidl_version\":\"0.6.10\",\"language\":\"" ++ language ++
+        "\",\"input_stem\":\"builtin_types\",\"input_path\":\"builtin_types.idl\",\"options\":{},\"plugin_options\":{}," ++
+        "\"core_files\":[\"" ++ core_file ++ "\"]," ++ annex_e_test_spec;
+}
+
+const annex_e_test_spec =
+    \\"spec":{"items":[
+    \\ {"kind":"module","name":"DDS","qualified_name":"DDS","is_imported":false,"items":[
+    \\ {"kind":"struct","name":"String","qualified_name":"DDS::String","has_key":false,"annotations":{"extensibility":"appendable"},"members":[
+    \\  {"name":"value","type":{"kind":"string"}}]},
+    \\ {"kind":"struct","name":"KeyedString","qualified_name":"DDS::KeyedString","has_key":true,"annotations":{"extensibility":"appendable"},"members":[
+    \\  {"name":"key","type":{"kind":"string"},"annotations":{"is_key":true}},{"name":"value","type":{"kind":"string"}}]},
+    \\ {"kind":"struct","name":"Bytes","qualified_name":"DDS::Bytes","has_key":false,"annotations":{"extensibility":"appendable"},"members":[
+    \\  {"name":"value","type":{"kind":"sequence","element":{"kind":"base","name":"octet"}}}]},
+    \\ {"kind":"struct","name":"KeyedBytes","qualified_name":"DDS::KeyedBytes","has_key":true,"annotations":{"extensibility":"appendable"},"members":[
+    \\  {"name":"key","type":{"kind":"string"},"annotations":{"is_key":true}},{"name":"value","type":{"kind":"sequence","element":{"kind":"base","name":"octet"}}}]}]}],
+    \\ "type_table":{}}}
+;
+
+test "builtinKind recognizes the Annex E types by name and members only" {
+    const req_json =
+        \\{"protocol_version":1,"zidl_version":"0.6.10","language":"zig","input_stem":"b","input_path":"b.idl",
+        \\ "options":{},"plugin_options":{},"core_files":["b.zig"],"spec":{"items":[
+        \\ {"kind":"module","name":"DDS","items":[
+        \\ {"kind":"struct","name":"String","qualified_name":"DDS::String","has_key":false,"annotations":{"extensibility":"appendable"},"members":[
+        \\  {"name":"value","type":{"kind":"string"}}]},
+        \\ {"kind":"struct","name":"KeyedString","qualified_name":"DDS::KeyedString","has_key":true,"annotations":{"extensibility":"appendable"},"members":[
+        \\  {"name":"key","type":{"kind":"string"},"annotations":{"is_key":true}},{"name":"value","type":{"kind":"string"}}]},
+        \\ {"kind":"struct","name":"Bytes","qualified_name":"DDS::Bytes","has_key":false,"annotations":{"extensibility":"appendable"},"members":[
+        \\  {"name":"value","type":{"kind":"sequence","element":{"kind":"base","name":"octet"}}}]},
+        \\ {"kind":"struct","name":"KeyedBytes","qualified_name":"DDS::KeyedBytes","has_key":true,"annotations":{"extensibility":"appendable"},"members":[
+        \\  {"name":"key","type":{"kind":"string","bound":8},"annotations":{"is_key":true}},{"name":"value","type":{"kind":"sequence","element":{"kind":"base","name":"octet"}}}]}]},
+        \\ {"kind":"struct","name":"KeyedString","qualified_name":"KeyedString","has_key":true,"annotations":{"extensibility":"appendable"},"members":[
+        \\  {"name":"key","type":{"kind":"string"},"annotations":{"is_key":true}},{"name":"value","type":{"kind":"string"}}]}],
+        \\ "type_table":{}}}
+    ;
+    var parsed = try parseRequest(std.testing.allocator, req_json);
+    defer parsed.deinit();
+    const items = parsed.request.items;
+    const dds = items[0].module.items;
+    try std.testing.expectEqual(Builtin.string, builtinKind(&dds[0].struct_).?);
+    try std.testing.expectEqual(Builtin.keyed_string, builtinKind(&dds[1].struct_).?);
+    try std.testing.expectEqual(Builtin.bytes, builtinKind(&dds[2].struct_).?);
+    // A bounded key is not Annex E's KeyedBytes, nor is a KeyedString outside DDS.
+    try std.testing.expectEqual(@as(?Builtin, null), builtinKind(&dds[3].struct_));
+    try std.testing.expectEqual(@as(?Builtin, null), builtinKind(&items[1].struct_));
 }

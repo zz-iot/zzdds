@@ -65,6 +65,9 @@ const submsg_mod = @import("../rtps/message/submessage.zig");
 const time_mod = @import("../util/time.zig");
 const header_mod = @import("../rtps/message/header.zig");
 const build_opts = @import("build_options");
+/// The generated built-in types (idl/builtin_types.idl), without
+/// -Dbuiltin-types=false.
+const builtin_types = if (build_opts.builtin_types) @import("zzdds_builtin_generated") else struct {};
 const xtypes = @import("../xtypes/root.zig");
 const qm_mod = @import("qos_match.zig");
 const disc_adapter = @import("../discovery/qos_adapter.zig");
@@ -1021,6 +1024,10 @@ pub const TypeSupport = struct {
     /// projection already registered. `setKeyProjection` installs one with
     /// a context the participant releases.
     key_projection: ?key_value.KeyProjection = null,
+    /// Set by the participant on its built-in types' registrations
+    /// (`registerBuiltinTypes`). Registering a built-in type's name again,
+    /// keyed as it is, succeeds and changes nothing.
+    builtin: bool = false,
     fn fieldGetter(self: TypeSupport) ?filter_mod.CdrFieldGetter {
         const func = self.get_field orelse return null;
         const pin = if (self.sample_processor) |p| (if (p.ctx == self.ctx) p else null) else null;
@@ -1578,9 +1585,10 @@ pub const DomainParticipantImpl = struct {
             self.composite = Composite.init(s.transport(), data_transport);
             self.transport = self.composite.transport();
         };
-        // Its own handle is its registry's first.
-        self.instance_handle = (try self.entities.getOrPut(alloc, .{ .guid = guid })).handle;
+        // Its own handle is its registry's first. The registry can hold
+        // storage when getOrPut fails, so it is freed on any error.
         errdefer self.entities.deinit(alloc);
+        self.instance_handle = (try self.entities.getOrPut(alloc, .{ .guid = guid })).handle;
         // From the participant's own copy of the config, which outlives the
         // tracers (they borrow its filter list).
         const tracers = trace_mod.tracersFor(&self.config.trace, trace_sink);
@@ -2609,6 +2617,33 @@ pub const DomainParticipantImpl = struct {
         return true;
     }
 
+    /// The built-in types of DDS-XTypes 1.3 §7.6.5, by their registered names.
+    pub const builtin_type_names = [_][]const u8{ "DDS::String", "DDS::KeyedString", "DDS::Bytes", "DDS::KeyedBytes" };
+
+    /// Registers the built-in types (`builtin_type_names`, DDS-XTypes 1.3
+    /// §7.6.5) and their XTypes metadata. The factory calls it as it creates
+    /// the participant, so they are registered by the time it is enabled
+    /// and a disabled participant can create their topics too. Without
+    /// -Dbuiltin-types it does nothing.
+    pub fn registerBuiltinTypes(self: *Self) xtypes.metadata.RegisterError!void {
+        if (!build_opts.builtin_types) return;
+        const B = builtin_types.DDS;
+        const supports = .{ B.StringTypeSupport, B.KeyedStringTypeSupport, B.BytesTypeSupport, B.KeyedBytesTypeSupport };
+        const samples = .{ B.String, B.KeyedString, B.Bytes, B.KeyedBytes };
+        inline for (supports, samples, builtin_type_names) |T, S, name| {
+            if (!T.register(self.toDDSParticipant(), name, self.alloc)) return error.OutOfMemory;
+            // `register` drops a failure to register the metadata, which a
+            // built-in type must have: register it here, failing as it fails.
+            if (comptime build_opts.xtypes and @hasDecl(S, "_xtypes")) {
+                if (self.type_metadata.minimalKey(name) == null)
+                    try self.registerTypeMetadata(name, S._xtypes.type_information, S._xtypes.type_objects);
+            }
+            self.mu.lock();
+            defer self.mu.unlock();
+            self.type_support_registry.getPtr(name).?.builtin = true;
+        }
+    }
+
     /// Whether `type_name`'s installed registration is a native one that
     /// owns `ctx`: freeing `ctx` for a failed repeat would free its state.
     fn nativeRegistrationOwns(self: *Self, type_name: []const u8, ctx: *anyopaque) bool {
@@ -2680,6 +2715,10 @@ pub const DomainParticipantImpl = struct {
         self.mu.lock();
         defer self.mu.unlock();
         if (self.type_support_registry.get(type_name)) |old| {
+            if (old.builtin and old.has_key == ts.has_key) {
+                self.alloc.free(owned_key);
+                return false;
+            }
             if (old.provider_generation == 0 and old.sample_processor != null) {
                 if (old.same_registration) |same| {
                     if (ts.same_registration == same and same(old.ctx, ts.ctx)) {
@@ -2706,6 +2745,10 @@ pub const DomainParticipantImpl = struct {
         self.mu.lock();
         defer self.mu.unlock();
         if (self.type_support_registry.get(type_name)) |old| {
+            if (old.builtin and old.has_key == ts.has_key) {
+                self.alloc.free(owned_key);
+                return false;
+            }
             if (old.provider_generation == ts.provider_generation and std.mem.eql(u8, &old.minimal_identifier, &ts.minimal_identifier)) {
                 self.alloc.free(owned_key);
                 return false;
