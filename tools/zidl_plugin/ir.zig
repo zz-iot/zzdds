@@ -997,13 +997,13 @@ test "structHasHeapFields covers nested structs, unions, and zidl typedef schema
 /// A request for DDS-XTypes 1.3 Annex E's four built-in types, for the
 /// emitters' tests.
 pub fn annexETestRequest(comptime language: []const u8, comptime core_file: []const u8) []const u8 {
-    return
-    \\{"protocol_version":1,"zidl_version":"0.6.10","language":"
-    ++ language ++
-    \\","input_stem":"builtin_types","input_path":"builtin_types.idl",
-    \\ "options":{},"plugin_options":{},"core_files":["
-    ++ core_file ++
-    \\"],"spec":{"items":[
+    return "{\"protocol_version\":1,\"zidl_version\":\"0.6.10\",\"language\":\"" ++ language ++
+        "\",\"input_stem\":\"builtin_types\",\"input_path\":\"builtin_types.idl\",\"options\":{},\"plugin_options\":{}," ++
+        "\"core_files\":[\"" ++ core_file ++ "\"]," ++ annex_e_test_spec;
+}
+
+const annex_e_test_spec =
+    \\"spec":{"items":[
     \\ {"kind":"module","name":"DDS","qualified_name":"DDS","is_imported":false,"items":[
     \\ {"kind":"struct","name":"String","qualified_name":"DDS::String","has_key":false,"annotations":{"extensibility":"appendable"},"members":[
     \\  {"name":"value","type":{"kind":"string"}}]},
@@ -1014,8 +1014,7 @@ pub fn annexETestRequest(comptime language: []const u8, comptime core_file: []co
     \\ {"kind":"struct","name":"KeyedBytes","qualified_name":"DDS::KeyedBytes","has_key":true,"annotations":{"extensibility":"appendable"},"members":[
     \\  {"name":"key","type":{"kind":"string"},"annotations":{"is_key":true}},{"name":"value","type":{"kind":"sequence","element":{"kind":"base","name":"octet"}}}]}]}],
     \\ "type_table":{}}}
-    ;
-}
+;
 
 test "builtinKind recognizes the Annex E types by name and members only" {
     const req_json =

@@ -21,6 +21,8 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   `get_key_value_w_key`, `lookup_instance_w_key`, and their `_w_timestamp`
   forms). Registering a built-in type's name again, keyed as it is, succeeds
   and changes nothing. `-Dbuiltin-types=false` leaves them out.
+- **A participant that runs out of memory registering its own instance
+  handle no longer leaks** its handle registry's index.
 
 ## 2026-12-30
 
