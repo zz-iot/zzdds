@@ -2228,6 +2228,37 @@ pub fn build(b: *std.Build) void {
         gen_zzdds_ext_rs.addFileArg(b.path("idl/zzdds.idl"));
         gen_only_step.dependOn(&gen_zzdds_ext_rs.step);
 
+        // Built-in types (XTypes 1.3 §7.6.5) → zzdds::builtin_types, whose
+        // root pulls in the generated codec and companion when they're built.
+        const builtin_rs_root = b.addWriteFiles().add("builtin_types.rs", if (builtin_types)
+            \\//! The built-in types of DDS-XTypes 1.3 §7.6.5 and Annex E. Every
+            \\//! participant has them registered; the `*DataWriterOps` traits add
+            \\//! Annex E's writer operations to their writers.
+            \\
+            \\#[path = "builtin_types_core.rs"]
+            \\mod builtin_types;
+            \\#[path = "builtin_types_zzdds.rs"]
+            \\mod builtin_types_zzdds;
+            \\
+            \\pub use builtin_types_zzdds::DDS;
+            \\
+        else
+            \\//! zzdds was built with `-Dbuiltin-types=false`: no built-in types.
+            \\
+        );
+        var builtin_rs_files: [2]?std.Build.LazyPath = .{ null, null };
+        if (builtin_types) {
+            const gen_builtin_rs = b.addRunArtifact(zidl_exe);
+            gen_builtin_rs.addArgs(&.{ "-b", "rust", "--plugin", "zzdds", "--plugin-path" });
+            gen_builtin_rs.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+            gen_builtin_rs.addArg("-o");
+            const dir = gen_builtin_rs.addOutputDirectoryArg("zzdds-builtin-rust");
+            gen_builtin_rs.addFileArg(b.path("idl/builtin_types.idl"));
+            gen_only_step.dependOn(&gen_builtin_rs.step);
+            builtin_rs_files = .{ dir.path(b, "builtin_types.rs"), dir.path(b, "builtin_types_zzdds.rs") };
+        }
+        const builtin_rs_names = [_][]const u8{ "builtin_types_core.rs", "builtin_types_zzdds.rs" };
+
         // Install Cargo crates → zig-out/rust/zzdds/ and zig-out/rust/zidl-cdr/
         const manifest = std.mem.replaceOwned(u8, b.allocator, @embedFile("rust_runtime/Cargo.toml.in"), "@VERSION@", cargoVersion(b, package_version)) catch @panic("OOM");
         const cargo_file = b.addWriteFiles().add("Cargo.toml", manifest);
@@ -2253,6 +2284,10 @@ pub fn build(b: *std.Build) void {
         b.getInstallStep().dependOn(&install_rs_rt.step);
         b.getInstallStep().dependOn(&install_rs_dcps.step);
         b.getInstallStep().dependOn(&install_rs_ext.step);
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(builtin_rs_root, .{ .custom = "rust/zzdds/src" }, "builtin_types.rs").step);
+        for (builtin_rs_files, builtin_rs_names) |file, name| if (file) |f| {
+            b.getInstallStep().dependOn(&b.addInstallFileWithDir(f, .{ .custom = "rust/zzdds/src" }, name).step);
+        };
         b.getInstallStep().dependOn(&install_zidl_cdr_rs_toml.step);
         b.getInstallStep().dependOn(&install_zidl_cdr_rs_src.step);
 
@@ -2279,6 +2314,10 @@ pub fn build(b: *std.Build) void {
             _ = stage_zzdds_rs.addCopyFile(b.path("rust_runtime/src/runtime.rs"), "runtime.rs");
             _ = stage_zzdds_rs.addCopyFile(gen_rs_dir.path(b, "dcps.rs"), "dcps.rs");
             _ = stage_zzdds_rs.addCopyFile(gen_zzdds_ext_rs_dir.path(b, "zzdds.rs"), "ext_gen.rs");
+            _ = stage_zzdds_rs.addCopyFile(builtin_rs_root, "builtin_types.rs");
+            for (builtin_rs_files, builtin_rs_names) |file, name| if (file) |f| {
+                _ = stage_zzdds_rs.addCopyFile(f, name);
+            };
 
             const build_zzdds_rlib = b.addSystemCommand(&.{
                 rustc_path,
@@ -2391,6 +2430,35 @@ pub fn build(b: *std.Build) void {
             run_rs_smoke.step.dependOn(&install_zidl_cdr_rs_toml.step);
             run_rs_smoke.step.dependOn(&install_zidl_cdr_rs_src.step);
             binding_smoke_step.dependOn(&run_rs_smoke.step);
+
+            if (builtin_types) {
+                const build_rust_builtin = b.addSystemCommand(&.{ rustc_path, "--edition", "2021" });
+                build_rust_builtin.addFileArg(b.path("test/bindings/smoke/rust_builtin_types.rs"));
+                build_rust_builtin.addPrefixedFileArg("--extern=zidl_cdr=", zidl_cdr_rlib);
+                build_rust_builtin.addPrefixedFileArg("--extern=zzdds=", zzdds_rlib);
+                // zzdds's own dependency, which this test doesn't name.
+                build_rust_builtin.addArg("-L");
+                build_rust_builtin.addPrefixedDirectoryArg("dependency=", zidl_cdr_rlib.dirname());
+                build_rust_builtin.addArg("-L");
+                build_rust_builtin.addPrefixedDirectoryArg("native=", rs_link_dir);
+                build_rust_builtin.addArgs(&.{ "-l", "zzdds" });
+                if (target.result.os.tag == .windows) {
+                    build_rust_builtin.addArgs(&.{ "-C", "link-arg=/STACK:8388608" });
+                } else {
+                    build_rust_builtin.addArg("-C");
+                    build_rust_builtin.addPrefixedDirectoryArg("link-arg=-Wl,-rpath,", rs_lib_dir);
+                }
+                build_rust_builtin.addArg("-o");
+                const rust_builtin_bin = build_rust_builtin.addOutputFileArg(
+                    if (target.result.os.tag == .windows) "zzdds-rust-builtin-types.exe" else "zzdds-rust-builtin-types",
+                );
+                build_rust_builtin.step.dependOn(zzdds_lib_install_step.?);
+                const run_rs_builtin = b.addRunArtifact(rs_launcher);
+                run_rs_builtin.addDirectoryArg2(rs_lib_dir, .{ .make_absolute = true });
+                run_rs_builtin.addFileArg(rust_builtin_bin);
+                run_rs_builtin.step.dependOn(zzdds_lib_install_step.?);
+                binding_smoke_step.dependOn(&run_rs_builtin.step);
+            }
 
             const rs_smoke_step = b.step("test-rust-smoke", "Run end-to-end Rust binding smoke test");
             rs_smoke_step.dependOn(&run_rs_smoke.step);
