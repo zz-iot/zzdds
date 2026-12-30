@@ -926,6 +926,8 @@ pub const StatefulReader = struct {
         const prev_highest = wp.received.cumulativeAck();
         if (!(wp.received.insert(self.alloc, sn) catch return)) return;
         self.discarded +|= 1;
+        // History owed with it cannot complete.
+        wp.noteDropped(sn);
         if (self.reliable) self.deliverPendingLocked(wp, prev_highest) else dropReassemblyBelow(self.alloc, wp, sn);
     }
 
@@ -1019,7 +1021,9 @@ pub const StatefulReader = struct {
         // End markers are protocol metadata, not application samples.
         if (!isEndMarker(&change)) if (self.sample_processor) |processor| {
             change.key_hash = processor.process(processor.ctx, change.data, change.kind, change.key_hash) catch |err| {
-                self.discardLocked(wp, change.sequence_number);
+                // Out of memory is no verdict on the sample: leave it
+                // unacknowledged, for a reliable writer to repair.
+                if (err != error.OutOfMemory) self.discardLocked(wp, change.sequence_number);
                 return err;
             };
             change.key_hash_absent = false;
@@ -2908,6 +2912,7 @@ test "checked sample processing discards a rejected sample: received, counted lo
         fn process(ctx: *anyopaque, data: []const u8, _: ChangeKind, _: [16]u8) anyerror![16]u8 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.calls += 1;
+            if (data.len == 1 and data[0] == 2) return error.OutOfMemory;
             if (data.len == 0 or data[0] != 1) return error.InvalidSample;
             var hash: [16]u8 = @splat(0);
             hash[0] = 42;
@@ -2990,6 +2995,16 @@ test "checked sample processing discards a rejected sample: received, counted lo
         try testing.expectEqual(@as(usize, 3), processor.deliveries);
         try testing.expectEqual(@as(i32, 3), processor.lost);
         try testing.expectEqual(@as(SequenceNumber, 6), reader.writer_proxies.items[0].received.cumulativeAck());
+        // Out of memory is no verdict on the sample: it stays unacknowledged,
+        // and the writer's repair is delivered.
+        change.sequence_number = 7;
+        change.data = &.{2};
+        try testing.expectError(error.OutOfMemory, reader.handleData(writer, change));
+        try testing.expect(!reader.writer_proxies.items[0].received.contains(7));
+        try testing.expectEqual(@as(i32, 3), processor.lost);
+        change.data = &.{1};
+        try reader.handleData(writer, change);
+        try testing.expectEqual(@as(usize, 4), processor.deliveries);
     }
 }
 

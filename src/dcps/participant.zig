@@ -2583,7 +2583,8 @@ pub const DomainParticipantImpl = struct {
             return false;
         }
         const adapter = self.alloc.create(CheckedNativeSupport) catch {
-            if (ts.deinit) |f| f(ts.ctx);
+            // A repeat whose ctx the installed registration owns keeps it.
+            if (!self.nativeRegistrationOwns(type_name, ts.ctx)) if (ts.deinit) |f| f(ts.ctx);
             return false;
         };
         adapter.* = .{ .alloc = self.alloc, .user = ts };
@@ -2596,18 +2597,27 @@ pub const DomainParticipantImpl = struct {
         installed.get_fields = if (ts.get_fields != null) CheckedNativeSupport.getFields else null;
         installed.deinit = CheckedNativeSupport.release;
         const new = self.installCheckedTypeSupport(type_name, installed) catch {
+            if (self.nativeRegistrationOwns(type_name, ts.ctx)) adapter.user.deinit = null;
             CheckedNativeSupport.release(adapter);
             return false;
         };
         if (!new) {
             // An identical registration is already installed.
-            self.mu.lock();
-            const kept = CheckedNativeSupport.cast(self.type_support_registry.get(type_name).?.ctx);
-            self.mu.unlock();
-            if (kept.user.ctx == ts.ctx) adapter.user.deinit = null;
+            if (self.nativeRegistrationOwns(type_name, ts.ctx)) adapter.user.deinit = null;
             CheckedNativeSupport.release(adapter);
         }
         return true;
+    }
+
+    /// Whether `type_name`'s installed registration is a native one that
+    /// owns `ctx`: freeing `ctx` for a failed repeat would free its state.
+    fn nativeRegistrationOwns(self: *Self, type_name: []const u8, ctx: *anyopaque) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const current = self.type_support_registry.get(type_name) orelse return false;
+        const same = current.same_registration orelse return false;
+        if (same != &CheckedNativeSupport.same) return false;
+        return CheckedNativeSupport.cast(current.ctx).user.ctx == ctx;
     }
 
     /// Installs `projection` as `type_name`'s key projection

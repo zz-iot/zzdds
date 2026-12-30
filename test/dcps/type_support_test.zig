@@ -317,6 +317,35 @@ test "TypeSupport: registerTypeSupport stores a checked registration" {
     try testing.expect(dp_impl.type_support_registry.get("Unchecked") == null);
 }
 
+const OwnedCtx = struct {
+    freed: usize = 0,
+    fn deinit(ctx: *anyopaque) void {
+        const self: *OwnedCtx = @ptrCast(@alignCast(ctx));
+        self.freed += 1;
+    }
+};
+
+test "TypeSupport: a repeat that runs out of memory keeps the installed registration's ctx" {
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var fx = try Fixture.init(failing.allocator());
+    defer fx.deinit();
+    const dp_impl = fx.dpImpl(fx.dp_r);
+
+    var owned: OwnedCtx = .{};
+    const ts: zzdds.dcps.TypeSupport = .{ .ctx = &owned, .process = testProcess, .has_key = true, .deinit = OwnedCtx.deinit };
+    try testing.expect(dp_impl.registerTypeSupport("Owned", ts));
+    // Fail each allocation the repeat makes in turn: the adapter, then any
+    // the install makes before finding the registration already there.
+    var index: usize = 0;
+    while (index < 8) : (index += 1) {
+        failing.fail_index = failing.alloc_index + index;
+        _ = dp_impl.registerTypeSupport("Owned", ts);
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.expectEqual(@as(usize, 0), owned.freed);
+    }
+    try testing.expect(dp_impl.type_support_registry.get("Owned") != null);
+}
+
 test "TypeSupport: registration is refused once a topic of the type exists" {
     const alloc = testing.allocator;
     var fx = try Fixture.init(alloc);
