@@ -882,7 +882,7 @@ migrate.
 
 | Today | Work it does | In the runtime |
 | --- | --- | --- |
-| Writer heartbeat thread (`StatefulWriter.heartbeatThread`), one per writer once a reader matches, ticking every 200 ms | Periodic HEARTBEAT, reader-proxy liveness-probe deadlines, connection-generation resync and replay retry | Combined discovery shares one 200 ms timer across its built-in writers in the discovery timer context. Other writers arm a local timer while reliable readers are matched. |
+| Writer heartbeat thread (`StatefulWriter.heartbeatThread`), one per writer once a reader matches, ticking every 200 ms | Periodic HEARTBEAT, reader-proxy liveness-probe deadlines, connection-generation resync and replay retry | Combined discovery shares one 200 ms timer across its built-in writers in the discovery timer context. For eligible UDP broker sessions, CONTROL also drives STATE. Other writers arm a local timer while reliable readers are matched. |
 | Participant timer thread (`DomainParticipantImpl.timerThreadFn`), polling `checkTimers()` every 100 ms | DEADLINE and LIVELINESS expiry for every local endpoint; the WLP assertion tick | Endpoint-local timers armed at each endpoint's next deadline or lease expiry, under that endpoint's rights, instead of a participant-wide poll. WLP assertion is a participant-control timer. |
 | SPDP timer thread (`SpdpSedpDiscovery.timerFn`), ticking every 100 ms | Periodic (and initial fast) SPDP announcement; remote participant lease expiry and liveness probes | Participant-control timers: one for the next announcement, one at the earliest lease or probe deadline. |
 | UDP receive threads (one per socket); TCP accept thread and one receive thread per connection | Blocking receive, then inline `on_receive` dispatch: protocol processing and application listeners run on the receive thread | The transport's [adapter](transport-adapters.md#adapter-model) services nonblocking sockets: a configured number of I/O threads run it in hosted mode, and `drive()` runs it in manual mode, which has no receive threads. What it receives follows [ingress](#ingress): processed inline only under eligible bounded admission, otherwise retained and queued to the destination owner. Listeners run under the listener contract, not on the receive stack under protocol rights. |
@@ -897,6 +897,13 @@ announcement. The next turn builds fresh packets. Probes and repairs still
 send independently. The batch retains storage for up to 256 routes and limits
 each packet to 356 bytes or the transport limit, whichever is smaller.
 Messages that do not fit or cannot allocate storage send individually.
+
+For a UDP broker session that can carry 164 bytes, CONTROL and STATE
+share CONTROL's writer timer from output admission until session teardown.
+Both writers have the same lifetime, channel and peer. A single stack
+buffer holds their periodic Final heartbeats for that turn. Requests for
+acknowledgment still send independently. Teardown drains CONTROL before
+freeing STATE. TCP and smaller UDP budgets keep separate timers.
 
 Requirements that follow from the table:
 

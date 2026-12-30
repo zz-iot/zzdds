@@ -222,7 +222,7 @@ fn sendHeartbeatIovecs(transport: Transport, locs: []const Locator, iovecs: []co
     return took or !blocked;
 }
 
-/// One discovery participant's periodic final HEARTBEATs, grouped by
+/// Periodic final HEARTBEATs from discovery writers, grouped by
 /// remote participant and UDP destination for one timer turn. Own the
 /// serialized bytes so no writer lock or reader proxy survives collection.
 pub const HeartbeatBatch = struct {
@@ -231,6 +231,10 @@ pub const HeartbeatBatch = struct {
     const max_bytes = 20 + 16 + 5 * (32 + 32);
     const Packet = struct { bytes: [max_bytes]u8, len: usize };
     const max_routes = 256;
+    // A broker session has exactly one route. Use stack storage for one
+    // timer turn instead of retaining a hash table per session.
+    const Single = struct { key: Key = undefined, packet: Packet = undefined, used: bool = false };
+    single: ?*Single = null,
 
     alloc: std.mem.Allocator,
     transport: Transport,
@@ -250,23 +254,45 @@ pub const HeartbeatBatch = struct {
         const key = Key{ .prefix = prefix, .loc = loc };
         const limit = @min(max_bytes, writer.transport.maxMessage(&loc) orelse std.math.maxInt(usize));
         if (bytes.len > limit) return false;
-        if (self.packets.getPtr(key)) |packet| {
-            // Only reuse an identical header and INFO_DST.
-            if (!std.mem.eql(u8, packet.bytes[0..header_len], bytes[0..header_len])) return false;
-            const tail = bytes[header_len..];
-            if (packet.len + tail.len > limit) return false;
-            @memcpy(packet.bytes[packet.len..][0..tail.len], tail);
-            packet.len += tail.len;
-        } else {
-            if (self.packets.count() >= max_routes) return false;
-            const entry = self.packets.getOrPut(self.alloc, key) catch return false;
-            @memcpy(entry.value_ptr.bytes[0..bytes.len], bytes);
-            entry.value_ptr.len = bytes.len;
+        const packet = self.packetFor(key) orelse return false;
+        if (packet.len == 0) {
+            @memcpy(packet.bytes[0..bytes.len], bytes);
+            packet.len = bytes.len;
+            return true;
         }
+        // Only reuse an identical header and INFO_DST.
+        if (!std.mem.eql(u8, packet.bytes[0..header_len], bytes[0..header_len])) return false;
+        const tail = bytes[header_len..];
+        if (packet.len + tail.len > limit) return false;
+        @memcpy(packet.bytes[packet.len..][0..tail.len], tail);
+        packet.len += tail.len;
         return true;
     }
 
+    fn packetFor(self: *HeartbeatBatch, key: Key) ?*Packet {
+        if (self.single) |slot| {
+            if (!slot.used) {
+                slot.key = key;
+                slot.packet.len = 0;
+                slot.used = true;
+            } else if (!std.meta.eql(slot.key, key)) return null;
+            return &slot.packet;
+        }
+        if (self.packets.getPtr(key)) |packet| return packet;
+        if (self.packets.count() >= max_routes) return null;
+        const entry = self.packets.getOrPut(self.alloc, key) catch return null;
+        entry.value_ptr.len = 0;
+        return entry.value_ptr;
+    }
+
     pub fn flush(self: *HeartbeatBatch) void {
+        if (self.single) |slot| {
+            if (slot.used) {
+                _ = sendHeartbeatIovecs(self.transport, &.{slot.key.loc}, &.{.{ .base = &slot.packet.bytes, .len = slot.packet.len }});
+                slot.used = false;
+            }
+            return;
+        }
         for (self.packets.keys(), self.packets.values()) |*key, *packet| {
             _ = sendHeartbeatIovecs(self.transport, &.{key.loc}, &.{.{ .base = &packet.bytes, .len = packet.len }});
         }
@@ -835,6 +861,10 @@ pub const StatefulWriter = struct {
     hb_latch: CloseLatch = .{},
     hb_armed: bool = false,
     shared_heartbeat: bool = false,
+    /// For two writers matched for the same lifetime. Set before matching
+    /// and drain this writer's timer before freeing its companion.
+    heartbeat_companion: ?*StatefulWriter = null,
+
     /// With a runtime whose transport reports writability: a proxy whose
     /// send would block is held (ReaderProxy.unsent_from_sn) rather than
     /// losing the data, and `resume_timer` sends it what it was not sent
@@ -996,6 +1026,13 @@ pub const StatefulWriter = struct {
         self.resume_held = self.transport.canNotifyWritable();
     }
 
+    /// Before matching two writers with one fixed route and lifetime.
+    /// The owner must stop this writer before releasing the companion.
+    pub fn pairHeartbeats(self: *Self, companion: *Self) void {
+        companion.useSharedHeartbeat();
+        self.heartbeat_companion = companion;
+    }
+
     /// Combined discovery drives these writers together. The resume timer
     /// remains writer-local. Switch before discovery starts matching peers.
     pub fn useSharedHeartbeat(self: *Self) void {
@@ -1025,7 +1062,17 @@ pub const StatefulWriter = struct {
     /// the runtime retires.
     fn onHeartbeatTimer(t: *runtime_mod.Timer, turn: *runtime_mod.Turn) void {
         const self: *Self = @fieldParentPtr("hb_timer", t);
-        self.sendPeriodicHeartbeat();
+        if (self.heartbeat_companion) |other| {
+            var slot: HeartbeatBatch.Single = .{};
+            var batch = HeartbeatBatch{ .alloc = self.alloc, .transport = self.transport, .single = &slot };
+            self.collectPeriodicHeartbeats(&batch);
+            other.collectPeriodicHeartbeats(&batch);
+            batch.flush();
+            other.checkProbeDeadlines();
+            other.checkConnectionGenerations();
+        } else {
+            self.sendPeriodicHeartbeat();
+        }
         self.checkProbeDeadlines();
         self.checkConnectionGenerations();
         self.mu.lock();
