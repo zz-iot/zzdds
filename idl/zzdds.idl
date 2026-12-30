@@ -42,6 +42,7 @@ module zzdds {
         @default(3000)  unsigned long announcement_period_ms;
         @default(2)     unsigned long initial_burst_extra_count;
         @default(100)   unsigned long initial_burst_period_ms;
+        @default(TRUE)  boolean       unicast_reply_on_discovery;
         @default(GUID_SPEC_RANDOM) GuidStrategy guid_strategy;
     };
 

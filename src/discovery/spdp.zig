@@ -182,6 +182,9 @@ pub const SpdpEndpoints = struct {
     announcement_period_ms: u32,
     initial_burst_extra_count: u32 = DEFAULT_INITIAL_BURST_EXTRA_COUNT,
     initial_burst_period_ms: u32 = DEFAULT_INITIAL_BURST_PERIOD_MS,
+    /// Guarded by `mu`. When true (default), incumbents whose startup burst has
+    /// finished send an immediate unicast SPDP reply to newly discovered peers.
+    unicast_reply_on_discovery: bool = true,
     /// Guarded by `mu`. Remaining extra startup resends before switching to the
     /// steady-state / fast-announce periodic schedule.
     startup_burst_remaining: u32 = 0,
@@ -319,6 +322,14 @@ pub const SpdpEndpoints = struct {
         defer self.mu.unlock();
         self.initial_burst_extra_count = extra_count;
         self.initial_burst_period_ms = period_ms;
+    }
+
+    /// Enable or disable immediate targeted unicast SPDP replies when an
+    /// incumbent discovers a new remote participant.
+    pub fn setUnicastReplyOnDiscovery(self: *Self, enabled: bool) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.unicast_reply_on_discovery = enabled;
     }
 
     pub fn deinit(self: *Self) void {
@@ -917,6 +928,7 @@ pub const SpdpEndpoints = struct {
             const within_cap = self.max_remote_participants == 0 or
                 self.known.count() < self.max_remote_participants;
             const reply_writer = if (within_cap and
+                self.unicast_reply_on_discovery and
                 self.startup_burst_remaining == 0 and
                 !self.known.contains(guid_prefix))
                 self.writer
@@ -2286,6 +2298,40 @@ test "SPDP incumbent replies immediately via unicast before SEDP; cold-start bur
     inc.processSpdpPayload(cold_guid.prefix, 1, cold_payload, .{ .bytes = .{ 0x00, 0x00 } });
 
     try std.testing.expectEqual(@as(usize, 0), mt_cold.queueLen());
+
+    // Opt-out case: when unicast_reply_on_discovery is false, no immediate
+    // unicast reply is sent even when startup_burst_remaining == 0.
+    const loc_optout = Locator.udp4(.{ 127, 0, 0, 1 }, 7416);
+    const mt_optout = try mock.MockTransport.init(alloc, net, &.{loc_optout});
+    defer mt_optout.deinit();
+    const optout = try SpdpEndpoints.init(alloc, mt_optout.transport(), 0, 3_000);
+    defer optout.deinit();
+    const optout_guid = Guid{ .prefix = .{ .bytes = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4 } }, .entity_id = EntityIds.participant };
+
+    inc.mu.lock();
+    inc.startup_burst_remaining = 0;
+    inc.mu.unlock();
+    inc.setUnicastReplyOnDiscovery(false);
+
+    const optout_ann = ParticipantAnnouncement{
+        .guid = optout_guid,
+        .domain_id = 0,
+        .name = "",
+        .metatraffic_unicast_locators = &.{loc_optout},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{loc_optout},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+    };
+    try optout.start(&optout_ann, &noop_cbs);
+    defer optout.stop();
+    const optout_payload = (try optout.copyLocalSample(alloc)).?;
+    defer alloc.free(optout_payload);
+    mt_optout.deliver();
+    inc.processSpdpPayload(optout_guid.prefix, 1, optout_payload, .{ .bytes = .{ 0x00, 0x00 } });
+
+    try std.testing.expectEqual(@as(usize, 0), mt_optout.queueLen());
 }
 
 test "SPDP regular announcement clears startup burst and enables immediate unicast reply" {

@@ -47,6 +47,7 @@ pub const SpdpSedpDiscovery = struct {
     announcement_period_ms: u32,
     initial_burst_extra_count: u32 = spdp.SpdpEndpoints.DEFAULT_INITIAL_BURST_EXTRA_COUNT,
     initial_burst_period_ms: u32 = spdp.SpdpEndpoints.DEFAULT_INITIAL_BURST_PERIOD_MS,
+    unicast_reply_on_discovery: bool = true,
     tracer: ?trace.Tracer = null,
     spdp: *spdp.SpdpEndpoints,
     sedp: *sedp.SedpEndpoints,
@@ -132,6 +133,7 @@ pub const SpdpSedpDiscovery = struct {
         );
         errdefer sp.deinit();
         sp.setInitialBurst(self.initial_burst_extra_count, self.initial_burst_period_ms);
+        sp.setUnicastReplyOnDiscovery(self.unicast_reply_on_discovery);
 
         const se = try sedp.SedpEndpoints.init(alloc, self.transport);
         errdefer se.deinit();
@@ -199,6 +201,11 @@ pub const SpdpSedpDiscovery = struct {
         self.initial_burst_extra_count = extra_count;
         self.initial_burst_period_ms = period_ms;
         self.spdp.setInitialBurst(extra_count, period_ms);
+    }
+
+    pub fn setUnicastReplyOnDiscovery(self: *Self, enabled: bool) void {
+        self.unicast_reply_on_discovery = enabled;
+        self.spdp.setUnicastReplyOnDiscovery(enabled);
     }
 
     pub fn deinit(self: *Self) void {

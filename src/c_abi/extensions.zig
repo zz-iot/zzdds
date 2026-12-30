@@ -430,6 +430,7 @@ const ParticipantStack = struct {
             config.participant.initial_burst_extra_count,
             config.participant.initial_burst_period_ms,
         );
+        discovery.setUnicastReplyOnDiscovery(config.participant.unicast_reply_on_discovery);
 
         const factory = try DomainParticipantFactoryImpl.init(
             alloc,
