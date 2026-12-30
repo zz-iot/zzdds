@@ -127,6 +127,12 @@ pub const ParticipantConfig = struct {
     initial_burst_extra_count: u32 = 2,
     /// Base interval (ms) between extra startup SPDP announcements (±25% jitter).
     initial_burst_period_ms: u32 = 100,
+    /// When true (default), an incumbent participant whose startup burst has
+    /// finished sends an immediate targeted unicast SPDP reply to newly
+    /// discovered peers before triggering SEDP. Set false to rely solely on
+    /// periodic/fast-announce multicast SPDP (e.g. when initial_burst_extra_count
+    /// is 0 and simultaneous cold-start unicast traffic is undesirable).
+    unicast_reply_on_discovery: bool = true,
     /// Strategy for generating the 12-byte GUID prefix.
     guid_strategy: GuidStrategy = .spec_random,
 };

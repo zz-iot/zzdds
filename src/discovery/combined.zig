@@ -47,6 +47,7 @@ pub const SpdpSedpDiscovery = struct {
     announcement_period_ms: u32,
     initial_burst_extra_count: u32 = spdp.SpdpEndpoints.DEFAULT_INITIAL_BURST_EXTRA_COUNT,
     initial_burst_period_ms: u32 = spdp.SpdpEndpoints.DEFAULT_INITIAL_BURST_PERIOD_MS,
+    unicast_reply_on_discovery: bool = true,
     tracer: ?trace.Tracer = null,
     spdp: *spdp.SpdpEndpoints,
     sedp: *sedp.SedpEndpoints,
@@ -132,6 +133,7 @@ pub const SpdpSedpDiscovery = struct {
         );
         errdefer sp.deinit();
         sp.setInitialBurst(self.initial_burst_extra_count, self.initial_burst_period_ms);
+        sp.setUnicastReplyOnDiscovery(self.unicast_reply_on_discovery);
 
         const se = try sedp.SedpEndpoints.init(alloc, self.transport);
         errdefer se.deinit();
@@ -168,6 +170,10 @@ pub const SpdpSedpDiscovery = struct {
         // Wire SEDP → SPDP relay: unicast SPDP responses arrive on the metatraffic
         // unicast port (RTPS §9.6.1.1), which SEDP owns.  Forward them to SPDP.
         se.setSpdpRelay(sp, spdp.SpdpEndpoints.handleRelayedData);
+        // Wire SPDP → SEDP relay: peers (e.g. CycloneDDS via set-cover across
+        // multiple readers) may send SEDP/WLP/TypeLookup traffic to the
+        // metatraffic multicast port (RTPS §9.6.1.1), which SPDP owns.
+        sp.setMulticastMetatrafficFn(se, sedp.SedpEndpoints.handleMulticastMetatraffic);
         // Wire SEDP → SPDP BYE: SPDP participant BYE messages arriving on the
         // metatraffic unicast port are forwarded to the SPDP handler.
         se.setSpdpByeFn(sp, spdp.SpdpEndpoints.removePeer);
@@ -199,6 +205,11 @@ pub const SpdpSedpDiscovery = struct {
         self.initial_burst_extra_count = extra_count;
         self.initial_burst_period_ms = period_ms;
         self.spdp.setInitialBurst(extra_count, period_ms);
+    }
+
+    pub fn setUnicastReplyOnDiscovery(self: *Self, enabled: bool) void {
+        self.unicast_reply_on_discovery = enabled;
+        self.spdp.setUnicastReplyOnDiscovery(enabled);
     }
 
     pub fn deinit(self: *Self) void {

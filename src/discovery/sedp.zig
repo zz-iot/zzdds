@@ -1163,6 +1163,19 @@ pub const SedpEndpoints = struct {
 
     fn onReceive(ctx: *anyopaque, data: []const u8, from: Locator, channel: tr_iface.Channel) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
+        self.processDatagram(data, from, channel, true);
+    }
+
+    /// Entry point for non-SPDP metatraffic datagrams relayed from SPDP's
+    /// metatraffic multicast listener (RTPS §9.6.1.1): peers like CycloneDDS
+    /// may send SEDP/WLP/TypeLookup traffic to `PID_METATRAFFIC_MULTICAST_LOCATOR`
+    /// when multiple remote readers share that multicast address.
+    pub fn handleMulticastMetatraffic(ctx: *anyopaque, data: []const u8, from: Locator, channel: tr_iface.Channel) void {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        self.processDatagram(data, from, channel, false);
+    }
+
+    fn processDatagram(self: *Self, data: []const u8, from: Locator, channel: tr_iface.Channel, relay_spdp: bool) void {
         _ = from;
         _ = channel;
         var pub_pair = self.pubPair();
@@ -1171,11 +1184,24 @@ pub const SedpEndpoints = struct {
         var param_buf: [32]@import("../rtps/message/submessage.zig").InlineQosParam = undefined;
         // The vendor INFO_SRC names, as the broker exchange reads it.
         var vendor = it.header.vendor_id;
+        // RTPS §8.3.7.7: INFO_DST scopes subsequent submessages to a specific
+        // participant. Unknown means "all receivers" (multicast/unaddressed).
+        var dst_prefix: GuidPrefix = GuidPrefix.unknown;
 
         while (it.next(&param_buf) catch return) |sm| {
             const src_prefix = it.header.guid_prefix;
+            if (sm == .info_src) {
+                vendor = .{ .bytes = sm.info_src.vendor_id };
+                continue;
+            }
+            if (sm == .info_dst) {
+                dst_prefix = sm.info_dst.guid_prefix;
+                continue;
+            }
+            if (!dst_prefix.eql(GuidPrefix.unknown) and
+                !self.local_prefix.eql(GuidPrefix.unknown) and
+                !dst_prefix.eql(self.local_prefix)) continue;
             switch (sm) {
-                .info_src => |s| vendor = .{ .bytes = s.vendor_id },
                 .data => |d| {
                     const wid = d.writer_entity_id;
 
@@ -1190,7 +1216,9 @@ pub const SedpEndpoints = struct {
                                 if (si & 0x00000003 != 0) { // DISPOSED or UNREGISTERED
                                     if (wid.eql(EntityIds.spdp_builtin_participant_writer)) {
                                         // SPDP BYE arriving on the metatraffic unicast port.
-                                        if (self.spdp_bye_fn) |f| f(self.spdp_bye_ctx.?, src_prefix);
+                                        if (relay_spdp) {
+                                            if (self.spdp_bye_fn) |f| f(self.spdp_bye_ctx.?, src_prefix);
+                                        }
                                     } else {
                                         // Extract endpoint GUID: prefer PID_KEY_HASH in inline_qos
                                         // (RTPS §9.6.3.6 MAY), fall back to PID_ENDPOINT_GUID in payload.
@@ -1244,6 +1272,7 @@ pub const SedpEndpoints = struct {
                     if (payload.len == 0) continue;
 
                     if (wid.eql(EntityIds.spdp_builtin_participant_writer)) {
+                        if (!relay_spdp) continue;
                         // The broker exchange owns service introductions.
                         if (bootstrap_rtps.isServiceIntroduction(vendor, d)) continue;
                         if (self.spdp_relay_fn) |relay|
@@ -2517,4 +2546,78 @@ test "effectiveLocators strips foreign TCP loopback from explicit endpoint locat
     defer alloc.free(local_eff.mc);
     try std.testing.expect(local_eff.reachable);
     try std.testing.expectEqualSlices(Locator, &.{ local_tcp, lo_tcp }, local_eff.uc);
+}
+
+test "SEDP handleMulticastMetatraffic filters INFO_DST for other participants" {
+    const alloc = std.testing.allocator;
+    const mock = @import("../transport/mock.zig");
+    const builder_mod = @import("../rtps/message/builder.zig");
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt = try mock.MockTransport.init(alloc, net, &.{});
+    defer mt.deinit();
+
+    const sedp = try SedpEndpoints.init(alloc, mt.transport());
+    defer sedp.deinit();
+
+    const local_prefix = GuidPrefix{ .bytes = .{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 } };
+    const other_prefix = GuidPrefix{ .bytes = .{ 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 } };
+    const peer_prefix = GuidPrefix{ .bytes = .{ 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 } };
+    sedp.local_prefix = local_prefix;
+
+    const Ctx = struct {
+        wlp_hits: usize = 0,
+        fn onWlp(ctx: *anyopaque, _: msg_mod.SubMessage, _: GuidPrefix) bool {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.wlp_hits += 1;
+            return true;
+        }
+    };
+    var wlp_ctx = Ctx{};
+    sedp.setWlpDispatch(&wlp_ctx, Ctx.onWlp);
+
+    const dummy_loc = Locator.udp4(.{ 127, 0, 0, 1 }, 7400);
+    const dummy_ch = tr_iface.Channel{ .token = 0, .generation = 0 };
+    const flatten = struct {
+        fn f(b: *const builder_mod.MessageBuilder, out: []u8) []const u8 {
+            var pos: usize = 0;
+            for (b.iovecs()) |v| {
+                @memcpy(out[pos..][0..v.len], v.base[0..v.len]);
+                pos += v.len;
+            }
+            return out[0..pos];
+        }
+    }.f;
+
+    // 1. Submessage preceded by INFO_DST for another participant must be ignored.
+    {
+        var buf: [256]u8 = undefined;
+        var flat: [256]u8 = undefined;
+        var b = builder_mod.MessageBuilder.init(&buf, peer_prefix);
+        b.addInfoDst(other_prefix);
+        b.addHeartbeat(EntityIds.p2p_builtin_participant_message_reader, EntityIds.p2p_builtin_participant_message_writer, 1, 1, 1, false, false);
+        SedpEndpoints.handleMulticastMetatraffic(sedp, flatten(&b, &flat), dummy_loc, dummy_ch);
+        try std.testing.expectEqual(@as(usize, 0), wlp_ctx.wlp_hits);
+    }
+
+    // 2. Submessage preceded by INFO_DST matching local_prefix must be processed.
+    {
+        var buf: [256]u8 = undefined;
+        var flat: [256]u8 = undefined;
+        var b = builder_mod.MessageBuilder.init(&buf, peer_prefix);
+        b.addInfoDst(local_prefix);
+        b.addHeartbeat(EntityIds.p2p_builtin_participant_message_reader, EntityIds.p2p_builtin_participant_message_writer, 1, 1, 2, false, false);
+        SedpEndpoints.handleMulticastMetatraffic(sedp, flatten(&b, &flat), dummy_loc, dummy_ch);
+        try std.testing.expectEqual(@as(usize, 1), wlp_ctx.wlp_hits);
+    }
+
+    // 3. Unaddressed multicast submessage (no INFO_DST) must be processed.
+    {
+        var buf: [256]u8 = undefined;
+        var flat: [256]u8 = undefined;
+        var b = builder_mod.MessageBuilder.init(&buf, peer_prefix);
+        b.addHeartbeat(EntityIds.p2p_builtin_participant_message_reader, EntityIds.p2p_builtin_participant_message_writer, 1, 1, 3, false, false);
+        SedpEndpoints.handleMulticastMetatraffic(sedp, flatten(&b, &flat), dummy_loc, dummy_ch);
+        try std.testing.expectEqual(@as(usize, 2), wlp_ctx.wlp_hits);
+    }
 }
