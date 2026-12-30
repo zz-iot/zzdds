@@ -1337,6 +1337,20 @@ const Generator = struct {
     }
 };
 
+test "cpp emitter gives the Annex E types their writer operations" {
+    var parsed = try ir.parseRequest(std.testing.allocator, ir.annexETestRequest("cpp", "builtin_types.hpp"));
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    var hpp: []const u8 = "";
+    for (files.items) |f| if (std.mem.endsWith(u8, f.path, "_zzdds.hpp")) {
+        hpp = f.content;
+    };
+    try ir.expectAnnexEWriters(try ir.annexESections(hpp, .{ "class StringDataWriter ", "class KeyedStringDataWriter ", "class BytesDataWriter ", "class KeyedBytesDataWriter " }));
+}
+
 test "C++ companions preserve module scope, inherited keys, filters and view helpers" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

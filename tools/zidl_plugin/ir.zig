@@ -1002,6 +1002,39 @@ pub fn annexETestRequest(comptime language: []const u8, comptime core_file: []co
         "\"core_files\":[\"" ++ core_file ++ "\"]," ++ annex_e_test_spec;
 }
 
+/// Checks that the writers of Annex E's String, KeyedString, Bytes and
+/// KeyedBytes, in that order, have exactly their type's operations.
+pub fn expectAnnexEWriters(writers: [4][]const u8) !void {
+    const ops = [_][]const u8{
+        "register_instance_w_key(", "register_instance_w_key_w_timestamp(", "unregister_instance_w_key(", "unregister_instance_w_key_w_timestamp(",
+        "dispose_w_key(",           "dispose_w_key_w_timestamp(",           "get_key_value_w_key(",       "lookup_instance_w_key(",
+        "write_string_w_key(",      "write_string_w_key_w_timestamp(",      "write_bytes_w_key(",         "write_bytes_w_key_w_timestamp(",
+        "write_w_bytes(",           "write_w_bytes_w_timestamp(",
+    };
+    // Bit i: has ops[i]. The keyed types have the first eight.
+    const has = [4]u16{ 0, 0x03ff, 0x3000, 0x0cff };
+    for (writers, has) |text, mask| for (ops, 0..) |op, i| {
+        const want = mask & (@as(u16, 1) << @intCast(i)) != 0;
+        if ((std.mem.indexOf(u8, text, op) != null) != want) {
+            std.debug.print("{s} {s}\n", .{ op, if (want) "missing" else "unexpected" });
+            return error.TestUnexpectedResult;
+        }
+    };
+}
+
+/// The four texts that start at `markers`, each ending where the next starts.
+pub fn annexESections(text: []const u8, markers: [4][]const u8) ![4][]const u8 {
+    var starts: [5]usize = undefined;
+    for (markers, 0..) |m, i| starts[i] = std.mem.indexOf(u8, text, m) orelse return error.TestUnexpectedResult;
+    starts[4] = text.len;
+    var out: [4][]const u8 = undefined;
+    for (0..4) |i| {
+        if (starts[i + 1] < starts[i]) return error.TestUnexpectedResult;
+        out[i] = text[starts[i]..starts[i + 1]];
+    }
+    return out;
+}
+
 const annex_e_test_spec =
     \\"spec":{"items":[
     \\ {"kind":"module","name":"DDS","qualified_name":"DDS","is_imported":false,"items":[

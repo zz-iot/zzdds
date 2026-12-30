@@ -988,6 +988,22 @@ fn emitDataReader(
     return out.toOwnedSlice(alloc);
 }
 
+test "java emitter gives the Annex E types their writer operations" {
+    var parsed = try ir.parseRequest(std.testing.allocator, ir.annexETestRequest("java", "Builtin_types.java"));
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    var writers: [4][]const u8 = undefined;
+    for (&writers, [_][]const u8{ "DDS_StringDataWriter.java", "DDS_KeyedStringDataWriter.java", "DDS_BytesDataWriter.java", "DDS_KeyedBytesDataWriter.java" }) |*w, name| {
+        w.* = for (files.items) |f| {
+            if (std.mem.endsWith(u8, f.path, name)) break f.content;
+        } else return error.TestUnexpectedResult;
+    }
+    try ir.expectAnnexEWriters(writers);
+}
+
 test "java emitter generates TypeSupport, DataWriter, DataReader for keyed and keyless structs" {
     const req_json =
         \\{

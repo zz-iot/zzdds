@@ -348,6 +348,19 @@ const Generator = struct {
     }
 };
 
+test "rust emitter gives the Annex E types their writer operations" {
+    var parsed = try ir.parseRequest(std.testing.allocator, ir.annexETestRequest("rust", "builtin_types.rs"));
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    const out = files.items[0].content;
+    // DDS::String has no trait; the others' traits and impls follow it.
+    try ir.expectAnnexEWriters(try ir.annexESections(out, .{ "pub use super::super::builtin_types::DDS::String;", "pub trait KeyedStringDataWriterOps", "pub trait BytesDataWriterOps", "pub trait KeyedBytesDataWriterOps" }));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "fn byte_window("));
+}
+
 test "Rust wrappers preserve scope, split exports and typed inherited filters" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

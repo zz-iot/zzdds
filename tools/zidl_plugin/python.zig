@@ -660,6 +660,16 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
     }
 }
 
+test "python emitter gives the Annex E types their writer operations" {
+    var parsed = try ir.parseRequest(std.testing.allocator, ir.annexETestRequest("python", "builtin_types.py"));
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    try ir.expectAnnexEWriters(try ir.annexESections(files.items[0].content, .{ "class DDS_StringDataWriter:", "class DDS_KeyedStringDataWriter:", "class DDS_BytesDataWriter:", "class DDS_KeyedBytesDataWriter:" }));
+}
+
 test "Python companions resolve split modules, scoped types, inherited filters and keywords" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
