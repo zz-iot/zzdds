@@ -28,9 +28,9 @@ const history_mod = zzdds.rtps.history;
 
 const testing = std.testing;
 
-const PAYLOAD_A = [_]u8{ 0x00, 0x01, 0x00, 0x00, 0xAA };
-const PAYLOAD_B = [_]u8{ 0x00, 0x01, 0x00, 0x00, 0xBB };
-const PAYLOAD_C = [_]u8{ 0x00, 0x01, 0x00, 0x00, 0xCC };
+const PAYLOAD_A = [_]u8{ 0x00, 0x01, 0x00, 0x03, 0xAA, 0x00, 0x00, 0x00 };
+const PAYLOAD_B = [_]u8{ 0x00, 0x01, 0x00, 0x03, 0xBB, 0x00, 0x00, 0x00 };
+const PAYLOAD_C = [_]u8{ 0x00, 0x01, 0x00, 0x03, 0xCC, 0x00, 0x00, 0x00 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -81,6 +81,12 @@ const Fixture = struct {
     topic_r: DDS.Topic,
 
     fn init(alloc: std.mem.Allocator) !Fixture {
+        return initWith(alloc, null);
+    }
+
+    /// Registers `ts`, if given, on the reader's participant before its
+    /// topic exists.
+    fn initWith(alloc: std.mem.Allocator, ts: ?zzdds.dcps.TypeSupport) !Fixture {
         const mr = try std.heap.page_allocator.create(ManualRuntime);
         errdefer std.heap.page_allocator.destroy(mr);
         mr.init();
@@ -122,6 +128,7 @@ const Fixture = struct {
         const dpf_r = factory_r.toDDSFactory();
         const dp_r = dpf_r.create_participant(test_domain.get(), .{}, null, 0);
         const sub_r = dp_r.create_subscriber(.{}, null, 0);
+        if (ts) |support| if (!zzdds.registerTypeSupport(dp_r, "QosType", support)) return error.RegistrationFailed;
         const topic_r = dp_r.create_topic("QosTopic", "QosType", .{}, null, 0);
 
         return .{
@@ -1500,7 +1507,7 @@ test "liveliness: MANUAL_BY_PARTICIPANT — write() does not reset the lease" {
 
 // ── QueryCondition tests ──────────────────────────────────────────────────────
 
-fn qcNilKeyHash(_: *anyopaque, _: []const u8) [16]u8 {
+fn qcAccept(_: *anyopaque, _: []const u8, _: bool) anyerror![16]u8 {
     return std.mem.zeroes([16]u8);
 }
 
@@ -1515,16 +1522,9 @@ fn qcCdrGetField(_: *anyopaque, payload: []const u8, field: []const u8, _: []u8)
 
 test "query_condition: readRaw with SQL filter returns only matching samples" {
     const alloc = testing.allocator;
-    var fx = try Fixture.init(alloc);
+    // Register TypeSupport with get_field BEFORE creating the topic.
+    var fx = try Fixture.initWith(alloc, .{ .ctx = undefined, .process = qcAccept, .get_field = qcCdrGetField });
     defer fx.deinit();
-
-    // Register TypeSupport with get_field BEFORE creating the reader.
-    const dp_impl: *DomainParticipantImpl = @ptrCast(@alignCast(fx.dp_r.ptr));
-    _ = dp_impl.registerTypeSupport("QosType", .{
-        .ctx = undefined,
-        .compute_key_hash = qcNilKeyHash,
-        .get_field = qcCdrGetField,
-    });
 
     var dr_qos = DDS.DataReaderQos{};
     dr_qos.history.kind = .KEEP_ALL_HISTORY_QOS;
@@ -1562,15 +1562,8 @@ test "query_condition: readRaw with SQL filter returns only matching samples" {
 
 test "query_condition: takeFiltered with SQL filter removes only matching samples" {
     const alloc = testing.allocator;
-    var fx = try Fixture.init(alloc);
+    var fx = try Fixture.initWith(alloc, .{ .ctx = undefined, .process = qcAccept, .get_field = qcCdrGetField });
     defer fx.deinit();
-
-    const dp_impl: *DomainParticipantImpl = @ptrCast(@alignCast(fx.dp_r.ptr));
-    _ = dp_impl.registerTypeSupport("QosType", .{
-        .ctx = undefined,
-        .compute_key_hash = qcNilKeyHash,
-        .get_field = qcCdrGetField,
-    });
 
     var dr_qos = DDS.DataReaderQos{};
     dr_qos.history.kind = .KEEP_ALL_HISTORY_QOS;
@@ -1607,15 +1600,8 @@ test "query_condition: takeFiltered with SQL filter removes only matching sample
 
 test "query_condition: parameter substitution with %0" {
     const alloc = testing.allocator;
-    var fx = try Fixture.init(alloc);
+    var fx = try Fixture.initWith(alloc, .{ .ctx = undefined, .process = qcAccept, .get_field = qcCdrGetField });
     defer fx.deinit();
-
-    const dp_impl: *DomainParticipantImpl = @ptrCast(@alignCast(fx.dp_r.ptr));
-    _ = dp_impl.registerTypeSupport("QosType", .{
-        .ctx = undefined,
-        .compute_key_hash = qcNilKeyHash,
-        .get_field = qcCdrGetField,
-    });
 
     var dr_qos = DDS.DataReaderQos{};
     dr_qos.history.kind = .KEEP_ALL_HISTORY_QOS;

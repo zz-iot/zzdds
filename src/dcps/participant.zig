@@ -307,7 +307,7 @@ const BuiltinSubscriberState = struct {
                 fn f(_: *anyopaque, _: DDS.InstanceHandle_t, _: *anyopaque, _: *const fn (*anyopaque, i64) void, _: *const fn (*anyopaque) ?i64, _: *const fn (*anyopaque) bool, _: *const fn (*anyopaque) void) void {}
             }.f,
             .register_get_field_refresh = struct {
-                fn f(_: *anyopaque, _: DDS.InstanceHandle_t, _: []const u8, _: *anyopaque, _: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter, history_mod.KeyHashers) void) void {}
+                fn f(_: *anyopaque, _: DDS.InstanceHandle_t, _: []const u8, _: *anyopaque, _: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter) void) void {}
             }.f,
             .register_wlp_alive_notify = struct {
                 fn f(_: *anyopaque, _: DDS.InstanceHandle_t, _: *anyopaque, _: *const fn (*anyopaque, GuidPrefix, u8) void) void {}
@@ -684,7 +684,7 @@ fn earlier(a: ?i64, b: ?i64) ?i64 {
 /// "first allocation fits a 4 KiB block" test).
 const RefreshGetField = struct {
     ctx: *anyopaque = undefined,
-    refresh: ?*const fn (ctx: *anyopaque, new_get_field: ?filter_mod.CdrFieldGetter, key_hashers: history_mod.KeyHashers) void = null,
+    refresh: ?*const fn (ctx: *anyopaque, new_get_field: ?filter_mod.CdrFieldGetter) void = null,
 };
 
 /// Callback registered by DataWriterImpl so that the participant can assert
@@ -967,9 +967,9 @@ const DiscoveredReader = struct {
 };
 
 /// Callback table registered per type name via registerTypeSupport().
-/// Used to compute key hashes from CDR payloads when a received change
-/// carries no inline-QoS key_hash.  Keyed types should register this to
-/// enable per-instance OWNERSHIP, TIME_BASED_FILTER, and SampleInfo tracking.
+/// `process` validates each received sample and computes its key hash;
+/// keyed types need the hash for per-instance OWNERSHIP, TIME_BASED_FILTER,
+/// and SampleInfo tracking.
 pub const TypeSupport = struct {
     /// Optional immutable wire-library registration. Provider code is pinned until
     /// after every endpoint and its pending protocol work have been destroyed.
@@ -979,45 +979,30 @@ pub const TypeSupport = struct {
     same_registration: ?*const fn (*anyopaque, *anyopaque) bool = null,
     minimal_identifier: [15]u8 = @splat(0),
     sample_processor: ?reader_sm.SampleProcessor = null,
+    /// Required by registerTypeSupport: decodes a complete sample, or with
+    /// `key_only` a genuine key-only one (DISPOSE/UNREGISTER), and returns
+    /// its key hash (zeroes for a keyless type). An error rejects the
+    /// sample: the reader discards it and counts it lost (SAMPLE_LOST).
+    /// Called with `ctx`, never for a lifecycle change without a payload.
+    process: ?*const fn (ctx: *anyopaque, payload: []const u8, key_only: bool) anyerror![16]u8 = null,
     /// Opaque context passed as the first argument to all function pointers.
     /// Follows the same convention as Transport and Security plugin vtables.
     /// Zig-native implementations that need no state may pass `undefined`.
     ctx: *anyopaque,
-    /// Compute the 16-byte DDS key hash from a **complete ALIVE sample's**
-    /// CDR-encoded payload. `payload` includes the 4-byte encapsulation
-    /// header (as received from the wire). Return `zeroes([16]u8)` for
-    /// keyless types. See `resolveKeyHash`: this is the fallback used when a
-    /// received ALIVE change carries no inline `PID_KEY_HASH`.
-    compute_key_hash: *const fn (ctx: *anyopaque, payload: []const u8) [16]u8,
-    /// Compute the 16-byte DDS key hash from a **genuine key-only** payload
-    /// (RTPS DISPOSE/UNREGISTER: nothing but the `@key` members, back to
-    /// back — not a full sample). Optional: `resolveKeyHash` falls back to
-    /// `zeroes([16]u8)` rather than misapplying `compute_key_hash` (which
-    /// expects a full sample and would misread a key-only one) when a
-    /// registration leaves this unset — see zidl's
-    /// `computeKeyHashFromCdrKeyOnly`/`_compute_key_hash_from_cdr_key_only`.
-    /// Wired end to end: the native Zig path (a caller passes this field
-    /// directly) and the C-ABI surface the C/C++/Java bindings register
-    /// through (`zzdds_register_type_support`/`_ctx`'s
-    /// `compute_key_hash_key_only_fn` parameter, `c_abi/typesupport.zig`).
-    compute_key_hash_key_only: ?*const fn (ctx: *anyopaque, payload: []const u8) [16]u8 = null,
     /// True when the type has one or more `@key` members. Native registrations
-    /// should use the generated type's `has_key` constant. Checked registrations use it
-    /// for endpoint kinds; legacy registrations retain their previous wire kinds.
-    /// A keyed writer emits inline `PID_KEY_HASH` on
+    /// should use the generated type's `has_key` constant. It decides the
+    /// endpoints' RTPS entity kinds. A keyed writer emits inline `PID_KEY_HASH` on
     /// every sample (RTPS §8.7.9), including a zero-valued key — otherwise a
     /// subscriber would have to reconstruct the per-instance hash from the
-    /// payload (see `resolveKeyHash`). Must be registered before the writer is
-    /// created to take effect, same ordering constraint as `key_hash_fn` on
-    /// readers. Defaults false; keyless types may leave it unset.
+    /// payload. Defaults false; keyless types may leave it unset.
     has_key: bool = false,
     /// Optional: extract a named field value from a raw CDR payload.
     /// Used to evaluate ContentFilteredTopic expressions at delivery time.
     /// null = CFT evaluation deferred to the typed DataReader layer.
-    /// Receives the same `ctx` as `compute_key_hash` above (one shared
+    /// Receives the same `ctx` as `process` above (one shared
     /// per-registration context, not a second one) — see the C-ABI's
-    /// `zzdds_register_type_support_ctx`/Java's `zzdds_java_ts_ctx` for the
-    /// two callbacks sharing one adapter object. `scratch` is caller-owned
+    /// `zzdds_register_type_support_checked_ctx`/Java's `zzdds_java_ts_ctx`
+    /// for the callbacks sharing one adapter object. `scratch` is caller-owned
     /// storage for a returned string value — see `filter_mod.CdrFieldGetter`'s
     /// doc comment for why a returned string must be copied there rather
     /// than pointing into this function's own locals.
@@ -1036,18 +1021,56 @@ pub const TypeSupport = struct {
     /// projection already registered. `setKeyProjection` installs one with
     /// a context the participant releases.
     key_projection: ?key_value.KeyProjection = null,
-    /// Its key-hash functions, for a change reassembled without
-    /// PID_KEY_HASH (CacheChange.key_hash_absent). None with a sample
-    /// processor, which hashes every change itself.
-    fn keyHashers(self: TypeSupport) history_mod.KeyHashers {
-        if (self.sample_processor != null) return .{};
-        return .{ .ctx = self.ctx, .alive = self.compute_key_hash, .key_only = self.compute_key_hash_key_only };
-    }
-
     fn fieldGetter(self: TypeSupport) ?filter_mod.CdrFieldGetter {
         const func = self.get_field orelse return null;
         const pin = if (self.sample_processor) |p| (if (p.ctx == self.ctx) p else null) else null;
         return .{ .ctx = self.ctx, .func = func, .get_fields = self.get_fields, .retain = if (pin) |p| p.retain else null, .release = if (pin) |p| p.release else null };
+    }
+};
+
+/// A native registration's callbacks, behind the refcounted context a
+/// checked registration needs: endpoints' processors hold references, and
+/// the last release frees the caller's context.
+const CheckedNativeSupport = struct {
+    alloc: std.mem.Allocator,
+    refs: std.atomic.Value(usize) = .init(1),
+    user: TypeSupport,
+
+    fn cast(ctx: *anyopaque) *CheckedNativeSupport {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn retain(ctx: *anyopaque) void {
+        _ = cast(ctx).refs.fetchAdd(1, .monotonic);
+    }
+    fn release(ctx: *anyopaque) void {
+        const self = cast(ctx);
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (self.user.deinit) |f| f(self.user.ctx);
+        self.alloc.destroy(self);
+    }
+    fn process(ctx: *anyopaque, payload: []const u8, kind: reader_sm.ChangeKind, supplied: [16]u8) anyerror![16]u8 {
+        const self = cast(ctx);
+        // Lifecycle notifications can carry only an inline key hash.
+        if (kind != .alive and payload.len == 0) return if (self.user.has_key) supplied else @splat(0);
+        const hash = try self.user.process.?(self.user.ctx, payload, kind != .alive);
+        return if (self.user.has_key) hash else @splat(0);
+    }
+    fn getField(ctx: *anyopaque, payload: []const u8, field: []const u8, scratch: []u8) ?filter_mod.FilterValue {
+        const self = cast(ctx);
+        return self.user.get_field.?(self.user.ctx, payload, field, scratch);
+    }
+    fn getFields(ctx: *anyopaque, payload: []const u8, names: []const []const u8, results: []filter_mod.FieldResult) bool {
+        const self = cast(ctx);
+        return self.user.get_fields.?(self.user.ctx, payload, names, results);
+    }
+    fn same(a: *anyopaque, b: *anyopaque) bool {
+        const x = cast(a).user;
+        const y = cast(b).user;
+        if (x.process != y.process or x.get_field != y.get_field or x.get_fields != y.get_fields or
+            x.deinit != y.deinit or x.has_key != y.has_key or x.same_registration != y.same_registration) return false;
+        if (x.ctx == y.ctx) return true;
+        const f = x.same_registration orelse return false;
+        return f(x.ctx, y.ctx);
     }
 };
 
@@ -1112,9 +1135,6 @@ const ActiveReader = struct {
     incompat_pending: IncompatQosPending = .{},
     matched_notify: ?MatchedNotify = null,
     timer_check: ?TimerNotify = null,
-    key_hash_ctx: *anyopaque = undefined,
-    key_hash_fn: ?*const fn (*anyopaque, []const u8) [16]u8 = null,
-    key_hash_only_fn: ?*const fn (*anyopaque, []const u8) [16]u8 = null,
     refresh_get_field: RefreshGetField = .{},
     wlp_alive: WlpAliveNotify = .{},
 };
@@ -2550,81 +2570,54 @@ pub const DomainParticipantImpl = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    /// Register TypeSupport callbacks for a type name.
-    /// Call before creating DataReaders for the type. The registry owns a copy
-    /// of `type_name`; this legacy API consumes the supplied support on every outcome.
+    /// Register `ts`, whose `process` validates each received sample, for
+    /// a type name: before any topic of the type exists, as registrations
+    /// are immutable. Repeating an identical registration (same callbacks,
+    /// and contexts `same_registration` finds equal, or the same `ctx`)
+    /// succeeds and changes nothing. The registry owns a copy of
+    /// `type_name`; `ts` is consumed on every outcome (`ts.deinit`), save a
+    /// repeat with the very `ctx` the installed registration already owns.
     pub fn registerTypeSupport(self: *Self, type_name: []const u8, ts: TypeSupport) bool {
-        // This legacy API consumes ts on every outcome. Cleanup after unlocking:
-        // a provider's final release must not unload code under participant.mu.
-        var cleanup: ?TypeSupport = null;
-        defer if (cleanup) |old| if (old.deinit) |f| f(old.ctx);
-        // Pinned/checked registrations must use the immutable install path.
-        if (ts.provider_generation != 0 or ts.sample_processor != null) {
-            cleanup = ts;
+        if (ts.process == null or ts.sample_processor != null or ts.provider_generation != 0) {
+            if (ts.deinit) |f| f(ts.ctx);
             return false;
         }
-        // Heap-copy the key so the map owns it regardless of caller lifetime.
-        const owned_key = self.alloc.dupe(u8, type_name) catch {
-            cleanup = ts;
+        const adapter = self.alloc.create(CheckedNativeSupport) catch {
+            // A repeat whose ctx the installed registration owns keeps it.
+            if (!self.nativeRegistrationOwns(type_name, ts.ctx)) if (ts.deinit) |f| f(ts.ctx);
             return false;
         };
+        adapter.* = .{ .alloc = self.alloc, .user = ts };
+        var installed = ts;
+        installed.ctx = adapter;
+        installed.process = null;
+        installed.sample_processor = .{ .ctx = adapter, .process = CheckedNativeSupport.process, .retain = CheckedNativeSupport.retain, .release = CheckedNativeSupport.release };
+        installed.same_registration = CheckedNativeSupport.same;
+        installed.get_field = if (ts.get_field != null) CheckedNativeSupport.getField else null;
+        installed.get_fields = if (ts.get_fields != null) CheckedNativeSupport.getFields else null;
+        installed.deinit = CheckedNativeSupport.release;
+        const new = self.installCheckedTypeSupport(type_name, installed) catch {
+            if (self.nativeRegistrationOwns(type_name, ts.ctx)) adapter.user.deinit = null;
+            CheckedNativeSupport.release(adapter);
+            return false;
+        };
+        if (!new) {
+            // An identical registration is already installed.
+            if (self.nativeRegistrationOwns(type_name, ts.ctx)) adapter.user.deinit = null;
+            CheckedNativeSupport.release(adapter);
+        }
+        return true;
+    }
+
+    /// Whether `type_name`'s installed registration is a native one that
+    /// owns `ctx`: freeing `ctx` for a failed repeat would free its state.
+    fn nativeRegistrationOwns(self: *Self, type_name: []const u8, ctx: *anyopaque) bool {
         self.mu.lock();
         defer self.mu.unlock();
-        const gop = self.type_support_registry.getOrPut(self.alloc, owned_key) catch {
-            self.alloc.free(owned_key);
-            cleanup = ts;
-            return false;
-        };
-        if (gop.found_existing) {
-            if (gop.value_ptr.provider_generation != 0 or gop.value_ptr.sample_processor != null) {
-                self.alloc.free(owned_key);
-                cleanup = ts;
-                return false;
-            }
-            // Replacing: propagate new ctx/fn to active readers that cached
-            // the old pointers BEFORE freeing the old TypeSupport's ctx
-            // below -- this must run first. refresh_get_field's swap is
-            // synchronized by the reader's own mu, not participant.mu, so a
-            // concurrent QueryCondition/CFT evaluation (which only takes
-            // reader.mu, never participant.mu) can run at any point during
-            // this whole function; freeing the old ctx before every reader
-            // has been refreshed would leave that evaluation free to read
-            // the still-old cached getter and invoke it with already-freed
-            // ctx.
-            var ar_it = self.active_readers.valueIterator();
-            while (ar_it.next()) |ar| {
-                if (std.mem.eql(u8, ar.type_name, type_name)) {
-                    ar.key_hash_ctx = ts.ctx;
-                    ar.key_hash_fn = ts.compute_key_hash;
-                    ar.key_hash_only_fn = ts.compute_key_hash_key_only;
-                    // Also refresh whatever the reader itself cached at
-                    // creation time (get_field_fn, and cft_filter.get_field_fn
-                    // if it was created against a ContentFilteredTopic) --
-                    // otherwise it keeps pointing at the old TypeSupport's
-                    // ctx until the next reader/filter is created, and a
-                    // CFT/QueryCondition evaluation in between dereferences
-                    // freed memory once the deinit below runs.
-                    if (ar.refresh_get_field.refresh) |refresh| {
-                        const new_get_field = ts.fieldGetter();
-                        refresh(ar.refresh_get_field.ctx, new_get_field, ts.keyHashers());
-                    }
-                }
-            }
-            // Now safe: every active reader for this type has been
-            // refreshed off the old ctx (refresh_get_field's internal
-            // reader.mu lock/unlock happened-before this point, so any
-            // subsequent reader.mu-protected read observes the new getter,
-            // never the old one), so it can be freed and swapped in.
-            cleanup = gop.value_ptr.*;
-            self.alloc.free(gop.key_ptr.*);
-            gop.key_ptr.* = owned_key;
-        }
-        var installed = ts;
-        if (gop.found_existing) {
-            if (cleanup.?.key_projection) |kept| installed.key_projection = kept;
-        }
-        gop.value_ptr.* = installed;
-        return true;
+        const current = self.type_support_registry.get(type_name) orelse return false;
+        const same = current.same_registration orelse return false;
+        if (same != &CheckedNativeSupport.same) return false;
+        return CheckedNativeSupport.cast(current.ctx).user.ctx == ctx;
     }
 
     /// Installs `projection` as `type_name`'s key projection
@@ -2923,10 +2916,9 @@ pub const DomainParticipantImpl = struct {
         const key = self.nextEntityKeyLocked();
         const support = self.type_support_registry.get(type_name);
         const registered_keyed: ?bool = if (support) |s| s.has_key else null;
-        // Legacy native callers may leave has_key at its historical default,
-        // even for keyed types (including the pinned dds-rtps adapter). A
-        // checked registration guarantees explicit endpoint keyedness.
-        const endpoint_keyed = if (support) |s| (s.provider_generation == 0 and s.sample_processor == null) or s.has_key else true;
+        // A registration says whether the type is keyed; an unregistered
+        // type's endpoints are keyed, as they may be.
+        const endpoint_keyed = if (support) |s| s.has_key else true;
         self.mu.unlock();
 
         const guid = Guid{
@@ -2980,9 +2972,8 @@ pub const DomainParticipantImpl = struct {
 
         // Keyed writers must send inline PID_KEY_HASH on every sample so the
         // subscriber never reconstructs a per-instance hash from the payload
-        // (RTPS §8.7.9; see resolveKeyHash). Requires the type's TypeSupport to
-        // be registered before this writer is created — the same ordering
-        // constraint readers already have for key_hash_fn.
+        // (RTPS §8.7.9). Requires the type's TypeSupport to be registered
+        // before this writer is created, as it is before any topic of it.
         adapter.setKeyed(registered_keyed orelse false);
         // Large payloads from the participant's shared-memory segment, lent
         // to same-host readers by reference.
@@ -3078,7 +3069,7 @@ pub const DomainParticipantImpl = struct {
 
         self.mu.lock();
         const key = self.nextEntityKeyLocked();
-        const is_keyed = if (self.type_support_registry.get(type_name)) |support| (support.provider_generation == 0 and support.sample_processor == null) or support.has_key else true;
+        const is_keyed = if (self.type_support_registry.get(type_name)) |support| support.has_key else true;
         self.mu.unlock();
 
         const guid = Guid{
@@ -3143,15 +3134,6 @@ pub const DomainParticipantImpl = struct {
                 .type_name = type_name,
                 .qos = owned_qos,
                 .presentation = presentation,
-                .key_hash_ctx = if (self.type_support_registry.get(type_name)) |ts| ts.ctx else undefined,
-                .key_hash_fn = if (self.type_support_registry.get(type_name)) |ts|
-                    ts.compute_key_hash
-                else
-                    null,
-                .key_hash_only_fn = if (self.type_support_registry.get(type_name)) |ts|
-                    ts.compute_key_hash_key_only
-                else
-                    null,
             });
         }
 
@@ -3245,45 +3227,12 @@ pub const DomainParticipantImpl = struct {
         return sn;
     }
 
-    /// Resolve the effective 16-byte key hash for a received change.
-    ///
-    /// A *present* inline `PID_KEY_HASH` (`maybe_kh != null`) always wins — even
-    /// if it is all-zeros. An all-zero hash is a legitimate value (a zero-valued
-    /// key, or a keyless topic), distinct from the parameter being *absent*;
-    /// treating "present, all-zero" as "recompute" (the old behaviour) discarded
-    /// a hash the writer deliberately sent. This is the common path: RTPS §8.7.9
-    /// says a keyed writer SHOULD send it, and zzdds's own writer does whenever
-    /// the computed hash is non-zero.
-    ///
-    /// With no inline hash we fall back to the type's `key_hash_fn`/
-    /// `key_hash_only_fn` (`TypeSupport.compute_key_hash`/
-    /// `compute_key_hash_key_only`), picked by `kind`: an ALIVE change's
-    /// `payload` is a complete sample (`key_hash_fn`, backed by zidl's
-    /// `computeKeyHashFromCdr` — `deserializeSelected`-based, so a
-    /// non-leading `@key` member is read correctly regardless of what
-    /// precedes it); a DISPOSE/UNREGISTER change's `payload` is a genuine
-    /// key-only wire payload per RTPS §8.7.9's K-flag convention
-    /// (`key_hash_only_fn`, backed by `computeKeyHashFromCdrKeyOnly`) —
-    /// calling the ALIVE-shaped function on that would misread it (missing
-    /// non-key member bytes to "skip"), not just misread a non-leading key.
-    ///
-    /// `key_hash_only_fn` is optional: a `TypeSupport` registered without it
-    /// falls back to `zeroes([16]u8)` rather than risk that misread — a
-    /// known, deliberately incomplete instance handle for that registration
-    /// rather than a confidently wrong non-zero one. This stays reachable in
-    /// practice, independent of binding: a hand-written `TypeSupport`, or a
-    /// generated class predating `computeKeyHashFromCdrKeyOnly`
-    /// (Java resolves it by reflection and tolerates it being absent), or a
-    /// keyless type (no key-only payload ever needs one), all leave it null
-    /// legitimately.
-    fn resolveKeyHash(maybe_kh: ?[16]u8, ar: *ActiveReader, payload: []const u8, kind: history_mod.ChangeKind) [16]u8 {
-        if (maybe_kh) |kh| return kh;
-        if (kind == .alive) {
-            if (ar.key_hash_fn) |f| return f(ar.key_hash_ctx, payload);
-        } else if (ar.key_hash_only_fn) |f| {
-            return f(ar.key_hash_ctx, payload);
-        }
-        return std.mem.zeroes([16]u8);
+    /// The 16-byte key hash for a received change: its inline `PID_KEY_HASH`,
+    /// even an all-zero one (a zero-valued key, or a keyless topic, which
+    /// the writer deliberately sent), else zero. A registered type's sample
+    /// processor then replaces it with the hash of the payload.
+    fn resolveKeyHash(maybe_kh: ?[16]u8) [16]u8 {
+        return maybe_kh orelse std.mem.zeroes([16]u8);
     }
 
     /// The remote side of a type check.
@@ -3667,7 +3616,7 @@ pub const DomainParticipantImpl = struct {
 
     fn pinReaderLocked(ar: *ActiveReader, data: ?DataKeyArgs) ?PinnedReader {
         if (!ar.proto.quiesceAcquire()) return null;
-        const kh = if (data) |d| resolveKeyHash(d.key_hash, ar, d.payload, d.kind) else std.mem.zeroes([16]u8);
+        const kh = if (data) |d| resolveKeyHash(d.key_hash) else std.mem.zeroes([16]u8);
         return .{ .proto = ar.proto, .key_hash = kh };
     }
 
@@ -4459,14 +4408,9 @@ pub const DomainParticipantImpl = struct {
         return false;
     }
 
-    /// Where `ar` takes what a writer it matches sent before the match.
-    fn prematchFor(self: *Self, ar: *const ActiveReader) unmatched_mod.Prematch {
-        return .{
-            .cache = &self.unmatched,
-            .key_hash_ctx = ar.key_hash_ctx,
-            .key_hash_fn = ar.key_hash_fn,
-            .key_hash_only_fn = ar.key_hash_only_fn,
-        };
+    /// Where a reader takes what a writer it matches sent before the match.
+    fn prematchFor(self: *Self) unmatched_mod.Prematch {
+        return .{ .cache = &self.unmatched };
     }
 
     fn onEndpointDropped(ctx: *anyopaque, guid: Guid, is_writer: bool) void {
@@ -4629,7 +4573,7 @@ pub const DomainParticipantImpl = struct {
             if (!ar.proto.quiesceAcquire()) continue;
             var info = buildMatchedWriterInfo(data.guid, data.qos, data.unicast_locators, data.multicast_locators);
             info.handle = pub_handle;
-            info.prematch = self.prematchFor(ar);
+            info.prematch = self.prematchFor();
             info.currency = self.matchCurrency(g, ar.guid);
             const nq = if (ar.matched_notify) |cb| cb.quiesceAcquire() else false;
             jobs.append(self.alloc, .{ .proto = ar.proto, .info = info, .notify = ar.matched_notify, .notify_quiesced = nq }) catch {
@@ -6118,7 +6062,7 @@ pub const DomainParticipantImpl = struct {
                     const mloc = dupeLocators(self.alloc, dw.multicast_locators);
                     var info = buildMatchedWriterInfo(dw.guid, &dw.qos, uloc, mloc);
                     info.handle = self.guidHandleLocked(dw.guid);
-                    info.prematch = self.prematchFor(ar);
+                    info.prematch = self.prematchFor();
                     info.currency = self.matchCurrency(g, ar.guid);
                     const nq = if (ar.matched_notify) |cb| cb.quiesceAcquire() else false;
                     jobs.append(self.alloc, .{
@@ -6313,7 +6257,7 @@ pub const DomainParticipantImpl = struct {
         handle: DDS.InstanceHandle_t,
         type_name: []const u8,
         notify_ctx: *anyopaque,
-        refresh_fn: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter, history_mod.KeyHashers) void,
+        refresh_fn: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter) void,
     ) void {
         const self = cast(ctx);
         self.mu.lock();
@@ -6332,7 +6276,7 @@ pub const DomainParticipantImpl = struct {
         // and why this must not be a return value assigned outside them.
         const registered = self.type_support_registry.get(type_name);
         const current: ?filter_mod.CdrFieldGetter = if (registered) |ts| ts.fieldGetter() else null;
-        refresh_fn(notify_ctx, current, if (registered) |ts| ts.keyHashers() else .{});
+        refresh_fn(notify_ctx, current);
     }
 
     fn subRegisterReaderWlpAliveNotify(

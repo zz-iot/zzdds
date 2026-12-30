@@ -147,7 +147,7 @@ func main() {
 
 	typeName := C.CString("SpikeType")
 	defer C.free(unsafe.Pointer(typeName))
-	if rc := C.zzdds_register_type_support(dp, typeName, nil, nil, nil); rc != 0 {
+	if rc := C.zzdds_DomainParticipant_register_type_support(C.DDS_DomainParticipant_as_zzdds_DomainParticipant(dp), typeName); rc != 0 {
 		fmt.Printf("FAIL: register_type_support rc=%d\n", rc)
 		os.Exit(1)
 	}

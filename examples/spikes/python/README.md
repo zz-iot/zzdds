@@ -11,7 +11,7 @@ under it) *before* that review commits to a real Python backend design:
    actually work here, the way JNI's `AttachCurrentThreadAsDaemon` already
    does for the Java binding?
 2. Does the `ctx`-carrying-a-pointer pattern several C-ABI entry points use
-   (`zzdds_register_type_support_ctx`, the CFT field-accessor `ctx`, and —
+   (`zzdds_register_type_support_checked_ctx`, the CFT field-accessor `ctx`, and —
    the sharper version — a listener's own function pointers) have a Python
    equivalent of Go's `cgo.Handle` requirement, and if a binding gets that
    lifetime wrong, what actually happens?
@@ -32,7 +32,7 @@ review" conversation flagged them as open rather than actually tested:
    `GuardCondition` — does destroying it while another thread is actively
    blocked inside `wait()` on it (not just idle) crash, hang, or resolve
    safely? See probe 5's `--waitset` mode.
-5. `zzdds_register_type_support_ctx`'s `ctx_deinit` hook is the same
+5. `zzdds_register_type_support_checked_ctx`'s `ctx_deinit` hook is the same
    "acquire now, release via a hook later" shape as a listener's
    `release_listener_data` — does it actually behave the same way under the
    same GC-pressure test? See probe 5's `--typesupport-ctx` mode.
@@ -214,14 +214,14 @@ itself), not hung off any zzdds-provided hook, because no equivalent to
 `release_listener_data` exists for conditions.
 
 **5. `ctx_deinit` behaves exactly like `release_listener_data` — confirmed,
-not just assumed by analogy.** `probe5 --typesupport-ctx`: registering a
-second `TypeSupport` under the same `type_name` correctly supersedes the
-first and fires its `ctx_deinit` exactly once — not early (checked
-immediately after the first registration, before it fires), not late
-(checked before the second registration's own call returns), and not on
-the wrong object (`ctx_deinit`'s callback dereferences `ctx` and confirms
-the magic value matches, surviving real GC+heap-churn pressure applied
-between the two registrations). Confirms the `zzdds_register_type_support_ctx`/
+not just assumed by analogy.** `probe5 --typesupport-ctx`: a registration's
+`ctx_deinit` fires exactly once — not early (a second, different
+registration under the same `type_name` is refused, as registrations are
+immutable, and neither hook fires), and not on the wrong object
+(`ctx_deinit`'s callback dereferences `ctx` at participant teardown and
+confirms the magic value matches, surviving real GC+heap-churn pressure
+applied between the two registrations). Confirms the
+`zzdds_register_type_support_checked_ctx`/
 `ctx_deinit` pattern — noted as structurally identical to listeners'
 acquire/release shape back when this was reasoned about, not tested — holds
 up under the same adversarial pressure finding 3 used to break the naive

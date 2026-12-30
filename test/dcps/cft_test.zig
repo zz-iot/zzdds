@@ -546,6 +546,12 @@ const Fixture = struct {
     topic_r: DDS.Topic,
 
     fn init(alloc: std.mem.Allocator) !Fixture {
+        return initWith(alloc, null);
+    }
+
+    /// Registers `ts`, if given, on the reader's participant before its
+    /// topic exists.
+    fn initWith(alloc: std.mem.Allocator, ts: ?zzdds.dcps.TypeSupport) !Fixture {
         const mr = try std.heap.page_allocator.create(ManualRuntime);
         errdefer std.heap.page_allocator.destroy(mr);
         mr.init();
@@ -570,6 +576,7 @@ const Fixture = struct {
         errdefer factory_r.deinit();
         const dp_r = factory_r.toDDSFactory().create_participant(test_domain.get(), .{}, null, 0);
         const sub_r = dp_r.create_subscriber(.{}, null, 0);
+        if (ts) |support| if (!zzdds.registerTypeSupport(dp_r, "CftType", support)) return error.RegistrationFailed;
         const topic_r = dp_r.create_topic("CftTopic", "CftType", .{}, null, 0);
 
         return .{
@@ -831,7 +838,7 @@ fn valueField(_: *anyopaque, payload: []const u8, field: []const u8, _: []u8) ?F
     if (std.mem.eql(u8, field, "value") and payload.len > 4) return .{ .int = payload[4] };
     return null;
 }
-fn zeroKeyHash(_: *anyopaque, _: []const u8) [16]u8 {
+fn acceptAll(_: *anyopaque, _: []const u8, _: bool) anyerror![16]u8 {
     return std.mem.zeroes([16]u8);
 }
 
@@ -847,16 +854,9 @@ fn takeValues(alloc: std.mem.Allocator, dr: *DataReaderImpl) !std.ArrayListUnman
 
 test "cft: set_filter_expression switches a live reader's filter and keeps its match" {
     const alloc = testing.allocator;
-    var fx = try Fixture.init(alloc);
-    defer fx.deinit();
-
     // A get_field getter makes the reader filter on receipt.
-    const dp_r_impl: *zzdds.dcps.DomainParticipantImpl = @ptrCast(@alignCast(fx.dp_r.ptr));
-    _ = dp_r_impl.registerTypeSupport("CftType", .{
-        .ctx = undefined,
-        .compute_key_hash = zeroKeyHash,
-        .get_field = valueField,
-    });
+    var fx = try Fixture.initWith(alloc, .{ .ctx = undefined, .process = acceptAll, .get_field = valueField });
+    defer fx.deinit();
 
     const cft_dds = fx.dp_r.create_contentfilteredtopic("CftSwitch", fx.topic_r, "value > 70", &DDS.StringSeq{});
     defer _ = fx.dp_r.vtable.delete_contentfilteredtopic(fx.dp_r.ptr, cft_dds);
@@ -969,8 +969,6 @@ test "cft: asZzddsContentFilteredTopic rejects a foreign handle" {
 // included.
 test "cft: TypeSupport.get_field wires cft_filter automatically: reader delivers only matching samples" {
     const alloc = testing.allocator;
-    var fx = try Fixture.init(alloc);
-    defer fx.deinit();
 
     const GetField = struct {
         // A fake wire format for this test only: byte 0 = "x" (int), byte 1 =
@@ -991,17 +989,11 @@ test "cft: TypeSupport.get_field wires cft_filter automatically: reader delivers
             }
             return null;
         }
-        fn keyHash(_: *anyopaque, _: []const u8) [16]u8 {
-            return std.mem.zeroes([16]u8);
-        }
     };
 
     // Only the reader's participant needs it: filtering happens on receipt.
-    try testing.expect(zzdds.registerTypeSupport(fx.dp_r, "CftType", .{
-        .ctx = undefined,
-        .compute_key_hash = GetField.keyHash,
-        .get_field = GetField.get,
-    }));
+    var fx = try Fixture.initWith(alloc, .{ .ctx = undefined, .process = acceptAll, .get_field = GetField.get });
+    defer fx.deinit();
 
     const cft = fx.dp_r.create_contentfilteredtopic("CftAuto", fx.topic_r, "x = 5 AND color = 'RED'", null);
     try testing.expect(cft.ptr != nil.NIL_PTR);

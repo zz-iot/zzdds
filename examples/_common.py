@@ -294,8 +294,9 @@ def java_cmd(zig_out: Path, classpath: Path, main_class: str, *args: str) -> lis
 
 
 # How long a build step may take. A Zig app builds its own zzdds dependency
-# from scratch, which on a GitHub Windows runner has taken more than 300s.
-BUILD_TIMEOUT_S = 900 if os.name == "nt" else 300
+# from scratch in ReleaseSafe: more than 300s on a GitHub Windows runner, and
+# close to 300s on a Linux one.
+BUILD_TIMEOUT_S = 900 if os.name == "nt" else 600
 
 
 def run_build(

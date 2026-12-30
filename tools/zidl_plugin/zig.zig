@@ -379,8 +379,8 @@ fn emitTypeSupport(
         \\        const _name = type_name orelse "{[qn]s}";
         \\        if (!_zzdds.registerTypeSupport(participant, _name, .{{
         \\            .ctx = ctx,
-        \\            .compute_key_hash = computeKeyHashFromCdr,
-        \\            .compute_key_hash_key_only = computeKeyHashFromCdrKeyOnly,
+        \\            .process = processSampleFromCdr,
+        \\            .same_registration = sameAllocator,
         \\            .has_key = {[t]s}.has_key,
         \\            .get_field = getFieldFromCdr,
         \\            .get_fields = if (@hasDecl(@This(), "getFieldsFromCdr")) @This().getFieldsFromCdr else null,
@@ -393,6 +393,21 @@ fn emitTypeSupport(
         \\    fn release(ctx: *anyopaque) void {{
         \\        const allocator: *std.mem.Allocator = @ptrCast(@alignCast(ctx));
         \\        allocator.*.destroy(allocator);
+        \\    }}
+        \\
+        \\    /// Registering again with the same allocator changes nothing.
+        \\    fn sameAllocator(a: *anyopaque, b: *anyopaque) bool {{
+        \\        const x: *const std.mem.Allocator = @ptrCast(@alignCast(a));
+        \\        const y: *const std.mem.Allocator = @ptrCast(@alignCast(b));
+        \\        return x.ptr == y.ptr and x.vtable == y.vtable;
+        \\    }}
+        \\
+        \\    /// RTPS lets a payload end in up to three zero octets of padding to
+        \\    /// a four-octet boundary; anything else after the value rejects it.
+        \\    fn checkTrailing(reader: anytype, payload: []const u8) !void {{
+        \\        const left = reader.data[reader.pos..];
+        \\        if (left.len == 0) return;
+        \\        if (left.len > 3 or payload.len % 4 != 0 or !std.mem.allEqual(u8, left, 0)) return error.InvalidSample;
         \\    }}
         \\
     , .{
@@ -408,27 +423,15 @@ fn emitTypeSupport(
 
     if (s.has_key) {
         try buf.appendSlice(alloc, try std.fmt.allocPrint(alloc,
-            \\    pub fn computeKeyHashFromCdr(ctx: *anyopaque, payload: []const u8) [16]u8 {{
+            \\    /// Decodes a received sample, or its key alone, and returns its
+            \\    /// key hash; an error rejects the sample.
+            \\    pub fn processSampleFromCdr(ctx: *anyopaque, payload: []const u8, key_only: bool) anyerror![16]u8 {{
             \\        const allocator: *const std.mem.Allocator = @ptrCast(@alignCast(ctx));
-            \\        var _reader = zidl_cdr.CdrReader.init(payload) catch return std.mem.zeroes([16]u8);
-            \\        var _v: {[t]s} = .{{}};
-            \\        if (comptime @hasDecl({[t]s}, "deserializeSelected")) {{
-            \\            defer _v.deinitSelected({[t]s}.KEY_FIELD_MASK, allocator.*);
-            \\            {[t]s}.deserializeSelected(&_reader, {[t]s}.KEY_FIELD_MASK, &_v, allocator.*) catch return std.mem.zeroes([16]u8);
-            \\            return {[t]s}.computeKeyHash(&_v);
-            \\        }} else {{
-            \\            defer if (comptime @hasDecl({[t]s}, "deinit")) _v.deinit(allocator.*);
-            \\            {[t]s}.deserializeInto(&_v, &_reader, allocator.*) catch return std.mem.zeroes([16]u8);
-            \\            return {[t]s}.computeKeyHash(&_v);
-            \\        }}
-            \\    }}
-            \\
-            \\    pub fn computeKeyHashFromCdrKeyOnly(ctx: *anyopaque, payload: []const u8) [16]u8 {{
-            \\        const allocator: *const std.mem.Allocator = @ptrCast(@alignCast(ctx));
-            \\        var _reader = zidl_cdr.CdrReader.init(payload) catch return std.mem.zeroes([16]u8);
+            \\        var _reader = try zidl_cdr.CdrReader.init(payload);
             \\        var _v: {[t]s} = .{{}};
             \\        defer if (comptime @hasDecl({[t]s}, "deinit")) _v.deinit(allocator.*);
-            \\        {[t]s}.deserializeKeyInto(&_v, &_reader, allocator.*) catch return std.mem.zeroes([16]u8);
+            \\        if (key_only) try {[t]s}.deserializeKeyInto(&_v, &_reader, allocator.*) else try {[t]s}.deserializeInto(&_v, &_reader, allocator.*);
+            \\        try checkTrailing(&_reader, payload);
             \\        return {[t]s}.computeKeyHash(&_v);
             \\    }}
             \\
@@ -463,15 +466,18 @@ fn emitTypeSupport(
         const stmt = keylessKeyStmt(s.annotations.extensibility);
         const empty_body = if (stmt.len == 0) "" else try std.fmt.allocPrint(alloc, "                {s}\n", .{stmt});
         try buf.appendSlice(alloc, try std.fmt.allocPrint(alloc,
-            \\    pub fn computeKeyHashFromCdr(ctx: *anyopaque, payload: []const u8) [16]u8 {{
-            \\        _ = ctx;
-            \\        _ = payload;
-            \\        return std.mem.zeroes([16]u8);
-            \\    }}
-            \\
-            \\    pub fn computeKeyHashFromCdrKeyOnly(ctx: *anyopaque, payload: []const u8) [16]u8 {{
-            \\        _ = ctx;
-            \\        _ = payload;
+            \\    /// Decodes a received sample and returns the zero key hash; an
+            \\    /// error rejects the sample. A keyless type's key-only payload
+            \\    /// says nothing, so it needs only its encapsulation header.
+            \\    pub fn processSampleFromCdr(ctx: *anyopaque, payload: []const u8, key_only: bool) anyerror![16]u8 {{
+            \\        const allocator: *const std.mem.Allocator = @ptrCast(@alignCast(ctx));
+            \\        var _reader = try zidl_cdr.CdrReader.init(payload);
+            \\        if (!key_only) {{
+            \\            var _v: {[t]s} = .{{}};
+            \\            defer if (comptime @hasDecl({[t]s}, "deinit")) _v.deinit(allocator.*);
+            \\            try {[t]s}.deserializeInto(&_v, &_reader, allocator.*);
+            \\            try checkTrailing(&_reader, payload);
+            \\        }}
             \\        return std.mem.zeroes([16]u8);
             \\    }}
             \\
@@ -1130,6 +1136,11 @@ test "zig emitter generates companion file with TypeSupport, DataWriter, DataRea
     // Only KeylessEmpty sets has_type_metadata.
     try std.testing.expect(std.mem.indexOf(u8, body, "            })) return false;\n            _zzdds.registerTypeMetadata(participant, _name, PfxKeylessEmpty._xtypes.type_information, PfxKeylessEmpty._xtypes.type_objects) catch {};\n            return true;\n") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "registerTypeMetadata"));
+    // Every type registers checked: a processor validates each received sample.
+    try std.testing.expectEqual(std.mem.count(u8, body, "TypeSupport = struct {"), std.mem.count(u8, body, ".process = processSampleFromCdr,"));
+    try std.testing.expect(std.mem.indexOf(u8, body, "if (key_only) try PfxKeyed.deserializeKeyInto(&_v, &_reader, allocator.*) else try PfxKeyed.deserializeInto(&_v, &_reader, allocator.*);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "compute_key_hash") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "computeKeyHashFromCdr") == null);
 
     try std.testing.expectEqual(1, std.mem.count(u8, body, "pub fn getFieldsFromCdr("));
     try std.testing.expectEqual(1, std.mem.count(u8, body, "PfxProjected.deserializeSelected(&reader, mask,"));

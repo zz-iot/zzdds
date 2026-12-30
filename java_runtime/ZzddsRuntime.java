@@ -22,22 +22,20 @@ public final class ZzddsRuntime {
     static { System.loadLibrary("zzdds_jni"); }
 
     /**
-     * Registers `typeClass`'s TypeSupport with zzdds under `typeName`.
-     * `typeClass` must declare a `static byte[] computeKeyHashFromCdr(byte[])`
-     * method (zidl generates this on every topic struct, keyed or keyless) —
-     * used to derive an instance handle for a received complete ALIVE sample
-     * that carries no inline key hash.
+     * Registers `typeClass`'s TypeSupport with zzdds under `typeName`, before
+     * any topic of the type exists. `typeClass` (the plugin's generated
+     * `<Type>TypeSupport`) must declare:
      *
-     * `typeClass` may additionally declare:
+     * - `static byte[] processSampleFromCdr(byte[] payload, boolean keyOnly)`,
+     *   which decodes a received sample, or with `keyOnly` a DISPOSE/UNREGISTER
+     *   sample's key-only payload, and returns its 16-byte key hash. Throwing
+     *   rejects the sample: the reader discards it and counts it lost
+     *   (SAMPLE_LOST).
+     * - `static final boolean HAS_KEY`, whether the type has `@key` members.
      *
-     * - `static byte[] computeKeyHashFromCdrKeyOnly(byte[])` (zidl generates
-     *   this alongside `computeKeyHashFromCdr`) — the same fallback, but for
-     *   a received DISPOSE/UNREGISTER sample, whose payload is a genuine
-     *   key-only CDR encoding (RTPS §8.7.9's K-flag convention), not a
-     *   complete sample. Optional: without it, that case falls back to a
-     *   safe zero hash instead (an incomplete instance handle for that type,
-     *   not a wrong one — `computeKeyHashFromCdr` assumes a complete sample
-     *   and would misread a key-only payload).
+     * Registrations are immutable: a second registration of the type on the
+     * same participant fails. `typeClass` may additionally declare:
+     *
      * - `static Object getFieldFromCdr(byte[] payload, String field)` method
      *   (zidl generates this on every topic struct too) — when present, a
      *   `DataReader` created against a `ContentFilteredTopic` for this type
@@ -54,10 +52,10 @@ public final class ZzddsRuntime {
      *   name in the same order, with null for unavailable fields. An exception,
      *   null array or length mismatch retries individual lookups.
      *
-     * Backed by `zzdds_register_type_support_ctx_batch` (see `zzdds_c.h`), which
-     * forwards a per-registration native context to the callbacks —
-     * unbounded (no fixed slot count) and reclaimed automatically when this
-     * registration is replaced or `participant` is destroyed.
+     * Backed by `zzdds_register_type_support_checked_ctx_batch` (see
+     * `zzdds_c.h`), which forwards a per-registration native context to the
+     * callbacks — unbounded (no fixed slot count) and reclaimed automatically
+     * when `participant` is destroyed.
      */
     public static native int registerTypeSupport(Object participant, String typeName, Class<?> typeClass);
 

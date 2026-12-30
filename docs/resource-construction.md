@@ -59,7 +59,7 @@ The callback receives the new participant and the exact required name. It must
 install independently owned participant support, report registration errors, and
 not transfer the same owned context repeatedly. Its input context is borrowed for
 `build` only; any context installed into DDS must have its own sufficient lifetime.
-For generated `computeKeyHashFromCdr` callbacks the context is an allocator pointer:
+For generated `processSampleFromCdr` callbacks the context is an allocator pointer:
 that allocator object and its backing allocator must outlive the participant and
 its deferred work. See the compiled acceptance fixture for a complete example.
 

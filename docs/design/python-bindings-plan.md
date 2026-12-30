@@ -22,7 +22,7 @@ established key runtime facts against `libzzdds`:
    `release_listener_data`; dropping Python callback references early reliably
    crashes (`probe3`), and keying by listener object identity breaks when one
    listener is installed on multiple entities (`zidl/docs/decisions.md`).
-3. `zzdds_register_type_support_ctx`'s `ctx_deinit` follows the same
+3. `zzdds_register_type_support_checked_ctx`'s `ctx_deinit` follows the same
    acquire/release lifecycle under GC and heap-churn pressure (`probe5`).
 4. `WaitSet` does not own attached conditions (`probe4`), and `WaitSet` survived
    destruction while another thread was blocked in `wait()` (`probe5`).
@@ -187,11 +187,10 @@ native bridge backing `--plugin zzdds` (exact counterpart to
 
 - **TypeSupport registration:**
   - `register_type_support(participant, type_name, topic_cls)` →
-    `zzdds_register_type_support_ctx` bridging `compute_key_hash_from_cdr`,
-    `compute_key_hash_from_cdr_key_only`, and optional `get_field_from_cdr`
-    (copying string field values into zzdds's `scratch` buffer).
-  - `register_type_support_checked(participant, type_name, topic_cls)` →
-    `zzdds_register_type_support_checked_ctx` bridging `process_sample_from_cdr`.
+    `zzdds_register_type_support_checked_ctx_batch` bridging
+    `process_sample_from_cdr` and optional `get_field_from_cdr`/
+    `get_fields_from_cdr` (copying string field values into zzdds's `scratch`
+    buffer).
   - `set_key_projection(participant, type_name, topic_cls)` →
     `zzdds_set_key_projection` bridging `project_key_from_cdr`.
   - All `ctx` objects hold a `Py_INCREF` on `topic_cls` and release via

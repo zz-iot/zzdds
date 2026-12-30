@@ -20,8 +20,6 @@
 extern "C" {
 #endif
 
-typedef int (*zzdds_compute_key_hash_fn)(const uint8_t *payload, size_t len, uint8_t hash_out[16]);
-
 /* Discriminated field value used by get_field_from_cdr (below) and by
  * zzdds_cft_match_sample (see its own section further down):
  *   0 = string  (s_ptr / s_len valid — UTF-8 bytes)
@@ -51,7 +49,7 @@ typedef struct zzdds_filter_value {
  * Resolve a named field (e.g. "color", "x") from a raw, not-yet-deserialized
  * CDR payload -- used to evaluate ContentFilteredTopic expressions
  * automatically, at delivery time, for a reader created against a CFT (see
- * zzdds_register_type_support(_ctx)'s get_field_fn parameter below). Return
+ * zzdds_register_type_support_checked(_ctx)'s get_field_fn parameter below). Return
  * false for an unknown/unsupported field.
  *
  * `scratch`/`scratch_len`: a returned string value's bytes MUST be copied
@@ -70,9 +68,9 @@ typedef bool (*zzdds_get_field_from_cdr_fn)(
     uint8_t *scratch, size_t scratch_len
 );
 
-/* ctx-carrying variant of zzdds_get_field_from_cdr_fn -- see
- * zzdds_compute_key_hash_ctx_fn's doc comment below for why this exists
- * (same reasoning, same callers). */
+/* ctx-carrying variant of zzdds_get_field_from_cdr_fn, for bindings that
+ * can't generate a native function per registered type (classic JNI: one
+ * shared trampoline needs ctx to know which class to dispatch to). */
 typedef bool (*zzdds_get_field_from_cdr_ctx_fn)(
     void *ctx,
     const uint8_t *payload, size_t payload_len,
@@ -263,76 +261,20 @@ DDS_ContentFilteredTopic zzdds_ContentFilteredTopic_as_DDS_ContentFilteredTopic(
 zzdds_ContentFilteredTopic DDS_ContentFilteredTopic_as_zzdds_ContentFilteredTopic(DDS_ContentFilteredTopic cft);
 DDS_TopicDescription zzdds_topic_as_description(DDS_Topic topic);
 
-/**
- * @param compute_key_hash_fn  Computes the key hash from a complete ALIVE
- *                       sample's raw CDR bytes -- generated as
- *                       `<Type>_compute_key_hash_from_cdr`. NULL for keyless
- *                       types.
- * @param compute_key_hash_key_only_fn
- *                       Computes the key hash from a genuine key-only CDR
- *                       payload (RTPS DISPOSE/UNREGISTER) -- generated as
- *                       `<Type>_compute_key_hash_from_cdr_key_only`. NULL for
- *                       keyless types, or to accept a safe zero-hash
- *                       fallback for that case (a peer that omits the inline
- *                       PID_KEY_HASH on a DISPOSE/UNREGISTER sample gets an
- *                       incomplete rather than a wrong instance handle).
- * @param get_field_fn  Optional (NULL if the type has no fields a
- *                       ContentFilteredTopic expression could reference).
- *                       When set, a DataReader created against a CFT for
- *                       this type filters automatically, at the reader
- *                       layer -- the app never needs to re-check samples
- *                       itself (contrast with zzdds_cft_match_sample further
- *                       down, a lower-level tool for the case where that
- *                       isn't set, or for testing a sample outside the
- *                       context of a live DataReader).
- */
-int zzdds_register_type_support(
-    DDS_DomainParticipant participant,
-    const char *type_name,
-    zzdds_compute_key_hash_fn compute_key_hash_fn,
-    zzdds_compute_key_hash_fn compute_key_hash_key_only_fn,
-    zzdds_get_field_from_cdr_fn get_field_fn
-);
-
-/* ctx-carrying variant of zzdds_compute_key_hash_fn/zzdds_register_type_support
- * — for bindings that can't generate a fresh, uniquely-addressed native
- * function per registered type the way zidl -b c/-b cpp do (e.g. classic JNI:
- * a Java Class<?> has no native function pointer of its own, so one shared
- * trampoline needs ctx to know which class/method to dispatch to). C/C++/Zig
- * callers don't need this — use zzdds_register_type_support above. */
-typedef int (*zzdds_compute_key_hash_ctx_fn)(void *ctx, const uint8_t *payload, size_t len, uint8_t hash_out[16]);
-
-/**
- * Same as zzdds_register_type_support, but compute_key_hash_fn/
- * compute_key_hash_key_only_fn/get_field_fn additionally receive ctx on
- * every call (the SAME ctx for all three -- one shared per-registration
- * context, not several). ctx_deinit (may be NULL) is called exactly once
- * when this registration is replaced (a later call for the same type_name)
- * or when participant is destroyed — same reclaim path as the non-ctx
- * variant's internal adapter, just exposed to the caller's own ctx here.
- * compute_key_hash_key_only_fn and get_field_fn are each independently
- * optional (NULL is fine for either), same as zzdds_register_type_support's.
- */
-int zzdds_register_type_support_ctx(
-    DDS_DomainParticipant participant,
-    const char *type_name,
-    zzdds_compute_key_hash_ctx_fn compute_key_hash_fn,
-    zzdds_compute_key_hash_ctx_fn compute_key_hash_key_only_fn,
-    zzdds_get_field_from_cdr_ctx_fn get_field_fn,
-    void *ctx,
-    void (*ctx_deinit)(void *ctx)
-);
-
-/* Checked complete-sample admission, installed before creating topics. The
- * callback validates the complete ALIVE value (key_only=0) or genuine lifecycle
- * key value (key_only=1), returning 0 and publishing a hash only on success.
- * Failure is propagated before protocol/history admission even with inline QoS.
- * A valid all-zero key hash is accepted. Keyless values still require validation.
+/* Type registration, installed before creating topics. The process callback
+ * (generated as `<Type>_process_sample_from_cdr`) validates the complete
+ * ALIVE value (key_only=0) or genuine lifecycle key value (key_only=1),
+ * returning 0 and publishing its hash only on success, even with inline QoS.
+ * A sample it rejects is discarded before history admission: acknowledged,
+ * never delivered, and counted in SAMPLE_LOST. A valid all-zero key hash is
+ * accepted. Keyless values still require validation.
+ * get_field_fn is optional (NULL if the type has no fields a
+ * ContentFilteredTopic expression could reference); with it, a DataReader
+ * created against a CFT filters automatically, at the reader layer.
  * Processing callbacks are synchronous/reentrant and must not call DDS APIs
  * or retain payload buffers.
- * Registrations are immutable: identical callbacks/ctx are idempotent; conflicts,
- * late installs and attempts to replace with unchecked support fail.
- * These additive APIs do not strengthen the legacy registration contract. */
+ * Registrations are immutable: identical callbacks/ctx are idempotent;
+ * conflicts and late installs fail. */
 typedef int (*zzdds_process_sample_fn)(const uint8_t *, size_t, int key_only, uint8_t hash_out[16]);
 typedef int (*zzdds_process_sample_ctx_fn)(void *, const uint8_t *, size_t, int key_only, uint8_t hash_out[16]);
 int zzdds_register_type_support_checked(DDS_DomainParticipant, const char *, zzdds_process_sample_fn, int has_key, zzdds_get_field_from_cdr_fn);
@@ -341,16 +283,9 @@ int zzdds_register_type_support_checked(DDS_DomainParticipant, const char *, zzd
  * On failure the caller retains ctx. Cleanup waits for endpoint processor and field-getter pins. */
 int zzdds_register_type_support_checked_ctx(DDS_DomainParticipant, const char *, zzdds_process_sample_ctx_fn, int has_key, zzdds_get_field_from_cdr_ctx_fn, void *ctx, void (*ctx_deinit)(void *));
 
-/* Additive variants of the four registrations above with the same context
- * ownership and admission rules. A non-NULL batch callback requires the
- * scalar callback for fallback. Checked registration identity includes both. */
-int zzdds_register_type_support_batch(
-    DDS_DomainParticipant, const char *, zzdds_compute_key_hash_fn,
-    zzdds_compute_key_hash_fn, zzdds_get_field_from_cdr_fn, zzdds_get_fields_from_cdr_fn);
-int zzdds_register_type_support_ctx_batch(
-    DDS_DomainParticipant, const char *, zzdds_compute_key_hash_ctx_fn,
-    zzdds_compute_key_hash_ctx_fn, zzdds_get_field_from_cdr_ctx_fn,
-    zzdds_get_fields_from_cdr_fn, void *ctx, void (*ctx_deinit)(void *));
+/* Variants of the two registrations above with a batch field callback, with
+ * the same context ownership and admission rules. A non-NULL batch callback
+ * requires the scalar callback for fallback. Registration identity includes both. */
 int zzdds_register_type_support_checked_batch(
     DDS_DomainParticipant, const char *, zzdds_process_sample_fn, int has_key,
     zzdds_get_field_from_cdr_fn, zzdds_get_fields_from_cdr_fn);
@@ -436,7 +371,7 @@ DDS_InstanceHandle_t zzdds_lookup_instance_reader(DDS_DataReader reader, const u
 /*
  * ContentFilteredTopic matching for a sample you already have in hand.
  *
- * If get_field_fn was registered (see zzdds_register_type_support(_ctx)
+ * If get_field_fn was registered (see zzdds_register_type_support_checked(_ctx)
  * above), a DataReader created against a CFT already filters automatically
  * -- you don't need this. Use zzdds_cft_match_sample when get_field_fn
  * wasn't set for a type, or to test an already-deserialized sample against

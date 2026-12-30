@@ -108,7 +108,7 @@ def run(mode):
     if not dp:
         sys.exit("FAIL: create_participant() failed")
 
-    rc = zzdds.zzdds_register_type_support(dp, b"SpikeType", None, None, None)
+    rc = zzdds.zzdds_DomainParticipant_register_type_support(zzdds.DDS_DomainParticipant_as_zzdds_DomainParticipant(dp), b"SpikeType")
     if rc != p.DDS_RETCODE_OK:
         sys.exit(f"FAIL: register_type_support failed rc={rc}")
 

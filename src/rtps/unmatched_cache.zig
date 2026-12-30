@@ -50,34 +50,18 @@ pub const Limits = struct {
     max_partials_per_writer: usize,
 };
 
-/// Computes a sample's key hash from its serialized payload: what a reader
-/// uses for a held sample that arrived without PID_KEY_HASH.
-pub const KeyHashFn = history_mod.KeyHashFn;
-
 /// A newly matched writer's held data, for one reader: passed with the
 /// match (protocol.MatchedWriterInfo.prematch) for the reader to collect
 /// under its own lock, so it takes the held data before anything the writer
 /// sends next.
 pub const Prematch = struct {
     cache: *UnmatchedCache,
-    /// The reader's key-hash functions, for held samples that arrived
-    /// without PID_KEY_HASH: key_hash_fn for an alive sample, and
-    /// key_hash_only_fn for a dispose or unregister, whose payload is only
-    /// the key.  Without one, the key hash stays zero.
-    key_hash_ctx: *anyopaque = undefined,
-    key_hash_fn: ?KeyHashFn = null,
-    key_hash_only_fn: ?KeyHashFn = null,
 
     /// Appends copies of what `writer` sent `reader` (directly, or to every
     /// reader) to `out`, leaving the cache as it is: other readers can match
     /// the same writer.
     pub fn collect(self: *const Prematch, alloc: std.mem.Allocator, writer: Guid, reader: EntityId, out: *Collected) !void {
         try self.cache.collect(alloc, writer, reader, out);
-        for (out.samples.items, out.sample_has_key_hash.items) |*ch, has| {
-            if (has) continue;
-            const f = if (ch.kind == .alive) self.key_hash_fn else self.key_hash_only_fn;
-            if (f) |kh| ch.key_hash = kh(self.key_hash_ctx, ch.data);
-        }
     }
 };
 
@@ -223,8 +207,8 @@ pub const UnmatchedCache = struct {
         };
         self.appendSampleLocked(w, .{
             .change = done.entry.change(writer, done.sn, assembled),
-            // Without PID_KEY_HASH, the change says so, and the DCPS reader
-            // hashes it (CacheChange.key_hash_absent), as after the match.
+            // Without PID_KEY_HASH, the change says so, and the sample
+            // processor hashes it (CacheChange.key_hash_absent), as after the match.
             .has_key_hash = true,
             .target = done.target,
             .expires_ns = done.expires_ns,
@@ -636,31 +620,4 @@ test "UnmatchedCache: a sample larger than max_bytes is not started" {
     c.putFrag(W1, ANY, frag(1, 1, "abcd"), .{ .seconds = 0, .fraction = 0 }, 0, SEC);
     try testing.expectEqual(@as(usize, 0), c.byteCount());
     try testing.expectEqual(@as(usize, 0), c.writerCount());
-}
-
-test "Prematch: a held sample without PID_KEY_HASH gets the reader's key hash" {
-    var c = UnmatchedCache.init(testing.allocator, roomy);
-    defer c.deinit();
-    c.put(W1, ANY, &sample(W1, 1, "alive"), false, 0, SEC);
-    var disposed = sample(W1, 2, "key");
-    disposed.kind = .not_alive_disposed;
-    c.put(W1, ANY, &disposed, false, 0, SEC);
-    c.put(W1, ANY, &sample(W1, 3, "hashed"), true, 0, SEC);
-
-    const H = struct {
-        var unused: u8 = 0;
-        fn full(_: *anyopaque, _: []const u8) [16]u8 {
-            return @splat(1);
-        }
-        fn keyOnly(_: *anyopaque, _: []const u8) [16]u8 {
-            return @splat(2);
-        }
-    };
-    const pm = Prematch{ .cache = &c, .key_hash_ctx = &H.unused, .key_hash_fn = H.full, .key_hash_only_fn = H.keyOnly };
-    var out: Collected = .{};
-    defer out.deinit(testing.allocator);
-    try pm.collect(testing.allocator, W1, R1, &out);
-    try testing.expectEqual(@as([16]u8, @splat(1)), out.samples.items[0].key_hash);
-    try testing.expectEqual(@as([16]u8, @splat(2)), out.samples.items[1].key_hash);
-    try testing.expectEqual(@as([16]u8, @splat(0xAB)), out.samples.items[2].key_hash);
 }

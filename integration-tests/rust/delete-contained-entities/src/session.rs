@@ -277,8 +277,8 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let out1_writer = SessionEventDataWriter::new(out1_dw);
-    let out2_writer = SessionEventDataWriter::new(out2_dw);
+    let out1_writer = SessionEventDataWriter::new(out1_dw.clone());
+    let out2_writer = SessionEventDataWriter::new(out2_dw.clone());
     let in_reader = SessionEventDataReader::new(in_dr);
 
     if !out1_ready.wait(READER_READY_TIMEOUT) || !out2_ready.wait(READER_READY_TIMEOUT) {
@@ -352,6 +352,17 @@ fn main() -> ExitCode {
         }
     }
     println!("Session: received {} samples from peer.", received);
+
+    // Deleting a reliable writer drops what its readers have not
+    // acknowledged: wait for the peer's acks before the teardown.
+    let ack_timeout = DDS::Duration_t { sec: 10, nanosec: 0 };
+    for dw in [&out1_dw, &out2_dw] {
+        let ack_rc = dw.wait_for_acknowledgments(&ack_timeout);
+        if ack_rc != DDS::RETCODE_OK {
+            eprintln!("FAIL: wait_for_acknowledgments() returned {}", ack_rc);
+            return ExitCode::FAILURE;
+        }
+    }
 
     phase.store(PHASE_DELETING, Ordering::SeqCst);
     let rc1 = dp.delete_contained_entities();

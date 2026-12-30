@@ -128,20 +128,6 @@ const Generator = struct {
         try self.writeI("memset(_hash, 0, 16);\n");
         try self.writeI("return ZIDL_CDR_OK;\n");
         try self.write("}\n\n");
-
-        try self.print("static int {s}_compute_key_hash_from_cdr_key_only(const uint8_t *_payload, size_t _len, uint8_t _hash[16]) {{\n", .{c_name});
-        try self.writeI("(void)_payload;\n");
-        try self.writeI("(void)_len;\n");
-        try self.writeI("memset(_hash, 0, 16);\n");
-        try self.writeI("return ZIDL_CDR_OK;\n");
-        try self.write("}\n\n");
-
-        try self.print("static int {s}_compute_key_hash_from_cdr(const uint8_t *_payload, size_t _len, uint8_t _hash[16]) {{\n", .{c_name});
-        try self.writeI("(void)_payload;\n");
-        try self.writeI("(void)_len;\n");
-        try self.writeI("memset(_hash, 0, 16);\n");
-        try self.writeI("return ZIDL_CDR_OK;\n");
-        try self.write("}\n\n");
     }
 
     fn moduleNsOf(qname: []const u8, name: []const u8) []const u8 {
@@ -712,9 +698,9 @@ const Generator = struct {
         // fallback type_name uses IDL-scoped name (e.g. "ovidds::Frame")
         try self.printI("const char *_name = type_name ? type_name : \"{s}\";\n", .{s.qualified_name});
         if (ir.filterableMask(self.req, s) != 0)
-            try self.printI("int _rc = zzdds_register_type_support_batch(participant, _name, {0s}_compute_key_hash_from_cdr, {0s}_compute_key_hash_from_cdr_key_only, {0s}_get_field_from_cdr, {0s}_get_fields_from_cdr);\n", .{c_name})
+            try self.printI("int _rc = zzdds_register_type_support_checked_batch(participant, _name, {0s}_process_sample_from_cdr, {1d}, {0s}_get_field_from_cdr, {0s}_get_fields_from_cdr);\n", .{ c_name, @intFromBool(s.has_key) })
         else
-            try self.printI("int _rc = zzdds_register_type_support(participant, _name, {s}_compute_key_hash_from_cdr, {s}_compute_key_hash_from_cdr_key_only, {s}_get_field_from_cdr);\n", .{ c_name, c_name, c_name });
+            try self.printI("int _rc = zzdds_register_type_support_checked(participant, _name, {0s}_process_sample_from_cdr, {1d}, {0s}_get_field_from_cdr);\n", .{ c_name, @intFromBool(s.has_key) });
         // See c.zig: without a projection, instances keep their first sample.
         try self.printI("if (_rc == 0) (void)zzdds_set_key_projection(participant, _name, {s}_project_key_from_cdr, nullptr, nullptr);\n", .{class_name});
         // zidl's C++ codec gives the struct `_xtypes::type_information` and

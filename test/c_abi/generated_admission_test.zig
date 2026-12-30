@@ -48,7 +48,8 @@ test "generated checked callbacks validate keyed and keyless samples before actu
         _ = try pr.addMatchedWriter(&.{ .guid = writer, .unicast_locators = &.{}, .multicast_locators = &.{}, .reliability = .best_effort });
         pr.handleIncomingChange(writer, 1, .zero, @splat(0xcc), .borrowed(case.invalid), .alive, null, null, null, null);
         try testing.expectEqual(@as(usize, 0), impl.pending.items.len);
-        pr.handleIncomingChange(writer, 1, .zero, @splat(0xcc), .borrowed(case.valid), .alive, null, null, null, null);
+        // The rejected SN is acknowledged, so the valid sample follows it.
+        pr.handleIncomingChange(writer, 2, .zero, @splat(0xcc), .borrowed(case.valid), .alive, null, null, null, null);
         try testing.expectEqual(@as(usize, 1), impl.pending.items.len);
     }
 }

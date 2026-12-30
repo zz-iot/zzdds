@@ -543,10 +543,10 @@ fn main() {
         assert_eq!(got[1], sample2);
     }
 
-    // Check both outcomes of a query on the checked registration path.
+    // Check both outcomes of a query on a second registered name.
     for dp in [&dp_w, &dp_r] {
         assert_eq!(
-            BindingSmokeStatusTypeSupport::register_checked_as(dp, "RsSmokeLoanStatus"),
+            BindingSmokeStatusTypeSupport::register_as(dp, "RsSmokeLoanStatus"),
             DDS::RETCODE_OK
         );
     }
@@ -721,13 +721,18 @@ fn main() {
     }
     println!("  [3] Zero-copy WriterLoanGuard & RawLoanGuard OK");
 
-    // Checked TypeSupport conflict rejection
+    // Registrations are immutable: an identical repeat is accepted, another
+    // type under the same name is refused.
     assert_eq!(
-        BindingSmokeStatusTypeSupport::register_checked_as(&dp_w, "RsSmokeCheckedOnly"),
+        BindingSmokeStatusTypeSupport::register_as(&dp_w, "RsSmokeCheckedOnly"),
+        DDS::RETCODE_OK
+    );
+    assert_eq!(
+        BindingSmokeStatusTypeSupport::register_as(&dp_w, "RsSmokeCheckedOnly"),
         DDS::RETCODE_OK
     );
     assert_ne!(
-        BindingSmokeStatusTypeSupport::register_as(&dp_w, "RsSmokeCheckedOnly"),
+        BindingSmokeBlobTypeSupport::register_as(&dp_w, "RsSmokeCheckedOnly"),
         DDS::RETCODE_OK
     );
     assert_eq!(

@@ -80,9 +80,12 @@ def declare_signatures(zzdds, shim):
         c_void_p, ctypes.c_uint32, c_void_p, c_void_p, ctypes.c_uint32,
     ]
 
-    zzdds.zzdds_register_type_support.restype = ctypes.c_int
-    # (participant, type_name, compute_key_hash, compute_key_hash_key_only, get_field)
-    zzdds.zzdds_register_type_support.argtypes = [c_void_p, ctypes.c_char_p, c_void_p, c_void_p, c_void_p]
+    # A keyless type zzdds doesn't decode, through the participant's own
+    # register_type_support operation.
+    zzdds.DDS_DomainParticipant_as_zzdds_DomainParticipant.restype = c_void_p
+    zzdds.DDS_DomainParticipant_as_zzdds_DomainParticipant.argtypes = [c_void_p]
+    zzdds.zzdds_DomainParticipant_register_type_support.restype = ctypes.c_int
+    zzdds.zzdds_DomainParticipant_register_type_support.argtypes = [c_void_p, ctypes.c_char_p]
 
     zzdds.DDS_DomainParticipant_create_topic.restype = c_void_p
     zzdds.DDS_DomainParticipant_create_topic.argtypes = [
@@ -188,7 +191,7 @@ def main():
 
     # Keyless, no CDR/TypeSupport needed at all -- this probe never writes or
     # reads a sample, only exercises DEADLINE timer callback delivery.
-    rc = zzdds.zzdds_register_type_support(dp, b"SpikeType", None, None, None)
+    rc = zzdds.zzdds_DomainParticipant_register_type_support(zzdds.DDS_DomainParticipant_as_zzdds_DomainParticipant(dp), b"SpikeType")
     if rc != DDS_RETCODE_OK:
         sys.exit(f"FAIL: register_type_support failed rc={rc}")
 

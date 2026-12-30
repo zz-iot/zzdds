@@ -141,8 +141,6 @@ typedef struct py_ts_ctx {
     volatile long refs;
     volatile long deinit_called;
     PyObject *type_cls;
-    PyObject *hash_fn;
-    PyObject *hash_key_only_fn;
     PyObject *process_fn;
     PyObject *get_field_fn;
     PyObject *get_fields_fn;
@@ -155,8 +153,6 @@ static void py_ts_ctx_release(py_ts_ctx *ctx) {
     if (zidl_py_rt_can_enter()) {
         PyGILState_STATE gs = PyGILState_Ensure();
         Py_XDECREF(ctx->type_cls);
-        Py_XDECREF(ctx->hash_fn);
-        Py_XDECREF(ctx->hash_key_only_fn);
         Py_XDECREF(ctx->process_fn);
         Py_XDECREF(ctx->get_field_fn);
         Py_XDECREF(ctx->get_fields_fn);
@@ -171,40 +167,6 @@ static void py_ts_ctx_deinit(void *raw) {
     py_ts_ctx *ctx = (py_ts_ctx *)raw;
     py_atomic_store_int(&ctx->deinit_called, 1);
     py_ts_ctx_release(ctx);
-}
-
-static int py_ts_call_hash(PyObject *fn, const uint8_t *payload, size_t len, uint8_t hash_out[16]) {
-    if (!fn || !zidl_py_rt_can_enter()) return -1;
-    PyGILState_STATE gs = PyGILState_Ensure();
-    int rc = -1;
-    PyObject *b = PyBytes_FromStringAndSize(payload ? (const char *)payload : "", (Py_ssize_t)len);
-    if (b) {
-        PyObject *res = PyObject_CallFunctionObjArgs(fn, b, NULL);
-        Py_DECREF(b);
-        if (res) {
-            if (PyBytes_Check(res) && PyBytes_Size(res) == 16) {
-                memcpy(hash_out, PyBytes_AsString(res), 16);
-                rc = 0;
-            }
-            Py_DECREF(res);
-        } else {
-            PyErr_Clear();
-        }
-    } else {
-        PyErr_Clear();
-    }
-    PyGILState_Release(gs);
-    return rc;
-}
-
-static int py_ts_compute_key_hash(void *raw, const uint8_t *payload, size_t len, uint8_t hash_out[16]) {
-    py_ts_ctx *ctx = (py_ts_ctx *)raw;
-    return py_ts_call_hash(ctx ? ctx->hash_fn : NULL, payload, len, hash_out);
-}
-
-static int py_ts_compute_key_hash_key_only(void *raw, const uint8_t *payload, size_t len, uint8_t hash_out[16]) {
-    py_ts_ctx *ctx = (py_ts_ctx *)raw;
-    return py_ts_call_hash(ctx ? ctx->hash_key_only_fn : NULL, payload, len, hash_out);
 }
 
 static int py_ts_process_sample(void *raw, const uint8_t *payload, size_t len, int key_only, uint8_t hash_out[16]) {
@@ -455,54 +417,6 @@ static void maybe_install_key_projection(DDS_DomainParticipant dp, const char *t
     }
 }
 
-static PyObject *rt_register_type_support(PyObject *mod, PyObject *args) {
-    (void)mod;
-    PyObject *py_dp = NULL;
-    const char *type_name = NULL;
-    PyObject *type_cls = NULL;
-    if (!PyArg_ParseTuple(args, "OsO", &py_dp, &type_name, &type_cls)) return NULL;
-    int retired = 0;
-    DDS_DomainParticipant dp = (DDS_DomainParticipant)require_handle(py_dp, "participant", &retired);
-    if (retired) return PyLong_FromLong(DDS_RETCODE_ALREADY_DELETED);
-    if (!dp) return NULL;
-
-    py_ts_ctx *ctx = (py_ts_ctx *)calloc(1, sizeof(py_ts_ctx));
-    if (!ctx) return PyErr_NoMemory();
-    ctx->refs = 2; /* 1 for native registration + 1 local guard ref */
-    ctx->deinit_called = 0;
-    Py_INCREF(type_cls);
-    ctx->type_cls = type_cls;
-    ctx->hash_fn = get_optional_attr(type_cls, "compute_key_hash_from_cdr");
-    ctx->hash_key_only_fn = get_optional_attr(type_cls, "compute_key_hash_from_cdr_key_only");
-    ctx->get_field_fn = get_optional_attr(type_cls, "get_field_from_cdr");
-    ctx->get_fields_fn = get_optional_attr(type_cls, "get_fields_from_cdr");
-    bool batch = ctx->get_fields_fn && PyCallable_Check(ctx->get_fields_fn);
-
-    int rc = 0;
-    Py_BEGIN_ALLOW_THREADS
-    rc = zzdds_register_type_support_ctx_batch(
-        dp,
-        type_name,
-        ctx->hash_fn ? py_ts_compute_key_hash : NULL,
-        ctx->hash_key_only_fn ? py_ts_compute_key_hash_key_only : NULL,
-        ctx->get_field_fn ? py_ts_get_field : NULL,
-        batch ? py_ts_get_fields : NULL,
-        ctx,
-        py_ts_ctx_deinit
-    );
-    Py_END_ALLOW_THREADS
-    if (rc != DDS_RETCODE_OK) {
-        if (!py_atomic_load_int(&ctx->deinit_called)) {
-            py_ts_ctx_release(ctx); /* release unused native ref */
-        }
-        py_ts_ctx_release(ctx); /* release local guard ref */
-        return PyLong_FromLong(rc);
-    }
-    py_ts_ctx_release(ctx); /* release local guard ref; participant owns remaining ref */
-    maybe_install_key_projection(dp, type_name, type_cls);
-    return PyLong_FromLong(rc);
-}
-
 /* Copies a type's XTypes metadata, as zidl generates it, into the
  * participant (zzdds_register_type_metadata). */
 static PyObject *rt_register_type_metadata(PyObject *mod, PyObject *args) {
@@ -523,7 +437,11 @@ static PyObject *rt_register_type_metadata(PyObject *mod, PyObject *args) {
     return PyLong_FromLong(rc);
 }
 
-static PyObject *rt_register_type_support_checked(PyObject *mod, PyObject *args) {
+/* Registers `type_cls` (a generated TypeSupport class) on the participant:
+ * each received sample, or a lifecycle sample's key, goes through its
+ * `process_sample_from_cdr(payload, key_only)`, which returns the 16-byte key
+ * hash or raises to reject the sample. */
+static PyObject *rt_register_type_support(PyObject *mod, PyObject *args) {
     (void)mod;
     PyObject *py_dp = NULL;
     const char *type_name = NULL;
@@ -1589,7 +1507,6 @@ DEFINE_NARROW_FN(rt_as_zzdds_cft, DDS_ContentFilteredTopic, zzdds_ContentFiltere
 static PyMethodDef g_rt_methods[] = {
     {"_rt_register_type_support", rt_register_type_support, METH_VARARGS, NULL},
     {"_rt_register_type_metadata", rt_register_type_metadata, METH_VARARGS, NULL},
-    {"_rt_register_type_support_checked", rt_register_type_support_checked, METH_VARARGS, NULL},
     {"_rt_loan_raw", rt_loan_raw, METH_VARARGS, NULL},
     {"_rt_write_via_loan", rt_write_via_loan, METH_VARARGS, NULL},
     {"_rt_write_raw", rt_write_raw, METH_VARARGS, NULL},

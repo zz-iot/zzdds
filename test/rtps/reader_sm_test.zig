@@ -1411,6 +1411,41 @@ test "history the reader drops fails the wait; history it filters does not" {
     }
 }
 
+test "history the sample processor rejects fails the wait" {
+    const Rejector = struct {
+        fn process(_: *anyopaque, data: []const u8, _: ChangeKind, _: [16]u8) anyerror![16]u8 {
+            if (std.mem.eql(u8, data, "bad")) return error.InvalidSample;
+            return @splat(0);
+        }
+    };
+    var rec: Recording = .{};
+    const r = try historyReader(&rec);
+    defer r.deinit();
+    var disposer: Disposer = .{};
+    var unused: u8 = 0;
+    r.sample_processor = .{ .ctx = &unused, .process = Rejector.process };
+    r.setCallback(.{ .ctx = &disposer, .on_data = Disposer.onData });
+    const a = makeGuid(0x02, WRITER_EID);
+    try matchHistoryWriter(r, a, 7300);
+
+    var wait: HistoryWait = undefined;
+    try wait.begin(r, null);
+    defer wait.end(r);
+    // The writer's history is samples 1 and 2; the processor rejects 1.
+    r.handleHeartbeat(a, READER_EID, 1, 2, 1, false);
+    try testing.expectError(error.InvalidSample, r.handleData(a, .{
+        .kind = .alive,
+        .writer_guid = a,
+        .sequence_number = 1,
+        .source_timestamp = ZERO_TS,
+        .instance_handle = NIL_IH,
+        .key_hash = NIL_KH,
+        .data = "bad",
+    }));
+    try deliverSamples(r, a, 2, 2);
+    try testing.expectEqual(@as(?history_wait.Outcome, .part_failed), wait.outcome());
+}
+
 test "a dropped live sample does not fail a historical-data wait" {
     var rec: Recording = .{};
     const r = try historyReader(&rec);

@@ -10,6 +10,32 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-30
 
+- **Every TypeSupport registration is checked** (XTypes 1.3 §7.2.2.7, §7.2.4).
+  The reader decodes each received sample, or a lifecycle sample's key, with
+  the type's processor before admitting it, and the processor's key hash
+  replaces any inline one. A sample it can't construct is discarded: its
+  sequence number is acknowledged, so it is not repaired, nothing is
+  delivered, and it counts in SAMPLE_LOST. Registrations are immutable and
+  precede the type's topics: an identical repeat is accepted, and any other
+  registration of the name, or one after a topic of it exists, is refused.
+  - **Removed:** the C ABI's unchecked `zzdds_register_type_support`, `_ctx`,
+    `_batch` and `_ctx_batch`, with `zzdds_compute_key_hash_fn` and
+    `zzdds_compute_key_hash_ctx_fn`; use `zzdds_register_type_support_checked`
+    and its variants. The Zig `TypeSupport` drops `compute_key_hash` and
+    `compute_key_hash_key_only` and requires `process`.
+  - Generated code registers checked in every binding. Rust's and Python's
+    `register_checked` fold into `register`; Java's `<Type>TypeSupport` has
+    `HAS_KEY` and `processSampleFromCdr` in place of `computeKeyHashFromCdr`
+    and `computeKeyHashFromCdrKeyOnly`, as Zig's has `processSampleFromCdr`.
+    A payload may end in up to three zero octets of padding; any other bytes
+    after the sample reject it.
+- **Writers pad an XCDR payload to a multiple of 4 octets** and count the
+  padding in the low two bits of the encapsulation options (XTypes 1.3
+  §7.6.3.1.2), for `write_raw` and loaned writes. A write loan's capacity is
+  its size rounded up to a multiple of 4.
+- zidl is pinned to v0.6.10, whose readers end the data before that padding
+  and decode `@try_construct` members.
+
 - UDP broker sessions now combine idle CONTROL and STATE heartbeats in
   one datagram when the message budget permits. Each stream still requests
   acknowledgments independently while it has outstanding frames.

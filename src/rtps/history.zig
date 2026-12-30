@@ -40,6 +40,27 @@ pub const payload_loan_alignment: std.mem.Alignment = .@"8";
 /// A buffer from `HistoryCache.loanPayload`.
 pub const PayloadLoan = []align(payload_loan_alignment.toByteUnits()) u8;
 
+/// The padding an XCDR `payload` needs to end on a 4-byte boundary: XTypes
+/// 1.3 §7.6.3.1.2 has a writer pad it and count the padding in the low two
+/// bits of the options' second byte. Zero for one already aligned, or with
+/// an encapsulation that isn't XCDR, whose options zzdds leaves alone.
+pub fn encapsulationPadding(payload: []const u8) u2 {
+    if (payload.len < 4 or payload[0] != 0) return 0;
+    switch (payload[1]) {
+        0x00...0x03, 0x06...0x0b => {},
+        else => return 0,
+    }
+    return @intCast((4 - payload.len % 4) % 4);
+}
+
+/// Pads the payload in `buf[0..len]` with `pad` zero octets, which `buf` has
+/// room for, and counts them in its options. Returns the padded length.
+pub fn padEncapsulation(buf: []u8, len: usize, pad: u2) usize {
+    @memset(buf[len..][0..pad], 0);
+    buf[3] = (buf[3] & ~@as(u8, 3)) | pad;
+    return len + pad;
+}
+
 /// A change's payload, as a writer hands it to its history.
 pub const Payload = union(enum) {
     /// Bytes the history copies; the caller keeps them.
@@ -68,26 +89,6 @@ pub const INSTANCE_HANDLE_NIL: InstanceHandle = std.mem.zeroes([16]u8);
 /// 0x1, unregistered 0x2, and both is an unregister that also disposes, as
 /// `unregister_instance` does under WRITER_DATA_LIFECYCLE
 /// `autodispose_unregistered_instances`.
-/// Hashes a change's payload into its key hash.
-pub const KeyHashFn = *const fn (ctx: *anyopaque, payload: []const u8) [16]u8;
-
-/// A reader's key-hash functions, for a change that arrived without
-/// PID_KEY_HASH: `alive` hashes a complete sample, and `key_only` the
-/// key-only payload of a dispose or unregister. Without one, the key hash
-/// stays zero.
-pub const KeyHashers = struct {
-    ctx: *anyopaque = undefined,
-    alive: ?KeyHashFn = null,
-    key_only: ?KeyHashFn = null,
-
-    /// The key hash of a `kind` change carrying `payload`, or null with no
-    /// function for it.
-    pub fn hash(self: KeyHashers, kind: ChangeKind, payload: []const u8) ?[16]u8 {
-        const f = (if (kind == .alive) self.alive else self.key_only) orelse return null;
-        return f(self.ctx, payload);
-    }
-};
-
 pub const ChangeKind = enum(u8) {
     alive = 0,
     not_alive_disposed = 1,
@@ -158,9 +159,8 @@ pub const CacheChange = struct {
     /// duration it learned for this writer via SEDP discovery.
     inline_lifespan_ns: ?i64 = null,
     /// Reader side only: reassembled from DATA_FRAGs none of which carried
-    /// PID_KEY_HASH, and not hashed by the reader's sample processor. The
-    /// DCPS reader hashes its payload with its type's key-hash functions,
-    /// as the participant does a DATA's (resolveKeyHash).
+    /// PID_KEY_HASH, and not yet hashed by the reader's sample processor,
+    /// which clears it when it supplies the hash.
     key_hash_absent: bool = false,
 
     /// The change's payload as a handle (borrowed if it has no owner).

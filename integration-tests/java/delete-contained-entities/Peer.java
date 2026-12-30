@@ -176,8 +176,15 @@ public class Peer {
         long waitDeadline = System.currentTimeMillis() + RECEIVE_TIMEOUT_MS;
         while (received1 < RECEIVE_TARGET || received2 < RECEIVE_TARGET) {
             if (System.currentTimeMillis() > waitDeadline) {
+                // Lost counts separate samples the reader discarded (acked,
+                // never repaired) from samples that never arrived.
+                Dcps.DDS.SampleLostStatus lost1 = new Dcps.DDS.SampleLostStatus();
+                Dcps.DDS.SampleLostStatus lost2 = new Dcps.DDS.SampleLostStatus();
+                out1Dr.get_sample_lost_status(lost1);
+                out2Dr.get_sample_lost_status(lost2);
                 System.err.println("FAIL: peer did not receive from session within " + (RECEIVE_TIMEOUT_MS / 1000)
-                    + "s (out1=" + received1 + " out2=" + received2 + ")");
+                    + "s (out1=" + received1 + " out2=" + received2 + ", lost out1=" + lost1.get_total_count()
+                    + " out2=" + lost2.get_total_count() + ")");
                 System.exit(1);
             }
             SessionEventDataReader.Sample[] s1 = out1Reader.take_n(

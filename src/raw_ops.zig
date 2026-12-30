@@ -139,14 +139,15 @@ fn toChangeKind(kind: WriteKind, impl: *DataWriterImpl) history_mod.ChangeKind {
 
 // ── Participant operations ────────────────────────────────────────────────────
 
-/// Register a TypeSupport with a DomainParticipant under `type_name`, replacing
-/// any existing registration under the same name.  The pure-Zig equivalent of
-/// the C ABI's `zzdds_register_type_support` (src/c_abi/typesupport.zig) --
-/// that shim does this same handle-to-impl unboxing internally for C/C++/Java
-/// callers; this gives Zig callers the same one-call surface instead of
-/// requiring them to downcast `participant.ptr` to `*DomainParticipantImpl`
-/// themselves. Consumes the supplied context on both success and failure.
-/// Returns false on allocation failure or if a pinned library owns the name.
+/// Register a TypeSupport with a DomainParticipant under `type_name`:
+/// `ts.process` validates each received sample and computes its key hash,
+/// and a sample it rejects is discarded and counted lost (SAMPLE_LOST).
+/// Register before creating a topic of the type; registrations are
+/// immutable, and an identical repeat succeeds without change. The pure-Zig
+/// equivalent of the C ABI's `zzdds_register_type_support_checked`
+/// (src/c_abi/typesupport.zig). Consumes the supplied context on both
+/// success and failure. Returns false without `ts.process`, on allocation
+/// failure, or if a different registration or a topic of the type exists.
 pub fn registerTypeSupport(
     participant: DDS.DomainParticipant,
     type_name: []const u8,

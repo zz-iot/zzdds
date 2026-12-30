@@ -1,8 +1,8 @@
 //! Tests for the C-ABI TypeSupport registration shim.
 //!
-//! Verifies that zzdds_register_type_support correctly bridges a C-style
-//! compute_key_hash/compute_key_hash_key_only function pointer into the Zig
-//! TypeSupport infrastructure.
+//! Verifies that zzdds_register_type_support_checked and its variants bridge a
+//! C-style sample processor and field getters into the Zig TypeSupport
+//! infrastructure.
 
 const std = @import("std");
 const test_domain = @import("test_domain");
@@ -19,37 +19,24 @@ const IntraProcessDelivery = zzdds.intraprocess.IntraProcessDelivery;
 const noop_security = zzdds.noop_security.noop_security_plugins;
 const nil = zzdds.dcps;
 
-// ── C-style compute_key_hash_from_cdr stub ───────────────────────────────────
+// ── C-style process_sample_from_cdr stub ─────────────────────────────────────
 //
-// Simulates what `zidl -b c` generates: copies payload bytes [4..8] (after
-// the 4-byte encap header) directly into the first 4 bytes of the hash.
+// Simulates what `zidl -b c` generates: a complete sample's key is payload
+// bytes [4..8] (after the 4-byte encap header), copied into the first 4
+// bytes of the hash; a key-only sample's is payload[4], tagged 0xC0 in
+// hash[15] to show which kind of call it was. A sample shorter than that
+// is rejected.
 
-fn stubComputeKeyHashFromCdr(
-    payload: [*]const u8,
-    len: usize,
-    hash_out: *[16]u8,
-) callconv(.c) c_int {
+fn stubProcessSample(payload: [*]const u8, len: usize, key_only: c_int, hash_out: *[16]u8) callconv(.c) c_int {
     hash_out.* = std.mem.zeroes([16]u8);
+    if (key_only != 0) {
+        if (len < 5) return -1;
+        hash_out.*[0] = payload[4];
+        hash_out.*[15] = 0xC0;
+        return 0;
+    }
     if (len < 8) return -1;
-    hash_out.*[0] = payload[4];
-    hash_out.*[1] = payload[5];
-    hash_out.*[2] = payload[6];
-    hash_out.*[3] = payload[7];
-    return 0;
-}
-
-// Distinguishable from stubComputeKeyHashFromCdr above by construction (a
-// constant tag in hash[15], never written by the full-payload stub) -- proves
-// which of the two slots a given call actually reached.
-fn stubComputeKeyHashFromCdrKeyOnly(
-    payload: [*]const u8,
-    len: usize,
-    hash_out: *[16]u8,
-) callconv(.c) c_int {
-    hash_out.* = std.mem.zeroes([16]u8);
-    if (len < 5) return -1;
-    hash_out.*[0] = payload[4];
-    hash_out.*[15] = 0xC0;
+    @memcpy(hash_out.*[0..4], payload[4..8]);
     return 0;
 }
 
@@ -66,7 +53,7 @@ pub const Fixture = struct {
     dp: DDS.DomainParticipant,
     /// Boxed C-ABI handle for `dp` -- what a real C caller actually has
     /// (zzdds_c.h's DDS_DomainParticipant is an opaque pointer, not the
-    /// native {ptr, vtable} fat pointer). zzdds_register_type_support must
+    /// native {ptr, vtable} fat pointer). zzdds_register_type_support_checked must
     /// be exercised with *this*, not `dp` directly, or the test never
     /// catches a C-ABI signature mismatch (it previously didn't: passing
     /// `dp` natively happened to typecheck against the function's old,
@@ -144,7 +131,7 @@ test "c_abi TypeSupport: zzdds_set_key_projection installs one projection per ty
         try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, c_abi_ts.zzdds_set_key_projection(fx.dp_boxed, "KeyedType", null, null, releaseCtx));
         try testing.expectEqual(@as(usize, 0), released);
 
-        try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support(fx.dp_boxed, "KeyedType", stubComputeKeyHashFromCdr, null, null));
+        try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "KeyedType", stubProcessSample, 1, null));
         try testing.expectEqual(DDS.RETCODE_OK, c_abi_ts.zzdds_set_key_projection(fx.dp_boxed, "KeyedType", projectKey, null, releaseCtx));
         const kp = fx.impl().type_support_registry.get("KeyedType").?.key_projection.?;
         const key = kp.project(kp.ctx, &[_]u8{ 0, 1, 0, 0, 7, 7, 7, 7 }, testing.allocator).?;
@@ -157,8 +144,8 @@ test "c_abi TypeSupport: zzdds_set_key_projection installs one projection per ty
         try testing.expectEqual(@as(usize, 1), released);
         try testing.expectEqual(kp.ctx, fx.impl().type_support_registry.get("KeyedType").?.key_projection.?.ctx);
 
-        // Registering the type again keeps its projection.
-        try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support(fx.dp_boxed, "KeyedType", stubComputeKeyHashFromCdr, null, null));
+        // Registering the type again, identically, keeps its projection.
+        try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "KeyedType", stubProcessSample, 1, null));
         try testing.expectEqual(kp.ctx, fx.impl().type_support_registry.get("KeyedType").?.key_projection.?.ctx);
 
         kp.retain();
@@ -187,7 +174,7 @@ test "c_abi TypeSupport: a writer and a reader take a key projection reference a
     {
         var fx = try Fixture.init(testing.allocator);
         defer fx.deinit();
-        try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support(fx.dp_boxed, "KeyedType", stubComputeKeyHashFromCdr, null, null));
+        try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "KeyedType", stubProcessSample, 1, null));
         try testing.expectEqual(DDS.RETCODE_OK, c_abi_ts.zzdds_set_key_projection(fx.dp_boxed, "KeyedType", projectKey, null, releaseCtx));
         const owner = fx.impl().type_support_registry.get("KeyedType").?.key_projection.?.owner.?;
         try testing.expectEqual(@as(usize, 1), owner.refs.load(.monotonic));
@@ -213,109 +200,37 @@ test "c_abi TypeSupport: a writer and a reader take a key projection reference a
     try testing.expectEqual(@as(usize, 1), released);
 }
 
-test "c_abi TypeSupport: zzdds_register_type_support wires compute_key_hash" {
+test "c_abi TypeSupport: checked registration hashes complete and key-only samples through its processor" {
     var fx = try Fixture.init(testing.allocator);
     defer fx.deinit();
-
-    const rc = c_abi_ts.zzdds_register_type_support(
-        fx.dp_boxed,
-        "TestType",
-        stubComputeKeyHashFromCdr,
-        null,
-        null,
-    );
-    try testing.expectEqual(@as(c_int, 0), rc);
-
-    const ts = fx.impl().type_support_registry.get("TestType");
-    try testing.expect(ts != null);
+    try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "TestType", stubProcessSample, 1, null));
+    const processor = fx.impl().type_support_registry.get("TestType").?.sample_processor.?;
 
     // Payload: 4-byte encap + 4-byte key 0x01020304 in LE.
-    // The stub copies payload[4..8] verbatim → hash[0..4] = {04, 03, 02, 01}.
     const payload = [_]u8{
         0x00, 0x07, 0x00, 0x00, // encap: XCDR2 LE
         0x04, 0x03, 0x02, 0x01, // id = 0x01020304 LE
     };
-    const hash = ts.?.compute_key_hash(ts.?.ctx, &payload);
-    try testing.expectEqual(@as(u8, 0x04), hash[0]);
-    try testing.expectEqual(@as(u8, 0x03), hash[1]);
-    try testing.expectEqual(@as(u8, 0x02), hash[2]);
-    try testing.expectEqual(@as(u8, 0x01), hash[3]);
+    const hash = try processor.process(processor.ctx, &payload, .alive, @splat(0xcc));
+    try testing.expectEqualSlices(u8, &.{ 0x04, 0x03, 0x02, 0x01 }, hash[0..4]);
     try testing.expectEqualSlices(u8, &std.mem.zeroes([12]u8), hash[4..]);
+    // A DISPOSE gets the key-only call.
+    const key_only = try processor.process(processor.ctx, payload[0..5], .not_alive_disposed, @splat(0xcc));
+    try testing.expectEqual(@as(u8, 0x04), key_only[0]);
+    try testing.expectEqual(@as(u8, 0xC0), key_only[15]);
+    try testing.expectError(error.InvalidSample, processor.process(processor.ctx, payload[0..5], .alive, @splat(0)));
 }
 
-test "c_abi TypeSupport: zzdds_register_type_support wires compute_key_hash_key_only separately from compute_key_hash" {
+test "c_abi TypeSupport: a keyless checked registration publishes the zero hash" {
     var fx = try Fixture.init(testing.allocator);
     defer fx.deinit();
-
-    const rc = c_abi_ts.zzdds_register_type_support(
-        fx.dp_boxed,
-        "KeyOnlyType",
-        stubComputeKeyHashFromCdr,
-        stubComputeKeyHashFromCdrKeyOnly,
-        null,
-    );
-    try testing.expectEqual(@as(c_int, 0), rc);
-
-    const ts = fx.impl().type_support_registry.get("KeyOnlyType");
-    try testing.expect(ts != null);
-    try testing.expect(ts.?.compute_key_hash_key_only != null);
-
-    // A genuine key-only payload: no 4-byte encap header, just the key byte
-    // at offset 4 the way stubComputeKeyHashFromCdrKeyOnly reads it (this
-    // test only needs to prove which stub got called, not a real CDR shape).
-    const payload = [_]u8{ 0, 0, 0, 0, 0x2A };
-    const full_hash = ts.?.compute_key_hash(ts.?.ctx, &payload);
-    const key_only_hash = ts.?.compute_key_hash_key_only.?(ts.?.ctx, &payload);
-
-    // stubComputeKeyHashFromCdrKeyOnly requires len >= 5; the full-payload
-    // stub requires len >= 8, so it returns a zeroed hash for this payload --
-    // itself already proof the two are wired to different functions, and the
-    // 0xC0 tag confirms which one actually ran.
-    try testing.expectEqualSlices(u8, &std.mem.zeroes([16]u8), &full_hash);
-    try testing.expectEqual(@as(u8, 0x2A), key_only_hash[0]);
-    try testing.expectEqual(@as(u8, 0xC0), key_only_hash[15]);
-}
-
-test "c_abi TypeSupport: NULL compute_key_hash_key_only_fn falls back to zero hash" {
-    // TypeSupport.compute_key_hash_key_only itself is always the adapter
-    // method here (same pattern as the required .compute_key_hash field
-    // above it) -- it's the *C function pointer* that's null, and the
-    // adapter checks that internally and returns a zero hash, same outcome
-    // as resolveKeyHash's own "unset" fallback in dcps/participant.zig.
-    var fx = try Fixture.init(testing.allocator);
-    defer fx.deinit();
-
-    const rc = c_abi_ts.zzdds_register_type_support(
-        fx.dp_boxed,
-        "NoKeyOnlyType",
-        stubComputeKeyHashFromCdr,
-        null,
-        null,
-    );
-    try testing.expectEqual(@as(c_int, 0), rc);
-
-    const ts = fx.impl().type_support_registry.get("NoKeyOnlyType");
-    try testing.expect(ts != null);
-    try testing.expect(ts.?.compute_key_hash_key_only != null);
-    const payload = [_]u8{ 0, 0, 0, 0, 0x2A };
-    const hash = ts.?.compute_key_hash_key_only.?(ts.?.ctx, &payload);
+    try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "KeylessType", stubProcessSample, 0, null));
+    const ts = fx.impl().type_support_registry.get("KeylessType").?;
+    try testing.expect(!ts.has_key);
+    const processor = ts.sample_processor.?;
+    const hash = try processor.process(processor.ctx, &.{ 0, 7, 0, 0, 1, 2, 3, 4 }, .alive, @splat(0xcc));
     try testing.expectEqualSlices(u8, &std.mem.zeroes([16]u8), &hash);
-}
-
-test "c_abi TypeSupport: NULL participant handle returns error instead of crashing" {
-    // Regression test: zidl_bindings.unboxAs dereferences its argument
-    // unconditionally, so a literal NULL passed by a C caller (a normal,
-    // expected "no object" value in C, not UB) must be caught before
-    // unboxing, not after. The nullable ABI parameter preserves this check
-    // in optimized builds too.
-    const rc = c_abi_ts.zzdds_register_type_support(
-        null,
-        "TestType",
-        stubComputeKeyHashFromCdr,
-        null,
-        null,
-    );
-    try testing.expectEqual(@as(c_int, -1), rc);
+    try testing.expectEqualSlices(u8, &std.mem.zeroes([16]u8), &try processor.process(processor.ctx, &.{}, .not_alive_disposed, @splat(0xcc)));
 }
 
 // ── ctx-carrying variant ──────────────────────────────────────────────────────
@@ -324,12 +239,13 @@ test "c_abi TypeSupport: NULL participant handle returns error instead of crashi
 // addressed native function per registered type -- one shared C function,
 // disambiguated only by the ctx it's given.
 
-fn stubComputeKeyHashCtx(ctx: ?*anyopaque, payload: [*]const u8, len: usize, hash_out: *[16]u8) callconv(.c) c_int {
+fn stubProcessSampleCtx(ctx: ?*anyopaque, payload: [*]const u8, len: usize, key_only: c_int, hash_out: *[16]u8) callconv(.c) c_int {
     const tag: *const u8 = @ptrCast(@alignCast(ctx.?));
     hash_out.* = std.mem.zeroes([16]u8);
     if (len < 1) return -1;
     hash_out.*[0] = tag.*; // prove *this* ctx (not some other registration's) was used
     hash_out.*[1] = payload[0];
+    hash_out.*[2] = @intCast(key_only);
     return 0;
 }
 
@@ -340,135 +256,43 @@ fn stubCtxDeinit(ctx: ?*anyopaque) callconv(.c) void {
     ctx_deinit_calls += 1;
 }
 
-test "c_abi TypeSupport: zzdds_register_type_support_ctx forwards ctx to every call" {
+test "c_abi TypeSupport: zzdds_register_type_support_checked_ctx forwards ctx to every call" {
     var fx = try Fixture.init(testing.allocator);
     defer fx.deinit();
 
     var tag: u8 = 0xAB;
-    const rc = c_abi_ts.zzdds_register_type_support_ctx(
-        fx.dp_boxed,
-        "CtxType",
-        stubComputeKeyHashCtx,
-        null,
-        null,
-        &tag,
-        null,
-    );
-    try testing.expectEqual(@as(c_int, 0), rc);
-
-    const ts = fx.impl().type_support_registry.get("CtxType");
-    try testing.expect(ts != null);
-    const payload = [_]u8{0x42};
-    const hash = ts.?.compute_key_hash(ts.?.ctx, &payload);
-    try testing.expectEqual(@as(u8, 0xAB), hash[0]);
-    try testing.expectEqual(@as(u8, 0x42), hash[1]);
+    try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked_ctx(fx.dp_boxed, "CtxType", stubProcessSampleCtx, 1, null, &tag, null));
+    const processor = fx.impl().type_support_registry.get("CtxType").?.sample_processor.?;
+    const hash_a = try processor.process(processor.ctx, &.{0x11}, .alive, @splat(0));
+    const hash_b = try processor.process(processor.ctx, &.{0x22}, .not_alive_unregistered, @splat(0));
+    try testing.expectEqualSlices(u8, &.{ 0xAB, 0x11, 0 }, hash_a[0..3]);
+    try testing.expectEqualSlices(u8, &.{ 0xAB, 0x22, 1 }, hash_b[0..3]);
 }
 
-test "c_abi TypeSupport: zzdds_register_type_support_ctx wires compute_key_hash_key_only_fn separately, same ctx" {
-    var fx = try Fixture.init(testing.allocator);
-    defer fx.deinit();
-
-    var tag: u8 = 0xAB;
-    const rc = c_abi_ts.zzdds_register_type_support_ctx(
-        fx.dp_boxed,
-        "CtxKeyOnlyType",
-        stubComputeKeyHashCtx,
-        stubComputeKeyHashCtx,
-        null,
-        &tag,
-        null,
-    );
-    try testing.expectEqual(@as(c_int, 0), rc);
-
-    const ts = fx.impl().type_support_registry.get("CtxKeyOnlyType");
-    try testing.expect(ts != null);
-    try testing.expect(ts.?.compute_key_hash_key_only != null);
-
-    // Same stub in both slots (it's ctx-only, no separate "key-only" shape
-    // needed to prove the point) but a *different* payload byte per call --
-    // proves compute_key_hash_key_only_fn is a real, independently-invoked
-    // second call, not silently aliasing compute_key_hash_fn, while still
-    // seeing the *same* ctx (tag) both times.
-    const payload_a = [_]u8{0x11};
-    const payload_b = [_]u8{0x22};
-    const hash_a = ts.?.compute_key_hash(ts.?.ctx, &payload_a);
-    const hash_b = ts.?.compute_key_hash_key_only.?(ts.?.ctx, &payload_b);
-    try testing.expectEqual(@as(u8, 0xAB), hash_a[0]);
-    try testing.expectEqual(@as(u8, 0x11), hash_a[1]);
-    try testing.expectEqual(@as(u8, 0xAB), hash_b[0]);
-    try testing.expectEqual(@as(u8, 0x22), hash_b[1]);
-}
-
-test "c_abi TypeSupport: ctx_deinit fires on replace and on participant deinit" {
+test "c_abi TypeSupport: ctx_deinit fires once, with the participant; a refused registration leaves its ctx with the caller" {
     ctx_deinit_calls = 0;
     var tag: u8 = 1;
     {
         var fx = try Fixture.init(testing.allocator);
         defer fx.deinit();
 
-        try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_ctx(
-            fx.dp_boxed,
-            "ReplacedType",
-            stubComputeKeyHashCtx,
-            null,
-            null,
-            &tag,
-            stubCtxDeinit,
-        ));
+        try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked_ctx(fx.dp_boxed, "KeptType", stubProcessSampleCtx, 1, null, &tag, stubCtxDeinit));
+        // An identical repeat changes nothing; a different one is refused.
+        try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked_ctx(fx.dp_boxed, "KeptType", stubProcessSampleCtx, 1, null, &tag, stubCtxDeinit));
+        try testing.expectEqual(@as(c_int, -1), c_abi_ts.zzdds_register_type_support_checked_ctx(fx.dp_boxed, "KeptType", stubProcessSampleCtx, 0, null, &tag, stubCtxDeinit));
         try testing.expectEqual(@as(u32, 0), ctx_deinit_calls);
-
-        // Re-registering the same type_name replaces the entry -- the OLD
-        // registration's ctx_deinit must fire (see
-        // DomainParticipantImpl.registerTypeSupport's replace path).
-        try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_ctx(
-            fx.dp_boxed,
-            "ReplacedType",
-            stubComputeKeyHashCtx,
-            null,
-            null,
-            &tag,
-            stubCtxDeinit,
-        ));
-        try testing.expectEqual(@as(u32, 1), ctx_deinit_calls);
     }
-    // fx.deinit() destroys the participant -- the still-installed second
-    // registration's ctx_deinit must fire too.
-    try testing.expectEqual(@as(u32, 2), ctx_deinit_calls);
+    try testing.expectEqual(@as(u32, 1), ctx_deinit_calls);
 }
 
-test "c_abi TypeSupport: ctx_deinit variant NULL participant handle returns error instead of crashing" {
+test "c_abi TypeSupport: checked registrations need a participant and a processor" {
     var tag: u8 = 0;
-    const rc = c_abi_ts.zzdds_register_type_support_ctx(
-        null,
-        "TestType",
-        stubComputeKeyHashCtx,
-        null,
-        null,
-        &tag,
-        null,
-    );
-    try testing.expectEqual(@as(c_int, -1), rc);
-}
-
-test "c_abi TypeSupport: NULL compute_key_hash registers zeroed-hash fallback" {
+    try testing.expectEqual(@as(c_int, -1), c_abi_ts.zzdds_register_type_support_checked_ctx(null, "TestType", stubProcessSampleCtx, 1, null, &tag, null));
     var fx = try Fixture.init(testing.allocator);
     defer fx.deinit();
-
-    const rc = c_abi_ts.zzdds_register_type_support(
-        fx.dp_boxed,
-        "KeylessType",
-        null,
-        null,
-        null,
-    );
-    try testing.expectEqual(@as(c_int, 0), rc);
-
-    const ts = fx.impl().type_support_registry.get("KeylessType");
-    try testing.expect(ts != null);
-
-    const payload = [_]u8{ 0x00, 0x07, 0x00, 0x00, 0xFF };
-    const hash = ts.?.compute_key_hash(ts.?.ctx, &payload);
-    try testing.expectEqualSlices(u8, &std.mem.zeroes([16]u8), &hash);
+    try testing.expectEqual(@as(c_int, -1), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "NoProcessor", null, 0, null));
+    try testing.expectEqual(@as(c_int, -1), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "BadHasKey", stubProcessSample, 2, null));
+    try testing.expect(!fx.impl().type_support_registry.contains("NoProcessor"));
 }
 
 // ── get_field_from_cdr wiring ─────────────────────────────────────────────────
@@ -508,18 +332,10 @@ fn stubGetFieldFromCdr(
     return false;
 }
 
-test "c_abi TypeSupport: zzdds_register_type_support wires get_field_from_cdr" {
+test "c_abi TypeSupport: zzdds_register_type_support_checked wires get_field_from_cdr" {
     var fx = try Fixture.init(testing.allocator);
     defer fx.deinit();
-
-    const rc = c_abi_ts.zzdds_register_type_support(
-        fx.dp_boxed,
-        "FilterableType",
-        stubComputeKeyHashFromCdr,
-        null,
-        stubGetFieldFromCdr,
-    );
-    try testing.expectEqual(@as(c_int, 0), rc);
+    try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "FilterableType", stubProcessSample, 1, stubGetFieldFromCdr));
 
     const ts = fx.impl().type_support_registry.get("FilterableType");
     try testing.expect(ts != null);
@@ -546,25 +362,14 @@ test "c_abi TypeSupport: zzdds_register_type_support wires get_field_from_cdr" {
 test "c_abi TypeSupport: NULL get_field_from_cdr leaves TypeSupport.get_field unset" {
     var fx = try Fixture.init(testing.allocator);
     defer fx.deinit();
-
-    const rc = c_abi_ts.zzdds_register_type_support(
-        fx.dp_boxed,
-        "NoFilterType",
-        stubComputeKeyHashFromCdr,
-        null,
-        null,
-    );
-    try testing.expectEqual(@as(c_int, 0), rc);
-
-    const ts = fx.impl().type_support_registry.get("NoFilterType");
-    try testing.expect(ts != null);
-    try testing.expect(ts.?.get_field == null);
+    try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "NoFilterType", stubProcessSample, 1, null));
+    try testing.expect(fx.impl().type_support_registry.get("NoFilterType").?.get_field == null);
 }
 
-test "typesupport C ABI: registration allocation failure destroys each adapter exactly once" {
+test "typesupport C ABI: registration allocation failure frees each adapter and leaves the ctx with the caller" {
     for ([_]bool{ false, true }) |with_context| {
-        // Adapter succeeds; fail either the owned type-name copy or map growth.
-        for ([_]usize{ 1, 2 }) |fail_index| {
+        // Fail the adapter, the owned type-name copy or map growth.
+        for ([_]usize{ 0, 1, 2 }) |fail_index| {
             var fx = try Fixture.init(testing.allocator);
             defer fx.deinit();
             var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
@@ -578,14 +383,14 @@ test "typesupport C ABI: registration allocation failure destroys each adapter e
             };
             var cleanup = Cleanup{};
             const result = if (with_context)
-                c_abi_ts.zzdds_register_type_support_ctx(fx.dp_boxed, "FailedRegistration", null, null, null, &cleanup, Cleanup.destroy)
+                c_abi_ts.zzdds_register_type_support_checked_ctx(fx.dp_boxed, "FailedRegistration", stubProcessSampleCtx, 0, null, &cleanup, Cleanup.destroy)
             else
-                c_abi_ts.zzdds_register_type_support(fx.dp_boxed, "FailedRegistration", null, null, null);
+                c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "FailedRegistration", stubProcessSample, 0, null);
             fx.impl().alloc = testing.allocator;
             try testing.expectEqual(@as(c_int, -1), result);
             try testing.expectEqual(@as(u32, 0), fx.impl().type_support_registry.count());
             try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-            try testing.expectEqual(@as(usize, if (with_context) 1 else 0), cleanup.calls);
+            try testing.expectEqual(@as(usize, 0), cleanup.calls);
         }
     }
 }
@@ -600,7 +405,7 @@ fn checkedGuid(value: u8, kind: u8) zzdds.rtps.Guid {
     return .{ .prefix = .{ .bytes = @splat(value) }, .entity_id = .{ .entity_key = .{ 0, 0, value }, .entity_kind = kind } };
 }
 
-test "checked C registration rejects before DATA, fragment and prematch admission" {
+test "checked C registration discards a rejected DATA, fragment and prematch sample before admission" {
     const rtps = zzdds.rtps;
     for ([_]bool{ false, true }) |reliable| {
         var fx = try Fixture.init(testing.allocator);
@@ -625,20 +430,23 @@ test "checked C registration rejects before DATA, fragment and prematch admissio
         try reader.addMatchedWriter(try rtps.WriterProxy.init(testing.allocator, writer, &.{}, &.{}, reliable));
         var change = rtps.CacheChange{ .kind = .alive, .writer_guid = writer, .sequence_number = 1, .source_timestamp = .zero, .instance_handle = @splat(0), .key_hash = @splat(0xcc), .data = &.{ 0xff, 0 } };
         try testing.expectError(error.InvalidSample, reader.handleData(writer, change));
-        try testing.expect(!reader.writer_proxies.items[0].received.contains(1));
+        // Discarded: received, so never repaired, and never delivered.
+        try testing.expect(reader.writer_proxies.items[0].received.contains(1));
         try testing.expectEqual(@as(usize, 0), delivered.count);
+        change.sequence_number = 2;
         change.data = &.{ 1, 0 };
         try reader.handleData(writer, change);
-        try testing.expect(reader.writer_proxies.items[0].received.contains(1));
         try testing.expectEqual(@as(usize, 1), delivered.count);
-        var first = rtps.message.submessage.DataFragSubmessage{ .flags = 0, .reader_entity_id = rtps.EntityIds.unknown, .writer_entity_id = writer.entity_id, .writer_sn = 2, .fragment_starting_num = 1, .fragments_in_submessage = 1, .fragment_size = 1, .data_size = 2, .inline_qos = null, .serialized_payload = &.{0xff} };
+        var first = rtps.message.submessage.DataFragSubmessage{ .flags = 0, .reader_entity_id = rtps.EntityIds.unknown, .writer_entity_id = writer.entity_id, .writer_sn = 3, .fragment_starting_num = 1, .fragments_in_submessage = 1, .fragment_size = 1, .data_size = 2, .inline_qos = null, .serialized_payload = &.{0xff} };
         var second = first;
         second.fragment_starting_num = 2;
         second.serialized_payload = &.{0};
         try reader.handleDataFrag(writer, .zero, first);
         try testing.expectError(error.InvalidSample, reader.handleDataFrag(writer, .zero, second));
-        try testing.expect(!reader.writer_proxies.items[0].received.contains(2));
+        try testing.expect(reader.writer_proxies.items[0].received.contains(3));
         try testing.expectEqual(@as(usize, 0), reader.writer_proxies.items[0].reassembly.count());
+        first.writer_sn = 4;
+        second.writer_sn = 4;
         first.serialized_payload = &.{1};
         try reader.handleDataFrag(writer, .zero, first);
         try reader.handleDataFrag(writer, .zero, second);
@@ -651,7 +459,7 @@ test "checked C registration rejects before DATA, fragment and prematch admissio
         change.sequence_number = 1;
         cache.put(unmatched_writer, rtps.EntityIds.unknown, &change, true, 0, 1000000);
         _ = try reader.addOrRefreshMatchedWriterWith(try rtps.WriterProxy.init(testing.allocator, unmatched_writer, &.{}, &.{}, reliable), &.{ .cache = &cache }, null);
-        try testing.expect(!reader.writer_proxies.items[1].received.contains(1));
+        try testing.expect(reader.writer_proxies.items[1].received.contains(1));
         try testing.expectEqual(@as(usize, 2), delivered.count);
         const processor = ts.sample_processor.?;
         const inline_hash: [16]u8 = @splat(7);
@@ -680,7 +488,6 @@ test "checked contexts are immutable, idempotent and pinned through endpoint ret
     try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked_ctx(fx.dp_boxed, "Pinned", CheckedContext.process, 0, null, &state, CheckedContext.destroy));
     try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked_ctx(fx.dp_boxed, "Pinned", CheckedContext.process, 0, null, &state, CheckedContext.destroy));
     try testing.expectEqual(@as(c_int, -1), c_abi_ts.zzdds_register_type_support_checked_ctx(fx.dp_boxed, "Pinned", CheckedContext.process, 1, null, &state, CheckedContext.destroy));
-    try testing.expectEqual(@as(c_int, -1), c_abi_ts.zzdds_register_type_support(fx.dp_boxed, "Pinned", stubComputeKeyHashFromCdr, null, null));
     const processor = fx.impl().type_support_registry.get("Pinned").?.sample_processor.?;
     processor.retain.?(processor.ctx);
     fx.deinit();
@@ -713,7 +520,8 @@ test "checked registration installs the processor on a real legacy DataReader" {
     _ = try pr.addMatchedWriter(&.{ .guid = writer, .unicast_locators = &.{}, .multicast_locators = &.{}, .reliability = .best_effort });
     pr.handleIncomingChange(writer, 1, .zero, @splat(0xcc), .borrowed(&.{ 0xff, 0 }), .alive, null, null, null, null);
     try testing.expectEqual(@as(usize, 0), dr.pending.items.len);
-    pr.handleIncomingChange(writer, 1, .zero, @splat(0xcc), .borrowed(&.{ 1, 0 }), .alive, null, null, null, null);
+    // The rejected SN is discarded: a valid sample follows it.
+    pr.handleIncomingChange(writer, 2, .zero, @splat(0xcc), .borrowed(&.{ 1, 0 }), .alive, null, null, null, null);
     try testing.expectEqual(@as(usize, 1), dr.pending.items.len);
     // A conflicting or newly checked install must not alter an existing topic.
     const late = fx.dp.create_topic("LateCheckedTopic", "LateCheckedType", .{}, null, 0);
@@ -873,13 +681,12 @@ test "batch registration preserves scalar fallback, context and independent stri
     defer fx.deinit();
     const ts = c_abi_ts;
     const handle = fx.dp_boxed;
-    try testing.expectEqual(0, ts.zzdds_register_type_support_batch(handle, "Plain", null, null, stubGetFieldFromCdr, BatchState.project));
-    try testing.expectEqual(0, ts.zzdds_register_type_support_ctx_batch(handle, "Ctx", null, null, BatchState.scalar, BatchState.project, &state, null));
+    try testing.expectEqual(0, ts.zzdds_register_type_support_checked_ctx_batch(handle, "Ctx", CheckedContext.process, 1, BatchState.scalar, BatchState.project, &state, null));
     try testing.expectEqual(0, ts.zzdds_register_type_support_checked_batch(handle, "CheckedBatch", checkedSample, 1, stubGetFieldFromCdr, BatchState.project));
     // Identical repeats are idempotent. A change to only the batch callback conflicts.
     try testing.expectEqual(0, ts.zzdds_register_type_support_checked_batch(handle, "CheckedBatch", checkedSample, 1, stubGetFieldFromCdr, BatchState.project));
     try testing.expectEqual(-1, ts.zzdds_register_type_support_checked(handle, "CheckedBatch", checkedSample, 1, stubGetFieldFromCdr));
-    for ([_][]const u8{ "Plain", "Ctx", "CheckedBatch" }) |name| {
+    for ([_][]const u8{ "Ctx", "CheckedBatch" }) |name| {
         const support = fx.impl().type_support_registry.get(name).?;
         const get = support.get_fields.?;
         const names = [_][]const u8{ "name", "x", "foreign", "long", "absent" };
@@ -892,17 +699,13 @@ test "batch registration preserves scalar fallback, context and independent stri
         try testing.expect(!get(support.ctx, "", &names, slots[0..1]));
     }
     try testing.expectEqual(2, state.calls);
-    try testing.expectEqual(0, ts.zzdds_register_type_support(handle, "Plain", null, null, stubGetFieldFromCdr));
-    try testing.expect(fx.impl().type_support_registry.get("Plain").?.get_fields == null);
 }
 
-test "a batch callback requires a scalar getter on all registration paths" {
+test "a batch callback requires a scalar getter on both registration paths" {
     const ts = c_abi_ts;
     var fx = try Fixture.init(testing.allocator);
     defer fx.deinit();
     const h = fx.dp_boxed;
-    try testing.expectEqual(-1, ts.zzdds_register_type_support_batch(h, "Bad", null, null, null, BatchState.project));
-    try testing.expectEqual(-1, ts.zzdds_register_type_support_ctx_batch(h, "Bad", null, null, null, BatchState.project, null, null));
     try testing.expectEqual(-1, ts.zzdds_register_type_support_checked_batch(h, "Bad", checkedSample, 0, null, BatchState.project));
     try testing.expectEqual(-1, ts.zzdds_register_type_support_checked_ctx_batch(h, "Bad", CheckedContext.process, 0, null, BatchState.project, null, null));
     try testing.expect(!fx.impl().type_support_registry.contains("Bad"));

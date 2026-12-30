@@ -331,6 +331,18 @@ int main(int argc, char **argv) {
     }
     printf("Session: received %d samples from peer.\n", received);
 
+    /* Deleting a reliable writer drops what its readers have not
+     * acknowledged: wait for the peer's acks before the teardown. */
+    DDS_Duration_t ack_timeout = {.sec = 10, .nanosec = 0};
+    DDS_DataWriter ack_writers[2] = {out1_dw, out2_dw};
+    for (int i = 0; i < 2; i++) {
+        DDS_ReturnCode_t ack_rc = DDS_DataWriter_wait_for_acknowledgments(ack_writers[i], &ack_timeout);
+        if (ack_rc != DDS_RETCODE_OK) {
+            fprintf(stderr, "FAIL: wait_for_acknowledgments() returned %d\n", ack_rc);
+            return 1;
+        }
+    }
+
     /* The core test: tear the whole tree down in one shot instead of
      * deleting out1_dw/out2_dw/in_dr/cft_dr/cft one at a time. */
     atomic_store(&phase, PHASE_DELETING);

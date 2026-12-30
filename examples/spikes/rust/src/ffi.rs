@@ -200,13 +200,10 @@ unsafe extern "C" {
         mask: u32,
     ) -> DDS_DomainParticipant;
 
-    pub fn zzdds_register_type_support(
-        participant: DDS_DomainParticipant,
-        type_name: *const c_char,
-        compute_key_hash_fn: *const c_void,
-        compute_key_hash_key_only_fn: *const c_void,
-        get_field_fn: *const c_void,
-    ) -> c_int;
+    pub fn DDS_DomainParticipant_as_zzdds_DomainParticipant(participant: DDS_DomainParticipant) -> *mut c_void;
+
+    /// Registers a keyless type zzdds doesn't decode.
+    pub fn zzdds_DomainParticipant_register_type_support(participant: *mut c_void, type_name: *const c_char) -> c_int;
 
     pub fn DDS_DomainParticipant_create_topic(
         self_: DDS_DomainParticipant,

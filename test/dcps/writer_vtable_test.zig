@@ -826,6 +826,53 @@ test "publish_loan_raw: the source timestamp is the change's, or now when TIME_I
     }
 }
 
+test "write_raw and publish_loan_raw pad an XCDR payload to 4 octets and count the padding in its options" {
+    // XTypes 1.3 §7.6.3.1.2.
+    var fx = try SingleFixture.init(alloc);
+    defer fx.deinit();
+    var qos = DDS.DataWriterQos{};
+    qos.history.kind = .KEEP_ALL_HISTORY_QOS;
+    const dw = fx.makeWriter(qos, null, 0);
+    defer _ = fx.pub_.vtable.delete_datawriter(fx.pub_.ptr, dw);
+    const dw_impl: *DataWriterImpl = @ptrCast(@alignCast(dw.ptr));
+    const pw: *zzdds.rtps.protocol_adapters.RtpsProtocolWriter = @ptrCast(@alignCast(dw_impl.proto_writer.ctx));
+    var key_hash_bytes = @as([16]u8, @splat(4));
+    const key_hash = DDS.OctetSeq{ ._buffer = &key_hash_bytes, ._length = 16, ._maximum = 16, ._release = false };
+    const Case = struct { sent: []const u8, kept: []const u8 };
+    const cases = [_]Case{
+        // CDR_LE with one octet of data: three of padding.
+        .{ .sent = &.{ 0x00, 0x01, 0x00, 0x00, 0x07 }, .kept = &.{ 0x00, 0x01, 0x00, 0x03, 0x07, 0x00, 0x00, 0x00 } },
+        // D_CDR2_LE, other option bits kept: one of padding.
+        .{ .sent = &.{ 0x00, 0x09, 0x10, 0x04, 0x01, 0x02, 0x03 }, .kept = &.{ 0x00, 0x09, 0x10, 0x05, 0x01, 0x02, 0x03, 0x00 } },
+        // Already aligned, and not XCDR: unchanged.
+        .{ .sent = &.{ 0x00, 0x07, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04 }, .kept = &.{ 0x00, 0x07, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04 } },
+        .{ .sent = &.{ 0x00, 0x04, 0x00, 0x00, 0x3c }, .kept = &.{ 0x00, 0x04, 0x00, 0x00, 0x3c } },
+        .{ .sent = &.{ 0xC0, 0x01, 0x00, 0x00, 0x3c }, .kept = &.{ 0xC0, 0x01, 0x00, 0x00, 0x3c } },
+    };
+    for (cases) |c| for ([_]bool{ false, true }) |loaned| {
+        if (loaned) {
+            var cdr_payload = DDS.OctetSeq{};
+            try testing.expectEqual(DDS.RETCODE_OK, dw.vtable.loan_raw(dw.ptr, @intCast(c.sent.len), &cdr_payload));
+            // The loan is the size asked for, with room for the padding.
+            try testing.expectEqual(@as(u32, @intCast(c.sent.len)), cdr_payload._length);
+            try testing.expect(cdr_payload._maximum % 4 == 0 and cdr_payload._maximum >= cdr_payload._length);
+            @memcpy(cdr_payload._buffer.?[0..c.sent.len], c.sent);
+            try testing.expectEqual(DDS.RETCODE_OK, dw.vtable.publish_loan_raw(dw.ptr, &cdr_payload, &key_hash, DDS.HANDLE_NIL, .ALIVE_WRITE_KIND, &now_ts));
+        } else {
+            var bytes: [8]u8 = undefined;
+            @memcpy(bytes[0..c.sent.len], c.sent);
+            const payload = DDS.OctetSeq{ ._buffer = &bytes, ._length = @intCast(c.sent.len), ._maximum = 8, ._release = false };
+            try testing.expectEqual(DDS.RETCODE_OK, dw.vtable.write_raw(dw.ptr, &key_hash, DDS.HANDLE_NIL, &payload, .ALIVE_WRITE_KIND, &now_ts));
+            // The caller's bytes are its own.
+            try testing.expectEqualSlices(u8, c.sent, bytes[0..c.sent.len]);
+        }
+        pw.writer.mu.lock();
+        defer pw.writer.mu.unlock();
+        const ch = pw.writer.cache.getChange(dw_impl.last_sn.load(.monotonic)) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualSlices(u8, c.kept, ch.data);
+    };
+}
+
 test "loan_raw + return_loan_raw: round trip through the real vtable publishes nothing" {
     var fx = try SingleFixture.init(alloc);
     defer fx.deinit();

@@ -23,7 +23,7 @@ const history_mod = zzdds.rtps.history;
 const testing = std.testing;
 
 // CDR encap header (little-endian) + one byte of payload.
-const PAYLOAD: [5]u8 = .{ 0x00, 0x01, 0x00, 0x00, 0x42 };
+const PAYLOAD: [8]u8 = .{ 0x00, 0x01, 0x00, 0x03, 0x42, 0x00, 0x00, 0x00 };
 
 // All-zeros key hash / instance handle for keyless topics.
 const NIL_KEY: [16]u8 = std.mem.zeroes([16]u8);
@@ -1010,7 +1010,7 @@ fn onKeylessDataAvailable(_: *anyopaque, ld: ?*anyopaque) callconv(.c) void {
     while (state.dr.takeRaw()) |s| {
         defer state.alloc.free(s.data);
         if (!s.info.valid_data) continue;
-        state.payloads.append(state.alloc, s.data[s.data.len - 1]) catch unreachable;
+        state.payloads.append(state.alloc, s.data[4]) catch unreachable;
         state.handles.append(state.alloc, s.info.instance_handle) catch unreachable;
     }
 }
