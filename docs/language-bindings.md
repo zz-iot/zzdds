@@ -283,6 +283,19 @@ handle)` and `write_w_bytes(bytes, offset, length, handle)`.
   `DDS_KeyedStringDataWriter_get_key_value_w_key(&w, &key, handle)` replaces
   `*key`, NULL or a string it returned before, with one `zidl_cdr_free_str`
   frees.
+- C++: `#include "builtin_types_zzdds.hpp"`, and compile the installed
+  `src/builtin_types_cdr.cpp` and `src/builtin_types_zzdds.cpp` with your code
+  (CMake: `ZZDDS_BUILTIN_TYPES_CPP`). `get_key_value_w_key(key, handle)` takes a
+  `std::string&`; a handle that isn't NIL or the key's instance is
+  `RETCODE_BAD_PARAMETER`.
+- Java: `io.zzdds.builtin`, in `zzdds.jar`: `DDS_KeyedStringDataWriter` and the
+  rest, with the samples in `Builtin_types.DDS`. `get_key_value_w_key(key,
+  handle)` sets `key[0]`.
+- Python: `zzdds.builtin_types` and `zzdds.builtin_types_zzdds`.
+  `get_key_value_w_key(handle)` returns `(retcode, key)`.
+- Rust: `zzdds::builtin_types::DDS`; Annex E's operations are the
+  `KeyedStringDataWriterOps` traits and the rest, which `use
+  zzdds::builtin_types::DDS::*` brings into scope.
 
 Registering one of these names again, keyed as the built-in type is, succeeds and
 changes nothing, so code that registers its own copy of the Annex E IDL keeps

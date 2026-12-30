@@ -23,6 +23,11 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   and changes nothing. `-Dbuiltin-types=false` leaves them out.
 - **A participant that runs out of memory registering its own instance
   handle no longer leaks** its handle registry's index.
+- **Built-in types in C++, Java, Python and Rust**, with the same Annex E
+  writer operations: C++ installs `builtin_types_zzdds.hpp` and its sources
+  (CMake `ZZDDS_BUILTIN_TYPES_CPP`), `zzdds.jar` has `io.zzdds.builtin`, the
+  Python package has `zzdds.builtin_types_zzdds`, and the Rust crate has
+  `zzdds::builtin_types`, whose `*DataWriterOps` traits carry the operations.
 
 ## 2026-12-30
 
