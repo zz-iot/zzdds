@@ -234,6 +234,10 @@ pub const SpdpEndpoints = struct {
     ) void,
     on_participant_lost_sedp: ?*const fn (ctx: *anyopaque, prefix: GuidPrefix) void,
     sedp_ctx: ?*anyopaque,
+    // Relay for non-SPDP metatraffic (SEDP, WLP, TypeLookup) arriving on the
+    // metatraffic multicast port (RTPS §9.6.1.1).
+    multicast_metatraffic_fn: ?*const fn (*anyopaque, []const u8, Locator, tr_iface.Channel) void = null,
+    multicast_metatraffic_ctx: ?*anyopaque = null,
 
     // Held from a participant's addition to or removal from `known` until
     // the callbacks reporting it have returned, so those reports reach
@@ -378,6 +382,18 @@ pub const SpdpEndpoints = struct {
     fn receiveHandler(self: *Self) ReceiveHandler {
         if (self.runtime != null) return self.rx.handler();
         return .{ .ctx = self, .on_receive = onReceive };
+    }
+
+    /// Wire a relay for non-SPDP metatraffic datagrams arriving on the
+    /// metatraffic multicast port (e.g. SEDP/WLP/TypeLookup sent to
+    /// PID_METATRAFFIC_MULTICAST_LOCATOR by peers like CycloneDDS).
+    pub fn setMulticastMetatrafficFn(
+        self: *Self,
+        ctx: *anyopaque,
+        cb: *const fn (*anyopaque, []const u8, Locator, tr_iface.Channel) void,
+    ) void {
+        self.multicast_metatraffic_ctx = ctx;
+        self.multicast_metatraffic_fn = cb;
     }
 
     /// Optionally wire in the SEDP layer to be notified when participants change.
@@ -761,21 +777,22 @@ pub const SpdpEndpoints = struct {
 
     fn onReceive(ctx: *anyopaque, data: []const u8, from: Locator, channel: tr_iface.Channel) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
-        _ = from;
-        _ = channel;
 
         // Parse the RTPS message.
         var it = parser_mod.MessageIterator.init(data) catch return;
         var param_buf: [32]@import("../rtps/message/submessage.zig").InlineQosParam = undefined;
         // The vendor INFO_SRC names, as the broker exchange reads it.
         var vendor = it.header.vendor_id;
+        var has_non_spdp = false;
 
         while (it.next(&param_buf) catch return) |sm| {
             switch (sm) {
                 .info_src => |s| vendor = .{ .bytes = s.vendor_id },
                 .data => |d| {
-                    if (!d.writer_entity_id.eql(EntityIds.spdp_builtin_participant_writer))
+                    if (!d.writer_entity_id.eql(EntityIds.spdp_builtin_participant_writer)) {
+                        has_non_spdp = true;
                         continue;
+                    }
                     if (bootstrap_rtps.isServiceIntroduction(vendor, d)) continue;
                     const src_prefix = it.header.guid_prefix;
                     // BYE detection: STATUS_INFO with DISPOSED (0x1) or UNREGISTERED (0x2).
@@ -796,7 +813,15 @@ pub const SpdpEndpoints = struct {
                     if (payload.len == 0) continue;
                     self.processSpdpPayload(src_prefix, d.writer_sn, payload, it.header.vendor_id);
                 },
+                .heartbeat, .gap, .acknack, .nack_frag, .data_frag, .heartbeat_frag => {
+                    has_non_spdp = true;
+                },
                 else => {},
+            }
+        }
+        if (has_non_spdp) {
+            if (self.multicast_metatraffic_fn) |f| {
+                f(self.multicast_metatraffic_ctx.?, data, from, channel);
             }
         }
     }
@@ -2470,4 +2495,87 @@ test "SPDP regular announcement clears startup burst and enables immediate unica
     mt_late.deliver();
     inc.processSpdpPayload(late_guid.prefix, 1, late_payload, .{ .bytes = .{ 0x00, 0x00 } });
     try std.testing.expectEqual(@as(usize, 1), mt_late.queueLen());
+}
+
+test "SPDP multicast port relays non-SPDP metatraffic (SEDP DATA and HEARTBEAT) to callback" {
+    const alloc = std.testing.allocator;
+    const mock = @import("../transport/mock.zig");
+    const builder_mod = @import("../rtps/message/builder.zig");
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+    const mt = try mock.MockTransport.init(alloc, net, &.{});
+    defer mt.deinit();
+
+    const spdp = try SpdpEndpoints.init(alloc, mt.transport(), 0, 3_000);
+    defer spdp.deinit();
+
+    const Ctx = struct {
+        relayed: usize = 0,
+        fn onRelay(ctx: *anyopaque, _: []const u8, _: Locator, _: tr_iface.Channel) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.relayed += 1;
+        }
+    };
+    var relay_ctx = Ctx{};
+    spdp.setMulticastMetatrafficFn(&relay_ctx, Ctx.onRelay);
+
+    const peer_prefix = GuidPrefix{ .bytes = .{ 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2 } };
+    const dummy_loc = Locator.udp4(.{ 127, 0, 0, 1 }, 7400);
+    const dummy_ch = tr_iface.Channel{ .token = 0, .generation = 0 };
+    const flatten = struct {
+        fn f(b: *const builder_mod.MessageBuilder, out: []u8) []const u8 {
+            var pos: usize = 0;
+            for (b.iovecs()) |v| {
+                @memcpy(out[pos..][0..v.len], v.base[0..v.len]);
+                pos += v.len;
+            }
+            return out[0..pos];
+        }
+    }.f;
+
+    // 1. SPDP-only DATA must NOT invoke the metatraffic relay.
+    {
+        var buf: [256]u8 = undefined;
+        var flat: [256]u8 = undefined;
+        var b = builder_mod.MessageBuilder.init(&buf, peer_prefix);
+        b.addData(.{
+            .reader_entity_id = EntityIds.spdp_builtin_participant_reader,
+            .writer_entity_id = EntityIds.spdp_builtin_participant_writer,
+            .writer_sn = 1,
+        }, &.{ 0x00, 0x03, 0x00, 0x00 });
+        SpdpEndpoints.onReceive(spdp, flatten(&b, &flat), dummy_loc, dummy_ch);
+        try std.testing.expectEqual(@as(usize, 0), relay_ctx.relayed);
+    }
+
+    // 2. SEDP subscription DATA arriving on the multicast port MUST be relayed.
+    {
+        var buf: [256]u8 = undefined;
+        var flat: [256]u8 = undefined;
+        var b = builder_mod.MessageBuilder.init(&buf, peer_prefix);
+        b.addData(.{
+            .reader_entity_id = EntityIds.sedp_builtin_subscriptions_reader,
+            .writer_entity_id = EntityIds.sedp_builtin_subscriptions_writer,
+            .writer_sn = 1,
+        }, &.{ 0x00, 0x03, 0x00, 0x00 });
+        SpdpEndpoints.onReceive(spdp, flatten(&b, &flat), dummy_loc, dummy_ch);
+        try std.testing.expectEqual(@as(usize, 1), relay_ctx.relayed);
+    }
+
+    // 3. SEDP HEARTBEAT arriving on the multicast port MUST be relayed.
+    {
+        var buf: [256]u8 = undefined;
+        var flat: [256]u8 = undefined;
+        var b = builder_mod.MessageBuilder.init(&buf, peer_prefix);
+        b.addHeartbeat(
+            EntityIds.sedp_builtin_subscriptions_reader,
+            EntityIds.sedp_builtin_subscriptions_writer,
+            1,
+            1,
+            1,
+            false,
+            false,
+        );
+        SpdpEndpoints.onReceive(spdp, flatten(&b, &flat), dummy_loc, dummy_ch);
+        try std.testing.expectEqual(@as(usize, 2), relay_ctx.relayed);
+    }
 }

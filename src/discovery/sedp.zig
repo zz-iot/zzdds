@@ -1163,6 +1163,19 @@ pub const SedpEndpoints = struct {
 
     fn onReceive(ctx: *anyopaque, data: []const u8, from: Locator, channel: tr_iface.Channel) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
+        self.processDatagram(data, from, channel, true);
+    }
+
+    /// Entry point for non-SPDP metatraffic datagrams relayed from SPDP's
+    /// metatraffic multicast listener (RTPS §9.6.1.1): peers like CycloneDDS
+    /// may send SEDP/WLP/TypeLookup traffic to `PID_METATRAFFIC_MULTICAST_LOCATOR`
+    /// when multiple remote readers share that multicast address.
+    pub fn handleMulticastMetatraffic(ctx: *anyopaque, data: []const u8, from: Locator, channel: tr_iface.Channel) void {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        self.processDatagram(data, from, channel, false);
+    }
+
+    fn processDatagram(self: *Self, data: []const u8, from: Locator, channel: tr_iface.Channel, relay_spdp: bool) void {
         _ = from;
         _ = channel;
         var pub_pair = self.pubPair();
@@ -1190,7 +1203,9 @@ pub const SedpEndpoints = struct {
                                 if (si & 0x00000003 != 0) { // DISPOSED or UNREGISTERED
                                     if (wid.eql(EntityIds.spdp_builtin_participant_writer)) {
                                         // SPDP BYE arriving on the metatraffic unicast port.
-                                        if (self.spdp_bye_fn) |f| f(self.spdp_bye_ctx.?, src_prefix);
+                                        if (relay_spdp) {
+                                            if (self.spdp_bye_fn) |f| f(self.spdp_bye_ctx.?, src_prefix);
+                                        }
                                     } else {
                                         // Extract endpoint GUID: prefer PID_KEY_HASH in inline_qos
                                         // (RTPS §9.6.3.6 MAY), fall back to PID_ENDPOINT_GUID in payload.
@@ -1244,6 +1259,7 @@ pub const SedpEndpoints = struct {
                     if (payload.len == 0) continue;
 
                     if (wid.eql(EntityIds.spdp_builtin_participant_writer)) {
+                        if (!relay_spdp) continue;
                         // The broker exchange owns service introductions.
                         if (bootstrap_rtps.isServiceIntroduction(vendor, d)) continue;
                         if (self.spdp_relay_fn) |relay|

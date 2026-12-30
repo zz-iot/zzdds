@@ -170,6 +170,10 @@ pub const SpdpSedpDiscovery = struct {
         // Wire SEDP → SPDP relay: unicast SPDP responses arrive on the metatraffic
         // unicast port (RTPS §9.6.1.1), which SEDP owns.  Forward them to SPDP.
         se.setSpdpRelay(sp, spdp.SpdpEndpoints.handleRelayedData);
+        // Wire SPDP → SEDP relay: peers (e.g. CycloneDDS via set-cover across
+        // multiple readers) may send SEDP/WLP/TypeLookup traffic to the
+        // metatraffic multicast port (RTPS §9.6.1.1), which SPDP owns.
+        sp.setMulticastMetatrafficFn(se, sedp.SedpEndpoints.handleMulticastMetatraffic);
         // Wire SEDP → SPDP BYE: SPDP participant BYE messages arriving on the
         // metatraffic unicast port are forwarded to the SPDP handler.
         se.setSpdpByeFn(sp, spdp.SpdpEndpoints.removePeer);
