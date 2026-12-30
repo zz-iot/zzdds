@@ -556,13 +556,11 @@ jobs:
     needs: test-linux
     permissions:
       contents: read
-    uses: zz-iot/rmw_zzdds/.github/workflows/ci.yml@7a741e76dc58037991d8757a9680f4bc5c016706
+    uses: zz-iot/rmw_zzdds/.github/workflows/ci.yml@dca90acc8bc90346920175054819e1e7e88c1f50
     with:
       mode: zzdds-pr
       zzdds_repo: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       zzdds_ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      # Until zz-iot/rmw_zzdds#26 merges: its C binding test registers checked.
-      rmw_zzdds_ref: 7a741e76dc58037991d8757a9680f4bc5c016706
 
   # ── examples smoke test ──────────────────────────────────────────────────
   #
