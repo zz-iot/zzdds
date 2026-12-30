@@ -280,13 +280,13 @@ test "the same registered name can select distinct generations in different part
 test "ordinary compiled registration adapters work without provider descriptors" {
     var count: usize = 0;
     const Adapter = struct {
-        fn key(_: *anyopaque, _: []const u8) [16]u8 {
+        fn accept(_: *anyopaque, _: []const u8, _: bool) anyerror![16]u8 {
             return @splat(0);
         }
         fn install(ctx: ?*anyopaque, dp: dds.DDS.DomainParticipant, name: []const u8) !void {
             const calls: *usize = @ptrCast(@alignCast(ctx.?));
             calls.* += 1;
-            if (!dds.registerTypeSupport(dp, name, .{ .ctx = calls, .has_key = false, .compute_key_hash = key })) return error.RegistrationFailed;
+            if (!dds.registerTypeSupport(dp, name, .{ .ctx = calls, .has_key = false, .process = accept })) return error.RegistrationFailed;
         }
     };
     var p = try R.Plan.resolve(testing.allocator, .{ .name = "compiled", .participants = &.{.{

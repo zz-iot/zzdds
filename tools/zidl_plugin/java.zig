@@ -2,8 +2,8 @@
 //!
 //! Emits `<CName>TypeSupport.java`, `<CName>DataWriter.java`, and
 //! `<CName>DataReader.java` for every non-nested, non-mutable topic struct.
-//! `TypeSupport` owns `register`, `computeKeyHashFromCdr`,
-//! `computeKeyHashFromCdrKeyOnly`, `projectKeyFromCdr`, `getFieldFromCdr`,
+//! `TypeSupport` owns `register`, `HAS_KEY`, `processSampleFromCdr`,
+//! `projectKeyFromCdr`, `getFieldFromCdr`,
 //! optional `getFieldsFromCdr`, and `copyKeyFields`, so `zidl`'s core Java output needs zero `zzdds`-specific code.
 
 const std = @import("std");
@@ -247,8 +247,21 @@ fn emitTypeSupport(
         \\public final class {[c]s}TypeSupport {{
         \\    private {[c]s}TypeSupport() {{}}
         \\
+        \\    /** Read by the runtime as it registers the type. */
+        \\    public static final boolean HAS_KEY = {[hk]s};
         \\
-    , .{ .c = c_name }));
+        \\    /** RTPS lets a payload end in up to three zero octets of padding to
+        \\     *  a four-octet boundary; anything else after the value rejects it. */
+        \\    private static void _checkTrailing(byte[] _payload, java.nio.ByteBuffer _buf) {{
+        \\        int _left = _buf.limit() - _buf.position();
+        \\        if (_left == 0) return;
+        \\        if (_left > 3 || (_payload.length & 3) != 0) throw new IllegalArgumentException("zzdds: bytes after the sample");
+        \\        for (int _i = _buf.position(); _i < _buf.limit(); _i++)
+        \\            if (_payload[_i] != 0) throw new IllegalArgumentException("zzdds: bytes after the sample");
+        \\    }}
+        \\
+        \\
+    , .{ .c = c_name, .hk = if (s.has_key) "true" else "false" }));
     if (s.has_type_metadata) {
         // zidl's Java codec gives the type `typeInformation()`/`typeObjects()`
         // exactly when the request sets `has_type_metadata`. The helpers read
@@ -283,19 +296,25 @@ fn emitTypeSupport(
 
     if (s.has_key) {
         try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
-            \\    public static byte[] computeKeyHashFromCdr(byte[] _payload) {{
-            \\        return {[t]s}.computeKeyHashFromCdr(_payload);
-            \\    }}
-            \\
-            \\    public static byte[] computeKeyHashFromCdrKeyOnly(byte[] _payload) {{
-            \\        return {[t]s}.computeKeyHashFromCdrKeyOnly(_payload);
+            \\    /** Decodes a received sample, or its key alone, and returns its key
+            \\     *  hash; throws if it can't be constructed, which rejects it. */
+            \\    public static byte[] processSampleFromCdr(byte[] _payload, boolean _keyOnly) {{
+            \\        io.zidl.cdr.Cdr.requireApi(5);
+            \\        int _xcdrVersion = io.zidl.cdr.Cdr.detectXcdr(_payload);
+            \\        java.nio.ByteBuffer _buf = java.nio.ByteBuffer.wrap(_payload).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            \\        _buf.limit(io.zidl.cdr.Cdr.payloadEnd(_payload));
+            \\        _buf.position(4);
+            \\        {[t]s} _v = _keyOnly ? {[t]s}.deserializeKey(_buf, 4, _xcdrVersion) : {[t]s}.deserializeFrom(_buf, 4, _xcdrVersion);
+            \\        _checkTrailing(_payload, _buf);
+            \\        return _v.computeKeyHash();
             \\    }}
             \\
             \\    public static byte[] projectKeyFromCdr(byte[] _sample) {{
             \\        try {{
-            \\            io.zidl.cdr.Cdr.requireApi(2);
+            \\            io.zidl.cdr.Cdr.requireApi(5);
             \\            int _xcdrVersion = io.zidl.cdr.Cdr.detectXcdr(_sample);
             \\            java.nio.ByteBuffer _in = java.nio.ByteBuffer.wrap(_sample).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            \\            _in.limit(io.zidl.cdr.Cdr.payloadEnd(_sample));
             \\            _in.position(4);
             \\            {[t]s} _key = {[kd]s};
             \\            for (int _cap = 64; ; _cap *= 2) {{
@@ -329,11 +348,19 @@ fn emitTypeSupport(
             .final => "",
         };
         try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
-            \\    public static byte[] computeKeyHashFromCdr(byte[] _payload) {{
-            \\        return new byte[16];
-            \\    }}
-            \\
-            \\    public static byte[] computeKeyHashFromCdrKeyOnly(byte[] _payload) {{
+            \\    /** Decodes a received sample and returns the zero key hash; throws if
+            \\     *  it can't be constructed, which rejects it. A keyless type's
+            \\     *  key-only payload says nothing: it needs only its encapsulation. */
+            \\    public static byte[] processSampleFromCdr(byte[] _payload, boolean _keyOnly) {{
+            \\        io.zidl.cdr.Cdr.requireApi(5);
+            \\        int _xcdrVersion = io.zidl.cdr.Cdr.detectXcdr(_payload);
+            \\        if (!_keyOnly) {{
+            \\            java.nio.ByteBuffer _buf = java.nio.ByteBuffer.wrap(_payload).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            \\            _buf.limit(io.zidl.cdr.Cdr.payloadEnd(_payload));
+            \\            _buf.position(4);
+            \\            {[t]s}.deserializeFrom(_buf, 4, _xcdrVersion);
+            \\            _checkTrailing(_payload, _buf);
+            \\        }}
             \\        return new byte[16];
             \\    }}
             \\
@@ -343,7 +370,7 @@ fn emitTypeSupport(
             \\{[adh]s}        return new byte[] {{ 0x00, (byte)(_xcdrVersion == 1 ? 0x01 : {[x2]s}), 0x00, 0x00 }};
             \\    }}
             \\
-        , .{ .x2 = xcdr2_id, .adh = app_dheader }));
+        , .{ .t = type_java, .x2 = xcdr2_id, .adh = app_dheader }));
     }
 
     const mask = ir.filterableMask(req, s);
@@ -895,6 +922,12 @@ test "java emitter generates TypeSupport, DataWriter, DataReader for keyed and k
     try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "case \"ld\": return _obj.get_ld();") != null);
     try std.testing.expectEqualStrings("KeylessTypeSupport.java", files.items[3].path);
     try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "return new byte[16];") != null);
+    // Every type registers checked, with its keyedness.
+    try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "public static final boolean HAS_KEY = true;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "public static final boolean HAS_KEY = false;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "Demo.Keyed _v = _keyOnly ? Demo.Keyed.deserializeKey(_buf, 4, _xcdrVersion) : Demo.Keyed.deserializeFrom(_buf, 4, _xcdrVersion);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "Keyless.deserializeFrom(_buf, 4, _xcdrVersion);\n            _checkTrailing(_payload, _buf);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files.items[0].content, "computeKeyHashFromCdr") == null);
     try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "Keyless.fieldIndex(_field)") != null);
     try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "Keyless.deserializeSelected(_buf, 4, _xcdrVersion, _fi < 0 ? 0L : (1L << _fi))") != null);
     // Only Keyed sets has_type_metadata.
@@ -913,7 +946,7 @@ test "java emitter generates TypeSupport, DataWriter, DataReader for keyed and k
         \\        if (_rc == 0) io.zzdds.runtime.ZzddsRuntime.registerTypeMetadata(participant, _name, _typeInformation(), _typeObjects());
         \\        return _rc;
         \\    }
-        \\    public static byte[] computeKeyHashFromCdr(byte[] _payload) {
+        \\    /** Decodes a received sample, or its key alone, and returns its key
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, files.items[3].content, "registerTypeMetadata") == null);
 }
@@ -1084,7 +1117,7 @@ test "java emitter covers all filter types, optionals, inheritance, modules, and
     req2.options.split_files = true;
     var files2: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
     try generate(arena.allocator(), &req2, &files2);
-    try std.testing.expect(std.mem.indexOf(u8, files2.items[0].content, "PreChild.computeKeyHashFromCdr") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files2.items[0].content, "PreChild.deserializeKey(_buf, 4, _xcdrVersion)") != null);
 
     req2.options.no_typesupport = true;
     var files3: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;

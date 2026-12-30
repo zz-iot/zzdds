@@ -109,9 +109,17 @@ const Fixture = struct {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn zeroed_key_hash(_: *anyopaque, _: []const u8) [16]u8 {
+fn acceptAll(_: *anyopaque, _: []const u8, _: bool) anyerror![16]u8 {
     return std.mem.zeroes([16]u8);
 }
+
+const DeinitCount = struct {
+    calls: usize = 0,
+    fn deinitFn(ctx: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+    }
+};
 
 // ── registerTypeSupport ───────────────────────────────────────────────────────
 
@@ -119,106 +127,39 @@ test "registerTypeSupport: single registration is retrievable" {
     var fx = try Fixture.init(1);
     defer fx.deinit();
 
-    _ = fx.impl().registerTypeSupport("MyType", .{
-        .ctx = undefined,
-        .compute_key_hash = zeroed_key_hash,
-    });
-    // Verified indirectly: no crash, and a second register (below) will deinit it.
+    try testing.expect(fx.impl().registerTypeSupport("MyType", .{ .ctx = undefined, .process = acceptAll }));
+    try testing.expect(fx.impl().type_support_registry.get("MyType").?.sample_processor != null);
 }
 
-test "registerTypeSupport: double-registration calls deinit on the old entry" {
+test "registerTypeSupport: a repeat keeps the installed entry and consumes only a context it doesn't own" {
     var fx = try Fixture.init(2);
     defer fx.deinit();
 
-    var deinit_called = false;
-    const Ctx = struct {
-        called: *bool,
-        fn deinitFn(ctx: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.called.* = true;
+    var kept = DeinitCount{};
+    var other = DeinitCount{};
+    try testing.expect(fx.impl().registerTypeSupport("MyType", .{ .ctx = &kept, .process = acceptAll, .deinit = DeinitCount.deinitFn }));
+    // The very same registration: nothing changes, nothing is released.
+    try testing.expect(fx.impl().registerTypeSupport("MyType", .{ .ctx = &kept, .process = acceptAll, .deinit = DeinitCount.deinitFn }));
+    try testing.expectEqual(@as(usize, 0), kept.calls);
+    // A different context, not found the same: refused and released.
+    try testing.expect(!fx.impl().registerTypeSupport("MyType", .{ .ctx = &other, .process = acceptAll, .deinit = DeinitCount.deinitFn }));
+    try testing.expectEqual(@as(usize, 1), other.calls);
+    // One found the same is accepted, and released too.
+    const Same = struct {
+        fn always(_: *anyopaque, _: *anyopaque) bool {
+            return true;
         }
     };
-    var ctx = Ctx{ .called = &deinit_called };
-
-    _ = fx.impl().registerTypeSupport("MyType", .{
-        .ctx = &ctx,
-        .compute_key_hash = zeroed_key_hash,
-        .deinit = Ctx.deinitFn,
-    });
-    try testing.expect(!deinit_called);
-
-    // Re-register same type name → old entry's deinit must be called.
-    _ = fx.impl().registerTypeSupport("MyType", .{
-        .ctx = undefined,
-        .compute_key_hash = zeroed_key_hash,
-    });
-    try testing.expect(deinit_called);
-}
-
-test "registerTypeSupport: replacement refreshes an active reader's cached get_field getter (not just key_hash)" {
-    // Regression test: a DataReader caches the get_field getter (and, if
-    // created against a ContentFilteredTopic, its cft_filter's copy too)
-    // once at creation time. Re-registering TypeSupport for the same type
-    // used to free the old ctx and refresh only ActiveReader's key_hash
-    // fields -- the reader's own cached getters kept pointing at the freed
-    // ctx until a new reader/filter happened to be created, and a CFT/
-    // QueryCondition evaluation in between would dereference freed memory.
-    var fx = try Fixture.init(4);
-    defer fx.deinit();
-
-    // Not zero-sized: Zig doesn't guarantee distinct addresses for
-    // zero-sized types (`struct {}`), which would make the pointer-identity
-    // assertions below vacuously true regardless of whether the refresh
-    // actually happened -- found live, while verifying this test actually
-    // catches the bug it's meant to catch.
-    const CtxA = struct { tag: u8 = 0xAA };
-    const CtxB = struct { tag: u8 = 0xBB };
-    var ctx_a = CtxA{};
-    var ctx_b = CtxB{};
-
-    const getFieldA = struct {
-        fn f(_: *anyopaque, _: []const u8, _: []const u8, _: []u8) ?zzdds.dcps.filter.FilterValue {
-            return .{ .int = 1 };
-        }
-    }.f;
-    const getFieldB = struct {
-        fn f(_: *anyopaque, _: []const u8, _: []const u8, _: []u8) ?zzdds.dcps.filter.FilterValue {
-            return .{ .int = 2 };
-        }
-    }.f;
-
-    _ = fx.impl().registerTypeSupport("CftType", .{
-        .ctx = &ctx_a,
-        .compute_key_hash = zeroed_key_hash,
-        .get_field = getFieldA,
-    });
-
-    const topic = fx.dp.create_topic("CftTopic", "CftType", .{}, null, 0);
-    const cft = fx.dp.create_contentfilteredtopic("CftAlias", topic, "x = 1", &DDS.StringSeq{});
-    const sub = fx.dp.create_subscriber(.{}, null, 0);
-    const cft_impl: *zzdds.dcps.ContentFilteredTopicImpl = @ptrCast(@alignCast(cft.ptr));
-    const dr = sub.create_datareader(cft_impl.toTopicDescription(), .{}, null, 0);
-    const dr_impl: *zzdds.dcps.DataReaderImpl = @ptrCast(@alignCast(dr.ptr));
-
-    try testing.expect(dr_impl.get_field_fn != null);
-    try testing.expectEqual(@as(*anyopaque, &ctx_a), dr_impl.get_field_fn.?.ctx);
-    try testing.expect(dr_impl.cft_filter != null);
-    try testing.expectEqual(@as(*anyopaque, &ctx_a), dr_impl.cft_filter.?.get_field_fn.ctx);
-
-    // Re-register the same type with a different ctx/getter -- simulates
-    // e.g. a Java caller replacing its TypeSupport registration.
-    _ = fx.impl().registerTypeSupport("CftType", .{
-        .ctx = &ctx_b,
-        .compute_key_hash = zeroed_key_hash,
-        .get_field = getFieldB,
-    });
-
-    // Both of the reader's cached copies must now point at the new ctx --
-    // not the freed old one.
-    try testing.expect(dr_impl.get_field_fn != null);
-    try testing.expectEqual(@as(*anyopaque, &ctx_b), dr_impl.get_field_fn.?.ctx);
-    try testing.expect(dr_impl.cft_filter != null);
-    try testing.expectEqual(@as(*anyopaque, &ctx_b), dr_impl.cft_filter.?.get_field_fn.ctx);
+    var a = DeinitCount{};
+    var b = DeinitCount{};
+    try testing.expect(fx.impl().registerTypeSupport("SameType", .{ .ctx = &a, .process = acceptAll, .deinit = DeinitCount.deinitFn, .same_registration = Same.always }));
+    try testing.expect(fx.impl().registerTypeSupport("SameType", .{ .ctx = &b, .process = acceptAll, .deinit = DeinitCount.deinitFn, .same_registration = Same.always }));
+    try testing.expectEqual(@as(usize, 0), a.calls);
+    try testing.expectEqual(@as(usize, 1), b.calls);
+    // And one without a processor is refused, its context released.
+    try testing.expect(!fx.impl().registerTypeSupport("Other", .{ .ctx = &other, .deinit = DeinitCount.deinitFn }));
+    try testing.expectEqual(@as(usize, 2), other.calls);
+    try testing.expectEqual(@as(usize, 0), kept.calls);
 }
 
 test "registerTypeSupport: deinit on participant teardown calls entry deinit" {
@@ -241,23 +182,11 @@ test "registerTypeSupport: deinit on participant teardown calls entry deinit" {
     const dp = factory.toDDSFactory().create_participant(test_domain.get(), .{}, null, 0);
     const dp_impl: *DomainParticipantImpl = @ptrCast(@alignCast(dp.ptr));
 
-    var deinit_called = false;
-    const Ctx = struct {
-        called: *bool,
-        fn deinitFn(ctx: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.called.* = true;
-        }
-    };
-    var ctx = Ctx{ .called = &deinit_called };
-    _ = dp_impl.registerTypeSupport("T", .{
-        .ctx = &ctx,
-        .compute_key_hash = zeroed_key_hash,
-        .deinit = Ctx.deinitFn,
-    });
+    var ctx = DeinitCount{};
+    try testing.expect(dp_impl.registerTypeSupport("T", .{ .ctx = &ctx, .process = acceptAll, .deinit = DeinitCount.deinitFn }));
 
     _ = factory.toDDSFactory().delete_participant(dp);
-    try testing.expect(deinit_called);
+    try testing.expectEqual(@as(usize, 1), ctx.calls);
 }
 
 // ── Participant vtable: QoS setters (now pointer params) ──────────────────────
@@ -514,13 +443,15 @@ test "publishLoan: the history adopts the loaned buffer, with no copy" {
         }
     }{ .loaned = @intFromPtr(buf.ptr) });
 
-    // Only the bytes used are published; the rest of the loan is not kept.
+    // Only the bytes used are published, padded to 4 (XTypes 1.3
+    // §7.6.3.1.2); the rest of the loan is not kept.
     const longer = try dw_impl.loanForWrite(32);
+    @memset(longer, 0xEE);
     @memcpy(longer[0..5], &[_]u8{ 0x00, 0x01, 0x00, 0x00, 0x07 });
     const sn2 = try dw_impl.publishLoan(.alive, time_mod.RtpsTimestamp.now(), WL_KEY, longer, 5);
     try wlCheckChange(dw_impl, sn2, struct {
         fn run(_: @This(), ch: *const history_mod.CacheChange) !void {
-            try testing.expectEqualSlices(u8, &.{ 0x00, 0x01, 0x00, 0x00, 0x07 }, ch.data);
+            try testing.expectEqualSlices(u8, &.{ 0x00, 0x01, 0x00, 0x03, 0x07, 0x00, 0x00, 0x00 }, ch.data);
         }
     }{});
 }
@@ -530,14 +461,14 @@ test "publishLoan: an instance's key is taken from the loan before the history a
     defer fx.deinit();
     const dw_impl = wlMakeWriter(&fx, "WLTopicKey", .{});
     const key: [16]u8 = @splat(0x5A);
-    const SAMPLE = [_]u8{ 0x00, 0x01, 0x00, 0x00, 0x11, 0x22 };
+    const SAMPLE = [_]u8{ 0x00, 0x01, 0x00, 0x02, 0x11, 0x22, 0x00, 0x00 };
 
     // KEEP_LAST 1 (the default): the next write of the instance frees this
     // change, so the instance's key must not point into it.
     const buf = try dw_impl.loanForWrite(SAMPLE.len);
-    @memcpy(buf, &SAMPLE);
+    @memcpy(buf[0..SAMPLE.len], &SAMPLE);
     _ = try dw_impl.publishLoan(.alive, time_mod.RtpsTimestamp.now(), key, buf, buf.len);
-    _ = try dw_impl.writeRaw(.alive, time_mod.RtpsTimestamp.now(), key, &[_]u8{ 0x00, 0x01, 0x00, 0x00, 0x33, 0x44 });
+    _ = try dw_impl.writeRaw(.alive, time_mod.RtpsTimestamp.now(), key, &[_]u8{ 0x00, 0x01, 0x00, 0x02, 0x33, 0x44, 0x00, 0x00 });
     {
         dw_impl.instances_mu.lock();
         defer dw_impl.instances_mu.unlock();
@@ -548,7 +479,7 @@ test "publishLoan: an instance's key is taken from the loan before the history a
 
     // A loan for an instance that has its key takes none.
     const again = try dw_impl.loanForWrite(SAMPLE.len);
-    @memcpy(again, &SAMPLE);
+    @memcpy(again[0..SAMPLE.len], &SAMPLE);
     _ = try dw_impl.publishLoan(.alive, time_mod.RtpsTimestamp.now(), key, again, again.len);
 }
 
@@ -576,7 +507,7 @@ test "publishLoan: a failed publish (RESOURCE_LIMITS) still fully releases the l
     const dw_impl = wlMakeWriter(&fx, "WLTopicFail", dw_qos);
 
     // Fill the one available slot with a plain write so the cache is at its limit.
-    const PAYLOAD: [5]u8 = .{ 0x00, 0x01, 0x00, 0x00, 0x01 };
+    const PAYLOAD: [8]u8 = .{ 0x00, 0x01, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00 };
     _ = try dw_impl.writeRaw(.alive, time_mod.RtpsTimestamp.now(), WL_KEY, &PAYLOAD);
 
     const buf = try dw_impl.loanForWrite(1);
@@ -659,12 +590,12 @@ test "publishLoanRaw (native): a failed publish (RESOURCE_LIMITS) is OutOfResour
     const dw = wlMakeWriterHandle(&fx, "WLTopicNativeFail", dw_qos);
     const dw_impl: *zzdds.dcps.DataWriterImpl = @ptrCast(@alignCast(dw.ptr));
 
-    const PAYLOAD: [5]u8 = .{ 0x00, 0x01, 0x00, 0x00, 0x01 };
+    const PAYLOAD: [8]u8 = .{ 0x00, 0x01, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00 };
     _ = try dw_impl.writeRaw(.alive, time_mod.RtpsTimestamp.now(), WL_KEY, &PAYLOAD);
 
-    var loan = try zzdds.loanRaw(dw, 5);
+    var loan = try zzdds.loanRaw(dw, PAYLOAD.len);
     @memcpy(loan.data, &PAYLOAD);
-    try testing.expectError(error.OutOfResources, zzdds.publishLoanRaw(dw, &loan, 5, .alive, WL_KEY));
+    try testing.expectError(error.OutOfResources, zzdds.publishLoanRaw(dw, &loan, PAYLOAD.len, .alive, WL_KEY));
     try testing.expectEqual(@as(usize, 0), dw_impl.outstanding_loans.load(.monotonic));
 }
 

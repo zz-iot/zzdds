@@ -24,15 +24,11 @@ def register_type_support(
     type_name: str,
     type_cls: type[Any],
 ) -> int:
+    """Registers `type_cls`, a generated TypeSupport class, before any topic of
+    the type exists. Readers decode each received sample through its
+    `process_sample_from_cdr`; one that can't be constructed is discarded and
+    counted in SAMPLE_LOST. A second registration of the type fails."""
     return int(_cmod._rt_register_type_support(participant, type_name, type_cls))
-
-
-def register_type_support_checked(
-    participant: _dcps.DDS.DomainParticipant,
-    type_name: str,
-    type_cls: type[Any],
-) -> int:
-    return int(_cmod._rt_register_type_support_checked(participant, type_name, type_cls))
 
 
 def register_type_metadata(
@@ -229,7 +225,6 @@ __all__ = [
     "lookup_instance_writer_raw",
     "register_instance_raw",
     "register_type_support",
-    "register_type_support_checked",
     "take_raw_loan",
     "write_raw",
     "write_via_loan",

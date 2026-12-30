@@ -279,10 +279,10 @@ def main() -> int:
     check(CustomStatus.get_fields_from_cdr(encoded, ("custom", "id")) == (42, sample2.id),
           "inherited batch respects custom scalar lookup")
     key_payload = support.project_key_from_cdr(encoded)
-    check(support.compute_key_hash_from_cdr_key_only(key_payload) == sample2.compute_key_hash(),
-          "companion key-only hash")
-    check(support.process_sample_from_cdr(encoded, False) == support.compute_key_hash_from_cdr(encoded),
-          "checked and ordinary companion hashes agree")
+    check(support.process_sample_from_cdr(key_payload, True) == sample2.compute_key_hash(),
+          "key-only processing hashes the projected key")
+    check(support.process_sample_from_cdr(encoded, False) == sample2.compute_key_hash(),
+          "sample processing hashes the sample's key")
     # A malformed UTF-8 label has valid framing. Projections can skip it,
     # but reading that label or admitting the whole sample must reject it.
     bad = bytearray(encoded)
@@ -370,13 +370,13 @@ def main() -> int:
     check(runtime.register_type_metadata(dp_w, "BindingSmokeStatus", b"\x00", b"\x00") == DDS.RETCODE_PRECONDITION_NOT_MET,
           "TypeSupport.register registers type metadata")
 
-    # Conflicting ordinary TypeSupport over checked TypeSupport fails cleanly without double-free.
-    check(BindingSmokeStatusTypeSupport.register_checked(dp_w, "PySmokeCheckedOnly") == DDS.RETCODE_OK,
-          "checked TypeSupport registration OK")
+    # Registrations are immutable: a second one fails cleanly without double-free.
+    check(BindingSmokeStatusTypeSupport.register(dp_w, "PySmokeCheckedOnly") == DDS.RETCODE_OK,
+          "TypeSupport registration OK")
     check(BindingSmokeStatusTypeSupport.register(dp_w, "PySmokeCheckedOnly") != DDS.RETCODE_OK,
-          "ordinary TypeSupport conflict rejected cleanly")
+          "second registration rejected cleanly")
     check(runtime.register_type_metadata(dp_w, "PySmokeCheckedOnly", b"\x00", b"\x00") == DDS.RETCODE_PRECONDITION_NOT_MET,
-          "TypeSupport.register_checked registers type metadata")
+          "TypeSupport.register registers type metadata")
 
     check(data_ev.wait(timeout=10.0), "zero-copy loaned sample delivered within 10s")
     check(len(received) == 2 and received[1].id == 8 and received[1].label == "zero-copy-loan",
@@ -386,7 +386,7 @@ def main() -> int:
     # Registration retains the callbacks so we can observe the native query path.
     with patch.object(support, "get_fields_from_cdr", wraps=support.get_fields_from_cdr) as batch, \
             patch.object(support, "get_field_from_cdr", wraps=support.get_field_from_cdr) as scalar:
-        check(support.register_checked(dp_r, "PySmokeCheckedOnly") == DDS.RETCODE_OK, "checked reader")
+        check(support.register(dp_r, "PySmokeCheckedOnly") == DDS.RETCODE_OK, "reader registration")
     rl_topic_w = dp_w.create_topic("PySmokeReaderLoan", "PySmokeCheckedOnly", None, None, 0)
     rl_topic_r = dp_r.create_topic("PySmokeReaderLoan", "PySmokeCheckedOnly", None, None, 0)
     assert rl_topic_w is not None and rl_topic_r is not None

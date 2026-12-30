@@ -188,8 +188,6 @@ const Generator = struct {
             \\    fn deserialize_key(r: &mut ::zidl_cdr::CdrReader<'_>) -> ::zidl_cdr::Result<Self> {{ Self::deserialize_key(r) }}
             \\    fn copy_key_fields_from(&mut self, other: &Self) {{ Self::copy_key_fields_from(self, other) }}
             \\    fn compute_key_hash(&self) -> ::zidl_cdr::Result<[u8; 16]> {{ Self::compute_key_hash(self) }}
-            \\    fn compute_key_hash_from_cdr(payload: &[u8]) -> ::zidl_cdr::Result<[u8; 16]> {{ Self::compute_key_hash_from_cdr(payload) }}
-            \\    fn compute_key_hash_from_cdr_key_only(payload: &[u8]) -> ::zidl_cdr::Result<[u8; 16]> {{ Self::compute_key_hash_from_cdr_key_only(payload) }}
             \\    fn project_key_from_cdr(payload: &[u8]) -> ::zidl_cdr::Result<::std::vec::Vec<u8>> {{ Self::project_key_from_cdr(payload) }}
             \\    fn process_sample_from_cdr(payload: &[u8], key_only: bool) -> ::zidl_cdr::Result<[u8; 16]> {{ Self::process_sample_from_cdr(payload, key_only) }}
             \\
@@ -231,13 +229,6 @@ const Generator = struct {
             \\        {[reg]s}
             \\    }}
             \\
-            \\    pub fn register_checked(participant: &impl ::zzdds::dcps::DDS::DomainParticipantHandle) -> ::zzdds::dcps::DDS::ReturnCode_t {{
-            \\        Self::register_checked_as(participant, Self::TYPE_NAME)
-            \\    }}
-            \\
-            \\    pub fn register_checked_as(participant: &impl ::zzdds::dcps::DDS::DomainParticipantHandle, type_name: &str) -> ::zzdds::dcps::DDS::ReturnCode_t {{
-            \\        {[regc]s}
-            \\    }}
             \\}}
             \\
             \\pub type {[n]s}Sample = ::zzdds::runtime::Sample<{[n]s}>;
@@ -247,25 +238,24 @@ const Generator = struct {
         , .{
             .n = name,
             .q = s.qualified_name,
-            .reg = try self.registerBody(name, "register_type_support", s.has_type_metadata),
-            .regc = try self.registerBody(name, "register_type_support_checked", s.has_type_metadata),
+            .reg = try self.registerBody(name, s.has_type_metadata),
         });
     }
 
-    /// The body of `register_as`/`register_checked_as`. zidl's Rust codec
+    /// The body of `register_as`. zidl's Rust codec
     /// gives the type `TYPE_INFORMATION`/`TYPE_OBJECTS` exactly when the
     /// request sets `has_type_metadata`; then a successful registration also
     /// registers them. `_rc` can't name an IDL constant: IDL identifiers
     /// don't start with `_`.
-    fn registerBody(self: *Generator, name: []const u8, runtime_fn: []const u8, has_type_metadata: bool) ![]const u8 {
-        if (!has_type_metadata) return std.fmt.allocPrint(self.alloc, "::zzdds::runtime::{s}::<{s}>(participant, type_name)", .{ runtime_fn, name });
+    fn registerBody(self: *Generator, name: []const u8, has_type_metadata: bool) ![]const u8 {
+        if (!has_type_metadata) return std.fmt.allocPrint(self.alloc, "::zzdds::runtime::register_type_support::<{s}>(participant, type_name)", .{name});
         return std.fmt.allocPrint(self.alloc,
-            \\let _rc = ::zzdds::runtime::{0s}::<{1s}>(participant, type_name);
+            \\let _rc = ::zzdds::runtime::register_type_support::<{0s}>(participant, type_name);
             \\        if _rc == ::zzdds::dcps::DDS::RETCODE_OK {{
-            \\            let _ = ::zzdds::runtime::register_type_metadata(participant, type_name, {1s}::TYPE_INFORMATION, {1s}::TYPE_OBJECTS);
+            \\            let _ = ::zzdds::runtime::register_type_metadata(participant, type_name, {0s}::TYPE_INFORMATION, {0s}::TYPE_OBJECTS);
             \\        }}
             \\        _rc
-        , .{ runtime_fn, name });
+        , .{name});
     }
 };
 
@@ -304,7 +294,7 @@ test "Rust wrappers preserve scope, split exports and typed inherited filters" {
     try std.testing.expectEqual(1, files.items.len);
     try std.testing.expectEqualStrings("base-types_zzdds.rs", files.items[0].path);
     const src = files.items[0].content;
-    for ([_][]const u8{ "pub use super::super::super::base_types::model::model::P_Child;", "impl ::zzdds::runtime::TopicType for P_Child", "as P_model_ChildDataReader", "as P_model_ChildDataWriter", "as P_model_ChildSample", "as P_model_ChildTypeSupport", "sample.self_", "sample.r#type", "Bool(v)", "Some(v) = sample.value", "Uint(v as u64)", "Int(v as i64)", "Float32(v)", "Float(v)", "Float128(v)", "String(v)", "Int(v.as_raw() as i64)", "Uint(v.bits() as u64)", "register_type_support_checked::<P_Child>" }) |needle|
+    for ([_][]const u8{ "pub use super::super::super::base_types::model::model::P_Child;", "impl ::zzdds::runtime::TopicType for P_Child", "as P_model_ChildDataReader", "as P_model_ChildDataWriter", "as P_model_ChildSample", "as P_model_ChildTypeSupport", "sample.self_", "sample.r#type", "Bool(v)", "Some(v) = sample.value", "Uint(v as u64)", "Int(v as i64)", "Float32(v)", "Float(v)", "Float128(v)", "String(v)", "Int(v.as_raw() as i64)", "Uint(v.bits() as u64)", "register_type_support::<P_Child>" }) |needle|
         try std.testing.expect(std.mem.indexOf(u8, src, needle) != null);
     for ([_][]const u8{ "Hidden", "Remote", "Empty", "Query", "sample.array", "sample.blob", "Self::get_field_from_cdr" }) |needle|
         try std.testing.expect(std.mem.indexOf(u8, src, needle) == null);
@@ -338,7 +328,7 @@ test "Rust register also registers type metadata when the request has it" {
     var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
     try generate(alloc, &parsed.request, &files);
     const src = files.items[0].content;
-    inline for (.{ "register_type_support", "register_type_support_checked" }) |runtime_fn| {
+    inline for (.{"register_type_support"}) |runtime_fn| {
         try std.testing.expect(std.mem.indexOf(u8, src,
             \\type_name: &str) -> ::zzdds::dcps::DDS::ReturnCode_t {
             \\        let _rc = ::zzdds::runtime::
@@ -352,5 +342,6 @@ test "Rust register also registers type metadata when the request has it" {
         ) != null);
         try std.testing.expect(std.mem.indexOf(u8, src, "        ::zzdds::runtime::" ++ runtime_fn ++ "::<Plain>(participant, type_name)\n    }") != null);
     }
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, src, "register_type_metadata("));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "register_type_metadata("));
+    try std.testing.expect(std.mem.indexOf(u8, src, "register_checked") == null);
 }

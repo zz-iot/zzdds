@@ -1578,8 +1578,9 @@ pub fn DDS_TopicDescription_as_DDS_MultiTopic(base: ?*anyopaque) callconv(.c) ?*
 // ── ContentFilteredTopic matching for C/C++/Java app-side post-filtering ──────
 //
 // zzdds's own internal CFT filtering (reader.zig's cft_filter) activates
-// automatically once TypeSupport.get_field is wired up -- zzdds_register_type_support{,_ctx}
-// both take a get_field_fn parameter (see zzdds_c.h), and every generated
+// automatically once TypeSupport.get_field is wired up -- every
+// zzdds_register_type_support_checked variant takes a get_field_fn parameter
+// (see zzdds_c.h), and every generated
 // binding (Zig/C/C++/Java) now populates it, so a DataReader created against
 // a ContentFilteredTopic filters on its own with no app-side re-checking.
 // This export remains as a documented fallback/lower-level tool: for a type
@@ -1905,17 +1906,20 @@ fn participantRegisterTypeSupport(ctx: *anyopaque, type_name: [*:0]const u8) DDS
     if (ctx == nil.NIL_PTR) return DDS.RETCODE_BAD_PARAMETER;
     const impl: *DomainParticipantImpl = @ptrCast(@alignCast(ctx));
     const name = std.mem.span(type_name);
+    // A keyless type zzdds does not decode: a sample needs only its
+    // encapsulation header. Repeating the registration changes nothing.
     if (!impl.registerTypeSupport(name, .{
         .ctx = &keyless_type_support_ctx,
-        .compute_key_hash = keylessComputeKeyHash,
+        .process = keylessProcess,
     })) return DDS.RETCODE_OUT_OF_RESOURCES;
     return DDS.RETCODE_OK;
 }
 
 var keyless_type_support_ctx: u8 = 0;
 
-fn keylessComputeKeyHash(_: *anyopaque, _: []const u8) [16]u8 {
-    return @as([16]u8, @splat(0));
+fn keylessProcess(_: *anyopaque, payload: []const u8, _: bool) anyerror![16]u8 {
+    if (payload.len < 4) return error.InvalidSample;
+    return @splat(0);
 }
 
 fn topicAsTopicDescription(ctx: *anyopaque) DDS.TopicDescription {
@@ -2087,6 +2091,11 @@ test "zzdds extension factory creates participant with generated default config"
 
     const ext_dp = zidl_bindings.unboxAsView(ZZDDS.DomainParticipant, DDS_DomainParticipant_as_zzdds_DomainParticipant(dp.vtable.get_c_abi_handle(dp.ptr)).?);
     try std.testing.expectEqual(DDS.RETCODE_OK, ext_dp.register_type_support("KeylessSmoke"));
+    try std.testing.expectEqual(DDS.RETCODE_OK, ext_dp.register_type_support("KeylessSmoke"));
+    var hash: [16]u8 = undefined;
+    try std.testing.expectError(error.InvalidSample, keylessProcess(undefined, &.{ 0, 1, 0 }, false));
+    hash = try keylessProcess(undefined, &.{ 0, 1, 0, 0 }, false);
+    try std.testing.expectEqual(@as([16]u8, @splat(0)), hash);
 
     const dds_factory = factory.vtable.as_DomainParticipantFactory(factory.ptr);
     try std.testing.expectEqual(DDS.RETCODE_OK, dds_factory.delete_participant(dp));

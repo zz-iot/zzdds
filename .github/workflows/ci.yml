@@ -37,7 +37,7 @@ concurrency:
 env:
   INTEROP_RELEASE_TAG: v2.1.2026
   # Keep the fallback below and release.yml on the same harness revision.
-  INTEROP_RTPS_REF: ${{ inputs.dds_rtps_ref || 'zenzen-b5d9d72' }}
+  INTEROP_RTPS_REF: ${{ inputs.dds_rtps_ref || 'zenzen-46e775a' }}
   # Pinned zz-iot/zzest release for discovery, broker, and data-plane acceptance tests in CI.
   # Control plane (`zzest`, `zzest-node`) comes prebuilt from this release;
   # `zzest-worker` and `zzdds-broker` are built from source against the candidate zzdds commit under test.

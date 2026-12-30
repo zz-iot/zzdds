@@ -51,7 +51,7 @@ const RtpsTimestamp = zzdds.util.time.RtpsTimestamp;
 const history = zzdds.rtps.history;
 
 // CDR_LE encapsulation header + 1-byte payload.
-const PAYLOAD = [_]u8{ 0x00, 0x01, 0x00, 0x00, 0xAB };
+const PAYLOAD = [_]u8{ 0x00, 0x01, 0x00, 0x03, 0xAB, 0x00, 0x00, 0x00 };
 const KEY_HASH = std.mem.zeroes([16]u8);
 
 // ── Intraprocess fixture ──────────────────────────────────────────────────────
@@ -81,6 +81,12 @@ const Fixture = struct {
     dr_box: ?*anyopaque = null,
 
     fn init(alloc: std.mem.Allocator) !Fixture {
+        return initWith(alloc, null);
+    }
+
+    /// Registers `ts`, if given, on both participants before their topics
+    /// exist.
+    fn initWith(alloc: std.mem.Allocator, ts: ?zzdds.dcps.TypeSupport) !Fixture {
         const mr = try std.heap.page_allocator.create(ManualRuntime);
         errdefer std.heap.page_allocator.destroy(mr);
         mr.init();
@@ -96,6 +102,7 @@ const Fixture = struct {
         errdefer factory_w.deinit();
         const dp_w = factory_w.toDDSFactory().create_participant(test_domain.get(), .{}, null, 0);
         const pub_w = dp_w.create_publisher(.{}, null, 0);
+        if (ts) |support| if (!zzdds.registerTypeSupport(dp_w, "BootType", support)) return error.RegistrationFailed;
         const topic_w = dp_w.create_topic("BootTopic", "BootType", .{}, null, 0);
 
         const t_r = try delivery.newTransport();
@@ -106,6 +113,7 @@ const Fixture = struct {
         errdefer factory_r.deinit();
         const dp_r = factory_r.toDDSFactory().create_participant(test_domain.get(), .{}, null, 0);
         const sub_r = dp_r.create_subscriber(.{}, null, 0);
+        if (ts) |support| if (!zzdds.registerTypeSupport(dp_r, "BootType", support)) return error.RegistrationFailed;
         const topic_r = dp_r.create_topic("BootTopic", "BootType", .{}, null, 0);
 
         return .{
@@ -757,10 +765,10 @@ test "bootstrap: get_key_value_writer reports the size of a payload that does no
 
 /// A key-only payload no sample here equals, so each test can tell it from
 /// PAYLOAD.
-const KEY_ONLY = [_]u8{ 0x00, 0x01, 0x00, 0x00, 0x4B };
+const KEY_ONLY = [_]u8{ 0x00, 0x01, 0x00, 0x03, 0x4B, 0x00, 0x00, 0x00 };
 var no_ctx: u8 = 0;
 
-fn hashOfAny(_: *anyopaque, _: []const u8) [16]u8 {
+fn hashOfAny(_: *anyopaque, _: []const u8, _: bool) anyerror![16]u8 {
     return KEY_HASH;
 }
 
@@ -768,17 +776,15 @@ fn projectToKeyOnly(_: *anyopaque, _: []const u8, allocator: std.mem.Allocator) 
     return allocator.dupe(u8, &KEY_ONLY) catch null;
 }
 
-/// Registers BootType on both participants, with a key projection when
+/// BootType's registration, for both participants, with a key projection when
 /// `projection` is set.
-fn registerBootType(fx: *Fixture, projection: bool) !void {
-    const ts: zzdds.dcps.TypeSupport = .{
+fn bootType(projection: bool) zzdds.dcps.TypeSupport {
+    return .{
         .ctx = &no_ctx,
-        .compute_key_hash = hashOfAny,
+        .process = hashOfAny,
         .has_key = true,
         .key_projection = if (projection) .{ .ctx = &no_ctx, .project = projectToKeyOnly } else null,
     };
-    try testing.expect(zzdds.registerTypeSupport(fx.dp_w, "BootType", ts));
-    try testing.expect(zzdds.registerTypeSupport(fx.dp_r, "BootType", ts));
 }
 
 /// get_key_value through the C API: the key and its key-only flag.
@@ -805,9 +811,8 @@ fn readerHandle(dr: DDS.DataReader) DDS.InstanceHandle_t {
 
 test "get_key_value: with a key projection, writer and reader keep the key-only CDR, not the sample" {
     const alloc = testing.allocator;
-    var fx = try Fixture.init(alloc);
+    var fx = try Fixture.initWith(alloc, bootType(true));
     defer fx.deinit();
-    try registerBootType(&fx, true);
     const pair = fx.makeWriterReader();
 
     writeRawViaOp(pair.dw, KEY_HASH, &PAYLOAD);

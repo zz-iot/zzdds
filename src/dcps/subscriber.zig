@@ -166,7 +166,7 @@ pub const ParticipantCbs = struct {
         handle: DDS.InstanceHandle_t,
         type_name: []const u8,
         notify_ctx: *anyopaque,
-        refresh_fn: *const fn (notify_ctx: *anyopaque, new_get_field: ?filter_mod.CdrFieldGetter, key_hashers: history_mod.KeyHashers) void,
+        refresh_fn: *const fn (notify_ctx: *anyopaque, new_get_field: ?filter_mod.CdrFieldGetter) void,
     ) void,
 
     /// Register a WLP (RTPS §8.4.13) alive-notification callback for a

@@ -1,17 +1,23 @@
-# Checked admission for native/legacy bindings
+# Checked admission
 
-`zzdds_register_type_support_checked` and its `_ctx` variant install an ordinary
-C/native registration on the existing checked sample-processing path. The
-callback receives encapsulated DDS bytes and an explicit key-only flag, and
-returns status plus a hash. Nonzero status aborts before sequence accounting,
-protocol history and DCPS history. The same hook handles DATA, reassembled
-DATA_FRAG and prematch replay. An inline key hash does not bypass processing.
-Protocol end markers retain their existing handling.
+Every TypeSupport registration is checked (XTypes 1.3 §7.2.2.7, §7.2.4: a
+sample the reader can't construct is discarded).
+`zzdds_register_type_support_checked` and its `_ctx` and `_batch` variants
+install a C registration on the checked sample-processing path; the unchecked
+`zzdds_register_type_support` family and native hash-only registration were
+removed. The callback receives encapsulated DDS bytes and an explicit key-only
+flag, and returns status plus a hash. Nonzero status discards the sample before
+protocol history and DCPS history: its sequence number is acknowledged, so it
+is not repaired, and it counts in SAMPLE_LOST. The same hook handles DATA,
+reassembled DATA_FRAG and prematch replay. An inline key hash does not bypass
+processing; the processor's hash replaces it. Protocol end markers retain their
+existing handling.
 
-This is additive and opt-in. Existing `zzdds_register_type_support(_ctx)` and
-native hash-only registration stay compatible and do not become validation APIs.
-Generated C/C++ values can supply `<Type>_process_sample_from_cdr` from zidl
-0.3.31 and later. That callback uses ordinary decoding/evolution defaults, not an
+Generated C/C++ values supply `<Type>_process_sample_from_cdr`. Generated Zig
+registration uses the native equivalent, `DomainParticipantImpl.registerTypeSupport`
+with a required `process`; Java, Rust and Python register through the `_ctx_batch`
+and `_batch` variants with their generated `processSampleFromCdr`/
+`process_sample_from_cdr`. That callback uses ordinary decoding/evolution defaults, not an
 all-required-field validation policy. Checked endpoint kinds use explicit keyedness metadata. Keyless ALIVE samples must still decode;
 a successful all-zero hash is valid and never used as an error sentinel.
 
@@ -22,8 +28,7 @@ int rc = zzdds_register_type_support_checked(
 ```
 
 Register before creating topics. A checked entry is immutable: equivalent
-callbacks and context are idempotent; conflicts, late installations and attempts
-to replace checked support with unchecked support reject. This avoids modifying
+callbacks and context are idempotent; conflicts and late installations reject. This avoids modifying
 callbacks on published endpoints. The native equivalent is
 `DomainParticipantImpl.installCheckedTypeSupport`, which transfers ownership
 only on a new successful install and supports a pure equivalence callback.
@@ -41,14 +46,12 @@ APIs, retain payloads or block.
 
 Lifecycle notifications with no encoded key value preserve a supplied hash for
 keyed types and use zero for keyless types. Nonempty lifecycle data is checked
-with key_only=1. Keyless callbacks must still check nonempty ALIVE data. Hash
-recovery placeholders are not admission decisions: the checked processor supplies
-the actual hash before delivery.
+with key_only=1. Keyless callbacks must still check nonempty ALIVE data.
 
 Tests:
 
 - `test-c-abi-typesupport`: context/bare registration, valid zero hashes,
-  rejection/retry before sequence accounting, DATA_FRAG/prematch, immutable
+  rejection (acknowledged, counted lost, never delivered), DATA_FRAG/prematch, immutable
   registration and cleanup pins; checks automatic installation on an actual
   legacy DataReader too.
 - `test-checked-admission-generated`: compiles
@@ -58,5 +61,4 @@ Tests:
   restricted wire-validator ABI. Its registration path is unchanged.
 
 The generated fixture runs as part of `zig build test` using the published zidl
-dependency. Existing generated Java/Zig registration glue is not automatically
-migrated to this C API.
+dependency.

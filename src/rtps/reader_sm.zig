@@ -316,6 +316,9 @@ pub const StatefulReader = struct {
     writer_proxies: std.ArrayListUnmanaged(WriterProxy),
     callback: ?DataCallback,
     sample_processor: ?SampleProcessor = null,
+    /// Samples the processor rejected since the last report: counted lost
+    /// (see discardLocked), reported once `mu` is released.
+    discarded: i32 = 0,
     /// Told of each matched writer reached through shared memory, and of
     /// its unmatching, so the participant holds an entry in that writer
     /// participant's payload segment while any match lasts
@@ -730,9 +733,12 @@ pub const StatefulReader = struct {
     pub fn handleData(self: *Self, writer_guid: Guid, change: CacheChange) !void {
         self.mu.lock();
         defer {
+            const lost = self.takeDiscardedLocked();
+            const lost_cb = if (lost > 0) self.callback else null;
             const flush = self.takeFlushLocked();
             self.mu.unlock();
             runFlush(flush);
+            if (lost_cb) |cb| if (cb.on_sample_lost) |f| f(cb.ctx, lost);
         }
 
         var wp: ?*WriterProxy = null;
@@ -767,6 +773,7 @@ pub const StatefulReader = struct {
         // As in handleGap.
         var samples_lost: i32 = 0;
         defer {
+            samples_lost +|= self.takeDiscardedLocked();
             const lost_cb = if (samples_lost > 0) self.callback else null;
             const flush = self.takeFlushLocked();
             self.mu.unlock();
@@ -908,6 +915,26 @@ pub const StatefulReader = struct {
     /// Settles `sn`, which declares more bytes than reassembly allows, as a
     /// GAP would: asking for it again cannot help. Returns the samples lost:
     /// 1, or 0 for a best-effort reader, which never asks again anyway.
+    /// A sample the processor rejects, one its reader can't construct or
+    /// malformed, is discarded (XTypes 1.3 §7.2.2.7, §7.2.4). A resend would
+    /// be the same bytes, so its SN counts as received, not to be repaired,
+    /// and the sample as lost (SAMPLE_LOST): the application never gets it.
+    /// Out of memory, the SN stays missing and is repaired.
+    fn discardLocked(self: *Self, wp: *WriterProxy, sn: SequenceNumber) void {
+        // BEST_EFFORT would drop it as out of order anyway.
+        if (!self.reliable and sn <= wp.received.max()) return;
+        const prev_highest = wp.received.cumulativeAck();
+        if (!(wp.received.insert(self.alloc, sn) catch return)) return;
+        self.discarded +|= 1;
+        if (self.reliable) self.deliverPendingLocked(wp, prev_highest) else dropReassemblyBelow(self.alloc, wp, sn);
+    }
+
+    /// The samples discardLocked counted since the last call.
+    fn takeDiscardedLocked(self: *Self) i32 {
+        defer self.discarded = 0;
+        return self.discarded;
+    }
+
     fn settleTooLargeLocked(self: *Self, wp: *WriterProxy, sn: SequenceNumber, size: u32) i32 {
         if (!self.reliable) return 0;
         log.rtps.warn("StatefulReader({x}): sample {d} declares {d} bytes, past the reassembly limit of {d}; counted lost", .{
@@ -991,7 +1018,10 @@ pub const StatefulReader = struct {
         // Applies to DATA, reassembled DATA_FRAG and prematch replay alike.
         // End markers are protocol metadata, not application samples.
         if (!isEndMarker(&change)) if (self.sample_processor) |processor| {
-            change.key_hash = try processor.process(processor.ctx, change.data, change.kind, change.key_hash);
+            change.key_hash = processor.process(processor.ctx, change.data, change.kind, change.key_hash) catch |err| {
+                self.discardLocked(wp, change.sequence_number);
+                return err;
+            };
             change.key_hash_absent = false;
         };
         const sn = change.sequence_number;
@@ -1087,6 +1117,7 @@ pub const StatefulReader = struct {
             if (wp.received.contains(ch.sequence_number)) continue;
             self.deliverChangeLocked(wp, ch) catch {};
         }
+        lost +|= self.takeDiscardedLocked();
         var i = held.partials.items.len;
         while (i > 0) {
             i -= 1;
@@ -2869,10 +2900,11 @@ test "StatefulReader reassembly limit: a reliable sample held from before the ma
     try testing.expectEqual(@as(SequenceNumber, 2), wp.received.cumulativeAck());
 }
 
-test "checked sample processing precedes sequence accounting for DATA and fragments" {
+test "checked sample processing discards a rejected sample: received, counted lost, never delivered" {
     const Processor = struct {
         calls: usize = 0,
         deliveries: usize = 0,
+        lost: i32 = 0,
         fn process(ctx: *anyopaque, data: []const u8, _: ChangeKind, _: [16]u8) anyerror![16]u8 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.calls += 1;
@@ -2887,6 +2919,10 @@ test "checked sample processing precedes sequence accounting for DATA and fragme
             self.deliveries += 1;
             return .kept;
         }
+        fn onLost(ctx: *anyopaque, count: i32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.lost += count;
+        }
     };
     for ([_]bool{ false, true }) |reliable| {
         var null_ctx = TestNullCtx{};
@@ -2895,7 +2931,7 @@ test "checked sample processing precedes sequence accounting for DATA and fragme
         defer reader.deinit();
         var processor = Processor{};
         reader.sample_processor = .{ .ctx = &processor, .process = Processor.process };
-        reader.setCallback(.{ .ctx = &processor, .on_data = Processor.onData });
+        reader.setCallback(.{ .ctx = &processor, .on_data = Processor.onData, .on_sample_lost = Processor.onLost });
         const writer = makeGuid(72, 0x02);
         try reader.addMatchedWriter(try WriterProxy.init(testing.allocator, writer, &.{}, &.{}, reliable));
         var change = CacheChange{
@@ -2907,18 +2943,20 @@ test "checked sample processing precedes sequence accounting for DATA and fragme
             .key_hash = NIL_KH,
             .data = &.{0xff},
         };
+        // A resend would be the same bytes: the SN is received, not repaired.
         try testing.expectError(error.InvalidSample, reader.handleData(writer, change));
-        try testing.expect(!reader.writer_proxies.items[0].received.contains(1));
+        try testing.expect(reader.writer_proxies.items[0].received.contains(1));
         try testing.expectEqual(@as(usize, 0), processor.deliveries);
+        try testing.expectEqual(@as(i32, 1), processor.lost);
+        change.sequence_number = 2;
         change.data = &.{1};
         try reader.handleData(writer, change);
-        try testing.expect(reader.writer_proxies.items[0].received.contains(1));
         try testing.expectEqual(@as(usize, 1), processor.deliveries);
         var first = msg.submessage.DataFragSubmessage{
             .flags = 0,
             .reader_entity_id = guid_mod.EntityIds.unknown,
             .writer_entity_id = writer.entity_id,
-            .writer_sn = 2,
+            .writer_sn = 3,
             .fragment_starting_num = 1,
             .fragments_in_submessage = 1,
             .fragment_size = 1,
@@ -2931,23 +2969,45 @@ test "checked sample processing precedes sequence accounting for DATA and fragme
         second.serialized_payload = &.{0};
         try reader.handleDataFrag(writer, ZERO_TS, first);
         try testing.expectError(error.InvalidSample, reader.handleDataFrag(writer, ZERO_TS, second));
-        try testing.expect(!reader.writer_proxies.items[0].received.contains(2));
+        try testing.expect(reader.writer_proxies.items[0].received.contains(3));
         try testing.expectEqual(@as(usize, 0), reader.writer_proxies.items[0].reassembly.count());
+        try testing.expectEqual(@as(i32, 2), processor.lost);
+        first.writer_sn = 4;
+        second.writer_sn = 4;
         first.serialized_payload = &.{1};
         try reader.handleDataFrag(writer, ZERO_TS, first);
         try reader.handleDataFrag(writer, ZERO_TS, second);
         try testing.expectEqual(@as(usize, 2), processor.deliveries);
-        try testing.expect(reader.writer_proxies.items[0].received.contains(2));
+        if (!reliable) continue;
+        // A RELIABLE reader holding a later sample delivers it once the
+        // rejected one before it is discarded.
+        change.sequence_number = 6;
+        try reader.handleData(writer, change);
+        try testing.expectEqual(@as(usize, 2), processor.deliveries);
+        change.sequence_number = 5;
+        change.data = &.{0xff};
+        try testing.expectError(error.InvalidSample, reader.handleData(writer, change));
+        try testing.expectEqual(@as(usize, 3), processor.deliveries);
+        try testing.expectEqual(@as(i32, 3), processor.lost);
+        try testing.expectEqual(@as(SequenceNumber, 6), reader.writer_proxies.items[0].received.cumulativeAck());
     }
 }
 
-test "checked sample processing also rejects malformed data held before matching" {
+test "checked sample processing also discards malformed data held before matching" {
     const Processor = struct {
         calls: usize = 0,
+        lost: i32 = 0,
         fn process(ctx: *anyopaque, _: []const u8, _: ChangeKind, _: [16]u8) anyerror![16]u8 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.calls += 1;
             return error.InvalidSample;
+        }
+        fn onData(_: *anyopaque, _: *const CacheChange) history_mod.Delivery {
+            unreachable;
+        }
+        fn onLost(ctx: *anyopaque, count: i32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.lost += count;
         }
     };
     var null_ctx = TestNullCtx{};
@@ -2956,6 +3016,7 @@ test "checked sample processing also rejects malformed data held before matching
     defer reader.deinit();
     var processor = Processor{};
     reader.sample_processor = .{ .ctx = &processor, .process = Processor.process };
+    reader.setCallback(.{ .ctx = &processor, .on_data = Processor.onData, .on_sample_lost = Processor.onLost });
     var cache = unmatched_mod.UnmatchedCache.init(testing.allocator, .{ .max_bytes = 1024, .max_writers = 4, .max_samples_per_writer = 4, .max_partials_per_writer = 4 });
     defer cache.deinit();
     const writer = makeGuid(74, 0x02);
@@ -2972,7 +3033,8 @@ test "checked sample processing also rejects malformed data held before matching
     const prematch = Prematch{ .cache = &cache };
     _ = try reader.addOrRefreshMatchedWriterWith(try WriterProxy.init(testing.allocator, writer, &.{}, &.{}, true), &prematch, null);
     try testing.expectEqual(@as(usize, 1), processor.calls);
-    try testing.expect(!reader.writer_proxies.items[0].received.contains(1));
+    try testing.expect(reader.writer_proxies.items[0].received.contains(1));
+    try testing.expectEqual(@as(i32, 1), processor.lost);
 }
 
 /// A reliable reader matched with one writer, holding out-of-order

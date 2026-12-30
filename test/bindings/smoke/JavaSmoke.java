@@ -30,11 +30,12 @@ public class JavaSmoke {
         static String[] names;
         static int failure;
 
-        public static byte[] computeKeyHashFromCdr(byte[] data) {
-            return BindingSmokeStatusTypeSupport.computeKeyHashFromCdr(data);
-        }
-        public static byte[] computeKeyHashFromCdrKeyOnly(byte[] data) {
-            return BindingSmokeStatusTypeSupport.computeKeyHashFromCdrKeyOnly(data);
+        public static final boolean HAS_KEY = BindingSmokeStatusTypeSupport.HAS_KEY;
+        static int processed;
+
+        public static byte[] processSampleFromCdr(byte[] data, boolean keyOnly) {
+            ++processed;
+            return BindingSmokeStatusTypeSupport.processSampleFromCdr(data, keyOnly);
         }
         public static byte[] projectKeyFromCdr(byte[] data) {
             return BindingSmokeStatusTypeSupport.projectKeyFromCdr(data);
@@ -424,6 +425,9 @@ public class JavaSmoke {
         check(publisher.delete_datawriter(bigRaw) == 0, "delete_datawriter (big key)");
         check(dp.delete_topic(bigTopic) == 0, "delete_topic (big key)");
 
+        // Registered once: a registration is immutable.
+        check(BindingSmokeMutableTypeSupport.register(dp, null) == 0, "TypeSupport.register (mutable)");
+        check(BindingSmokeMutableKeylessTypeSupport.register(dp, null) == 0, "TypeSupport.register (mutable keyless)");
         checkMutableTopics(dp, publisher, BindingSmokeMutableDataWriter.XCDR1, (byte) 0x03,
                 new byte[] { 0x00, 0x03, 0x00, 0x00, 0x02, 0x7f, 0x00, 0x00 });
         checkMutableTopics(dp, publisher, BindingSmokeMutableDataWriter.XCDR2, (byte) 0x0b,
@@ -452,8 +456,6 @@ public class JavaSmoke {
         byte[][] out = new byte[1][];
         boolean[] keyOnly = new boolean[1];
         String suffix = "-xcdr" + version;
-        check(BindingSmokeMutableTypeSupport.register(dp, null) == 0, "TypeSupport.register (mutable)");
-        check(BindingSmokeMutableKeylessTypeSupport.register(dp, null) == 0, "TypeSupport.register (mutable keyless)");
         Dcps.DDS.Topic topic = dp.create_topic("JavaSmokeMutable" + suffix, "BindingSmokeMutable", null, null, 0);
         check(topic != null, "create_topic (mutable" + suffix + ")");
         Dcps.DDS.DataWriter raw = writerOf(publisher, topic, version);
@@ -718,6 +720,14 @@ public class JavaSmoke {
         check(BindingSmokeStatusTypeSupport.register(dpWriter, null) == 0, "TypeSupport.register (writer side)");
         check(io.zzdds.runtime.ZzddsRuntime.registerTypeSupport(dpReader, "BindingSmokeStatus", StatusSupport.class) == 0,
               "register instrumented reader support");
+        // Registrations are immutable, and every one validates its samples.
+        check(io.zzdds.runtime.ZzddsRuntime.registerTypeSupport(dpReader, "BindingSmokeStatus", StatusSupport.class) != 0,
+              "a second registration of the type is refused");
+        try {
+            io.zzdds.runtime.ZzddsRuntime.registerTypeSupport(dpReader, "Unchecked", Object.class);
+            check(false, "a class without processSampleFromCdr registers");
+        } catch (NoSuchMethodError expected) {
+        }
         check(io.zzdds.runtime.ZzddsRuntime.registerTypeMetadata(dpReader, "BindingSmokeStatus",
               Binding_smoke.BindingSmokeStatus.typeInformation(), Binding_smoke.BindingSmokeStatus.typeObjects()) == 0,
               "register reader metadata");
@@ -829,6 +839,7 @@ public class JavaSmoke {
         check(got.data.get_id() == 7, "id round-tripped");
         check(got.data.get_count() == 42, "count round-tripped");
         check("java-smoke".equals(got.data.get_label()), "label round-tripped");
+        check(StatusSupport.processed > 0, "the reader validated the sample through processSampleFromCdr");
         System.out.println("  round-tripped sample: id=" + got.data.get_id()
             + " count=" + got.data.get_count() + " label=" + got.data.get_label());
 

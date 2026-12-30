@@ -475,8 +475,9 @@ jint zzdds_java_on_load(JavaVM *vm, JNIEnv *env) {
 
 /* ── TypeSupport registration: one native trampoline, ctx-carrying ──────
  *
- * zzdds_register_type_support_ctx_batch passes one context to the key
- * and filter callbacks. The context owns the global class reference.
+ * zzdds_register_type_support_checked_ctx_batch passes one context to the
+ * sample processor and the filter callbacks. The context owns the global
+ * class reference.
  */
 /* zidl's generated dcps_jni.c (compiled into this same libzzdds_jni.so)
  * already defines JNI_OnLoad and captures the JavaVM* into its own
@@ -496,15 +497,10 @@ static JNIEnv *zzdds_java_get_env(void) {
 typedef struct {
     atomic_int refs;
     jclass cls;    /* global ref */
+    /* The TypeSupport class's `static byte[] processSampleFromCdr(byte[]
+     * payload, boolean keyOnly)`: decodes the sample, or its key alone, and
+     * returns its key hash, throwing if it can't be constructed. */
     jmethodID mid;
-    /* Optional: resolved from the type's own generated
-     * `computeKeyHashFromCdrKeyOnly` static method (see java.zig's
-     * `Generator.emitStructSerializeFns`). NULL if the class has no such
-     * method (e.g. a hand-written TypeSupport class predating this contract)
-     * -- resolveKeyHash's DISPOSE/UNREGISTER fallback just uses a safe zero
-     * hash for that type instead, same as any other binding's TypeSupport
-     * with a NULL compute_key_hash_key_only_fn. */
-    jmethodID key_only_mid;
     /* Optional: resolved from the type's own generated `getFieldFromCdr`
      * static method (see java.zig's `Generator.emitGetFieldFromCdr`). NULL
      * if the class has no such method (e.g. a hand-written TypeSupport
@@ -515,21 +511,19 @@ typedef struct {
     jmethodID get_fields_mid; /* Optional batch projection alongside get_field_mid. */
 } zzdds_java_ts_ctx;
 
-/* Shared implementation for zzdds_java_compute_key_hash_ctx and
- * zzdds_java_compute_key_hash_key_only_ctx below -- they differ only in
- * which jmethodID they call. Runs on zzdds's own long-lived native receive
+/* Trampoline for zzdds_process_sample_ctx_fn (zzdds_c.h) -- calls the
+ * type's processSampleFromCdr. Runs on zzdds's own long-lived native receive
  * thread, not entered via a JNI call from Java, so there is no enclosing
  * native-method frame to auto-release local references when this returns:
  * every jbyteArray created or returned here must be explicitly deleted on
- * every path, or repeated lifecycle traffic (e.g. DISPOSE/UNREGISTER changes
- * with no inline key hash) accumulates local references without bound for
- * the life of the thread. Also guards the two other ways a misbehaving or
- * exception-throwing Java method could corrupt the caller: a pending
- * exception left on `env` (fatal to every subsequent JNI call on this thread
- * if not cleared) and a returned array shorter than the 16 bytes
+ * every path, or repeated traffic accumulates local references without
+ * bound for the life of the thread. A pending exception, the method's way
+ * to reject the sample, is cleared (fatal to every subsequent JNI call on
+ * this thread if not), as is a returned array shorter than the 16 bytes
  * GetByteArrayRegion is about to read.
  */
-static int zzdds_java_compute_key_hash_impl(zzdds_java_ts_ctx *ctx, jmethodID mid, const uint8_t *payload, size_t len, uint8_t hash_out[16]) {
+static int zzdds_java_process_sample_ctx(void *ctx_v, const uint8_t *payload, size_t len, int key_only, uint8_t hash_out[16]) {
+    zzdds_java_ts_ctx *ctx = (zzdds_java_ts_ctx *)ctx_v;
     JNIEnv *env = zzdds_java_get_env();
     if (env == NULL) return -1;
     jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
@@ -539,7 +533,7 @@ static int zzdds_java_compute_key_hash_impl(zzdds_java_ts_ctx *ctx, jmethodID mi
         return -1;
     }
     (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)payload);
-    jbyteArray hash = (jbyteArray)(*env)->CallStaticObjectMethod(env, ctx->cls, mid, arr);
+    jbyteArray hash = (jbyteArray)(*env)->CallStaticObjectMethod(env, ctx->cls, ctx->mid, arr, key_only ? JNI_TRUE : JNI_FALSE);
     (*env)->DeleteLocalRef(env, arr);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
@@ -550,19 +544,6 @@ static int zzdds_java_compute_key_hash_impl(zzdds_java_ts_ctx *ctx, jmethodID mi
     if (rc == 0) (*env)->GetByteArrayRegion(env, hash, 0, 16, (jbyte *)hash_out);
     (*env)->DeleteLocalRef(env, hash);
     return rc;
-}
-
-static int zzdds_java_compute_key_hash_ctx(void *ctx_v, const uint8_t *payload, size_t len, uint8_t hash_out[16]) {
-    zzdds_java_ts_ctx *ctx = (zzdds_java_ts_ctx *)ctx_v;
-    return zzdds_java_compute_key_hash_impl(ctx, ctx->mid, payload, len, hash_out);
-}
-
-/* Trampoline for the compute_key_hash_key_only_fn slot (zzdds_c.h) -- calls
- * computeKeyHashFromCdrKeyOnly instead of computeKeyHashFromCdr. Only
- * installed when key_only_mid resolved (see registerTypeSupport below). */
-static int zzdds_java_compute_key_hash_key_only_ctx(void *ctx_v, const uint8_t *payload, size_t len, uint8_t hash_out[16]) {
-    zzdds_java_ts_ctx *ctx = (zzdds_java_ts_ctx *)ctx_v;
-    return zzdds_java_compute_key_hash_impl(ctx, ctx->key_only_mid, payload, len, hash_out);
 }
 
 /* Trampoline for zzdds_get_field_from_cdr_ctx_fn (zzdds_c.h) -- calls the
@@ -972,16 +953,16 @@ JNIEXPORT jint JNICALL Java_io_zzdds_runtime_ZzddsRuntime_registerTypeSupport(
         free(ctx);
         return -1;
     }
-    ctx->mid = (*env)->GetStaticMethodID(env, typeClass, "computeKeyHashFromCdr", "([B)[B");
-    if (ctx->mid == NULL) {
+    /* Both required: every registration validates its samples. A missing
+     * one leaves its NoSuchMethodError/NoSuchFieldError pending. */
+    ctx->mid = (*env)->GetStaticMethodID(env, typeClass, "processSampleFromCdr", "([BZ)[B");
+    jfieldID has_key_fid = ctx->mid != NULL ? (*env)->GetStaticFieldID(env, typeClass, "HAS_KEY", "Z") : NULL;
+    if (has_key_fid == NULL) {
         (*env)->DeleteGlobalRef(env, ctx->cls);
         free(ctx);
         return -1;
     }
-    /* Optional (see zzdds_java_ts_ctx's doc comment) -- clear the pending
-     * NoSuchMethodError rather than letting it propagate, unlike mid above. */
-    ctx->key_only_mid = (*env)->GetStaticMethodID(env, typeClass, "computeKeyHashFromCdrKeyOnly", "([B)[B");
-    if (ctx->key_only_mid == NULL) (*env)->ExceptionClear(env);
+    int has_key = (*env)->GetStaticBooleanField(env, typeClass, has_key_fid) ? 1 : 0;
     ctx->get_field_mid = (*env)->GetStaticMethodID(env, typeClass, "getFieldFromCdr", "([BLjava/lang/String;)Ljava/lang/Object;");
     if (ctx->get_field_mid == NULL) (*env)->ExceptionClear(env);
     ctx->get_fields_mid = (*env)->GetStaticMethodID(env, typeClass, "getFieldsFromCdr", "([B[Ljava/lang/String;)[Ljava/lang/Object;");
@@ -996,18 +977,19 @@ JNIEXPORT jint JNICALL Java_io_zzdds_runtime_ZzddsRuntime_registerTypeSupport(
     /* Only wire each optional trampoline in when the class actually has the
      * matching method to call -- passing it unconditionally would still
      * behave correctly (each trampoline checks its own mid and reports "no
-     * value", which resolveKeyHash/zzdds's filter evaluator both already
-     * treat as a safe default), but skips a pointless JNI round trip for a
-     * class that will never resolve one. */
-    zzdds_compute_key_hash_ctx_fn key_only_fn = ctx->key_only_mid != NULL ? zzdds_java_compute_key_hash_key_only_ctx : NULL;
+     * value", which zzdds's filter evaluator already treats as a safe
+     * default), but skips a pointless JNI round trip for a class that will
+     * never resolve one. */
     zzdds_get_field_from_cdr_ctx_fn get_field_fn = ctx->get_field_mid != NULL ? zzdds_java_get_field_from_cdr_ctx : NULL;
     zzdds_get_fields_from_cdr_fn batch = get_field_fn && ctx->get_fields_mid ? zzdds_java_get_fields_from_cdr_ctx : NULL;
     /* Keep a local reference until registration returns. The participant
      * releases its reference even on rejection, but early ABI failures
      * (e.g. adapter allocation) never reach the participant. */
     atomic_init(&ctx->refs, 2);
-    int rc = zzdds_register_type_support_ctx_batch(p, type_name_c, zzdds_java_compute_key_hash_ctx,
-        key_only_fn, get_field_fn, batch, ctx, zzdds_java_ts_ctx_release);
+    int rc = zzdds_register_type_support_checked_ctx_batch(p, type_name_c, zzdds_java_process_sample_ctx,
+        has_key, get_field_fn, batch, ctx, zzdds_java_ts_ctx_release);
+    /* Refused: the context is still ours. A repeat is refused too, as this
+     * context is new, so a type registers once per participant. */
     if (rc != 0 && atomic_load(&ctx->refs) == 2) zzdds_java_ts_ctx_release(ctx);
     zzdds_java_ts_ctx_release(ctx);
     if (rc == 0) zzdds_java_set_key_projection(env, p, type_name_c, typeClass);

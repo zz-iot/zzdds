@@ -32,9 +32,8 @@ const zidl_bindings = @import("zidl_bindings");
 // layout mismatch: the struct is 16 bytes (two pointer fields) where the
 // actual C caller only ever has an 8-byte opaque pointer, corrupting every
 // argument after it in the call. Confirmed via a real crash from a real C
-// program (not just a hypothetical) — see zzdds_register_type_support's
-// fix in typesupport.zig for the first instance of this bug and the repro
-// that found it.
+// program (not just a hypothetical): TypeSupport registration in
+// typesupport.zig was the first instance of this bug.
 
 /// True if a raw C-ABI handle is a literal NULL pointer -- distinct from
 /// `nil.isNil`, which checks an *already-unboxed* entity's `.ptr == NIL_PTR`

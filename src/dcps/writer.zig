@@ -573,7 +573,13 @@ pub const DataWriterImpl = struct {
         key_hash: [16]u8,
         data: []const u8,
     ) !history_mod.SequenceNumber {
-        return self.writeChange(kind, source_timestamp, key_hash, .{ .copy = data }, null);
+        const pad = history_mod.encapsulationPadding(data);
+        if (pad == 0) return self.writeChange(kind, source_timestamp, key_hash, .{ .copy = data }, null);
+        const padded = try self.alloc.alloc(u8, data.len + pad);
+        defer self.alloc.free(padded);
+        @memcpy(padded[0..data.len], data);
+        _ = history_mod.padEncapsulation(padded, data.len, pad);
+        return self.writeChange(kind, source_timestamp, key_hash, .{ .copy = padded }, null);
     }
 
     /// `writeRaw`, for a payload the history copies or adopts. A loan is
@@ -687,9 +693,11 @@ pub const DataWriterImpl = struct {
     /// docs/design/loaned-builders.md, decision 9.
     ///
     /// The buffer comes from the history (`ProtocolWriter.loanPayload`),
-    /// which adopts it when published instead of copying it.
+    /// which adopts it when published instead of copying it. Its length is
+    /// `size` rounded up to a multiple of 4: room for the padding
+    /// `publishLoan` gives an XCDR payload (XTypes 1.3 §7.6.3.1.2).
     pub fn loanForWrite(self: *Self, size: usize) !proto.PayloadLoan {
-        const buf = try self.proto_writer.loanPayload(size);
+        const buf = try self.proto_writer.loanPayload(std.mem.alignForward(usize, size, 4));
         _ = self.outstanding_loans.fetchAdd(1, .monotonic);
         return buf;
     }
@@ -753,8 +761,11 @@ pub const DataWriterImpl = struct {
     ) !history_mod.SequenceNumber {
         defer _ = self.outstanding_loans.fetchSub(1, .monotonic);
         const loan: proto.PayloadLoan = @alignCast(buf);
-        const pre_key = self.keyBeforeAdoption(kind, key_hash, loan[0..used_len]);
-        return self.writeChange(kind, source_timestamp, key_hash, .{ .loan = .{ .buf = loan, .len = used_len } }, pre_key);
+        // `loanForWrite` leaves room for the padding.
+        const pad = history_mod.encapsulationPadding(loan[0..used_len]);
+        const len = if (pad != 0 and used_len + pad <= loan.len) history_mod.padEncapsulation(loan, used_len, pad) else used_len;
+        const pre_key = self.keyBeforeAdoption(kind, key_hash, loan[0..len]);
+        return self.writeChange(kind, source_timestamp, key_hash, .{ .loan = .{ .buf = loan, .len = len } }, pre_key);
     }
 
     /// Cancel a previously-loaned buffer (from `loanForWrite`) without
@@ -2067,7 +2078,8 @@ pub const DataWriterImpl = struct {
         // outstanding-loan accounting in loanForWrite/publishLoan/cancelLoan,
         // not by the generic OctetSeq.deinit()/_free() path -- a caller must
         // resolve it via publish_loan_raw/return_loan_raw, never a plain free.
-        seq.* = .{ ._buffer = buf.ptr, ._length = @intCast(buf.len), ._maximum = @intCast(buf.len), ._release = false };
+        // Its capacity may exceed `size`, for padding (`loanForWrite`).
+        seq.* = .{ ._buffer = buf.ptr, ._length = @intCast(size), ._maximum = @intCast(buf.len), ._release = false };
         return DDS.RETCODE_OK;
     }
 

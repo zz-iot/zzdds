@@ -104,7 +104,7 @@ registration functions.
 
 The C ABI adds a `_batch` variant of each type support registration function
 in `zzdds_c.h`. The original entry points keep their signatures and use
-single-field evaluation. For example, `zzdds_register_type_support_batch`
+single-field evaluation. For example, `zzdds_register_type_support_checked_batch`
 accepts both `zzdds_get_field_from_cdr_fn` and `zzdds_get_fields_from_cdr_fn`.
 The batch callback receives an array of `zzdds_filter_field` entries and
 the registration context, or NULL for a registration without a context.

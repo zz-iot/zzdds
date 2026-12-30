@@ -45,8 +45,6 @@ impl ZzddsFilterValue {
     };
 }
 
-type ZzddsComputeKeyHashFn =
-    unsafe extern "C" fn(payload: *const u8, len: usize, hash_out: *mut u8) -> c_int;
 type ZzddsGetFieldFromCdrFn = unsafe extern "C" fn(
     payload: *const u8,
     payload_len: usize,
@@ -125,15 +123,6 @@ pub struct ZidlAllocator {
 }
 
 extern "C" {
-    fn zzdds_register_type_support_batch(
-        participant: *mut c_void,
-        type_name: *const c_char,
-        compute_key_hash_fn: Option<ZzddsComputeKeyHashFn>,
-        compute_key_hash_key_only_fn: Option<ZzddsComputeKeyHashFn>,
-        get_field_fn: Option<ZzddsGetFieldFromCdrFn>,
-        get_fields_fn: Option<ZzddsGetFieldsFromCdrFn>,
-    ) -> c_int;
-
     fn zzdds_register_type_support_checked_batch(
         participant: *mut c_void,
         type_name: *const c_char,
@@ -286,8 +275,6 @@ pub trait TopicType: Sized + Default + 'static {
     fn deserialize_key(r: &mut CdrReader<'_>) -> zidl_cdr::Result<Self>;
     fn copy_key_fields_from(&mut self, other: &Self);
     fn compute_key_hash(&self) -> zidl_cdr::Result<[u8; 16]>;
-    fn compute_key_hash_from_cdr(payload: &[u8]) -> zidl_cdr::Result<[u8; 16]>;
-    fn compute_key_hash_from_cdr_key_only(payload: &[u8]) -> zidl_cdr::Result<[u8; 16]>;
     fn project_key_from_cdr(payload: &[u8]) -> zidl_cdr::Result<Vec<u8>>;
     fn process_sample_from_cdr(payload: &[u8], key_only: bool) -> zidl_cdr::Result<[u8; 16]>;
     fn get_field_from_cdr(
@@ -384,56 +371,6 @@ pub struct Sample<T> {
 }
 
 // ── Monomorphized TypeSupport trampolines ────────────────────────────────────
-
-unsafe extern "C" fn trampoline_key_hash<T: TopicType>(
-    payload: *const u8,
-    len: usize,
-    hash_out: *mut u8,
-) -> c_int {
-    if hash_out.is_null() {
-        return 1;
-    }
-    let res = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-        let slice = if payload.is_null() || len == 0 {
-            &[][..]
-        } else {
-            ::core::slice::from_raw_parts(payload, len)
-        };
-        T::compute_key_hash_from_cdr(slice)
-    }));
-    match res {
-        Ok(Ok(hash)) => {
-            ::core::ptr::copy_nonoverlapping(hash.as_ptr(), hash_out, 16);
-            0
-        }
-        _ => 1,
-    }
-}
-
-unsafe extern "C" fn trampoline_key_hash_key_only<T: TopicType>(
-    payload: *const u8,
-    len: usize,
-    hash_out: *mut u8,
-) -> c_int {
-    if hash_out.is_null() {
-        return 1;
-    }
-    let res = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-        let slice = if payload.is_null() || len == 0 {
-            &[][..]
-        } else {
-            ::core::slice::from_raw_parts(payload, len)
-        };
-        T::compute_key_hash_from_cdr_key_only(slice)
-    }));
-    match res {
-        Ok(Ok(hash)) => {
-            ::core::ptr::copy_nonoverlapping(hash.as_ptr(), hash_out, 16);
-            0
-        }
-        _ => 1,
-    }
-}
 
 unsafe extern "C" fn trampoline_process_sample<T: TopicType>(
     payload: *const u8,
@@ -644,53 +581,6 @@ unsafe extern "C" fn trampoline_get_fields<T: TopicType>(
     })).unwrap_or(false)
 }
 
-/// Register TypeSupport (key hash, key projection, and CFT field extraction) for
-/// `T` on `participant` under `type_name`.
-pub fn register_type_support<T: TopicType>(
-    participant: &impl DDS::DomainParticipantHandle,
-    type_name: &str,
-) -> DDS::ReturnCode_t {
-    let raw_dp = participant.as_DDS_DomainParticipant_raw();
-    if raw_dp.is_null() {
-        return DDS::RETCODE_ALREADY_DELETED;
-    }
-    let Ok(c_name) = CString::new(type_name) else {
-        return DDS::RETCODE_BAD_PARAMETER;
-    };
-    let kh_fn: Option<ZzddsComputeKeyHashFn> = if T::HAS_KEY {
-        Some(trampoline_key_hash::<T>)
-    } else {
-        None
-    };
-    let kh_ko_fn: Option<ZzddsComputeKeyHashFn> = if T::HAS_KEY {
-        Some(trampoline_key_hash_key_only::<T>)
-    } else {
-        None
-    };
-    let rc = unsafe {
-        zzdds_register_type_support_batch(
-            raw_dp,
-            c_name.as_ptr(),
-            kh_fn,
-            kh_ko_fn,
-            Some(trampoline_get_field::<T>),
-            batch_callback::<T>(),
-        )
-    };
-    if rc == DDS::RETCODE_OK && T::HAS_KEY {
-        let _ = unsafe {
-            zzdds_set_key_projection(
-                raw_dp,
-                c_name.as_ptr(),
-                Some(trampoline_project_key::<T>),
-                ::core::ptr::null_mut(),
-                None,
-            )
-        };
-    }
-    rc
-}
-
 /// Copy a type's XTypes TypeInformation and TypeObjects, as zidl generates
 /// them, into `participant`, which announces and serves them.
 pub fn register_type_metadata(
@@ -718,9 +608,14 @@ pub fn register_type_metadata(
     }
 }
 
-/// Register checked TypeSupport (validating complete ALIVE payloads and key-only
-/// lifecycle payloads before protocol/history admission) for `T` on `participant`.
-pub fn register_type_support_checked<T: TopicType>(
+/// Register TypeSupport for `T` on `participant` under `type_name`, before any
+/// topic of the type exists. The reader decodes each received sample, or a
+/// lifecycle sample's key, through `T::process_sample_from_cdr` before
+/// admitting it; one that can't be constructed is discarded and counted in
+/// SAMPLE_LOST. The registration also installs key projection and CFT field
+/// extraction. A second registration of the type on the participant fails
+/// unless it is identical.
+pub fn register_type_support<T: TopicType>(
     participant: &impl DDS::DomainParticipantHandle,
     type_name: &str,
 ) -> DDS::ReturnCode_t {

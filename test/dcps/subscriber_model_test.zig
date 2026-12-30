@@ -163,7 +163,7 @@ const Harness = struct {
     fn prepareReaderQos(_: *anyopaque, _: DDS.InstanceHandle_t, _: *const DDS.DataReaderQos) anyerror!void {}
     fn announceReader(_: *anyopaque, _: DDS.InstanceHandle_t) void {}
     fn registerTimerNotify(_: *anyopaque, _: DDS.InstanceHandle_t, _: *anyopaque, _: *const fn (*anyopaque, i64) void, _: *const fn (*anyopaque) ?i64, _: *const fn (*anyopaque) bool, _: *const fn (*anyopaque) void) void {}
-    fn registerGetFieldRefresh(_: *anyopaque, _: DDS.InstanceHandle_t, _: []const u8, _: *anyopaque, _: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter, zzdds.rtps.history.KeyHashers) void) void {
+    fn registerGetFieldRefresh(_: *anyopaque, _: DDS.InstanceHandle_t, _: []const u8, _: *anyopaque, _: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter) void) void {
         // unchanged: no field lookups exercised by these tests
     }
     fn registerWlpAliveNotify(_: *anyopaque, _: DDS.InstanceHandle_t, _: *anyopaque, _: *const fn (*anyopaque, zzdds.protocol.GuidPrefix, u8) void) void {}
@@ -564,14 +564,14 @@ test "create_datareader: a writer matched while the reader is being created join
 
 var type_refreshed = false;
 var refreshed_before_match: ?bool = null;
-var key_hash_ctx: u8 = 0;
+var field_ctx: u8 = 0;
 
-fn keyHashOfTest(_: *anyopaque, _: []const u8) [16]u8 {
-    return @splat(0x5A);
+fn noField(_: *anyopaque, _: []const u8, _: []const u8, _: []u8) ?filter_mod.FilterValue {
+    return null;
 }
 
-fn refreshTypeCallbacks(_: *anyopaque, _: DDS.InstanceHandle_t, _: []const u8, notify_ctx: *anyopaque, refresh: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter, zzdds.rtps.history.KeyHashers) void) void {
-    refresh(notify_ctx, null, .{ .ctx = &key_hash_ctx, .alive = keyHashOfTest, .key_only = keyHashOfTest });
+fn refreshTypeCallbacks(_: *anyopaque, _: DDS.InstanceHandle_t, _: []const u8, notify_ctx: *anyopaque, refresh: *const fn (*anyopaque, ?filter_mod.CdrFieldGetter) void) void {
+    refresh(notify_ctx, .{ .ctx = &field_ctx, .func = noField });
     type_refreshed = true;
 }
 
@@ -579,10 +579,10 @@ fn noteMatchRegistration(_: *anyopaque, _: DDS.InstanceHandle_t, _: *anyopaque, 
     refreshed_before_match = type_refreshed;
 }
 
-test "create_datareader: the reader has its key-hash functions before it can match" {
+test "create_datareader: the reader has its field getter before it can match" {
     // A writer matched as soon as the reader registers for matches can
-    // replay a sample reassembled without PID_KEY_HASH, which the reader
-    // hashes with them: they are installed first.
+    // replay held samples, which a filter evaluates with the getter: it is
+    // installed first.
     const alloc = testing.allocator;
     var h = try Harness.init(alloc, .{});
     defer h.deinit();
@@ -597,5 +597,5 @@ test "create_datareader: the reader has its key-hash functions before it can mat
     try testing.expectEqual(@as(?bool, true), refreshed_before_match);
     r.mu.lock();
     defer r.mu.unlock();
-    try testing.expect(r.key_hashers.alive != null);
+    try testing.expect(r.get_field_fn != null);
 }

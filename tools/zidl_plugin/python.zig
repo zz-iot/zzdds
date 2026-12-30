@@ -109,12 +109,12 @@ fn emitFields(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Str
     }
 }
 
-/// `register` and `register_checked`. zidl's Python codec gives the data
+/// `register`. zidl's Python codec gives the data
 /// type `_xtypes.TYPE_INFORMATION`/`_xtypes.TYPE_OBJECTS` bytes exactly when the request sets
 /// `has_type_metadata`; then a successful registration also registers them.
 fn registerMethods(alloc: std.mem.Allocator, has_type_metadata: bool) ![]const u8 {
     var out: Buffer = .empty;
-    for ([_][]const u8{ "register", "register_checked" }, [_][]const u8{ "register_type_support", "register_type_support_checked" }) |method, runtime_fn| {
+    for ([_][]const u8{"register"}, [_][]const u8{"register_type_support"}) |method, runtime_fn| {
         try out.print(alloc,
             \\    @classmethod
             \\    def {s}(cls, participant: Any, type_name: str | None = None) -> int:
@@ -155,8 +155,6 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\    TYPE_NAME: ClassVar[str] = "{s}"
         \\    DATA_TYPE: ClassVar[type] = {s}
         \\    HAS_KEY = DATA_TYPE.HAS_KEY
-        \\    compute_key_hash_from_cdr = DATA_TYPE.compute_key_hash_from_cdr
-        \\    compute_key_hash_from_cdr_key_only = DATA_TYPE.compute_key_hash_from_cdr_key_only
         \\    project_key_from_cdr = DATA_TYPE.project_key_from_cdr
         \\    process_sample_from_cdr = DATA_TYPE.process_sample_from_cdr
         \\
@@ -612,7 +610,7 @@ test "Python companions resolve split modules, scoped types, inherited filters a
     try std.testing.expectEqual(1, files.items.len);
     try std.testing.expectEqualStrings("demo_zzdds.py", files.items[0].path);
     const src = files.items[0].content;
-    for ([_][]const u8{ "\"_demo_impl\"", "class P_class_ChildTypeSupport:", "_core.class_.P_ChildDataWriter = P_class_ChildDataWriter", "class P_class_ChildDataReader:", "field_name == \"from\"", "from_cdr(payload).from_", "else int(value)", "else float(value)", "else str(value)", "from_cdr(payload).big", "from_cdr(payload).label", "register_type_support_checked(", "loan.return_loan_failed(" }) |needle|
+    for ([_][]const u8{ "\"_demo_impl\"", "class P_class_ChildTypeSupport:", "_core.class_.P_ChildDataWriter = P_class_ChildDataWriter", "class P_class_ChildDataReader:", "field_name == \"from\"", "from_cdr(payload).from_", "else int(value)", "else float(value)", "else str(value)", "from_cdr(payload).big", "from_cdr(payload).label", "_zzdds_rt.register_type_support(", "loan.return_loan_failed(" }) |needle|
         try std.testing.expect(std.mem.indexOf(u8, src, needle) != null);
     for ([_][]const u8{ "Hidden", "Remote", "Query", "field_name == \"array\"", "field_name == \"blob\"" }) |needle|
         try std.testing.expect(std.mem.indexOf(u8, src, needle) == null);
@@ -641,7 +639,7 @@ test "Python register also registers type metadata when the request has it" {
     var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
     try generate(alloc, &parsed.request, &files);
     const src = files.items[0].content;
-    inline for (.{ "register", "register_checked" }, .{ "register_type_support", "register_type_support_checked" }) |method, runtime_fn| {
+    inline for (.{"register"}, .{"register_type_support"}) |method, runtime_fn| {
         try std.testing.expect(std.mem.indexOf(u8, src,
             \\    @classmethod
             \\    def
@@ -660,6 +658,7 @@ test "Python register also registers type metadata when the request has it" {
         ) != null);
     }
     // Plain omits has_type_metadata: one call per Described method only.
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, src, "register_type_metadata("));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "register_type_metadata("));
+    try std.testing.expect(std.mem.indexOf(u8, src, "register_checked") == null);
     try std.testing.expect(std.mem.indexOf(u8, src, "\n\n\nclass DescribedDataWriter:") != null);
 }

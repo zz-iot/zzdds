@@ -22,7 +22,7 @@ const TakenSample = zzdds.dcps.TakenSample;
 
 const testing = std.testing;
 
-const PAYLOAD: [5]u8 = .{ 0x00, 0x01, 0x00, 0x00, 0x42 };
+const PAYLOAD: [8]u8 = .{ 0x00, 0x01, 0x00, 0x03, 0x42, 0x00, 0x00, 0x00 };
 const NIL_KEY: [16]u8 = std.mem.zeroes([16]u8);
 const NIL_IH: history_mod.InstanceHandle = history_mod.INSTANCE_HANDLE_NIL;
 
@@ -49,6 +49,12 @@ const Fixture = struct {
     topic_r: DDS.Topic,
 
     fn init(alloc: std.mem.Allocator) !Fixture {
+        return initWith(alloc, null);
+    }
+
+    /// Registers `ts`, if given, on the reader's participant before its
+    /// topic exists.
+    fn initWith(alloc: std.mem.Allocator, ts: ?zzdds.dcps.TypeSupport) !Fixture {
         const mr = try alloc.create(ManualRuntime);
         errdefer alloc.destroy(mr);
         mr.init();
@@ -90,6 +96,7 @@ const Fixture = struct {
         const dpf_r = factory_r.toDDSFactory();
         const dp_r = dpf_r.create_participant(test_domain.get(), .{}, null, 0);
         const sub_r = dp_r.create_subscriber(.{}, null, 0);
+        if (ts) |support| if (!zzdds.registerTypeSupport(dp_r, "RTType", support)) return error.RegistrationFailed;
         const topic_r = dp_r.create_topic("RTTopic", "RTType", .{}, null, 0);
 
         return .{
@@ -511,10 +518,10 @@ fn writeTagged(dw: *DataWriterImpl, key: [16]u8, tag: u8) !void {
 const TagField = struct {
     fn get(_: *anyopaque, payload: []const u8, field: []const u8, _: []u8) ?zzdds.dcps.filter.FilterValue {
         if (!std.mem.eql(u8, field, "tag")) return null;
-        return .{ .int = payload[payload.len - 1] };
+        return .{ .int = payload[4] };
     }
-    fn computeKeyHash(_: *anyopaque, _: []const u8) [16]u8 {
-        return std.mem.zeroes([16]u8); // unused: these tests pass key hashes explicitly to writeRaw.
+    fn accept(_: *anyopaque, _: []const u8, _: bool) anyerror![16]u8 {
+        return std.mem.zeroes([16]u8);
     }
 };
 
@@ -558,13 +565,8 @@ test "takeWithReadConditionRaw: plain ReadCondition applies its own state masks"
 
 test "takeWithReadConditionRaw: QueryCondition (owner_qc) applies its query filter" {
     const alloc = testing.allocator;
-    var fx = try Fixture.init(alloc);
+    var fx = try Fixture.initWith(alloc, .{ .ctx = undefined, .process = TagField.accept, .get_field = TagField.get });
     defer fx.deinit();
-    try testing.expect(zzdds.registerTypeSupport(fx.dp_r, "RTType", .{
-        .ctx = undefined,
-        .compute_key_hash = TagField.computeKeyHash,
-        .get_field = TagField.get,
-    }));
     var dr_qos = DDS.DataReaderQos{};
     dr_qos.history.kind = .KEEP_ALL_HISTORY_QOS;
     const pair = fx.makeWriterReader(.{}, dr_qos);
@@ -584,12 +586,12 @@ test "takeWithReadConditionRaw: QueryCondition (owner_qc) applies its query filt
     defer freeOwned(alloc, &out);
     try zzdds.takeWithReadConditionRaw(dr, rc, &out, -1, alloc);
     try testing.expectEqual(@as(usize, 1), out.items.len);
-    try testing.expectEqual(@as(u8, 2), out.items[0].data[out.items[0].data.len - 1]);
+    try testing.expectEqual(@as(u8, 2), out.items[0].data[4]);
 
     // The non-matching sample (tag=1) is still in queue.
     const remaining = pair.dr.takeRaw() orelse return error.NoSample;
     defer alloc.free(remaining.data);
-    try testing.expectEqual(@as(u8, 1), remaining.data[remaining.data.len - 1]);
+    try testing.expectEqual(@as(u8, 1), remaining.data[4]);
 }
 
 test "readWithReadConditionRaw: non-destructive, matching sample remains for a later take" {
@@ -688,13 +690,8 @@ test "readNextInstanceWithReadConditionRaw: non-destructive, sample remains for 
 // ContentFilteredTopic.
 test "takeWithQueryConditionRaw: only samples matching the QueryCondition's expression are returned" {
     const alloc = testing.allocator;
-    var fx = try Fixture.init(alloc);
+    var fx = try Fixture.initWith(alloc, .{ .ctx = undefined, .process = TagField.accept, .get_field = TagField.get });
     defer fx.deinit();
-    try testing.expect(zzdds.registerTypeSupport(fx.dp_r, "RTType", .{
-        .ctx = undefined,
-        .compute_key_hash = TagField.computeKeyHash,
-        .get_field = TagField.get,
-    }));
     // KEEP_ALL on both sides: the writes share one key.
     var dw_qos = DDS.DataWriterQos{};
     dw_qos.history.kind = .KEEP_ALL_HISTORY_QOS;
@@ -726,7 +723,7 @@ test "takeWithQueryConditionRaw: only samples matching the QueryCondition's expr
     defer freeOwned(alloc, &filtered);
     try zzdds.takeWithQueryConditionRaw(dr, qc, &filtered, -1, alloc);
     try testing.expectEqual(@as(usize, 1), filtered.items.len);
-    try testing.expectEqual(@as(u8, 5), filtered.items[0].data[filtered.items[0].data.len - 1]);
+    try testing.expectEqual(@as(u8, 5), filtered.items[0].data[4]);
 }
 
 test "ordered access: a KEEP_LAST replacement of a sample in the ordered batch stays out of it" {

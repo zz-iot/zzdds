@@ -196,11 +196,11 @@ test "registered providers survive removal, validate writes and preserve keyed i
     try testing.expectEqualSlices(u8, &sample, first.data);
     const impl: *zzdds.dcps.DataReaderImpl = @ptrCast(@alignCast(reader.ptr));
     try testing.expect(impl.takeRaw() == null);
-    // Old registration cannot be overwritten through the legacy/native API.
+    // A pinned registration cannot be overwritten through the native API.
     const Cleanup = struct {
         participant: *Participant,
         calls: usize = 0,
-        fn hash(_: *anyopaque, _: []const u8) [16]u8 {
+        fn accept(_: *anyopaque, _: []const u8, _: bool) anyerror![16]u8 {
             return @splat(0);
         }
         fn cleanup(ctx: *anyopaque) void {
@@ -211,7 +211,7 @@ test "registered providers survive removal, validate writes and preserve keyed i
         }
     };
     var cleanup = Cleanup{ .participant = pub_side.impl() };
-    try testing.expect(!pub_side.impl().registerTypeSupport(type_name, .{ .ctx = &cleanup, .compute_key_hash = Cleanup.hash, .deinit = Cleanup.cleanup }));
+    try testing.expect(!pub_side.impl().registerTypeSupport(type_name, .{ .ctx = &cleanup, .process = Cleanup.accept, .deinit = Cleanup.cleanup }));
     try testing.expectEqual(@as(usize, 1), cleanup.calls);
 }
 

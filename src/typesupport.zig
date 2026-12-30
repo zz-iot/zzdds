@@ -29,12 +29,6 @@ const Adapter = struct {
         if (kind == .alive) try self.selection.validate(data);
         return self.selection.keyHash(data, kind != .alive);
     }
-    // This compatibility placeholder never interprets provider failure as a hash:
-    // the checked complete-sample hook below supplies the actual hash before any
-    // protocol accounting or history admission, including fragmented/prematch data.
-    fn unusedHash(_: *anyopaque, _: []const u8) [16]u8 {
-        return @splat(0);
-    }
     fn destroy(ctx: *anyopaque) void {
         const self: *Adapter = @ptrCast(@alignCast(ctx));
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
@@ -56,7 +50,6 @@ pub fn register(participant: DDS.DomainParticipant, selection: Selection) !Regis
     const d = selection.descriptor();
     const installed = try impl.installPinnedTypeSupport(selection.name(), .{
         .ctx = adapter,
-        .compute_key_hash = Adapter.unusedHash,
         .has_key = d.keyed != 0,
         .deinit = Adapter.destroy,
         .sample_processor = .{ .ctx = adapter, .process = Adapter.process, .retain = Adapter.retain, .release = Adapter.destroy },

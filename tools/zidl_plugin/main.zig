@@ -156,7 +156,7 @@ test "field mask capability and declaration order in generated filter callbacks"
             const selected = i == 2;
             try std.testing.expect(std.mem.indexOf(u8, response, "MsgTypeSupport") != null);
             if (std.mem.eql(u8, lang, "c") or std.mem.eql(u8, lang, "cpp")) {
-                try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "zzdds_register_type_support_batch") != null);
+                try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "zzdds_register_type_support_checked_batch") != null);
                 try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "Msg_get_fields_from_cdr") != null);
                 try std.testing.expectEqual(selected, std.mem.indexOf(u8, response, "_want &= UINT64_C(0x6)") != null);
                 try std.testing.expectEqual(@as(usize, @intFromBool(selected)), std.mem.count(u8, response, "Msg_deserialize_selected(&_reader, _want, &_v)"));

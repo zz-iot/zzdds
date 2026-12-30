@@ -399,14 +399,6 @@ fn emitSource(
             try std.fmt.allocPrint(alloc, "{s}_compute_key_hash", .{c_name})
         else
             try std.fmt.allocPrint(alloc, "{s}_zzdds_compute_key_hash", .{c_name});
-        const kh_cdr_fn = if (s.has_key)
-            try std.fmt.allocPrint(alloc, "{s}_compute_key_hash_from_cdr", .{c_name})
-        else
-            try std.fmt.allocPrint(alloc, "{s}_zzdds_compute_key_hash_from_cdr", .{c_name});
-        const kh_ko_fn = if (s.has_key)
-            try std.fmt.allocPrint(alloc, "{s}_compute_key_hash_from_cdr_key_only", .{c_name})
-        else
-            try std.fmt.allocPrint(alloc, "{s}_zzdds_compute_key_hash_from_cdr_key_only", .{c_name});
         // zidl's C codec declares `<name>_type_information`/`_type_objects` as
         // sized arrays exactly when the request sets `has_type_metadata`.
         const metadata_call = if (s.has_type_metadata)
@@ -461,18 +453,6 @@ fn emitSource(
             try out.appendSlice(alloc, try std.fmt.allocPrint(alloc,
                 \\static int {[c]s}_zzdds_compute_key_hash(const {[c]s} *_v, uint8_t _hash[16]) {{
                 \\    (void)_v;
-                \\    memset(_hash, 0, 16);
-                \\    return ZIDL_CDR_OK;
-                \\}}
-                \\
-                \\static int {[c]s}_zzdds_compute_key_hash_from_cdr(const uint8_t *_p, size_t _l, uint8_t _hash[16]) {{
-                \\    (void)_p; (void)_l;
-                \\    memset(_hash, 0, 16);
-                \\    return ZIDL_CDR_OK;
-                \\}}
-                \\
-                \\static int {[c]s}_zzdds_compute_key_hash_from_cdr_key_only(const uint8_t *_p, size_t _l, uint8_t _hash[16]) {{
-                \\    (void)_p; (void)_l;
                 \\    memset(_hash, 0, 16);
                 \\    return ZIDL_CDR_OK;
                 \\}}
@@ -596,7 +576,7 @@ fn emitSource(
             \\
             \\int {[c]s}TypeSupport_register(DDS_DomainParticipant participant, const char *type_name) {{
             \\    const char *_name = type_name ? type_name : "{[qn]s}";
-            \\    int _rc = zzdds_register_type_support{[suffix]s}(participant, _name, {[khc]s}, {[khko]s}, {[c]s}_get_field_from_cdr{[extra]s});
+            \\    int _rc = zzdds_register_type_support_checked{[suffix]s}(participant, _name, {[c]s}_process_sample_from_cdr, {[hk]d}, {[c]s}_get_field_from_cdr{[extra]s});
             \\    if (_rc == 0) (void)zzdds_set_key_projection(participant, _name, {[c]s}_project_key_from_cdr, NULL, NULL);
             \\{[md]s}    return _rc;
             \\}}
@@ -610,8 +590,7 @@ fn emitSource(
             .qn = s.qualified_name,
             .suffix = if (allowed != 0) "_batch" else "",
             .extra = if (allowed != 0) try std.fmt.allocPrint(alloc, ", {s}_get_fields_from_cdr", .{c_name}) else "",
-            .khc = kh_cdr_fn,
-            .khko = kh_ko_fn,
+            .hk = @intFromBool(s.has_key),
             .md = metadata_call,
         }));
 

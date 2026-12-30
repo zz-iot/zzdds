@@ -3,7 +3,7 @@
 python/spike probe 5 -- two follow-up confirmations flagged, but not built,
 when the review-readiness question came up: does WaitSet itself (not just
 the conditions attached to it) have the same premature-GC hazard as
-GuardCondition, and does zzdds_register_type_support_ctx's ctx_deinit hook
+GuardCondition, and does zzdds_register_type_support_checked_ctx's ctx_deinit hook
 behave the same way release_listener_data does (acquire is trivial/binding-
 controlled, ctx must survive until the hook fires)?
 
@@ -19,10 +19,12 @@ controlled, ctx must survive until the hook fires)?
 --typesupport-ctx   Registers a type with a ctx pointing at a Python object
                     with no other live reference, forces GC+heap-churn
                     pressure between registrations (mirroring probe 3's
-                    amplification technique), then registers a SECOND
-                    TypeSupport under the same type_name -- which should
-                    supersede the first and fire the first's ctx_deinit
-                    exactly once, with ctx still intact.
+                    amplification technique), then tries a SECOND, different
+                    TypeSupport under the same type_name -- refused, as
+                    registrations are immutable, leaving its ctx with the
+                    caller -- and registers it under another name. Each
+                    installed ctx_deinit fires exactly once, at participant
+                    teardown, with its ctx still intact.
 
 See ../README.md for the full probe list and findings.
 """
@@ -70,13 +72,13 @@ def load_and_declare():
     zzdds.DDS_DomainParticipantFactory_create_participant.restype = c_void_p
     zzdds.DDS_DomainParticipantFactory_create_participant.argtypes = [c_void_p, ctypes.c_uint32, c_void_p, c_void_p, ctypes.c_uint32]
 
-    KEY_HASH_CTX_FN = ctypes.CFUNCTYPE(ctypes.c_int, c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint8))
+    PROCESS_CTX_FN = ctypes.CFUNCTYPE(ctypes.c_int, c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_int, ctypes.POINTER(ctypes.c_uint8))
     CTX_DEINIT_FN = ctypes.CFUNCTYPE(None, c_void_p)
-    zzdds.zzdds_register_type_support_ctx.restype = ctypes.c_int
-    # (participant, type_name, compute_key_hash, compute_key_hash_key_only, get_field, ctx, ctx_deinit)
-    zzdds.zzdds_register_type_support_ctx.argtypes = [c_void_p, ctypes.c_char_p, KEY_HASH_CTX_FN, c_void_p, c_void_p, c_void_p, CTX_DEINIT_FN]
+    zzdds.zzdds_register_type_support_checked_ctx.restype = ctypes.c_int
+    # (participant, type_name, process_sample, has_key, get_field, ctx, ctx_deinit)
+    zzdds.zzdds_register_type_support_checked_ctx.argtypes = [c_void_p, ctypes.c_char_p, PROCESS_CTX_FN, ctypes.c_int, c_void_p, c_void_p, CTX_DEINIT_FN]
 
-    return zzdds, DDS_Duration_t, DDS_ConditionSeq, CTX_DEINIT_FN, KEY_HASH_CTX_FN
+    return zzdds, DDS_Duration_t, DDS_ConditionSeq, CTX_DEINIT_FN, PROCESS_CTX_FN
 
 
 class WaitSetWrapper:
@@ -149,8 +151,12 @@ def run_waitset():
 
 
 def run_typesupport_ctx():
-    zzdds, _, _, CTX_DEINIT_FN, KEY_HASH_CTX_FN = load_and_declare()
-    null_key_hash_fn = ctypes.cast(0, KEY_HASH_CTX_FN)
+    zzdds, _, _, CTX_DEINIT_FN, PROCESS_CTX_FN = load_and_declare()
+
+    # A keyless type whose samples need only their encapsulation header.
+    @PROCESS_CTX_FN
+    def accept(_ctx, _payload, length, _key_only, _hash):
+        return 0 if length >= 4 else -1
 
     factory = zzdds.zzdds_DomainParticipantFactory_create()
     if not factory:
@@ -182,37 +188,37 @@ def run_typesupport_ctx():
         state["deinit_b_fired"] = True
         print("[ctx_deinit B] fired", flush=True)
 
-    rc = zzdds.zzdds_register_type_support_ctx(dp, b"SpikeCtxType", null_key_hash_fn, None, None, ctx_a, deinit_a)
+    rc = zzdds.zzdds_register_type_support_checked_ctx(dp, b"SpikeCtxType", accept, 0, None, ctx_a, deinit_a)
     if rc != DDS_RETCODE_OK:
-        sys.exit(f"FAIL: first register_type_support_ctx rc={rc}")
+        sys.exit(f"FAIL: first register_type_support_checked_ctx rc={rc}")
     print("[main] registered TypeSupport A", flush=True)
 
-    if state["deinit_a_fired"]:
-        sys.exit("FAIL: deinit_a fired before being superseded -- fired too early")
-
     # Heap churn + GC pressure between registrations, same amplification
-    # idea as probe 3, before the SECOND registration (which should
-    # supersede the first and fire deinit_a) happens.
+    # idea as probe 3, before the SECOND registration.
     junk = [bytearray(64) for _ in range(50000)]
     del junk
     gc.collect()
 
     holder_b = Holder(magic=MAGIC_B)
     ctx_b = ctypes.cast(ctypes.pointer(holder_b), c_void_p)
-    rc = zzdds.zzdds_register_type_support_ctx(dp, b"SpikeCtxType", null_key_hash_fn, None, None, ctx_b, deinit_b)
-    if rc != DDS_RETCODE_OK:
-        sys.exit(f"FAIL: second register_type_support_ctx rc={rc}")
-    print("[main] registered TypeSupport B (same type_name -- should supersede A)", flush=True)
+    rc = zzdds.zzdds_register_type_support_checked_ctx(dp, b"SpikeCtxType", accept, 0, None, ctx_b, deinit_b)
+    if rc == DDS_RETCODE_OK:
+        sys.exit("FAIL: a different registration under the same type_name was accepted")
+    print("[main] TypeSupport B refused under A's type_name, as registrations are immutable", flush=True)
+    if state["deinit_a_fired"] or state["deinit_b_fired"]:
+        sys.exit("FAIL: a ctx_deinit fired before teardown -- a refused registration keeps its ctx")
 
-    if not state["deinit_a_fired"]:
-        sys.exit("FAIL: deinit_a never fired when superseded by a second registration for the same type_name")
-    if state["deinit_a_magic_ok"] is not True:
-        sys.exit("FAIL: deinit_a's ctx was corrupted/stale by the time it fired")
-    if state["deinit_b_fired"]:
-        sys.exit("FAIL: deinit_b fired too early -- only deinit_a should have fired so far")
+    rc = zzdds.zzdds_register_type_support_checked_ctx(dp, b"SpikeCtxTypeB", accept, 0, None, ctx_b, deinit_b)
+    if rc != DDS_RETCODE_OK:
+        sys.exit(f"FAIL: register_type_support_checked_ctx under another name rc={rc}")
+    print("[main] registered TypeSupport B under its own type_name", flush=True)
 
     zzdds.zzdds_DomainParticipantFactory_release(factory)
 
+    if not state["deinit_a_fired"]:
+        sys.exit("FAIL: deinit_a never fired on participant teardown")
+    if state["deinit_a_magic_ok"] is not True:
+        sys.exit("FAIL: deinit_a's ctx was corrupted/stale by the time it fired")
     if not state["deinit_b_fired"]:
         sys.exit("FAIL: deinit_b never fired on participant teardown")
 
