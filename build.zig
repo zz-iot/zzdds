@@ -397,6 +397,8 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const builtin_types = b.option(bool, "builtin-types", "Include the DDS-XTypes built-in types DDS::String, DDS::KeyedString, DDS::Bytes and DDS::KeyedBytes, registered with every participant when it is enabled (default: true)") orelse true;
+
     // ── Code generation: idl/builtin_types.idl → the built-in types ──────────
     //
     // DDS::String, KeyedString, Bytes and KeyedBytes (DDS-XTypes 1.3 §7.6.5),
@@ -409,6 +411,17 @@ pub fn build(b: *std.Build) void {
     gen_builtin.addArg("-o");
     const gen_builtin_dir = gen_builtin.addOutputDirectoryArg("zzdds-builtin-types");
     gen_builtin.addFileArg(b.path("idl/builtin_types.idl"));
+    // Their C++ binding: headers installed to include/, sources to src/ for
+    // the application to compile, as dcps_impl.cpp is.
+    const gen_builtin_cpp_dir: ?std.Build.LazyPath = if (builtin_types and cpp_binding) blk: {
+        const gen = b.addRunArtifact(zidl_exe);
+        gen.addArgs(&.{ "-b", "cpp", "--plugin", "zzdds", "--plugin-path" });
+        gen.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+        gen.addArg("-o");
+        const dir = gen.addOutputDirectoryArg("zzdds-builtin-types-cpp");
+        gen.addFileArg(b.path("idl/builtin_types.idl"));
+        break :blk dir;
+    } else null;
 
     // ── Code generation: idl/zzdds.idl → generated/zzdds.zig ─────────────────
     //
@@ -563,7 +576,6 @@ pub fn build(b: *std.Build) void {
     const xtypes = b.option(bool, "xtypes", "Include partial DDS-XTypes support: DataRepresentationQosPolicy, PID_TYPE_INFORMATION and PID_TYPE_CONSISTENCY in SEDP, matching on types, and the TypeLookup service unless -Dtype-lookup=false (default: true)") orelse true;
     const type_lookup = b.option(bool, "type-lookup", "Include the DDS-XTypes TypeLookup service, server and client, and matching on types it fetches; each participant's config can still turn it off. Requires -Dxtypes (default: the -Dxtypes setting)") orelse xtypes;
     if (type_lookup and !xtypes) @panic("-Dtype-lookup needs -Dxtypes");
-    const builtin_types = b.option(bool, "builtin-types", "Include the DDS-XTypes built-in types DDS::String, DDS::KeyedString, DDS::Bytes and DDS::KeyedBytes, registered with every participant when it is enabled (default: true)") orelse true;
     const content_subscription_profile = b.option(bool, "content-subscription-profile", "Enable Content-Subscription profile parser/evaluator for ContentFilteredTopic and QueryCondition; MultiTopic not implemented (DDS v1.4 Annex A, default: true)") orelse true;
 
     // `build_options_lib` is `build_options` for libzzdds itself, which alone
@@ -1349,6 +1361,19 @@ pub fn build(b: *std.Build) void {
             const cpp_view_smoke = b.addExecutable(.{ .name = "zzdds_cpp_view_smoke", .root_module = cpp_view_smoke_mod });
             binding_smoke_step.dependOn(&addTestRun(b, cpp_view_smoke, &dcps_test_domain).step);
 
+            // The built-in types, from the sources the C++ binding installs.
+            if (gen_builtin_cpp_dir) |dir| {
+                const m = b.createModule(.{ .target = target, .optimize = .Debug, .link_libc = true, .link_libcpp = true });
+                for ([_]std.Build.LazyPath{ b.path("test/bindings/smoke/cpp_builtin_types.cpp"), dir.path(b, "builtin_types_cdr.cpp"), dir.path(b, "builtin_types_zzdds.cpp"), alloc_smoke_dcps_impl_cpp, alloc_smoke_zzdds_impl_cpp }) |file| {
+                    m.addCSourceFile(.{ .file = file, .flags = &.{ "-std=c++17", "-Wall" } });
+                }
+                m.sanitize_thread = sanitize_thread;
+                for ([_]std.Build.LazyPath{ dir, alloc_smoke_merged.getDirectory(), zidl_dep.path("packages/zidl-cdr/include"), b.path("include") }) |inc| m.addIncludePath(inc);
+                m.linkLibrary(zzdds_lib);
+                const exe = b.addExecutable(.{ .name = "zzdds_cpp_builtin_types", .root_module = m });
+                binding_smoke_step.dependOn(&addTestRun(b, exe, &dcps_test_domain).step);
+            }
+
             // The tests below build the generated bindings and zzdds_cpp.hpp
             // twice: as usual, and with -fno-rtti -fno-exceptions, which they
             // must also compile and work under. A variant's runs follow the
@@ -1549,6 +1574,9 @@ pub fn build(b: *std.Build) void {
             \\set(ZZDDS_ZIDL_PLUGIN_EXECUTABLE "${{_ZZDDS_PREFIX}}/bin/{s}")
             \\set(ZZDDS_DCPS_IMPL_CPP   "${{_ZZDDS_PREFIX}}/src/dcps_impl.cpp")
             \\set(ZZDDS_ZZDDS_IMPL_CPP  "${{_ZZDDS_PREFIX}}/src/zzdds_impl.cpp")
+            \\# The C++ built-in types (DDS::KeyedStringDataWriter and the rest), when
+            \\# zzdds was built with them and the C++ binding.
+            \\set(ZZDDS_BUILTIN_TYPES_CPP "${{_ZZDDS_PREFIX}}/src/builtin_types_cdr.cpp" "${{_ZZDDS_PREFIX}}/src/builtin_types_zzdds.cpp")
             \\set(ZZDDS_VERSION         "{s}")
             \\set(ZZDDS_FOUND           TRUE)
             \\
@@ -1671,6 +1699,15 @@ pub fn build(b: *std.Build) void {
             "zzdds_impl.cpp",
         );
         b.getInstallStep().dependOn(&install_zzdds_impl_cpp.step);
+
+        if (gen_builtin_cpp_dir) |dir| {
+            for ([_][]const u8{ "builtin_types.hpp", "builtin_types_zzdds.hpp" }) |h| {
+                b.getInstallStep().dependOn(&b.addInstallFileWithDir(dir.path(b, h), .header, h).step);
+            }
+            for ([_][]const u8{ "builtin_types_cdr.cpp", "builtin_types_zzdds.cpp" }) |c| {
+                b.getInstallStep().dependOn(&b.addInstallFileWithDir(dir.path(b, c), .{ .custom = "src" }, c).step);
+            }
+        }
     }
 
     // ── Java language binding ─────────────────────────────────────────────────
