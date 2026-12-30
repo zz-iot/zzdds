@@ -1296,6 +1296,10 @@ pub const SpdpEndpoints = struct {
             if (turn.now_ns >= regular_due) {
                 // Regular fresh-SN announcement takes precedence so a long
                 // startup burst can never postpone lease/EMA refreshes.
+                // Once a full regular period has elapsed, the startup burst
+                // is complete so late-joiner unicast replies activate even
+                // when announcement_period_ms is very small (e.g. 1 ms).
+                self.startup_burst_remaining = 0;
                 break :blk false;
             }
             if (self.startup_burst_remaining > 0) {
@@ -2282,4 +2286,142 @@ test "SPDP incumbent replies immediately via unicast before SEDP; cold-start bur
     inc.processSpdpPayload(cold_guid.prefix, 1, cold_payload, .{ .bytes = .{ 0x00, 0x00 } });
 
     try std.testing.expectEqual(@as(usize, 0), mt_cold.queueLen());
+}
+
+test "SPDP regular announcement clears startup burst and enables immediate unicast reply" {
+    const alloc = std.testing.allocator;
+    const mock = @import("../transport/mock.zig");
+    const backend_mod = @import("../runtime/backend.zig");
+    const net = try mock.MockNetwork.init(alloc);
+    defer net.deinit();
+
+    const loc_inc = Locator.udp4(.{ 127, 0, 0, 1 }, 7420);
+    const loc_cold = Locator.udp4(.{ 127, 0, 0, 1 }, 7422);
+    const loc_late = Locator.udp4(.{ 127, 0, 0, 1 }, 7424);
+    const mt_inc = try mock.MockTransport.init(alloc, net, &.{loc_inc});
+    defer mt_inc.deinit();
+    const mt_cold = try mock.MockTransport.init(alloc, net, &.{loc_cold});
+    defer mt_cold.deinit();
+    const mt_late = try mock.MockTransport.init(alloc, net, &.{loc_late});
+    defer mt_late.deinit();
+
+    var sb = backend_mod.ScriptedBackend.init(1_000);
+    var rt = runtime_mod.Runtime.init(sb.clock(), sb.backend(), .{ .mode = .manual });
+    defer {
+        rt.releaseOwner();
+        var turns: usize = 0;
+        while (rt.getState() != .backend_stopped and turns < 1000) : (turns += 1) {
+            _ = rt.drive(64, 0) catch break;
+        }
+        rt.deinit();
+    }
+    var ingress = runtime_mod.Context.init(&rt, 16);
+    var timers = runtime_mod.Context.init(&rt, 0);
+    var budget = QueuedReceive.budgetFor(&ingress);
+
+    // announcement_period_ms = 1 with default burst (count=2, period=100ms):
+    // every timer tick takes the regular-announcement branch.
+    const inc = try SpdpEndpoints.init(alloc, mt_inc.transport(), 0, 1);
+    defer inc.deinit();
+    inc.attachRuntime(&rt, &ingress, &budget, &timers);
+
+    const noop_wlp = struct {
+        fn f(_: *anyopaque, _: GuidPrefix, _: u8) void {}
+    }.f;
+    var dummy_ctx: u8 = 0;
+    const noop_cbs = Callbacks{
+        .ctx = &dummy_ctx,
+        .on_participant_discovered = struct {
+            fn f(_: *anyopaque, _: *const ParticipantData) void {}
+        }.f,
+        .on_participant_lost = struct {
+            fn f(_: *anyopaque, _: Guid) void {}
+        }.f,
+        .on_writer_discovered = struct {
+            fn f(_: *anyopaque, _: *const iface.WriterData) void {}
+        }.f,
+        .on_writer_lost = struct {
+            fn f(_: *anyopaque, _: Guid) void {}
+        }.f,
+        .on_reader_discovered = struct {
+            fn f(_: *anyopaque, _: *const iface.ReaderData) void {}
+        }.f,
+        .on_reader_lost = struct {
+            fn f(_: *anyopaque, _: Guid) void {}
+        }.f,
+        .on_wlp_alive = noop_wlp,
+    };
+
+    const inc_guid = Guid{ .prefix = .{ .bytes = .{ 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1 } }, .entity_id = EntityIds.participant };
+    const cold_guid = Guid{ .prefix = .{ .bytes = .{ 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 2 } }, .entity_id = EntityIds.participant };
+    const late_guid = Guid{ .prefix = .{ .bytes = .{ 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 3 } }, .entity_id = EntityIds.participant };
+
+    const inc_ann = ParticipantAnnouncement{
+        .guid = inc_guid,
+        .domain_id = 0,
+        .name = "",
+        .metatraffic_unicast_locators = &.{loc_inc},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{loc_inc},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+    };
+    try inc.start(&inc_ann, &noop_cbs);
+    defer {
+        inc.stop();
+        ingress.close();
+        timers.close();
+        while (true) {
+            const res = rt.drive(64, 0) catch break;
+            if (res.turns == 0) break;
+        }
+    }
+
+    // Before the first timer fires, startup_burst_remaining > 0 suppresses unicast reply.
+    const cold = try SpdpEndpoints.init(alloc, mt_cold.transport(), 0, 3_000);
+    defer cold.deinit();
+    const cold_ann = ParticipantAnnouncement{
+        .guid = cold_guid,
+        .domain_id = 0,
+        .name = "",
+        .metatraffic_unicast_locators = &.{loc_cold},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{loc_cold},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+    };
+    try cold.start(&cold_ann, &noop_cbs);
+    defer cold.stop();
+    const cold_payload = (try cold.copyLocalSample(alloc)).?;
+    defer alloc.free(cold_payload);
+    mt_cold.deliver();
+    inc.processSpdpPayload(cold_guid.prefix, 1, cold_payload, .{ .bytes = .{ 0x00, 0x00 } });
+    try std.testing.expectEqual(@as(usize, 0), mt_cold.queueLen());
+
+    // Advance virtual time past 1 ms so the regular-announcement timer fires.
+    _ = try rt.drive(64, 2 * std.time.ns_per_ms);
+
+    // Now startup_burst_remaining must be 0 and a late joiner gets an immediate unicast reply.
+    const late = try SpdpEndpoints.init(alloc, mt_late.transport(), 0, 3_000);
+    defer late.deinit();
+    const late_ann = ParticipantAnnouncement{
+        .guid = late_guid,
+        .domain_id = 0,
+        .name = "",
+        .metatraffic_unicast_locators = &.{loc_late},
+        .metatraffic_multicast_locators = &.{},
+        .default_unicast_locators = &.{loc_late},
+        .default_multicast_locators = &.{},
+        .lease_duration_ms = 10_000,
+        .builtin_endpoint_set = 0,
+    };
+    try late.start(&late_ann, &noop_cbs);
+    defer late.stop();
+    const late_payload = (try late.copyLocalSample(alloc)).?;
+    defer alloc.free(late_payload);
+    mt_late.deliver();
+    inc.processSpdpPayload(late_guid.prefix, 1, late_payload, .{ .bytes = .{ 0x00, 0x00 } });
+    try std.testing.expectEqual(@as(usize, 1), mt_late.queueLen());
 }
