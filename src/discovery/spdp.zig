@@ -2176,6 +2176,26 @@ test "SPDP startup burst schedules jittered intervals, resends same SN, and disa
     try std.testing.expectEqual(t0 + 3_000 * std.time.ns_per_ms, due);
 }
 
+fn testNoopCallbacks(ctx: *anyopaque) Callbacks {
+    const Noop = struct {
+        fn part(_: *anyopaque, _: *const ParticipantData) void {}
+        fn lost(_: *anyopaque, _: Guid) void {}
+        fn writer(_: *anyopaque, _: *const iface.WriterData) void {}
+        fn reader(_: *anyopaque, _: *const iface.ReaderData) void {}
+        fn wlp(_: *anyopaque, _: GuidPrefix, _: u8) void {}
+    };
+    return .{
+        .ctx = ctx,
+        .on_participant_discovered = Noop.part,
+        .on_participant_lost = Noop.lost,
+        .on_writer_discovered = Noop.writer,
+        .on_writer_lost = Noop.lost,
+        .on_reader_discovered = Noop.reader,
+        .on_reader_lost = Noop.lost,
+        .on_wlp_alive = Noop.wlp,
+    };
+}
+
 test "SPDP incumbent replies immediately via unicast before SEDP; cold-start burst suppresses reply" {
     const alloc = std.testing.allocator;
     const mock = @import("../transport/mock.zig");
@@ -2197,7 +2217,6 @@ test "SPDP incumbent replies immediately via unicast before SEDP; cold-start bur
     const Ctx = struct {
         reply_queued_before_sedp: bool = false,
         sedp_called: bool = false,
-        joiner_discovered: bool = false,
         mt_join: *mock.MockTransport = undefined,
 
         fn onIncSedp(ctx: *anyopaque, _: *const ParticipantData) void {
@@ -2205,12 +2224,7 @@ test "SPDP incumbent replies immediately via unicast before SEDP; cold-start bur
             c.sedp_called = true;
             c.reply_queued_before_sedp = c.mt_join.queueLen() > 0;
         }
-        fn onJoinDisc(ctx: *anyopaque, _: *const ParticipantData) void {
-            const c: *@This() = @ptrCast(@alignCast(ctx));
-            c.joiner_discovered = true;
-        }
         fn noopLost(_: *anyopaque, _: GuidPrefix) void {}
-        fn noopLostDcps(_: *anyopaque, _: Guid) void {}
     };
 
     const inc_guid = Guid{ .prefix = .{ .bytes = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1 } }, .entity_id = EntityIds.participant };
@@ -2218,36 +2232,7 @@ test "SPDP incumbent replies immediately via unicast before SEDP; cold-start bur
 
     var test_ctx = Ctx{ .mt_join = mt_join };
     inc.setSedp(&test_ctx, Ctx.onIncSedp, Ctx.noopLost);
-
-    const noop_wlp = struct {
-        fn f(_: *anyopaque, _: GuidPrefix, _: u8) void {}
-    }.f;
-    const noop_cbs = Callbacks{
-        .ctx = &test_ctx,
-        .on_participant_discovered = struct {
-            fn f(_: *anyopaque, _: *const ParticipantData) void {}
-        }.f,
-        .on_participant_lost = Ctx.noopLostDcps,
-        .on_writer_discovered = struct {
-            fn f(_: *anyopaque, _: *const iface.WriterData) void {}
-        }.f,
-        .on_writer_lost = Ctx.noopLostDcps,
-        .on_reader_discovered = struct {
-            fn f(_: *anyopaque, _: *const iface.ReaderData) void {}
-        }.f,
-        .on_reader_lost = Ctx.noopLostDcps,
-        .on_wlp_alive = noop_wlp,
-    };
-    const join_cbs = Callbacks{
-        .ctx = &test_ctx,
-        .on_participant_discovered = Ctx.onJoinDisc,
-        .on_participant_lost = Ctx.noopLostDcps,
-        .on_writer_discovered = noop_cbs.on_writer_discovered,
-        .on_writer_lost = Ctx.noopLostDcps,
-        .on_reader_discovered = noop_cbs.on_reader_discovered,
-        .on_reader_lost = Ctx.noopLostDcps,
-        .on_wlp_alive = noop_wlp,
-    };
+    const noop_cbs = testNoopCallbacks(&test_ctx);
 
     const inc_ann = ParticipantAnnouncement{
         .guid = inc_guid,
@@ -2280,7 +2265,7 @@ test "SPDP incumbent replies immediately via unicast before SEDP; cold-start bur
         .lease_duration_ms = 10_000,
         .builtin_endpoint_set = 0,
     };
-    try joiner.start(&join_ann, &join_cbs);
+    try joiner.start(&join_ann, &noop_cbs);
     defer joiner.stop();
     const join_payload = (try joiner.copyLocalSample(alloc)).?;
     defer alloc.free(join_payload);
@@ -2396,32 +2381,8 @@ test "SPDP regular announcement clears startup burst and enables immediate unica
     defer inc.deinit();
     inc.attachRuntime(&rt, &ingress, &budget, &timers);
 
-    const noop_wlp = struct {
-        fn f(_: *anyopaque, _: GuidPrefix, _: u8) void {}
-    }.f;
     var dummy_ctx: u8 = 0;
-    const noop_cbs = Callbacks{
-        .ctx = &dummy_ctx,
-        .on_participant_discovered = struct {
-            fn f(_: *anyopaque, _: *const ParticipantData) void {}
-        }.f,
-        .on_participant_lost = struct {
-            fn f(_: *anyopaque, _: Guid) void {}
-        }.f,
-        .on_writer_discovered = struct {
-            fn f(_: *anyopaque, _: *const iface.WriterData) void {}
-        }.f,
-        .on_writer_lost = struct {
-            fn f(_: *anyopaque, _: Guid) void {}
-        }.f,
-        .on_reader_discovered = struct {
-            fn f(_: *anyopaque, _: *const iface.ReaderData) void {}
-        }.f,
-        .on_reader_lost = struct {
-            fn f(_: *anyopaque, _: Guid) void {}
-        }.f,
-        .on_wlp_alive = noop_wlp,
-    };
+    const noop_cbs = testNoopCallbacks(&dummy_ctx);
 
     const inc_guid = Guid{ .prefix = .{ .bytes = .{ 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1 } }, .entity_id = EntityIds.participant };
     const cold_guid = Guid{ .prefix = .{ .bytes = .{ 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 2 } }, .entity_id = EntityIds.participant };
