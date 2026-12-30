@@ -1,7 +1,6 @@
 # HelloWorld example — what it demonstrates
 
-A minimal pub/sub example, implemented identically across all four zzdds
-bindings (Zig native, C, C++, Java): one keyless topic, fixed RELIABLE +
+A minimal pub/sub example in Zig, C, C++, Java, Python and Rust with one keyless topic, fixed RELIABLE +
 KEEP_ALL QoS, and a reader-ready-gated write loop. Where `shape` is a
 configurable diagnostic tool with a large CLI surface, this is the opposite:
 the smallest complete example worth reading start to finish, with nothing
@@ -35,11 +34,11 @@ everything" stays literally true with no history-depth number to explain.
 ## Publisher flow
 
 1. Create participant → register `HelloWorld`'s TypeSupport → topic →
-   publisher → DataWriter.
-2. Install a listener that tracks two things: `on_reliable_reader_ready`
-   (fires once a matched reader has completed the RELIABLE handshake, before
-   any data can usefully be sent) and `on_publication_matched`'s
-   `current_count`.
+   publisher.
+2. Create the writer with its listener already installed. A reader can
+   match during creation. Track `on_publication_matched` for the match
+   count and `on_reliable_reader_ready` for a qualifying ACKNACK. An
+   opening ACKNACK can qualify before the first heartbeat arrives.
 3. Wait for a reader to become ready, then write all 10 samples
    (`count` 0–9) back to back, with no pacing delay — RELIABLE absorbs the
    whole burst with zero drops.
@@ -57,4 +56,4 @@ everything" stays literally true with no history-depth number to explain.
 3. After the 10th sample, delete the reader immediately (this is what drops
    the publisher's matched count to 0) and exit.
 
-See each language's own README for build and run instructions.
+See the [example runners](../../README.md) for build and run instructions.

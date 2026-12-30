@@ -1,31 +1,24 @@
 # Shape example — what it demonstrates
 
-A configurable, portable pub/sub example, implemented identically across all
-four zzdds bindings (Zig native, C, C++, Java). Two things it's for:
-
-1. **Cross-binding interop** — every binding speaks the same wire type, so
-   any publisher/subscriber pair across Zig, C, C++, and Java can talk to
-   each other, not just within one language.
-2. **A CLI-driven diagnostic tool** — most DDS QoS policies and a wide range
-   of runtime behavior are exposed as command-line flags, so you can
-   reproduce a specific interop scenario (a QoS mismatch, a content filter,
-   a coherent set, ...) without writing any code.
-
-`zig/shape` is the reference implementation; `c/shape`, `cpp/shape`, and
-`java/shape` match its CLI and behavior exactly. See each one's own README
-for build/run steps.
+Shape is a configurable publisher and subscriber in Zig, C, C++, Java,
+Python and Rust. The [interop runner](../../interop/shape_cross_binding_smoke_test.py)
+checks all 30 cross-language directions and exercises content filtering
+within each binding. Use the [Zig port](../../zig/shape/README.md) for
+`--report-discovery`, which reports broker status and endpoint matches.
 
 ## The type
 
-Matches the OMG DDS interoperability demo shape, so it's meaningful input
-for other DDS-interop tooling too:
+All six ports use this [appendable type](../../zig/shape/idl/shape.idl).
 
 ```idl
+@appendable
 struct ShapeType {
-    @key string color;
-    long x;
-    long y;
-    long shapesize;
+  @key
+  string<128> color;
+  int32 x;
+  int32 y;
+  int32 shapesize;
+  sequence<uint8> additional_payload_size;
 };
 ```
 
@@ -55,17 +48,8 @@ support below is separate and doesn't affect these flags.
 
 ## Config-file support (`--config <path>`)
 
-Point any binding at a `zzdds.toml`-style file to control participant,
-transport, and discovery behavior (domain, lease duration, UDP/TCP
-transport settings, static peers, port allocation, ...) without CLI flags
-or code changes. `zzdds-examples/config/` has a small library of example
-files — see the top-level README's "Config file library" section for what
-each one isolates.
-
-- **C/C++:** call `zzdds_process_configure_from_file(path, &allocator)`
-  once, before creating the factory.
-- **Zig:** the native equivalent in zzdds's `src/config/process.zig`.
-- **Java:** no native wrapper for that call exists yet — `java/shape`
-  works around it by copying the chosen file to `./zzdds.toml` before
-  starting, which every binding (including Java) picks up automatically
-  from the process's working directory.
+Pass a [configuration file](../../config/) to select discovery, transports,
+static peers and port allocation before creating the participant factory.
+C and C++ use the process configuration API. The Zig adapter calls
+`configureFromFile`, Java uses [`ZzddsRuntime.configureFromFile`](../../java/shape/README.md#config-file-support---config-path),
+and Python and Rust call their runtime’s `configure_from_file`.

@@ -2,14 +2,12 @@
 //!
 //! Minimal reliable DDS publisher, talking to zzdds's native Zig API
 //! directly (no C ABI, no vendor-neutral shim). See
-//! docs/design/hello-world-reference-app.md at the repo root for the full
+//! examples/docs/design/hello-world-reference-app.md for the full
 //! spec. Demonstrates two things:
 //!
 //!   1. zzdds's `DataWriterListenerEx::on_reliable_reader_ready` extension --
-//!      fires once a matched RELIABLE reader has actually completed the
-//!      AckNack/Heartbeat handshake (not just SEDP discovery), so a write
-//!      issued right after is guaranteed deliverable. We wait for it before
-//!      writing anything.
+//!      wait for a matched reader to send a qualifying ACKNACK.
+//!      An opening ACKNACK can qualify before the first heartbeat arrives.
 //!   2. Clean shutdown gated on `PublicationMatchedStatus.current_count`
 //!      returning to zero -- i.e. waiting for the subscriber to actually
 //!      tear its reader down, not just for our own writes to finish.
@@ -159,8 +157,7 @@ pub fn main(init: std.process.Init) !void {
 
     const writer = hello_gen.HelloWorldDataWriter.init(dw, alloc);
 
-    // Wait for a reliable reader to complete the AckNack/Heartbeat handshake
-    // before writing anything -- this is the whole point of the extension.
+    // Wait for the writer-side readiness callback before writing.
     const ready_deadline = monoNs(io) + READER_READY_TIMEOUT_NS;
     while (!state.reader_ready.load(.acquire)) {
         if (monoNs(io) > ready_deadline) {

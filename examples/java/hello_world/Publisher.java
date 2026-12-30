@@ -1,18 +1,12 @@
 // java/hello_world -- publisher. Direct Java port of
 // zig/hello_world/publisher.zig / c/hello_world/src/publisher.c /
 // cpp/hello_world/src/publisher.cpp; see
-// docs/design/hello-world-reference-app.md at the repo root for the full
+// examples/docs/design/hello-world-reference-app.md for the full
 // spec. Demonstrates:
 //
 //   1. zzdds's DataWriterListenerEx::on_reliable_reader_ready extension --
-//      write only once a matched RELIABLE reader has actually completed the
-//      AckNack/Heartbeat handshake, not just SEDP discovery. Uses the same
-//      ZzddsRuntime.asZzddsDataWriter narrowing zzdds's own
-//      test/bindings/smoke/JavaSmoke.java uses -- unlike the C++ binding's
-//      equivalent (a raw static_pointer_cast between unrelated sibling
-//      classes, which is undefined behavior -- see cpp/hello_world's
-//      README), Java's binding does this narrowing correctly via a real
-//      runtime helper.
+//      wait for a matched reader to send a qualifying ACKNACK.
+//      An opening ACKNACK can qualify before the first heartbeat arrives.
 //   2. Clean shutdown gated on PublicationMatchedStatus.current_count
 //      returning to zero -- waiting for the subscriber to tear its reader
 //      down, not just for our own writes to finish.
@@ -127,9 +121,7 @@ public class Publisher {
 
         HelloWorldDataWriter writer = new HelloWorldDataWriter(rawWriter);
 
-        // Wait for a reliable reader to complete the AckNack/Heartbeat
-        // handshake before writing anything -- the whole point of the
-        // extension.
+        // Wait for the writer-side readiness callback before writing.
         long deadline = System.currentTimeMillis() + READER_READY_TIMEOUT_MS;
         while (!readerReady.get()) {
             if (System.currentTimeMillis() > deadline) {

@@ -7,7 +7,7 @@ definition, and the CLI overview. This directory is just the Java/JNI-
 specific build/run wiring.
 
 One class, `ShapeMain`; `-P`/`-S` selects publisher/subscriber mode (run
-twice, once per role), matching the other three bindings' single-binary
+twice, once per role), matching the other bindings' single-binary
 convention rather than `java/listener-pubsub`'s separate
 `Publisher.java`/`Subscriber.java`.
 

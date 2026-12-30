@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""Presence cross-binding interoperability smoke test: builds all four
-presence ports (zig, c, cpp, java), then runs a representative subset of
-(publisher, subscriber) pairs over real UDP DDS discovery -- not the full
-4x3=12-pair mesh hello_world_cross_binding_smoke_test.py runs.
+"""Presence interoperability across Zig, C, C++, Java, Python and Rust.
+Run selected same-language and cross-language pairs over UDP.
 
 Unlike waitset_cross_binding_smoke_test.py's WaitSet/Condition APIs,
 LIVELINESS *is* wire-relevant here: PID_LIVELINESS (kind + lease_duration)
@@ -14,7 +12,7 @@ core fixes that example writeup covers). So this cross-binding matrix is
 pulling real weight, not just a formality: a same-binding self-test per
 language plus a handful of cross pairs (covering every language as both
 publisher and subscriber at least once) exercises each binding's own
-PID_LIVELINESS encode path against every other binding's decode path.
+PID_LIVELINESS encode path against selected peers’ decode path.
 
 A pair only counts as passing if both sides actually printed their real
 completion markers, not just that both processes exited 0 -- see

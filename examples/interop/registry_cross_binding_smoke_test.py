@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""Registry cross-binding interoperability smoke test: builds all four
-registry ports (zig, c, cpp, java), then runs a representative subset of
-(publisher, subscriber) pairs over real UDP DDS discovery -- not the full
-4x3=12-pair mesh hello_world_cross_binding_smoke_test.py runs.
+"""Registry interoperability across Zig, C, C++, Java, Python and Rust.
+Run selected same-language and cross-language pairs over UDP.
 
 Unlike presence's LIVELINESS wire dependency, instance lifecycle
 (register_instance/dispose/unregister_instance and the resulting

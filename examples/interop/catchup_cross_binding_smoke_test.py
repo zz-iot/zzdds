@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
-"""Catchup cross-binding interoperability smoke test: builds all four
-catchup ports (zig, c, cpp, java), then runs the full 4x3=12-pair mesh
-(every language as both publisher and subscriber against every other
-language) -- unlike waitset/presence/registry's lighter subset, matching
-hello_world_cross_binding_smoke_test.py's own full-mesh choice.
+"""Catchup interoperability across Zig, C, C++, Java, Python and Rust.
+Run all 30 ordered cross-language pairs and six same-language pairs over UDP.
 
 Durability/historical replay is real wire-format-adjacent RTPS behavior
 (TRANSIENT_LOCAL history caching and replay to a late-joining reader, not
@@ -64,11 +61,7 @@ RUST_DIR = REPO_ROOT / "rust" / "catchup"
 
 LANGS = ("zig", "c", "cpp", "java", "python", "rust")
 
-# Full 4x3 mesh: every language as both publisher and subscriber against
-# every other language (excluding self-pairs, which the per-binding build
-# step itself already exercises implicitly since pub/sub of the same
-# language share a build) -- see the module docstring for why this example
-# gets the fuller matrix rather than a lighter subset.
+# Exercise history replay across bindings and within each binding.
 PAIRS = [(p, s) for p, s in itertools.product(LANGS, LANGS) if p != s] + [
     (lang, lang) for lang in LANGS
 ]

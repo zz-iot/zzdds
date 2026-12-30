@@ -882,7 +882,7 @@ int parse_args(int argc, char **argv, Options &opts) {
                 "                                (0 = use zzdds's own default)\n"
                 "  --config <path>     Load a zzdds.toml-style config file as the process-wide\n"
                 "                      default participant config before creating the factory\n"
-                "                      (see zzdds-examples/config/ for example scenarios)\n"
+                "                      (see examples/config/ for example scenarios)\n"
                 "  -h, --help          Show this help and exit\n"
                 "\n"
             );

@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""WaitSet cross-binding interoperability smoke test: builds all four
-waitset ports (zig, c, cpp, java), then runs a representative subset of
-(publisher, subscriber) pairs over real UDP DDS discovery -- not the full
-4x3=12-pair mesh hello_world_cross_binding_smoke_test.py runs.
+"""WaitSet interoperability across Zig, C, C++, Java, Python and Rust.
+Run selected same-language and cross-language pairs over UDP.
 
 WaitSet/GuardCondition/StatusCondition/ReadCondition/QueryCondition are a
 purely local API with no wire-format effect (see

@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""raw-loan cross-binding interoperability smoke test: builds all four
-raw-loan ports (zig, c, cpp, java), then runs a representative subset of
-(publisher, subscriber) pairs over real UDP DDS discovery -- not the full
-4x3=12-pair mesh hello_world_cross_binding_smoke_test.py runs.
+"""raw-loan interoperability across Zig, C, C++, Java, Python and Rust.
+Run selected same-language and cross-language pairs over UDP.
 
 Unlike waitset's equivalent lighter subset, raw-loan's wire content *is*
 what's under test here: every published sample is hand-serialized by the
@@ -10,8 +8,8 @@ publisher's own binding directly into a loan_raw()-borrowed buffer, and
 every received sample is hand-deserialized by the subscriber's own binding
 directly out of a take_raw()-loaned buffer -- neither side goes through
 the generated typed DataWriter.write()/DataReader.take() wrapper at all
-(see docs/design/raw-loan-reference-app.md). So this matrix exercises each
-binding's own raw-loan CDR encode path against every other binding's
+(see ../../docs/design/raw-loan-reference-app.md). So this matrix exercises each
+binding's own raw-loan CDR encode path against selected peers’
 raw-loan decode path, not just process-level compatibility.
 
 A pair only counts as passing if both sides actually printed their real

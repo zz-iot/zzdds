@@ -74,16 +74,19 @@ Forward-looking only: known gaps, planned features, and open design questions.
   broker connections with direct UDP, TCP/IPv4 and TCP/IPv6 data.
   [Linux network namespaces](testing.md#separate-network-stacks-on-linux)
   also exercise a live broker losing and regaining network access. The platform
-  SDKs include the broker and its example configuration. Validation on
-  separate machines remains open. Later: one
+  SDKs include the broker and its example configuration. [Physical LAN tests](testing.md#physical-lan-validation)
+  covered five hosts. Larger deployments and sustained churn still need
+  testing. A possible scaling improvement is one
   topic index shared by every candidate view, rather than each session's own copy of
   the other origins' endpoints; a topic/partition view weighs each candidate against
   the session's own endpoints in turn.
   Broker-only peers exchange WLP and TypeLookup messages directly. A later,
   shorter SPDP participant lease does not shorten an existing registration's origin lease.
-- **Broker freshness cost** — keep aggregate freshness. Once the standalone
-  broker is ready and zzest can measure broker-only and hybrid discovery,
+- **Broker freshness cost** — keep aggregate freshness. When measurements isolate the cost of freshness
+  from other broker traffic under load,
   [compare freshness with broker-authoritative expiry](design/concurrency-broker-status.md#deferred-investigation-broker-freshness).
+- **Idle RTPS traffic** — [current batching and open measurements](design/concurrency-broker-status.md#idle-heartbeats).
+  Revisit timing only after larger interoperability and loss tests.
 - **Path MTU discovery** — account for IP, UDP, RTPS and security overhead when
   selecting a fragment size. Keep the explicit `rtps.fragment_size` override.
   The UDP transport already limits datagrams to what its local socket can send.

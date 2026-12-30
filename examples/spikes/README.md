@@ -1,15 +1,9 @@
 # spikes
 
-Throwaway investigative probes against zzdds's C-ABI, written to answer
-specific open questions *before* committing to a design or a new language
-binding — not supported bindings, not something to build a real application
-against, and not maintained the way `c/`, `cpp/`, and `java/` (this repo's
-actual, user-facing examples) are.
-
-Each subdirectory is a self-contained probe for one language: `python/`,
-`go/`, `haskell/`, `rust/`. None of these are official zzdds bindings —
-zzdds ships C, C++, and Java bindings today; a directory existing here is
-not a signal that a Python/Go/Haskell/Rust binding exists or is imminent.
+These are historical C ABI probes for Python, Go, Haskell and Rust.
+For maintained examples using the current bindings see
+[Python](../python/), [Rust](../rust/) and the [examples guide](../README.md).
+The Go and Haskell probes do not provide supported bindings.
 
 ## Why they're kept
 

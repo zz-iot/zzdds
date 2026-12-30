@@ -104,14 +104,9 @@ def run_main_pubsub(zig_out: Path, env: dict) -> bool:
 
 # ── --config smoke test ─────────────────────────────────────────────────────
 #
-# Java's --config is the MVP copy-trick (see ShapeMain.java's main(), and
-# this port's README): copy the chosen file to ./zzdds.toml before the first
-# factory is created, relying on zzdds's own ambient lazy-resolve to pick it
-# up. Acceptance criterion from docs/design/shape-reference-app.md: Java's
-# --config support needs at least one real test case, not just an unverified
-# implementation -- this is that test. Checks the same externally observable
-# effect zig/shape's README verifies: config/custom-ports.toml binds port
-# 20010 instead of the default 7410.
+# ShapeMain calls ZzddsRuntime.configureFromFile before factory creation.
+# Verify the resulting socket binding rather than just successful parsing.
+# custom-ports.toml selects port 20010 instead of the default 7410.
 
 CONFIG_PORT = 20010
 
@@ -124,10 +119,6 @@ def run_config_smoke_test(zig_out: Path, env: dict) -> bool:
     print()
     print("Config-file smoke test (custom-ports.toml -> port 20010)...")
 
-    # cwd=SCRIPT_DIR so the staged ./zzdds.toml (relative to cwd) lands next
-    # to this run, not wherever run.py was invoked from -- ShapeMain.java's
-    # own shutdown hook restores whatever was there before (or removes the
-    # staged file) once the JVM exits, which our stop()'s SIGINT triggers.
     cfg = LiveProcess(
         java_cmd(zig_out, CLASSES_DIR, "ShapeMain", "-S", "--config", str(config_file), "-i", "10", "--read-period", "500"),
         cwd=SCRIPT_DIR,

@@ -993,7 +993,7 @@ fn parseArgs(it: *std.process.Args.Iterator) !Options {
                 \\  --report-discovery  Print changes in broker status and first endpoint match counts
                 \\  --config <path>     Load a zzdds.toml-style config file as the process-wide
                 \\                      default participant config before creating the factory
-                \\                      (see zzdds-examples/config/ for example scenarios)
+                \\                      (see examples/config/ for example scenarios)
                 \\  -h, --help          Show this help and exit
                 \\
                 \\Environment variables:

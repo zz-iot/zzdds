@@ -1,6 +1,6 @@
 # Isolates: non-default port_base/gain values, to verify the RTPS Section
 # 9.6.1.1 port formula is actually computed from config (not hardcoded), and
-# to let two independent zzdds-examples runs coexist on one machine without
+# to let two independent example runs coexist on one machine without
 # colliding on the default 7400+ port range.
 #
 # Externally observable: with this file, domain 0 participant 0's metatraffic

@@ -28,16 +28,9 @@ polls increments the cumulative count. See the
 ## Prerequisites
 
 - Zig 0.17.1.
-- A local `zzdds` checkout as a sibling of `zzdds-examples`
-  (`../../../zzdds` relative to this directory) — matches this repo's own
-  convention of always building against a local zzdds checkout (see the
-  top-level README). No `zig build install` step needed first:
-  `build.zig.zon` depends on zzdds's *source tree* directly (a Zig module
-  dependency, not the installed C ABI), so anything committed there is
-  picked up. `zidl` itself is resolved transitively through zzdds's own
-  dependency (a tagged release by default, or a local checkout if zzdds's
-  own `build.zig.zon` is pointed at one) — no separate `zidl` checkout is
-  needed here.
+- Build from this directory. The [manifest](build.zig.zon) points to
+  the enclosing zzdds source tree at `../../..`, which supplies the zidl
+  generator and runtime. No separate install is needed.
 
 ## Build and run
 
@@ -101,7 +94,7 @@ Both sides must use the same config file for anything port/transport-related
 mismatched pair (one side configured, one on defaults) won't discover each
 other, since they'd be listening/announcing on different ports.
 
-See `zzdds-examples/config/` (repo root) for the example scenario files —
+See `examples/config/` (repo root) for the example scenario files —
 `ipv4-only.toml`, `ipv6-only.toml`, `tcp-non-discovery.toml`,
 `unicast-only.toml`, `custom-ports.toml`, `short-lease.toml` — each with a
 top comment on what it isolates and why. Verified two of them produce a real,

@@ -555,13 +555,9 @@ pub const ReaderProxy = struct {
     probe_deadline_ns: i64,
     /// firstSN of the first Heartbeat actually sent to this proxy (set once,
     /// at match time, in `addMatchedReader`/`replayHistoryToProxyLocked`).
-    /// Null until that first Heartbeat is sent. Used as the correlation floor
-    /// for `protocol_ready`: a RELIABLE proxy is considered protocol-ready once
-    /// an AckNack's `nack_set.base` (next-expected SN) reaches this floor,
-    /// proving the reader has processed the initial Heartbeat handshake (not
-    /// just SEDP discovery). Deliberately `base`, not `highest_sn`: for an
-    /// empty-cache writer the floor is 1 (empty-HB convention), which
-    /// `highest_sn` can never reach.
+    /// A reliable proxy becomes ready when an ACKNACK base reaches this
+    /// floor. At floor 1 even a preemptive ACKNACK qualifies, so readiness
+    /// alone cannot prove receipt of the initial heartbeat.
     first_sent_hb_first_sn: ?SequenceNumber = null,
     /// True once this proxy has completed the RELIABLE readiness handshake
     /// (or, for BEST_EFFORT proxies, immediately at match — no handshake
@@ -3072,17 +3068,9 @@ pub const StatefulWriter = struct {
             self.settleAckWaitsLocked();
             self.trimAckedLocked();
             self.retireEndMarkersLocked();
-            // RELIABLE protocol-ready handshake: the first AckNack whose base
-            // (next-expected SN) reaches the firstSN of the Heartbeat we sent
-            // this proxy at match time proves the reader processed that
-            // Heartbeat (not just SEDP discovery). Sticky — never re-checked
-            // once true. Deliberately compares against `nack_set.base`, not
-            // `highest_sn` (cumulative ack): for an empty-cache writer the
-            // floor is 1 (the empty-HB convention), which `highest_sn` can
-            // never reach since nothing was ever written — but a caught-up
-            // reader's ACKNACK still legitimately reports `base=1` ("I have
-            // nothing, next expect SN 1"), which correctly satisfies the
-            // handshake.
+            // Compare the next expected SN. With an empty history the floor
+            // is 1 and the cumulative ACK is 0. A preemptive base-1 request
+            // and a reply to the empty heartbeat can both meet this test.
             if (!rp.protocol_ready) {
                 if (rp.first_sent_hb_first_sn) |floor| {
                     if (nack_set.base >= floor) {

@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
-"""Participant-config cross-binding interoperability smoke test: builds all
-four participant-config ports (zig, c, cpp, java), then runs a
-representative subset of (publisher, subscriber) pairs over real UDP DDS
-discovery -- not the full 4x3=12-pair mesh hello_world_cross_binding_smoke_test.py
-runs.
+"""Participant-config interoperability across Zig, C, C++, Java, Python and Rust.
+Run selected same-language and cross-language pairs over UDP.
 
 Run without --config, each side defaults to "programmatic mode": builds a
 DomainParticipantConfig value, round-trips it through
