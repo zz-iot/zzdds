@@ -561,6 +561,8 @@ jobs:
       mode: zzdds-pr
       zzdds_repo: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       zzdds_ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # Until zz-iot/rmw_zzdds#26 merges: its C binding test registers checked.
+      rmw_zzdds_ref: 8178f6c8b8b899bd7e5188b9c6823d279b866397
 
   # ── examples smoke test ──────────────────────────────────────────────────
   #
