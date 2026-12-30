@@ -1135,6 +1135,31 @@ fn appendReaderCondBatch(
     , .{ .m = method, .p = params, .rc = raw_call }));
 }
 
+test "zig emitter gives the Annex E types their writer operations" {
+    var parsed = try ir.parseRequest(std.testing.allocator, ir.annexETestRequest("zig", "builtin_types.zig"));
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    const out = files.items[0].content;
+    // Each writer's operations sit between its declaration and the next one's.
+    const Want = struct { writer: []const u8, has: []const []const u8, lacks: []const []const u8 };
+    const wants = [_]Want{
+        .{ .writer = "pub const StringDataWriter = struct", .has = &.{}, .lacks = &.{ "pub fn register_instance_w_key(", "fn _byteSeq(" } },
+        .{ .writer = "pub const KeyedStringDataWriter = struct", .has = &.{ "pub fn register_instance_w_key_w_timestamp(", "pub fn get_key_value_w_key(", "pub fn write_string_w_key_w_timestamp(" }, .lacks = &.{"fn _byteSeq("} },
+        .{ .writer = "pub const BytesDataWriter = struct", .has = &.{ "fn _byteSeq(", "pub fn write_w_bytes_w_timestamp(" }, .lacks = &.{"pub fn dispose_w_key("} },
+        .{ .writer = "pub const KeyedBytesDataWriter = struct", .has = &.{ "fn _byteSeq(", "pub fn write_bytes_w_key_w_timestamp(", "pub fn lookup_instance_w_key(" }, .lacks = &.{"pub fn write_string_w_key("} },
+    };
+    for (wants) |want| {
+        const start = std.mem.indexOf(u8, out, want.writer) orelse return error.TestUnexpectedResult;
+        const end = std.mem.indexOfPos(u8, out, start + 1, "DataReader = struct") orelse out.len;
+        const body = out[start..end];
+        for (want.has) |op| try std.testing.expect(std.mem.indexOf(u8, body, op) != null);
+        for (want.lacks) |op| try std.testing.expect(std.mem.indexOf(u8, body, op) == null);
+    }
+}
+
 test "zig emitter generates companion file with TypeSupport, DataWriter, DataReader, and views" {
     const req_json =
         \\{

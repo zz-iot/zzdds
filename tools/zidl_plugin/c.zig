@@ -1213,6 +1213,36 @@ fn appendBuiltinC(alloc: std.mem.Allocator, kind: ir.Builtin, c_name: []const u8
     if (part == .header) try out.append(alloc, '\n');
 }
 
+test "c emitter gives the Annex E types their writer operations" {
+    var parsed = try ir.parseRequest(std.testing.allocator, ir.annexETestRequest("c", "builtin_types.h"));
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    const hdr = files.items[0].content;
+    const src = files.items[1].content;
+    for ([_][]const u8{
+        "DDS_KeyedStringDataWriter_register_instance_w_key(",
+        "DDS_KeyedStringDataWriter_get_key_value_w_key(",
+        "DDS_KeyedStringDataWriter_write_string_w_key_w_timestamp(",
+        "DDS_KeyedBytesDataWriter_write_bytes_w_key(",
+        "DDS_BytesDataWriter_write_w_bytes_w_timestamp(",
+    }) |op| {
+        try std.testing.expect(std.mem.indexOf(u8, hdr, op) != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, op) != null);
+    }
+    // String has none; KeyedBytes has no string writes, KeyedString no byte ones.
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "DDS_StringDataWriter_register_instance_w_key(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "DDS_KeyedBytesDataWriter_write_string_w_key(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "DDS_KeyedStringDataWriter_write_bytes_w_key(") == null);
+    // The bodies' `{T}` became the C name and `{{`/`}}` single braces.
+    try std.testing.expect(std.mem.indexOf(u8, src, "static int DDS_Bytes_byte_window(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "static int DDS_KeyedBytes_byte_window(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "{T}") == null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "{{") == null);
+}
+
 test "c emitter generates companion header and source for keyed, keyless, and view structs" {
     const req_json =
         \\{

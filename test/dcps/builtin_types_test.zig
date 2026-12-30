@@ -185,6 +185,63 @@ test "builtin types: registering a built-in name again, keyed as it is, changes 
     try testing.expectEqual(before.ctx, dp.type_support_registry.get("DDS::KeyedString").?.ctx);
 }
 
+fn anyProcessor(_: *anyopaque, _: []const u8, _: zzdds.rtps.ChangeKind, _: [16]u8) anyerror![16]u8 {
+    return @splat(0);
+}
+
+test "builtin types: a pinned registration of a built-in name, keyed as it is, changes nothing" {
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const dp = fx.impl(0);
+    const before = dp.type_support_registry.get("DDS::KeyedBytes").?;
+    var owned: OwnedCtx = .{};
+    const ts: zzdds.dcps.TypeSupport = .{
+        .ctx = &owned,
+        .has_key = true,
+        .deinit = OwnedCtx.deinit,
+        .sample_processor = .{ .ctx = &owned, .process = anyProcessor },
+        .provider_generation = 1,
+    };
+    // Not installed: the caller keeps, and releases, its context.
+    try testing.expect(!try dp.installPinnedTypeSupport("DDS::KeyedBytes", ts));
+    try testing.expectEqual(@as(usize, 0), owned.freed);
+    const after = dp.type_support_registry.get("DDS::KeyedBytes").?;
+    try testing.expectEqual(before.ctx, after.ctx);
+    try testing.expect(after.builtin);
+}
+
+test "builtin types: a participant that can't register them is not created and leaks nothing" {
+    var mr: ManualRuntime = undefined;
+    mr.init();
+    defer mr.deinit();
+    var delivery = try IntraProcessDelivery.init(testing.allocator);
+    defer delivery.deinit();
+    const t = try delivery.newTransport();
+    defer t.deinit();
+    const d = try delivery.newDiscovery();
+    defer d.deinit();
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const factory = try DomainParticipantFactoryImpl.init(fa.allocator(), t.transport(), d.toDiscovery(), noop_security, .spec_random, .{});
+    defer factory.deinit();
+    const never = std.math.maxInt(usize);
+    // Each allocation creating a participant fails in turn, those registering
+    // the built-in types among them, until one succeeds.
+    var k: usize = 0;
+    const p = while (k < 10_000) : (k += 1) {
+        fa.fail_index = fa.alloc_index + k;
+        fa.resize_fail_index = fa.resize_index + k;
+        const got = factory.createParticipantWithConfigOwned(test_domain.get(), &.{}, null, 0, .{}, null);
+        fa.fail_index = never;
+        fa.resize_fail_index = never;
+        mr.settle();
+        if (got) |dp| break dp;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(k > 0);
+    for (DomainParticipantImpl.builtin_type_names) |name| try testing.expect(p.type_support_registry.get(name).?.builtin);
+    try testing.expectEqual(DDS.RETCODE_OK, factory.toDDSFactory().delete_participant(p.toDDSParticipant()));
+    mr.settle();
+}
+
 /// Takes the one sample `r` has, which `check` inspects.
 fn takeOne(fx: *Fixture, r: anytype, comptime T: type, check: anytype) !void {
     fx.mr.settle();

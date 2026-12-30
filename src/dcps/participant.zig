@@ -1585,9 +1585,10 @@ pub const DomainParticipantImpl = struct {
             self.composite = Composite.init(s.transport(), data_transport);
             self.transport = self.composite.transport();
         };
-        // Its own handle is its registry's first.
-        self.instance_handle = (try self.entities.getOrPut(alloc, .{ .guid = guid })).handle;
+        // Its own handle is its registry's first. The registry can hold
+        // storage when getOrPut fails, so it is freed on any error.
         errdefer self.entities.deinit(alloc);
+        self.instance_handle = (try self.entities.getOrPut(alloc, .{ .guid = guid })).handle;
         // From the participant's own copy of the config, which outlives the
         // tracers (they borrow its filter list).
         const tracers = trace_mod.tracersFor(&self.config.trace, trace_sink);
