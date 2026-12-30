@@ -41,7 +41,7 @@ env:
   # Pinned zz-iot/zzest release for discovery, broker, and data-plane acceptance tests in CI.
   # Control plane (`zzest`, `zzest-node`) comes prebuilt from this release;
   # `zzest-worker` and `zzdds-broker` are built from source against the candidate zzdds commit under test.
-  ZZEST_RELEASE_TAG: v0.3.0-zig.0.17.1
+  ZZEST_RELEASE_TAG: v0.4.0-zig.0.17.1
 
 jobs:
   design-validation:
@@ -172,10 +172,10 @@ jobs:
           }
           trap cleanup EXIT
 
-          # Wait briefly for both node daemons to advertise NODE_AVAILABLE.
-          sleep 1
+          # Wait for both node daemons to advertise NODE_AVAILABLE and list them.
+          ./zzest-control/bin/zzest nodes --wait-ms 2500
 
-          echo "=== 1/12: SPDP discovery-join (8W x 3R, 2 reps) ==="
+          echo "=== 1/16: SPDP discovery-join (8W x 3R, 2 reps) ==="
           ./zzest-control/bin/zzest run zzest/scenarios/discovery-join.toml \
             --node population=node-a \
             --node arrival=node-b \
@@ -188,7 +188,7 @@ jobs:
             ./zzest-control/bin/zzest report "${OUT_DIR}/discovery-spdp/rep_${r}" --text
           done
 
-          echo "=== 2/12: Managed broker discovery (TCP, 8W x 3R) ==="
+          echo "=== 2/16: Managed broker discovery (TCP, 8W x 3R) ==="
           ./zzest-control/bin/zzest run zzest/scenarios/discovery-broker-tcp.toml \
             --node population=node-a \
             --node arrival=node-b \
@@ -199,7 +199,7 @@ jobs:
             --artifact-dir "${OUT_DIR}/discovery-broker-tcp"
           ./zzest-control/bin/zzest report "${OUT_DIR}/discovery-broker-tcp" --text
 
-          echo "=== 3/12: Managed broker discovery (UDP, 8W x 3R) ==="
+          echo "=== 3/16: Managed broker discovery (UDP, 8W x 3R) ==="
           ./zzest-control/bin/zzest run zzest/scenarios/discovery-broker-udp.toml \
             --node population=node-a \
             --node arrival=node-b \
@@ -210,7 +210,7 @@ jobs:
             --artifact-dir "${OUT_DIR}/discovery-broker-udp"
           ./zzest-control/bin/zzest report "${OUT_DIR}/discovery-broker-udp" --text
 
-          echo "=== 4/12: Data-plane throughput (DATA, 256 B) ==="
+          echo "=== 4/16: Data-plane throughput (DATA, 256 B) ==="
           ./zzest-control/bin/zzest run zzest/scenarios/dataplane-throughput-data.toml \
             --node writers_node=node-a \
             --node readers_node=node-b \
@@ -218,7 +218,7 @@ jobs:
             --artifact-dir "${OUT_DIR}/dataplane-throughput-data"
           ./zzest-control/bin/zzest report "${OUT_DIR}/dataplane-throughput-data" --text
 
-          echo "=== 5/12: Data-plane throughput (DATA_FRAG, 64 KiB) ==="
+          echo "=== 5/16: Data-plane throughput (DATA_FRAG, 64 KiB) ==="
           ./zzest-control/bin/zzest run zzest/scenarios/dataplane-throughput-frag.toml \
             --node writers_node=node-a \
             --node readers_node=node-b \
@@ -226,53 +226,81 @@ jobs:
             --artifact-dir "${OUT_DIR}/dataplane-throughput-frag"
           ./zzest-control/bin/zzest report "${OUT_DIR}/dataplane-throughput-frag" --text
 
-          echo "=== 6/12: Data-plane RTT echo (DATA 128 B + DATA_FRAG 16 KiB) ==="
+          echo "=== 6/16: Data-plane RTT echo (DATA 128 B + DATA_FRAG 16 KiB) ==="
           ./zzest-control/bin/zzest run zzest/scenarios/dataplane-rtt-echo.toml \
             --node ping_node=node-a \
             --node echo_node=node-b \
             --artifact-dir "${OUT_DIR}/dataplane-rtt-echo"
           ./zzest-control/bin/zzest report "${OUT_DIR}/dataplane-rtt-echo" --text
 
-          echo "=== 7/12: Data-plane TRANSIENT_LOCAL catch-up (DATA_FRAG 16 KiB) ==="
+          echo "=== 7/16: Data-plane TRANSIENT_LOCAL catch-up (DATA_FRAG 16 KiB) ==="
           ./zzest-control/bin/zzest run zzest/scenarios/dataplane-catchup-frag.toml \
             --node writers_node=node-a \
             --node readers_node=node-b \
             --artifact-dir "${OUT_DIR}/dataplane-catchup-frag"
           ./zzest-control/bin/zzest report "${OUT_DIR}/dataplane-catchup-frag" --text
 
-          echo "=== 8/12: Fault injection — worker crash & lease expiry ==="
+          echo "=== 8/16: Fault injection — worker crash & lease expiry ==="
           ./zzest-control/bin/zzest run zzest/scenarios/fault-worker-crash-lease.toml \
             --node survivor_node=node-a \
             --node doomed_node=node-b \
             --artifact-dir "${OUT_DIR}/fault-worker-crash-lease"
           ./zzest-control/bin/zzest report "${OUT_DIR}/fault-worker-crash-lease" --text
 
-          echo "=== 9/12: Fault injection — managed broker restart & recovery ==="
+          echo "=== 9/16: Fault injection — managed broker restart & recovery ==="
           ./zzest-control/bin/zzest run zzest/scenarios/fault-broker-restart.toml \
             --node broker_node=node-a \
             --node client_node=node-b \
             --artifact-dir "${OUT_DIR}/fault-broker-restart"
           ./zzest-control/bin/zzest report "${OUT_DIR}/fault-broker-restart" --text
 
-          echo "=== 10/12: Partition-scoped broker discovery (alpha / a* / beta) ==="
+          echo "=== 10/16: Partition-scoped broker discovery (alpha / a* / beta) ==="
           ./zzest-control/bin/zzest run zzest/scenarios/discovery-broker-partitions.toml \
             --node broker_node=node-a \
             --node client_node=node-b \
             --artifact-dir "${OUT_DIR}/discovery-broker-partitions"
           ./zzest-control/bin/zzest report "${OUT_DIR}/discovery-broker-partitions" --text
 
-          echo "=== 11/12: Shared-memory transport throughput (DATA_FRAG, 64 KiB) ==="
+          echo "=== 11/16: Shared-memory transport throughput (DATA_FRAG, 64 KiB) ==="
           ./zzest-control/bin/zzest run zzest/scenarios/dataplane-shmem-frag.toml \
             --node host_node=node-a \
             --artifact-dir "${OUT_DIR}/dataplane-shmem-frag"
           ./zzest-control/bin/zzest report "${OUT_DIR}/dataplane-shmem-frag" --text
 
-          echo "=== 12/12: Keyed multi-instance throughput (8 instances) ==="
+          echo "=== 12/16: Keyed multi-instance throughput (8 instances) ==="
           ./zzest-control/bin/zzest run zzest/scenarios/dataplane-keyed-instances.toml \
             --node writers_node=node-a \
             --node readers_node=node-b \
             --artifact-dir "${OUT_DIR}/dataplane-keyed-instances"
           ./zzest-control/bin/zzest report "${OUT_DIR}/dataplane-keyed-instances" --text
+
+          echo "=== 13/16: TCP transport throughput (64 KiB, zero-loss gate) ==="
+          ./zzest-control/bin/zzest run zzest/scenarios/dataplane-tcp-frag.toml \
+            --node writers_node=node-a \
+            --node readers_node=node-b \
+            --artifact-dir "${OUT_DIR}/dataplane-tcp-frag"
+          ./zzest-control/bin/zzest report "${OUT_DIR}/dataplane-tcp-frag" --text
+
+          echo "=== 14/16: UDP 256 KiB DATA_FRAG (1280 B frags, 1 MiB buffers, zero-loss gate) ==="
+          ./zzest-control/bin/zzest run zzest/scenarios/dataplane-udp-256k-frag.toml \
+            --node writers_node=node-a \
+            --node readers_node=node-b \
+            --artifact-dir "${OUT_DIR}/dataplane-udp-256k-frag"
+          ./zzest-control/bin/zzest report "${OUT_DIR}/dataplane-udp-256k-frag" --text
+
+          echo "=== 15/16: Dynamic endpoint add/remove/re-add (pure SEDP) ==="
+          ./zzest-control/bin/zzest run zzest/scenarios/discovery-dynamic-endpoints.toml \
+            --node writers_node=node-a \
+            --node readers_node=node-b \
+            --artifact-dir "${OUT_DIR}/discovery-dynamic-endpoints"
+          ./zzest-control/bin/zzest report "${OUT_DIR}/discovery-dynamic-endpoints" --text
+
+          echo "=== 16/16: Dynamic live partition mutation (Subscriber.set_qos) ==="
+          ./zzest-control/bin/zzest run zzest/scenarios/discovery-dynamic-partitions.toml \
+            --node writers_node=node-a \
+            --node readers_node=node-b \
+            --artifact-dir "${OUT_DIR}/discovery-dynamic-partitions"
+          ./zzest-control/bin/zzest report "${OUT_DIR}/discovery-dynamic-partitions" --text
 
       - name: Upload zzest acceptance report
         if: always()
