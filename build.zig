@@ -1756,6 +1756,24 @@ pub fn build(b: *std.Build) void {
 
         gen_only_step.dependOn(&gen_zzdds_ext_java.step);
 
+        // Built-in types (XTypes 1.3 §7.6.5) → io.zzdds.builtin, in zzdds.jar.
+        var gen_builtin_java_dir: ?std.Build.LazyPath = null;
+        if (builtin_types) {
+            const gen_builtin_java = b.addRunArtifact(zidl_exe);
+            gen_builtin_java.addArgs(&.{ "-b", "java", "--plugin", "zzdds", "--plugin-path" });
+            gen_builtin_java.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+            gen_builtin_java.addArgs(&.{ "--java-package", "io.zzdds.builtin", "--java-import-package", "DDS=io.zzdds.dcps", "-o" });
+            const dir = gen_builtin_java.addOutputDirectoryArg("zzdds-builtin-java");
+            gen_builtin_java.addFileArg(b.path("idl/builtin_types.idl"));
+            gen_only_step.dependOn(&gen_builtin_java.step);
+            b.getInstallStep().dependOn(&b.addInstallDirectory(.{
+                .source_dir = dir,
+                .install_dir = .{ .custom = "java" },
+                .install_subdir = "io/zzdds/builtin",
+            }).step);
+            gen_builtin_java_dir = dir;
+        }
+
         // Install generated Java sources → zig-out/java/io/zzdds/{dcps,ext}/
         // — matching each file's own --java-package so a plain `javac`/`java`
         // run against zig-out/java (as the classpath root) resolves them.
@@ -1844,6 +1862,7 @@ pub fn build(b: *std.Build) void {
             // Java binding smoke test + prebuilt share/java/zzdds.jar — see
             // JavaSmoke.java's own doc comment for why the smoke test runs end-to-end.
             if (b.findProgram(.{ .names = &.{"javac"} })) |javac| {
+                var zzdds_jar_built: ?std.Build.LazyPath = null;
                 if (b.findProgram(.{ .names = &.{ "python3", "python" } })) |py_for_jar| {
                     const build_java_jar = b.addSystemCommand(&.{py_for_jar});
                     build_java_jar.addFileArg(b.path("scripts/build_java_sdk_jar.py"));
@@ -1854,6 +1873,10 @@ pub fn build(b: *std.Build) void {
                     build_java_jar.addDirectoryArg(gen_zzdds_ext_java_dir);
                     build_java_jar.addArg("--runtime-src");
                     build_java_jar.addFileArg(b.path("java_runtime/ZzddsRuntime.java"));
+                    if (gen_builtin_java_dir) |dir| {
+                        build_java_jar.addArg("--extra-dir");
+                        build_java_jar.addDirectoryArg(dir);
+                    }
                     if (java_cdr) |runtime_jar| {
                         build_java_jar.addArg("--zidl-cdr-jar");
                         build_java_jar.addFileArg(runtime_jar.jar);
@@ -1867,6 +1890,7 @@ pub fn build(b: *std.Build) void {
                         "zzdds.jar",
                     );
                     b.getInstallStep().dependOn(&install_zzdds_jar.step);
+                    zzdds_jar_built = zzdds_jar;
                 }
                 const gen_smoke_java = b.addRunArtifact(zidl_exe);
                 gen_smoke_java.addArgs(&.{ "-b", "java", "--plugin", "zzdds", "--plugin-path" });
@@ -1972,6 +1996,27 @@ pub fn build(b: *std.Build) void {
                 run_java_smoke.step.dependOn(&install_zzdds_jni_lib.step);
                 run_java_smoke.step.dependOn(zzdds_lib_install_step.?);
                 binding_smoke_step.dependOn(&run_java_smoke.step);
+
+                // The built-in types, from zzdds.jar as users get them.
+                if (gen_builtin_java_dir != null) if (zzdds_jar_built) |zzdds_jar| {
+                    const compile_java_builtin = b.addSystemCommand(&.{ javac, "-d", "build-tmp/java-builtin-types", "-cp" });
+                    compile_java_builtin.addFileArg(zzdds_jar);
+                    compile_java_builtin.addFileArg(b.path("test/bindings/smoke/JavaBuiltinTypes.java"));
+                    const run_java_builtin = b.addRunArtifact(launcher);
+                    run_java_builtin.addDirectoryArg2(library_dir, .{ .make_absolute = true });
+                    run_java_builtin.addArgs(&.{ maybe_java_for_jni.?, "--enable-native-access=ALL-UNNAMED", "-Xss8m", "-cp", "build-tmp/java-builtin-types", "--zidl-cdr-runtime" });
+                    run_java_builtin.addFileArg(zzdds_jar);
+                    if (java_cdr) |runtime_jar| {
+                        run_java_builtin.addArg("--zidl-cdr-runtime");
+                        run_java_builtin.addFileArg(runtime_jar.jar);
+                    }
+                    run_java_builtin.addDirectoryArg2(library_dir, .{ .prefix = "-Djava.library.path=", .make_absolute = true });
+                    run_java_builtin.addArg("JavaBuiltinTypes");
+                    run_java_builtin.step.dependOn(&compile_java_builtin.step);
+                    run_java_builtin.step.dependOn(&install_zzdds_jni_lib.step);
+                    run_java_builtin.step.dependOn(zzdds_lib_install_step.?);
+                    binding_smoke_step.dependOn(&run_java_builtin.step);
+                };
             } else {
                 std.log.warn("javac not found — skipping Java binding smoke test", .{});
             }

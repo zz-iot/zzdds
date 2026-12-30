@@ -40,8 +40,11 @@ def build_jar(
     output: Path,
     version: str,
     license_path: Path | None = None,
+    extra_dirs: list[Path] | None = None,
 ) -> Path:
     sources = sorted(dcps_dir.glob("*.java")) + sorted(ext_dir.glob("*.java")) + [runtime_src]
+    for extra in extra_dirs or []:
+        sources += sorted(extra.glob("*.java"))
     if not sources:
         raise ValueError("no Java SDK source files found")
 
@@ -87,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ext-dir", required=True, type=Path)
     ap.add_argument("--runtime-src", required=True, type=Path)
     ap.add_argument("--zidl-cdr-jar", type=Path, default=None)
+    ap.add_argument("--extra-dir", type=Path, action="append", default=[], help="more generated sources, e.g. the built-in types")
     ap.add_argument("--version", default=None)
     ap.add_argument("--output", required=True, type=Path)
     args = ap.parse_args(argv)
@@ -102,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         output=args.output,
         version=version,
         license_path=lic if lic.is_file() else None,
+        extra_dirs=args.extra_dir,
     )
     return 0
 
