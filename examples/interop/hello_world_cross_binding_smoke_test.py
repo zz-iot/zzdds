@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""HelloWorld cross-binding interoperability smoke test: builds all four
-hello_world ports (zig, c, cpp, java), then runs every ordered
-(publisher, subscriber) pair across different languages -- the full
-4x3=12-pair mesh among {zig, c, cpp, java} -- over real UDP DDS discovery.
+"""HelloWorld interoperability across Zig, C, C++, Java, Python and Rust.
+Run all 30 ordered cross-language pairs over UDP.
 
 Unlike shape_main, each hello_world port is two separate binaries
 (publisher/subscriber), not one binary with a -P/-S role flag.

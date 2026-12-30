@@ -155,9 +155,9 @@ latency, handoffs and queue depth. Do not replace measurements with asymptotic c
 ## Deferred investigation: broker freshness
 
 Keep [ordered aggregate freshness](broker/protocol.md#ordered-aggregate-freshness)
-and the current expiry rules. Revisit this decision once a standalone broker
-can serve independent applications and zzest can measure discovery in both
-broker-only and hybrid (broker plus direct SPDP/SEDP) deployments.
+and the current expiry rules. The standalone broker and zzest now support
+broker-only and hybrid discovery. The remaining question requires measuring
+freshness separately from the rest of discovery at scale.
 
 **Question.** How much do per-observer freshness queries, marker computation
 and client expiry tracking cost? Would making the broker authoritative for
@@ -193,3 +193,25 @@ and limitations. The maintained wire checks run separately from production tests
 historical review or archive is required to interpret the contracts. Review-era models and
 prototypes are listed there for reference; their bounded results must not be aggregated
 into a full-system correctness claim.
+
+## Idle heartbeats
+
+Caught-up WLP, TypeLookup and SEDP writers can send Final heartbeats.
+Eligible periodic Finals share a datagram per UDP destination. The broker
+also groups eligible CONTROL and STATE heartbeats within a UDP session.
+Discovery probes and outstanding repairs can still require a response.
+In hybrid mode, SEDP can keep a shared packet on the wire even when the
+other built-in writers have nothing to contribute.
+
+In a local 32-participant broker-only experiment, slowing WLP and TypeLookup
+to every fifth idle tick reduced their heartbeat datagrams from 4,960 to
+992 per second. Starting that slowdown immediately increased the 99th
+percentile time from reader proxy registration to the first directed
+heartbeat from about 245 ms to 998 ms. A brief initial period at the
+normal cadence helped on loopback. Neither timing policy shipped.
+
+Keep the current cadence. Before reconsidering it, measure startup, churn,
+asymmetric rematches, packet loss and repair latency with larger zzest
+deployments and other vendors. A reader may send an opening ACKNACK
+before receiving a heartbeat, and the peer can ignore that request.
+See [association readiness](discovery-association-race-testing.md).

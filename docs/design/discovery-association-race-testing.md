@@ -353,9 +353,11 @@ and act on it (`write()`, or here, treat a service as available) *before* the ot
 side's own, independent SEDP discovery has caught up — not because the writer's
 `start_sn` logic is wrong, but because "matched" alone was never a strong enough signal
 to act on for this purpose. zzdds already has a precedent for exactly this distinction on
-the writer side: `DataWriterListenerEx.on_reliable_reader_ready`, which fires only once a
-matched reader proxy has completed the AckNack/Heartbeat handshake (RELIABLE) — strictly
-stronger than bare `on_publication_matched`.
+the writer side: `DataWriterListenerEx.on_reliable_reader_ready`, which for a reliable reader
+fires once the writer receives an ACKNACK whose base reaches the first
+sequence number advertised at match. This shows the peer knows the writer.
+When the floor is 1, an empty preemptive ACKNACK also qualifies. The callback
+cannot establish that the peer received a specific heartbeat.
 
 The user proposed the reader-side symmetric counterpart, and — after resolving a real
 ambiguity in the user's own initial framing ("any HEARTBEAT or DATA," which can be

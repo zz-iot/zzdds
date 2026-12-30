@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
-"""Shape cross-binding interoperability smoke test: builds all four
-shape_main ports (zig/shape, c/shape, cpp/shape, java/shape) against a
-single zzdds checkout, then runs every ordered (publisher, subscriber)
-pair across different languages -- the full 4x3=12-pair mesh among
-{zig, c, cpp, java}, not just the minimal zig->c->cpp->java->zig ring --
-over real UDP DDS discovery. Also checks each binding's --cft
-(ContentFilteredTopic) support.
+"""Shape interoperability across Zig, C, C++, Java, Python and Rust.
+Run all 30 ordered cross-language pairs over UDP. Also check --cft in each binding.
 
 A pair only counts as passing if a real sample was actually received, not
 just that both processes exited 0 -- a QoS mismatch also exits 0 by design

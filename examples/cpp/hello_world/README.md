@@ -37,15 +37,9 @@ LD_LIBRARY_PATH=/path/to/zzdds/zig-out/lib ./build/hello_world_pub -d 42
 
 ## Notes
 
-Entities returned by zzdds's factory methods (`create_topic`,
-`create_datawriter`, ...) are really instances of zzdds's own extended
-`zzdds::detail::*Support` classes, which publicly derive from the matching
-`zzdds::*Impl` extension class. That's what makes
-`std::static_pointer_cast<zzdds::DataWriterImpl>(dw)->set_listener_ex(...)`
-(used in `publisher.cpp` to install `on_reliable_reader_ready`) a real,
-valid upcast rather than a cast between unrelated types — `set_listener_ex`
-is a zzdds extension not part of the plain `DDS::DataWriter` interface, so
-reaching it needs that cast.
+The publisher uses `std::dynamic_pointer_cast<zzdds::PublisherImpl>` and
+checks the result before calling `create_datawriter_ex`. Passing the listener
+at creation lets it observe a reader that matches during that call.
 
 The generated type registration and typed reader and writer constructors
 accept the C++ entity objects returned by the factory methods directly.

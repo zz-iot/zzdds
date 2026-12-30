@@ -152,14 +152,8 @@ example. Matches the already-closed "hdds/CoreDX CoherentSets flake" precedent
 the record, not chased further. Re-running (or giving the subscriber a few
 more seconds to start before launching the publisher) reliably passes.
 
-## Deliberately out of scope
+## Cross-binding checks
 
-A `run.py`-style automated harness comparing pass/fail across all four
-bindings — same reasoning as `participant-config`: worth adding once
-everything reliably passes everywhere as a baseline to protect.
-Configuration-file-driven discovery timing knobs (SPDP period, lease
-duration, ...) — that's `participant-config`'s territory, not this
-example's.
-
-See each language's own README (`zig/discovery`, `cpp/discovery`,
-`c/discovery`, `java/discovery`) for build and run instructions.
+The [smoke test](../../interop/discovery_cross_binding_smoke_test.py) runs each of the six
+bindings against itself and a cycle of cross-language publisher/subscriber pairs.
+For discovery timing configuration see [participant-config](participant-config-reference-app.md).

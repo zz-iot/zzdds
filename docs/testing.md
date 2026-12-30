@@ -202,6 +202,21 @@ Run a single case by appending, for example,
 `Tcp6Data.test_tcp_hybrid_continuity` to the Python command. This case uses
 a TCP/IPv4 broker and TCP/IPv6 application data.
 
+### Physical LAN validation
+
+After #339, a manual zzest 0.2.0 campaign ran 17 discovery cases and
+12 restart cases. The discovery runs included a five-host deployment
+with Linux and Windows PCs and two ARM64 Raspberry Pis. The standalone
+broker ran on Linux. Tests used UDP or TCP broker connections, hybrid
+discovery with a TCP broker, and native discovery for comparison.
+The data probe used UDP. These results predate the subsequent idle
+heartbeat changes and cover neither sustained churn nor WAN operation.
+
+The [CI workflow](../.github/workflows/ci.yml) runs zzest acceptance
+scenarios with a released controller and node, building the worker and
+broker against the candidate zzdds tree. This is separate from both
+the manual LAN runs and the namespace tests below.
+
 ### Separate network stacks on Linux
 
 The same CI job runs the standalone broker and each Shape client in separate

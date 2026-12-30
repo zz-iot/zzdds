@@ -138,15 +138,8 @@ reaching the bug above — fixed in zidl (`src/backend/java.zig`), with a
 regression test, released in the same `v0.3.7-zig.0.16.0` bundle as the
 fix above (see `zzdds/CHANGELOG.md`, 2026-08-20).
 
-## Deliberately out of scope
+## Cross-binding checks
 
-Fixing the ABI bug itself (see above). Composing `--config` with the
-programmatic check in `c`/`cpp`/`java` (see "Two mutually exclusive modes"
-above). A `run.py`-style automated harness comparing pass/fail across all
-four bindings — worth adding once the underlying bug is fixed and the
-programmatic mode reliably passes everywhere, so the harness has a
-meaningful green baseline to protect rather than an expected-red one.
-
-See each language's own README (`zig/participant-config`,
-`cpp/participant-config`, `c/participant-config`,
-`java/participant-config`) for build and run instructions.
+The [smoke test](../../interop/participant_config_cross_binding_smoke_test.py) runs each of the six
+bindings against itself and a cycle of cross-language publisher/subscriber pairs.
+It exercises programmatic configuration without a configuration file.

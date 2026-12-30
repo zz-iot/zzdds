@@ -1,11 +1,11 @@
 /*
  * c/hello_world -- publisher. Direct C port of zig/hello_world/publisher.zig;
- * see docs/design/hello-world-reference-app.md at the repo root for the
+ * see examples/docs/design/hello-world-reference-app.md for the
  * full spec. Demonstrates:
  *
  *   1. zzdds's DataWriterListenerEx::on_reliable_reader_ready extension --
- *      write only once a matched RELIABLE reader has actually completed the
- *      AckNack/Heartbeat handshake, not just SEDP discovery.
+ *      wait for a matched reader to send a qualifying ACKNACK.
+ *      An opening ACKNACK can qualify before the first heartbeat arrives.
  *   2. Clean shutdown gated on PublicationMatchedStatus.current_count
  *      returning to zero -- waiting for the subscriber to tear its reader
  *      down, not just for our own writes to finish.
@@ -154,8 +154,7 @@ int main(int argc, char **argv) {
     HelloWorldDataWriter writer;
     HelloWorldDataWriter_init(&writer, dw);
 
-    /* Wait for a reliable reader to complete the AckNack/Heartbeat handshake
-     * before writing anything -- the whole point of the extension. */
+    /* Wait for the writer-side readiness callback before writing. */
     for (int waited_ms = 0; !patomic_load(&state.reader_ready); waited_ms += POLL_PERIOD_MS) {
         if (waited_ms >= READER_READY_TIMEOUT_MS) {
             fprintf(stderr, "FAIL: no reliable reader became ready within %ds\n", READER_READY_TIMEOUT_MS / 1000);
