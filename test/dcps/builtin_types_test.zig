@@ -210,7 +210,37 @@ test "builtin types: a pinned registration of a built-in name, keyed as it is, c
     try testing.expect(after.builtin);
 }
 
-test "builtin types: a participant that can't register them is not created and leaks nothing" {
+/// Fails exactly one allocation, the `fail_at`th: std.testing.FailingAllocator
+/// fails every one from its index on, which hides a failure its caller drops.
+const OneFailure = struct {
+    parent: std.mem.Allocator,
+    count: usize = 0,
+    fail_at: usize = std.math.maxInt(usize),
+
+    fn allocator(self: *OneFailure) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *OneFailure = @ptrCast(@alignCast(ctx));
+        defer self.count += 1;
+        if (self.count == self.fail_at) return null;
+        return self.parent.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *OneFailure = @ptrCast(@alignCast(ctx));
+        return self.parent.rawResize(mem, a, new_len, ra);
+    }
+    fn remap(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *OneFailure = @ptrCast(@alignCast(ctx));
+        return self.parent.rawRemap(mem, a, new_len, ra);
+    }
+    fn free(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *OneFailure = @ptrCast(@alignCast(ctx));
+        self.parent.rawFree(mem, a, ra);
+    }
+};
+
+test "builtin types: a failed allocation leaves no participant, or one with all four and their metadata" {
     var mr: ManualRuntime = undefined;
     mr.init();
     defer mr.deinit();
@@ -220,26 +250,46 @@ test "builtin types: a participant that can't register them is not created and l
     defer t.deinit();
     const d = try delivery.newDiscovery();
     defer d.deinit();
-    var fa = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var fa: OneFailure = .{ .parent = testing.allocator };
     const factory = try DomainParticipantFactoryImpl.init(fa.allocator(), t.transport(), d.toDiscovery(), noop_security, .spec_random, .{});
     defer factory.deinit();
-    const never = std.math.maxInt(usize);
-    // Each allocation creating a participant fails in turn, those registering
-    // the built-in types among them, until one succeeds.
-    var k: usize = 0;
-    const p = while (k < 10_000) : (k += 1) {
-        fa.fail_index = fa.alloc_index + k;
-        fa.resize_fail_index = fa.resize_index + k;
-        const got = factory.createParticipantWithConfigOwned(test_domain.get(), &.{}, null, 0, .{}, null);
-        fa.fail_index = never;
-        fa.resize_fail_index = never;
+    const create = struct {
+        fn run(f: *DomainParticipantFactoryImpl) ?*DomainParticipantImpl {
+            return f.createParticipantWithConfigOwned(test_domain.get(), &.{}, null, 0, .{}, null);
+        }
+    }.run;
+    // A participant created without failures, and how many allocations that takes.
+    var has_metadata: [DomainParticipantImpl.builtin_type_names.len]bool = undefined;
+    const allocations = blk: {
+        const start = fa.count;
+        const ref = create(factory).?;
+        const n = fa.count - start;
+        for (DomainParticipantImpl.builtin_type_names, &has_metadata) |name, *has| has.* = ref.type_metadata.minimalKey(name) != null;
+        try testing.expectEqual(DDS.RETCODE_OK, factory.toDDSFactory().delete_participant(ref.toDDSParticipant()));
         mr.settle();
-        if (got) |dp| break dp;
-    } else return error.TestUnexpectedResult;
-    try testing.expect(k > 0);
-    for (DomainParticipantImpl.builtin_type_names) |name| try testing.expect(p.type_support_registry.get(name).?.builtin);
-    try testing.expectEqual(DDS.RETCODE_OK, factory.toDDSFactory().delete_participant(p.toDDSParticipant()));
-    mr.settle();
+        break :blk n;
+    };
+    // Each of those allocations fails in turn, those registering the built-in
+    // types and their metadata among them: no participant, or one that has
+    // them all as that one does.
+    var refused: usize = 0;
+    for (0..allocations) |k| {
+        fa.fail_at = fa.count + k;
+        const got = create(factory);
+        fa.fail_at = std.math.maxInt(usize);
+        mr.settle();
+        const p = got orelse {
+            refused += 1;
+            continue;
+        };
+        for (DomainParticipantImpl.builtin_type_names, has_metadata) |name, has| {
+            try testing.expect(p.type_support_registry.get(name).?.builtin);
+            try testing.expectEqual(has, p.type_metadata.minimalKey(name) != null);
+        }
+        try testing.expectEqual(DDS.RETCODE_OK, factory.toDDSFactory().delete_participant(p.toDDSParticipant()));
+        mr.settle();
+    }
+    try testing.expect(refused > 0);
 }
 
 /// Takes the one sample `r` has, which `check` inspects.

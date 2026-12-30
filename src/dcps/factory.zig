@@ -378,8 +378,8 @@ pub const DomainParticipantFactoryImpl = struct {
         // Only actual reclamation releases this factory's participant pin.
         p.on_destroy = .{ .ctx = self, .run = participantDestroyed };
         p.attachRuntime(rt);
-        p.registerBuiltinTypes() catch {
-            log_mod.dcps.warn("create_participant: out of memory registering the built-in types", .{});
+        p.registerBuiltinTypes() catch |err| {
+            log_mod.dcps.warn("create_participant: registering the built-in types failed: {s}", .{@errorName(err)});
             p.deinit();
             return null;
         };

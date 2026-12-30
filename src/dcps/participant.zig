@@ -2625,12 +2625,19 @@ pub const DomainParticipantImpl = struct {
     /// the participant, so they are registered by the time it is enabled
     /// and a disabled participant can create their topics too. Without
     /// -Dbuiltin-types it does nothing.
-    pub fn registerBuiltinTypes(self: *Self) error{OutOfMemory}!void {
+    pub fn registerBuiltinTypes(self: *Self) xtypes.metadata.RegisterError!void {
         if (!build_opts.builtin_types) return;
         const B = builtin_types.DDS;
         const supports = .{ B.StringTypeSupport, B.KeyedStringTypeSupport, B.BytesTypeSupport, B.KeyedBytesTypeSupport };
-        inline for (supports, builtin_type_names) |T, name| {
+        const samples = .{ B.String, B.KeyedString, B.Bytes, B.KeyedBytes };
+        inline for (supports, samples, builtin_type_names) |T, S, name| {
             if (!T.register(self.toDDSParticipant(), name, self.alloc)) return error.OutOfMemory;
+            // `register` drops a failure to register the metadata, which a
+            // built-in type must have: register it here, failing as it fails.
+            if (comptime build_opts.xtypes and @hasDecl(S, "_xtypes")) {
+                if (self.type_metadata.minimalKey(name) == null)
+                    try self.registerTypeMetadata(name, S._xtypes.type_information, S._xtypes.type_objects);
+            }
             self.mu.lock();
             defer self.mu.unlock();
             self.type_support_registry.getPtr(name).?.builtin = true;

@@ -401,8 +401,8 @@ pub fn build(b: *std.Build) void {
     //
     // DDS::String, KeyedString, Bytes and KeyedBytes (DDS-XTypes 1.3 §7.6.5),
     // with the plugin's typed TypeSupport, DataWriter and DataReader. Each
-    // zzdds module below imports its own copy (builtinTypesModule): the
-    // participant registers them at enable.
+    // zzdds module below imports its own copy (addBuiltinTypes): the factory
+    // registers them on each participant it creates.
     const gen_builtin = b.addRunArtifact(zidl_exe);
     gen_builtin.addArgs(&.{ "-b", "zig", "--plugin", "zzdds", "--plugin-path" });
     gen_builtin.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
@@ -684,6 +684,7 @@ pub fn build(b: *std.Build) void {
     gen_only_step.dependOn(&gen_dcps.step);
     gen_only_step.dependOn(&gen_zzdds_vendor.step);
     gen_only_step.dependOn(&gen_rtps_disc.step);
+    if (builtin_types) gen_only_step.dependOn(&gen_builtin.step);
 
     // ── C language binding ────────────────────────────────────────────────────
 
