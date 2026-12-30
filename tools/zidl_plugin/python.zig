@@ -120,9 +120,14 @@ fn builtinWriterOps(alloc: std.mem.Allocator, kind: ir.Builtin, py_type: []const
     if (kind.bytes_payload()) try out.appendSlice(alloc,
         \\    @staticmethod
         \\    def _byte_window(data: bytes | bytearray | memoryview, offset: int, length: int) -> bytes | None:
-        \\        if offset < 0 or length < 0 or offset + length > len(data):
+        \\        # Offsets count bytes, whatever the buffer's item size.
+        \\        try:
+        \\            view = memoryview(data).cast("B")
+        \\        except TypeError:
+        \\            view = memoryview(bytes(data))
+        \\        if offset < 0 or length < 0 or offset + length > len(view):
         \\            return None
-        \\        return bytes(data[offset : offset + length])
+        \\        return bytes(view[offset : offset + length])
         \\
         \\
     );

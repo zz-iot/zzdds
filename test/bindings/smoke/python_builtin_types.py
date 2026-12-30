@@ -6,6 +6,7 @@ operations on top of the generated ones.
 """
 from __future__ import annotations
 
+import array
 import os
 import sys
 import time
@@ -156,6 +157,18 @@ def main() -> int:
           "write_bytes_w_key_w_timestamp")
     s = take_within(r)
     check(bytes(s.data.value) == b"\x00" and s.info.source_timestamp.sec == 12, "timestamped keyed window")
+    # Offsets and lengths count bytes, even in a buffer of wider items.
+    words = array.array("H", [0x0201, 0x0403])
+    check(w.write_bytes_w_key("b1", memoryview(words), 1, 2, DDS.HANDLE_NIL) == DDS.RETCODE_OK, "write_bytes_w_key of a wide buffer")
+    s = take_within(r)
+    check(bytes(s.data.value) == bytes(memoryview(words).cast("B"))[1:3], f"wide buffer window {s.data!r}")
+    check(w.write_bytes_w_key("b1", memoryview(words), 3, 1, DDS.HANDLE_NIL) == DDS.RETCODE_OK, "byte offset past the item count")
+    take_within(r)
+    check(w.write_bytes_w_key("b1", memoryview(words), 4, 1, DDS.HANDLE_NIL) == DDS.RETCODE_BAD_PARAMETER,
+          "past the buffer's bytes is BAD_PARAMETER")
+    check(w.write_bytes_w_key("b1", memoryview(b"0123456789")[::2], 1, 2, DDS.HANDLE_NIL) == DDS.RETCODE_OK,
+          "write_bytes_w_key of a strided view")
+    check(bytes(take_within(r).data.value) == b"24", "strided view window")
     check(w.write_bytes_w_key("b1", data, 5, 6, DDS.HANDLE_NIL) == DDS.RETCODE_BAD_PARAMETER,
           "write_bytes_w_key past the end is BAD_PARAMETER")
     check(w.lookup_instance_w_key("b1") != DDS.HANDLE_NIL, "KeyedBytes lookup_instance_w_key")

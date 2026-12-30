@@ -1574,16 +1574,22 @@ pub fn build(b: *std.Build) void {
             \\set(ZZDDS_ZIDL_PLUGIN_EXECUTABLE "${{_ZZDDS_PREFIX}}/bin/{s}")
             \\set(ZZDDS_DCPS_IMPL_CPP   "${{_ZZDDS_PREFIX}}/src/dcps_impl.cpp")
             \\set(ZZDDS_ZZDDS_IMPL_CPP  "${{_ZZDDS_PREFIX}}/src/zzdds_impl.cpp")
-            \\# The C++ built-in types (DDS::KeyedStringDataWriter and the rest), when
-            \\# zzdds was built with them and the C++ binding.
-            \\set(ZZDDS_BUILTIN_TYPES_CPP "${{_ZZDDS_PREFIX}}/src/builtin_types_cdr.cpp" "${{_ZZDDS_PREFIX}}/src/builtin_types_zzdds.cpp")
+            \\# The C++ built-in types' sources (DDS::KeyedStringDataWriter and the rest):
+            \\# empty unless zzdds was built with them and the C++ binding.
+            \\set(ZZDDS_BUILTIN_TYPES_CPP {s})
             \\set(ZZDDS_VERSION         "{s}")
             \\set(ZZDDS_FOUND           TRUE)
             \\
             \\unset(_ZZDDS_DIR)
             \\unset(_ZZDDS_PREFIX)
             \\
-        , .{ zidl_exe.out_filename, zidl_plugin_exe.out_filename, package_version });
+        , .{
+            zidl_exe.out_filename,
+            zidl_plugin_exe.out_filename,
+            // Empty without them, so a consumer can always add the list.
+            if (builtin_types and cpp_binding) "\"${_ZZDDS_PREFIX}/src/builtin_types_cdr.cpp\" \"${_ZZDDS_PREFIX}/src/builtin_types_zzdds.cpp\"" else "\"\"",
+            package_version,
+        });
         const cmake_wf = b.addWriteFiles();
         const cmake_lp = cmake_wf.add("zzdds-config.cmake", cmake_cfg_content);
         const install_cmake = b.addInstallFileWithDir(cmake_lp, .{ .custom = "lib/cmake/ZZDDS" }, "zzdds-config.cmake");

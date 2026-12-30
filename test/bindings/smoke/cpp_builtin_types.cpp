@@ -62,11 +62,26 @@ static DDS_ReturnCode_t take_within(Reader& r, Sample& out) {
     return DDS_RETCODE_NO_DATA;
 }
 
+// DDS::String: the generated write, as Annex E adds nothing for it.
+static void string(DDS_DomainParticipant dp, DDS_Publisher pub) {
+    DDS_Topic topic = DDS_DomainParticipant_create_topic(dp, "CppBuiltinString", "DDS::String", nullptr, nullptr, 0);
+    assert(topic != nullptr);
+    DDS::StringDataReader r(reader_of(dp, topic));
+    DDS::StringDataWriter w(writer_of(pub, topic));
+    ::DDS::String v;
+    v.value = "hello";
+    assert(w.write(v) == DDS_RETCODE_OK);
+    DDS::StringDataReader::Sample s{};
+    assert(take_within(r, s) == DDS_RETCODE_OK);
+    assert(s.info.valid_data && s.value.value == "hello");
+}
+
 static void keyed_string(DDS_DomainParticipant dp, DDS_Publisher pub) {
-    // Registered already: a repeat registration changes nothing.
-    assert(DDS::KeyedStringTypeSupport::register_type(dp) == DDS_RETCODE_OK);
+    // A topic of it needs no registration.
     DDS_Topic topic = DDS_DomainParticipant_create_topic(dp, "CppBuiltinKeyedString", "DDS::KeyedString", nullptr, nullptr, 0);
     assert(topic != nullptr);
+    // Registered already: a repeat registration changes nothing.
+    assert(DDS::KeyedStringTypeSupport::register_type(dp) == DDS_RETCODE_OK);
     DDS::KeyedStringDataReader r(reader_of(dp, topic));
     DDS::KeyedStringDataWriter w(writer_of(pub, topic));
 
@@ -142,6 +157,7 @@ int main() {
     assert(dp != nullptr);
     DDS_Publisher pub = DDS_DomainParticipant_create_publisher(dp, nullptr, nullptr, 0);
     assert(pub != nullptr);
+    string(dp, pub);
     keyed_string(dp, pub);
     bytes(dp, pub);
     assert(DDS_DomainParticipant_delete_contained_entities(dp) == DDS_RETCODE_OK);
