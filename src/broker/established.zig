@@ -162,6 +162,9 @@ pub const Streams = struct {
         errdefer w.deinit();
         // What the peer acknowledged takes no room.
         w.drop_acked = true;
+        // Lease challenges and freshness queries are frames. An idle stream
+        // needs no positive ACK after handshake and cumulative acknowledgment.
+        w.final_when_idle = true;
         w.setWriteLimits(.{ .max_samples = self.config.max_unacknowledged });
         w.attachRuntime(rt);
         return w;
@@ -474,6 +477,7 @@ const Link = struct {
     drop: ?*const fn (link: *Link, from: u1, bytes: []const u8) bool = null,
     /// For `drop` policies.
     count: usize = 0,
+    saw_ack: bool = false,
 
     const Side = struct {
         link: *Link,
@@ -578,6 +582,31 @@ const Harness = struct {
         }
     }
 
+    /// Both streams in each direction keep advertising their ranges.
+    /// Every heartbeat is Final and the readers stay silent.
+    fn expectIdleTick(self: *Harness) !void {
+        self.link.count = 0;
+        self.link.saw_ack = false;
+        self.link.drop = struct {
+            fn observe(link: *Link, _: u1, bytes: []const u8) bool {
+                var it = parser.MessageIterator.init(bytes) catch unreachable;
+                var params: [8]sub.InlineQosParam = undefined;
+                while (it.next(&params) catch unreachable) |sm| switch (sm) {
+                    .heartbeat => |hb| if (hb.isFinal()) {
+                        link.count += 1;
+                    },
+                    .acknack => link.saw_ack = true,
+                    else => {},
+                };
+                return false;
+            }
+        }.observe;
+        defer self.link.drop = null;
+        try self.run(StatefulWriter.HB_INTERVAL_NS);
+        try testing.expectEqual(4, self.link.count);
+        try testing.expect(!self.link.saw_ack);
+    }
+
     fn deinit(self: *Harness) void {
         for (self.link.streams) |s| if (s) |x| x.destroy();
         self.link.deinit();
@@ -592,6 +621,53 @@ fn testFrame(buf: []u8, id: u8, features: usize) ![]u8 {
     var ids: [128]u32 = undefined;
     for (ids[0..features], 0..) |*f, k| f.* = @intCast(k);
     return wire.writeEnvelope(buf, .view_sync, @splat(id), ids[0..features], schema.ViewSync{ .view_generation = 1 });
+}
+
+test "idle CONTROL and STATE keep heartbeating without replies and a lost ACK still releases queued frames" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    const client = try h.open(0, .{ .max_unacknowledged = 1, .max_queued = 1 });
+    const broker = try h.open(1, .{});
+    try client.startOutput();
+    try broker.startOutput();
+    h.link.pump();
+
+    const tick = StatefulWriter.HB_INTERVAL_NS;
+    try h.run(tick * 2);
+    for ([_]Class{ .control, .state }) |class| {
+        try h.expectIdleTick();
+
+        // Lose the positive ACK for the first frame. Only a periodic
+        // non-final heartbeat can solicit it again to unblock the second.
+        h.link.count = 0;
+        h.link.drop = struct {
+            fn firstAck(link: *Link, from: u1, bytes: []const u8) bool {
+                if (from != 1 or link.count != 0) return false;
+                var it = parser.MessageIterator.init(bytes) catch return false;
+                var params: [8]sub.InlineQosParam = undefined;
+                while (it.next(&params) catch null) |sm| {
+                    if (sm != .acknack) continue;
+                    link.count += 1;
+                    return true;
+                }
+                return false;
+            }
+        }.firstAck;
+        var buf: [512]u8 = undefined;
+        const before = h.received[1].frames.items.len;
+        try client.send(class, try testFrame(&buf, 1, 0));
+        try client.send(class, try testFrame(&buf, 2, 0));
+        h.link.pump();
+        try testing.expectEqual(1, h.link.count);
+        try testing.expectEqual(before + 1, h.received[1].frames.items.len);
+        try h.run(tick * 2);
+        const got = h.received[1].frames.items[before..];
+        try testing.expectEqual(2, got.len);
+        try testing.expectEqual(1, got[0].request_id[0]);
+        try testing.expectEqual(2, got[1].request_id[0]);
+    }
+    try h.expectIdleTick();
 }
 
 test "frames on each class reach the peer's owner in order, a lost one by repair" {

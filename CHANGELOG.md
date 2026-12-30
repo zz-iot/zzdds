@@ -8,6 +8,13 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2026-12-30
+
+- Broker clients and servers now set Final on periodic CONTROL and STATE
+  heartbeats once the peer has completed the handshake and acknowledged
+  all frames. This avoids idle ACKNACK traffic while retaining the 200 ms
+  repair interval, lease renewal and freshness checks.
+
 ## 2026-12-29
 
 - Combined discovery now groups periodic Final HEARTBEATs from SEDP, WLP
