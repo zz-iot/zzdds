@@ -510,9 +510,10 @@ test "publishLoan: a failed publish (RESOURCE_LIMITS) still fully releases the l
     const PAYLOAD: [8]u8 = .{ 0x00, 0x01, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00 };
     _ = try dw_impl.writeRaw(.alive, time_mod.RtpsTimestamp.now(), WL_KEY, &PAYLOAD);
 
-    const buf = try dw_impl.loanForWrite(1);
+    const buf = try dw_impl.loanForWrite(PAYLOAD.len);
+    @memcpy(buf[0..PAYLOAD.len], &PAYLOAD);
     try testing.expectEqual(@as(usize, 1), dw_impl.outstanding_loans.load(.monotonic));
-    try testing.expectError(error.OutOfResources, dw_impl.publishLoan(.alive, time_mod.RtpsTimestamp.now(), WL_KEY, buf, buf.len));
+    try testing.expectError(error.OutOfResources, dw_impl.publishLoan(.alive, time_mod.RtpsTimestamp.now(), WL_KEY, buf, PAYLOAD.len));
     // The loan is fully released despite the failure -- nothing left pending to retry.
     try testing.expectEqual(@as(usize, 0), dw_impl.outstanding_loans.load(.monotonic));
 }
