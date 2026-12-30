@@ -9,7 +9,7 @@
 //! The owner feeds `onMessage` what arrives on that channel from the peer,
 //! from one context at a time, and gets each frame the peer's writers
 //! deliver in order through `Config.on_frame`, after the reader's lock is
-//! released. Writers repair on their own heartbeat timers.
+//! released. UDP writers can share a periodic heartbeat timer.
 
 const std = @import("std");
 const wire = @import("wire.zig");
@@ -144,6 +144,16 @@ pub const Streams = struct {
             self.readers[k] = r;
             made += 1;
         }
+        // Both writers are matched by startOutput and remain matched until
+        // teardown. CONTROL owns the timer, so nothing fires before admission.
+        // Allow for an RTPS header, INFO_DST and two GAP + HEARTBEAT pairs.
+        const pair_size = 20 + 16 + 2 * (32 + 32);
+        if ((config.peer == .udp_v4 or config.peer == .udp_v6) and
+            @as(usize, config.fragment_size) + message_overhead >= pair_size and
+            (transport.maxMessage(&config.peer) orelse pair_size) >= pair_size)
+        {
+            self.writers[0].pairHeartbeats(self.writers[1]);
+        }
         return self;
     }
 
@@ -206,7 +216,9 @@ pub const Streams = struct {
     /// Stops the writers' timers and frees everything. Not from inside
     /// `on_frame`.
     pub fn destroy(self: *Streams) void {
-        for (self.writers) |w| w.deinit();
+        // CONTROL drains the common timer before freeing STATE.
+        self.writers[0].deinit();
+        self.writers[1].deinit();
         for (self.readers) |r| r.deinit();
         self.dropDelivered();
         self.delivered.deinit(self.alloc);
@@ -621,6 +633,55 @@ fn testFrame(buf: []u8, id: u8, features: usize) ![]u8 {
     var ids: [128]u32 = undefined;
     for (ids[0..features], 0..) |*f, k| f.* = @intCast(k);
     return wire.writeEnvelope(buf, .view_sync, @splat(id), ids[0..features], schema.ViewSync{ .view_generation = 1 });
+}
+
+test "one UDP session combines only periodic Final heartbeats within its message budget" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    const client = try h.open(0, .{});
+    const broker = try h.open(1, .{ .fragment_size = 64 });
+    try client.startOutput();
+    try broker.startOutput();
+    h.link.pump();
+    var buf: [512]u8 = undefined;
+    for ([_]Class{ .control, .state }) |class| {
+        try client.send(class, try testFrame(&buf, 1, 0));
+        try broker.send(class, try testFrame(&buf, 2, 0));
+        h.link.pump();
+    }
+    try h.run(StatefulWriter.HB_INTERVAL_NS * 2);
+    h.link.sent = .{ 0, 0 };
+    h.link.largest = 0;
+    try h.expectIdleTick();
+    try testing.expectEqual([2]usize{ 1, 2 }, h.link.sent);
+    try testing.expectEqual(164, h.link.largest);
+
+    // Losing one idle packet loses both advertisements. The next writes
+    // and their requests for acknowledgment still go out independently.
+    h.link.drop = struct {
+        fn fromClient(_: *Link, from: u1, _: []const u8) bool {
+            return from == 0;
+        }
+    }.fromClient;
+    try h.run(StatefulWriter.HB_INTERVAL_NS);
+    h.link.drop = null;
+    h.link.sent = .{ 0, 0 };
+    try client.send(.control, try testFrame(&buf, 3, 0));
+    try client.send(.state, try testFrame(&buf, 4, 0));
+    h.link.pump();
+    try testing.expectEqual([2]usize{ 4, 2 }, h.link.sent);
+    try testing.expectEqual(4, h.received[1].frames.items.len);
+    try h.expectIdleTick();
+
+    // Stop with the shared fire already queued. No callback can touch
+    // either writer after the session releases them.
+    h.runtime.fireDueTimers(h.runtime.clock.nowNs() + StatefulWriter.HB_INTERVAL_NS);
+    h.link.streams[0] = null;
+    client.destroy();
+    h.link.sent[0] = 0;
+    try h.run(StatefulWriter.HB_INTERVAL_NS * 2);
+    try testing.expectEqual(0, h.link.sent[0]);
 }
 
 test "idle CONTROL and STATE keep heartbeating without replies and a lost ACK still releases queued frames" {

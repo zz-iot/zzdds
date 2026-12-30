@@ -10,6 +10,10 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2026-12-30
 
+- UDP broker sessions now combine idle CONTROL and STATE heartbeats in
+  one datagram when the message budget permits. Each stream still requests
+  acknowledgments independently while it has outstanding frames.
+
 - Broker clients and servers now set Final on periodic CONTROL and STATE
   heartbeats once the peer has completed the handshake and acknowledged
   all frames. This avoids idle ACKNACK traffic while retaining the 200 ms
