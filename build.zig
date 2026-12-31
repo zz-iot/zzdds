@@ -3044,6 +3044,48 @@ pub fn build(b: *std.Build) void {
         }).step);
     }
 
+    // The dynamic view, against the plugin's generated field getters. The
+    // generated module is shared with the LLVM coverage build below.
+    const dynamic_view_types_dir = blk: {
+        const gen = b.addRunArtifact(zidl_exe);
+        gen.addArgs(&.{ "-b", "zig", "--plugin", "zzdds", "--plugin-path" });
+        gen.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+        gen.addArg("-o");
+        const dir = gen.addOutputDirectoryArg("xtypes-dynamic-view");
+        gen.addFileArg(b.path("test/xtypes/dynamic_view_types.idl"));
+        break :blk dir;
+    };
+    {
+        const step = b.step("test-xtypes-dynamic", "Check the dynamic view against generated field getters");
+        const types_mod = b.createModule(.{
+            .root_source_file = dynamic_view_types_dir.path(b, "dynamic_view_types_zzdds.zig"),
+            .target = target,
+            .imports = &.{
+                .{ .name = "zidl_cdr", .module = runtime.codec },
+                .{ .name = "zidl_bindings", .module = runtime.bindings },
+                .{ .name = "zzdds", .module = zzdds_mod },
+            },
+        });
+        const t = b.addTest(.{
+            .name = "xtypes_dynamic_view_test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/xtypes/dynamic_view_test.zig"),
+                .target = target,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "zzdds", .module = zzdds_mod },
+                    .{ .name = "zidl_cdr", .module = runtime.codec },
+                    .{ .name = "dynamic_view_types", .module = types_mod },
+                },
+            }),
+        });
+        const run = b.addRunArtifact(t);
+        step.dependOn(&run.step);
+        test_step.dependOn(&run.step);
+        emit_tests_step.dependOn(&b.addInstallArtifact(t, .{
+            .dest_dir = .{ .override = .{ .custom = "tests" } },
+        }).step);
+    }
     {
         const step = b.step("test-checked-admission-generated", "Check generated native callbacks at legacy ingress");
         const gen = b.addRunArtifact(zidl_exe);
@@ -3349,6 +3391,37 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "zzdds", .module = zzdds_mod_llvm_safe },
                     .{ .name = "assignability_types", .module = types_mod },
+                },
+            }),
+        });
+        emit_tests_llvm_step.dependOn(&b.addInstallArtifact(t, .{
+            .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+        }).step);
+    }
+
+    {
+        const types_mod = b.createModule(.{
+            .root_source_file = dynamic_view_types_dir.path(b, "dynamic_view_types_zzdds.zig"),
+            .target = target_llvm_safe,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zidl_cdr", .module = runtime_llvm_safe.codec },
+                .{ .name = "zidl_bindings", .module = runtime_llvm_safe.bindings },
+                .{ .name = "zzdds", .module = zzdds_mod_llvm_safe },
+            },
+        });
+        const t = b.addTest(.{
+            .name = "xtypes_dynamic_view_test",
+            .use_llvm = true,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/xtypes/dynamic_view_test.zig"),
+                .target = target_llvm_safe,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "zzdds", .module = zzdds_mod_llvm_safe },
+                    .{ .name = "zidl_cdr", .module = runtime_llvm_safe.codec },
+                    .{ .name = "dynamic_view_types", .module = types_mod },
                 },
             }),
         });
