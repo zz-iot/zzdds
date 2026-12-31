@@ -70,6 +70,12 @@ module DV {
   union OctetU switch (octet) { case 1: long a; };
   union WideU switch (unsigned long long) { case 1: long a; };
   union ColorU switch (Color) { case BLUE: double bl; };
+  union I8U switch (int8) { case -1: long a; };
+  union U16U switch (unsigned short) { case 7: long a; };
+  union U32U switch (unsigned long) { case 8: long a; };
+  union I64U switch (long long) { case -9: long a; };
+  @bit_bound(64) bitmask Wide64 { W0, @position(63) W63 };
+  @appendable struct AppOpt { @optional long o; long p; @optional string q; };
   @final struct Skips {
     Bits bits1; long a1;
     sequence<Empty> empties; long a2;
@@ -88,6 +94,12 @@ module DV {
     sequence<AppInner> apps; long a15;
     AU au2; long a16;
     MutInner mi1; long a17;
+    I8U d8; long a18;
+    U16U d16; long a19;
+    U32U d32; long a20;
+    I64U d64; long a21;
+    Wide64 w64; long a22;
+    AppOpt ao; long a23;
   };
 
   @appendable struct Base { long b0; string bs; };

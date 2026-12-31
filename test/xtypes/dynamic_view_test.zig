@@ -294,12 +294,20 @@ test "every kind the view skips leaves it at the next member" {
         .apps = .{ ._length = 1, ._maximum = 1, ._buffer = @constCast(&apps) },
         .au2 = .{ ._d = 2, ._u = .{ .q = .{ ._length = 2, ._maximum = 2, ._buffer = @constCast(&q) } } },
         .mi1 = .{ .w = 3, .t = "t" },
+        .d8 = .{ ._d = -1, ._u = .{ .a = 1 } },
+        .d16 = .{ ._d = 7, ._u = .{ .a = 2 } },
+        .d32 = .{ ._d = 8, ._u = .{ .a = 3 } },
+        .d64 = .{ ._d = -9, ._u = .{ .a = 4 } },
+        .w64 = 1 << 63 | 1,
+        .ao = .{ .o = 5, .p = 6, .q = "q" },
     };
     sample.plain_map = plain;
-    const fields = [_][]const u8{ "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12", "a13", "a14", "a15", "a16", "a17" };
+    const fields = [_][]const u8{ "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12", "a13", "a14", "a15", "a16", "a17", "a18", "a19", "a20", "a21", "a22", "a23" };
     // aN = 11 N, so a member skipped wrongly shows.
     inline for (fields, 1..) |f, i| @field(sample, f) = @intCast(i * 11);
     try checkParity(DV.Skips, DV.SkipsTypeSupport, .final, sample, &fields, &.{"a1 = 11 AND a17 = 187"});
+    // The 64-bit bitmask reads whole, past bit 32.
+    try checkParity(DV.Skips, DV.SkipsTypeSupport, .final, sample, &.{"w64"}, &.{});
     // The view found them, not just agreed on nothing.
     const g = try graphOf(DV.Skips);
     defer g.deinit();
@@ -464,7 +472,7 @@ test "a malformed payload never reads past its end" {
     const skips: DV.Skips = .{ .mu1 = .{ ._d = .GREEN, ._u = .{ .g = "g" } }, .ws1 = &wide, .inners = .{ .{ .x = 1, .s = "a" }, .{ .x = 2, .s = "b" } } };
     const app_fields = [_][]const u8{ "i32", "opt", "none", "ai.y", "ai.z", "s", "oinner.x", "oinner.s", "col", "d", "mi.w", "mi.t" };
     const mut_fields = [_][]const u8{ "i32", "opt", "none", "s", "ai.z", "fl", "u64", "inn.x", "inn.s" };
-    const skip_fields = [_][]const u8{ "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12", "a13", "a14", "a15", "a16", "a17" };
+    const skip_fields = [_][]const u8{ "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12", "a13", "a14", "a15", "a16", "a17", "a18", "a19", "a20", "a21", "a22", "a23" };
     const final_all = final_fields ++ [_][]const u8{ "al", "inn.x", "inn.s" };
     inline for (encodings) |enc| {
         const fp = try encode(DV.FinalAll, .final, enc, try finalSample(&m));

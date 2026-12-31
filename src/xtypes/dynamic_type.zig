@@ -567,3 +567,120 @@ test "an annotation type and a truncated object fail" {
     one.bytes = w.buf.items[0..5];
     try testing.expect(std.meta.isError(build(a, one.source(), k)));
 }
+
+/// A complete TypeObject of kind `tk`, its body written by `body`.
+fn testObject(a: std.mem.Allocator, w: *Writer, tk: u8, body: anytype) !void {
+    const dh = try w.reserve(a);
+    try w.u8_(a, wire.EK_COMPLETE);
+    try w.u8_(a, tk);
+    try body.write(a, w);
+    w.patch(dh);
+}
+
+/// A CompleteCollectionElement of int32.
+fn testElement(a: std.mem.Allocator, w: *Writer) !void {
+    const e = try w.reserve(a);
+    try w.u16_(a, 0);
+    try w.u8_(a, 0x04); // TK_INT32
+    try w.u16_(a, 0); // CompleteElementDetail: neither annotation
+    w.patch(e);
+}
+
+/// A CompleteCollectionHeader with `bound`.
+fn testHeader(a: std.mem.Allocator, w: *Writer, bound_: u32) !void {
+    const h = try w.reserve(a);
+    try w.u32_(a, bound_);
+    w.patch(h);
+}
+
+test "collection objects, which zidl names by plain identifiers, decode" {
+    const a = testing.allocator;
+    const k = metadata.testHash(wire.EK_COMPLETE, 7);
+    const Seq = struct {
+        fn write(_: @This(), al: std.mem.Allocator, w: *Writer) !void {
+            try w.u16_(al, 0);
+            try testHeader(al, w, 5);
+            try testElement(al, w);
+        }
+    };
+    const Arr = struct {
+        fn write(_: @This(), al: std.mem.Allocator, w: *Writer) !void {
+            const body = try w.reserve(al);
+            try w.u16_(al, 0);
+            const header = try w.reserve(al);
+            try w.u32_(al, 2);
+            try w.u32_(al, 3);
+            try w.u32_(al, 4);
+            w.patch(header);
+            try testElement(al, w);
+            w.patch(body);
+        }
+    };
+    const Map = struct {
+        fn write(_: @This(), al: std.mem.Allocator, w: *Writer) !void {
+            try w.u16_(al, 0);
+            try testHeader(al, w, 9);
+            try testElement(al, w);
+            try testElement(al, w);
+        }
+    };
+    const Enum = struct {
+        fn write(_: @This(), al: std.mem.Allocator, w: *Writer) !void {
+            try w.u16_(al, 0);
+            const h = try w.reserve(al);
+            try w.u16_(al, 32);
+            w.patch(h);
+            const seq = try w.reserve(al);
+            try w.u32_(al, 0);
+            w.patch(seq);
+        }
+    };
+    {
+        var w: Writer = .{};
+        defer w.deinit(a);
+        try testObject(a, &w, to.TK_SEQUENCE, Seq{});
+        const one: OneObject = .{ .key = k, .bytes = w.buf.items };
+        const g = try build(a, one.source(), k);
+        defer g.deinit();
+        const t = g.get(g.root);
+        try testing.expectEqual(Kind.sequence, t.kind);
+        try testing.expectEqual(@as(u32, 5), t.data.sequence.bound);
+        try testing.expectEqual(Kind.int32, g.get(t.data.sequence.element).kind);
+    }
+    {
+        var w: Writer = .{};
+        defer w.deinit(a);
+        try testObject(a, &w, to.TK_ARRAY, Arr{});
+        const one: OneObject = .{ .key = k, .bytes = w.buf.items };
+        const g = try build(a, one.source(), k);
+        defer g.deinit();
+        const t = g.get(g.root);
+        try testing.expectEqual(Kind.array, t.kind);
+        try testing.expectEqualSlices(u32, &.{ 3, 4 }, t.data.array.dims);
+        try testing.expectEqual(@as(u64, 12), t.data.array.count);
+        try testing.expectEqual(Kind.int32, g.get(t.data.array.element).kind);
+    }
+    {
+        var w: Writer = .{};
+        defer w.deinit(a);
+        try testObject(a, &w, to.TK_MAP, Map{});
+        const one: OneObject = .{ .key = k, .bytes = w.buf.items };
+        const g = try build(a, one.source(), k);
+        defer g.deinit();
+        const t = g.get(g.root);
+        try testing.expectEqual(Kind.map, t.kind);
+        try testing.expectEqual(@as(u32, 9), t.data.map.bound);
+        try testing.expectEqual(Kind.int32, g.get(t.data.map.key).kind);
+        try testing.expectEqual(Kind.int32, g.get(t.data.map.element).kind);
+    }
+    {
+        var w: Writer = .{};
+        defer w.deinit(a);
+        try testObject(a, &w, to.TK_ENUM, Enum{});
+        const one: OneObject = .{ .key = k, .bytes = w.buf.items };
+        const g = try build(a, one.source(), k);
+        defer g.deinit();
+        // With no literals, the default is 0.
+        try testing.expectEqual(@as(i32, 0), g.get(g.root).data.enumeration.defaultValue());
+    }
+}
