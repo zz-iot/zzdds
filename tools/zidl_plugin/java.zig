@@ -440,6 +440,131 @@ fn emitTypeSupport(
     return out.toOwnedSlice(alloc);
 }
 
+/// The operations DDS-XTypes 1.3 Annex E adds to a built-in type's writer.
+/// A null key, or a window of `bytes` outside it, is RETCODE_BAD_PARAMETER
+/// (HANDLE_NIL from the handle-returning ones). `get_key_value_w_key`'s
+/// inout key is `key[0]`.
+fn builtinWriterOps(alloc: std.mem.Allocator, kind: ir.Builtin, t: []const u8, bp: []const u8) ![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    if (kind == .string) return "";
+    try out.appendSlice(alloc, "\n    // DDS-XTypes 1.3 Annex E.\n");
+    if (kind.keyed()) try out.print(alloc,
+        \\
+        \\    private static {[t]s} keyHolder(java.lang.String key) {{
+        \\        {[t]s} _k = new {[t]s}();
+        \\        _k.set_key(key);
+        \\        return _k;
+        \\    }}
+        \\
+        \\    public long register_instance_w_key(java.lang.String key) {{
+        \\        return key == null ? 0 : register_instance(keyHolder(key));
+        \\    }}
+        \\
+        \\    public long register_instance_w_key_w_timestamp(java.lang.String key, int sec, int nanosec) {{
+        \\        return key == null ? 0 : register_instance_w_timestamp(keyHolder(key), sec, nanosec);
+        \\    }}
+        \\
+        \\    public int unregister_instance_w_key(java.lang.String key) {{
+        \\        return key == null ? (int) {[bp]s}.value : unregister(keyHolder(key), 0);
+        \\    }}
+        \\
+        \\    public int unregister_instance_w_key_w_timestamp(java.lang.String key, int sec, int nanosec) {{
+        \\        return key == null ? (int) {[bp]s}.value : unregister_w_timestamp(keyHolder(key), 0, sec, nanosec);
+        \\    }}
+        \\
+        \\    public int dispose_w_key(java.lang.String key) {{
+        \\        return key == null ? (int) {[bp]s}.value : dispose(keyHolder(key), 0);
+        \\    }}
+        \\
+        \\    public int dispose_w_key_w_timestamp(java.lang.String key, int sec, int nanosec) {{
+        \\        return key == null ? (int) {[bp]s}.value : dispose_w_timestamp(keyHolder(key), 0, sec, nanosec);
+        \\    }}
+        \\
+        \\    public int get_key_value_w_key(java.lang.String[] key, long handle) {{
+        \\        if (key == null || key.length == 0) return (int) {[bp]s}.value;
+        \\        {[t]s} _holder = new {[t]s}();
+        \\        int _rc = get_key_value(_holder, handle);
+        \\        if (_rc == 0) key[0] = _holder.get_key();
+        \\        return _rc;
+        \\    }}
+        \\
+        \\    public long lookup_instance_w_key(java.lang.String key) {{
+        \\        return key == null ? 0 : lookup_instance(keyHolder(key));
+        \\    }}
+        \\
+    , .{ .t = t, .bp = bp });
+    if (kind.bytes_payload()) try out.appendSlice(alloc,
+        \\
+        \\    /** {@code bytes[offset, offset + length)} as a list, or null when that's outside {@code bytes}. */
+        \\    private static java.util.List<Byte> byteWindow(byte[] bytes, int offset, int length) {
+        \\        if (offset < 0 || length < 0 || (long) offset + length > (bytes == null ? 0 : bytes.length)) return null;
+        \\        java.util.ArrayList<Byte> _l = new java.util.ArrayList<>(length);
+        \\        for (int _i = 0; _i < length; _i++) _l.add(bytes[offset + _i]);
+        \\        return _l;
+        \\    }
+        \\
+    );
+    switch (kind) {
+        .string => {},
+        .keyed_string => try out.print(alloc,
+            \\
+            \\    public int write_string_w_key(java.lang.String key, java.lang.String str, long handle) {{
+            \\        if (key == null || str == null) return (int) {[bp]s}.value;
+            \\        {[t]s} _v = keyHolder(key);
+            \\        _v.set_value(str);
+            \\        return write(_v, handle);
+            \\    }}
+            \\
+            \\    public int write_string_w_key_w_timestamp(java.lang.String key, java.lang.String str, long handle, int sec, int nanosec) {{
+            \\        if (key == null || str == null) return (int) {[bp]s}.value;
+            \\        {[t]s} _v = keyHolder(key);
+            \\        _v.set_value(str);
+            \\        return write_w_timestamp(_v, handle, sec, nanosec);
+            \\    }}
+            \\
+        , .{ .t = t, .bp = bp }),
+        .keyed_bytes => try out.print(alloc,
+            \\
+            \\    public int write_bytes_w_key(java.lang.String key, byte[] bytes, int offset, int length, long handle) {{
+            \\        java.util.List<Byte> _w = byteWindow(bytes, offset, length);
+            \\        if (key == null || _w == null) return (int) {[bp]s}.value;
+            \\        {[t]s} _v = keyHolder(key);
+            \\        _v.set_value(_w);
+            \\        return write(_v, handle);
+            \\    }}
+            \\
+            \\    public int write_bytes_w_key_w_timestamp(java.lang.String key, byte[] bytes, int offset, int length, long handle, int sec, int nanosec) {{
+            \\        java.util.List<Byte> _w = byteWindow(bytes, offset, length);
+            \\        if (key == null || _w == null) return (int) {[bp]s}.value;
+            \\        {[t]s} _v = keyHolder(key);
+            \\        _v.set_value(_w);
+            \\        return write_w_timestamp(_v, handle, sec, nanosec);
+            \\    }}
+            \\
+        , .{ .t = t, .bp = bp }),
+        .bytes => try out.print(alloc,
+            \\
+            \\    public int write_w_bytes(byte[] bytes, int offset, int length, long handle) {{
+            \\        java.util.List<Byte> _w = byteWindow(bytes, offset, length);
+            \\        if (_w == null) return (int) {[bp]s}.value;
+            \\        {[t]s} _v = new {[t]s}();
+            \\        _v.set_value(_w);
+            \\        return write(_v, handle);
+            \\    }}
+            \\
+            \\    public int write_w_bytes_w_timestamp(byte[] bytes, int offset, int length, long handle, int sec, int nanosec) {{
+            \\        java.util.List<Byte> _w = byteWindow(bytes, offset, length);
+            \\        if (_w == null) return (int) {[bp]s}.value;
+            \\        {[t]s} _v = new {[t]s}();
+            \\        _v.set_value(_w);
+            \\        return write_w_timestamp(_v, handle, sec, nanosec);
+            \\    }}
+            \\
+        , .{ .t = t, .bp = bp }),
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 fn emitDataWriter(
     alloc: std.mem.Allocator,
     opts: ir.Options,
@@ -580,9 +705,10 @@ fn emitDataWriter(
         \\    public long lookup_instance({[t]s} key) {{
         \\        return io.zzdds.runtime.ZzddsRuntime.lookupInstanceWriterRaw(writer, {[kah]s});
         \\    }}
-        \\}}
+        \\{[be]s}}}
         \\
     , .{
+        .be = if (ir.builtinKind(s)) |kind| try builtinWriterOps(alloc, kind, type_java, retcode_bp) else "",
         .c = c_name,
         .t = type_java,
         .wi = writer_iface,
@@ -860,6 +986,22 @@ fn emitDataReader(
     }));
 
     return out.toOwnedSlice(alloc);
+}
+
+test "java emitter gives the Annex E types their writer operations" {
+    var parsed = try ir.parseRequest(std.testing.allocator, ir.annexETestRequest("java", "Builtin_types.java"));
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    var writers: [4][]const u8 = undefined;
+    for (&writers, [_][]const u8{ "DDS_StringDataWriter.java", "DDS_KeyedStringDataWriter.java", "DDS_BytesDataWriter.java", "DDS_KeyedBytesDataWriter.java" }) |*w, name| {
+        w.* = for (files.items) |f| {
+            if (std.mem.endsWith(u8, f.path, name)) break f.content;
+        } else return error.TestUnexpectedResult;
+    }
+    try ir.expectAnnexEWriters(writers);
 }
 
 test "java emitter generates TypeSupport, DataWriter, DataReader for keyed and keyless structs" {

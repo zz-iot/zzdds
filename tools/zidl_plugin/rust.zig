@@ -63,6 +63,8 @@ const Generator = struct {
     alloc: std.mem.Allocator,
     req: *const ir.Request,
     out: Buffer = .empty,
+    /// Whether this file has `byte_window`, which Annex E's byte writers share.
+    emitted_byte_window: bool = false,
     aliases: Buffer = .empty,
     has_topics: bool = false,
 
@@ -240,6 +242,93 @@ const Generator = struct {
             .q = s.qualified_name,
             .reg = try self.registerBody(name, s.has_type_metadata),
         });
+        if (ir.builtinKind(s)) |kind| try self.emitBuiltinWriterOps(kind, name);
+    }
+
+    /// DDS-XTypes 1.3 Annex E's writer operations for a built-in type, as
+    /// `{name}DataWriterOps`, a trait on its `TypedDataWriter`; a glob import
+    /// of the module brings it into scope. A window of `bytes` outside it is
+    /// RETCODE_BAD_PARAMETER. `register_instance_w_key_w_timestamp` registers
+    /// as `register_instance_w_timestamp` does, which sends nothing.
+    fn emitBuiltinWriterOps(self: *Generator, kind: ir.Builtin, name: []const u8) !void {
+        const H = "::zzdds::dcps::DDS::InstanceHandle_t";
+        const R = "::zzdds::dcps::DDS::ReturnCode_t";
+        const T = "::zzdds::dcps::DDS::Time_t";
+        const nil = "::zzdds::dcps::DDS::HANDLE_NIL";
+        const bad = "::zzdds::dcps::DDS::RETCODE_BAD_PARAMETER";
+        const win = "offset: i32, length: i32";
+        const Op = struct { sig: []const u8, body: []const u8 };
+        // `{n}` is the type's name.
+        const keyed = [_]Op{
+            .{ .sig = "fn register_instance_w_key(&self, key: &str) -> " ++ H, .body = "self.register_instance(&{n}_key_holder(key))" },
+            .{ .sig = "fn register_instance_w_key_w_timestamp(&self, key: &str, timestamp: " ++ T ++ ") -> " ++ H, .body = "self.register_instance_w_timestamp(&{n}_key_holder(key), timestamp)" },
+            .{ .sig = "fn unregister_instance_w_key(&self, key: &str) -> " ++ R, .body = "self.unregister(&{n}_key_holder(key), " ++ nil ++ ")" },
+            .{ .sig = "fn unregister_instance_w_key_w_timestamp(&self, key: &str, timestamp: " ++ T ++ ") -> " ++ R, .body = "self.unregister_w_timestamp(&{n}_key_holder(key), " ++ nil ++ ", timestamp)" },
+            .{ .sig = "fn dispose_w_key(&self, key: &str) -> " ++ R, .body = "self.dispose(&{n}_key_holder(key), " ++ nil ++ ")" },
+            .{ .sig = "fn dispose_w_key_w_timestamp(&self, key: &str, timestamp: " ++ T ++ ") -> " ++ R, .body = "self.dispose_w_timestamp(&{n}_key_holder(key), " ++ nil ++ ", timestamp)" },
+            .{ .sig = "fn get_key_value_w_key(&self, key: &mut ::std::string::String, handle: " ++ H ++ ") -> " ++ R, .body = "let mut holder = {n}_key_holder(\"\");\n        let rc = self.get_key_value(&mut holder, handle);\n        if rc == ::zzdds::dcps::DDS::RETCODE_OK {\n            *key = holder.key;\n        }\n        rc" },
+            .{ .sig = "fn lookup_instance_w_key(&self, key: &str) -> " ++ H, .body = "self.lookup_instance(&{n}_key_holder(key))" },
+        };
+        const keyed_string = [_]Op{
+            .{ .sig = "fn write_string_w_key(&self, key: &str, value: &str, handle: " ++ H ++ ") -> " ++ R, .body = "self.write(&{n} { key: key.into(), value: value.into() }, handle)" },
+            .{ .sig = "fn write_string_w_key_w_timestamp(&self, key: &str, value: &str, handle: " ++ H ++ ", timestamp: " ++ T ++ ") -> " ++ R, .body = "self.write_w_timestamp(&{n} { key: key.into(), value: value.into() }, handle, timestamp)" },
+        };
+        const keyed_bytes = [_]Op{
+            .{ .sig = "fn write_bytes_w_key(&self, key: &str, bytes: &[u8], " ++ win ++ ", handle: " ++ H ++ ") -> " ++ R, .body = "match byte_window(bytes, offset, length) {\n            ::core::option::Option::Some(value) => self.write(&{n} { key: key.into(), value }, handle),\n            ::core::option::Option::None => " ++ bad ++ ",\n        }" },
+            .{ .sig = "fn write_bytes_w_key_w_timestamp(&self, key: &str, bytes: &[u8], " ++ win ++ ", handle: " ++ H ++ ", timestamp: " ++ T ++ ") -> " ++ R, .body = "match byte_window(bytes, offset, length) {\n            ::core::option::Option::Some(value) => self.write_w_timestamp(&{n} { key: key.into(), value }, handle, timestamp),\n            ::core::option::Option::None => " ++ bad ++ ",\n        }" },
+        };
+        const bytes = [_]Op{
+            .{ .sig = "fn write_w_bytes(&self, bytes: &[u8], " ++ win ++ ", handle: " ++ H ++ ") -> " ++ R, .body = "match byte_window(bytes, offset, length) {\n            ::core::option::Option::Some(value) => self.write(&{n} { value }, handle),\n            ::core::option::Option::None => " ++ bad ++ ",\n        }" },
+            .{ .sig = "fn write_w_bytes_w_timestamp(&self, bytes: &[u8], " ++ win ++ ", handle: " ++ H ++ ", timestamp: " ++ T ++ ") -> " ++ R, .body = "match byte_window(bytes, offset, length) {\n            ::core::option::Option::Some(value) => self.write_w_timestamp(&{n} { value }, handle, timestamp),\n            ::core::option::Option::None => " ++ bad ++ ",\n        }" },
+        };
+        const groups: []const []const Op = switch (kind) {
+            .string => return,
+            .keyed_string => &.{ &keyed, &keyed_string },
+            .keyed_bytes => &.{ &keyed, &keyed_bytes },
+            .bytes => &.{&bytes},
+        };
+        const a = self.alloc;
+        var decls: Buffer = .empty;
+        defer decls.deinit(a);
+        var impls: Buffer = .empty;
+        defer impls.deinit(a);
+        for (groups) |ops| for (ops) |op| {
+            const body = try std.mem.replaceOwned(u8, a, op.body, "{n}", name);
+            defer a.free(body);
+            try decls.print(a, "    {s};\n", .{op.sig});
+            try impls.print(a, "    {s} {{\n        {s}\n    }}\n", .{ op.sig, body });
+        };
+        try self.out.print(a,
+            \\
+            \\/// DDS-XTypes 1.3 Annex E's operations on a `{[n]s}DataWriter`.
+            \\pub trait {[n]s}DataWriterOps {{
+            \\{[d]s}}}
+            \\
+            \\impl {[n]s}DataWriterOps for ::zzdds::runtime::TypedDataWriter<{[n]s}> {{
+            \\{[i]s}}}
+            \\
+            \\
+        , .{ .n = name, .d = decls.items, .i = impls.items });
+        if (kind.keyed()) try self.out.print(a,
+            \\fn {[n]s}_key_holder(key: &str) -> {[n]s} {{
+            \\    {[n]s} {{ key: key.into(), ..::core::default::Default::default() }}
+            \\}}
+            \\
+            \\
+        , .{ .n = name });
+        if (kind.bytes_payload() and !self.emitted_byte_window) {
+            self.emitted_byte_window = true;
+            try self.out.appendSlice(a,
+                \\/// `bytes[offset..offset + length]`, or None when that's outside `bytes`.
+                \\fn byte_window(bytes: &[u8], offset: i32, length: i32) -> ::core::option::Option<::std::vec::Vec<u8>> {
+                \\    let start = usize::try_from(offset).ok()?;
+                \\    let end = start.checked_add(usize::try_from(length).ok()?)?;
+                \\    bytes.get(start..end).map(<[u8]>::to_vec)
+                \\}
+                \\
+                \\
+            );
+        }
     }
 
     /// The body of `register_as`. zidl's Rust codec
@@ -258,6 +347,19 @@ const Generator = struct {
         , .{name});
     }
 };
+
+test "rust emitter gives the Annex E types their writer operations" {
+    var parsed = try ir.parseRequest(std.testing.allocator, ir.annexETestRequest("rust", "builtin_types.rs"));
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    const out = files.items[0].content;
+    // DDS::String has no trait; the others' traits and impls follow it.
+    try ir.expectAnnexEWriters(try ir.annexESections(out, .{ "pub use super::super::builtin_types::DDS::String;", "pub trait KeyedStringDataWriterOps", "pub trait BytesDataWriterOps", "pub trait KeyedBytesDataWriterOps" }));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "fn byte_window("));
+}
 
 test "Rust wrappers preserve scope, split exports and typed inherited filters" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

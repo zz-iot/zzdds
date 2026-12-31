@@ -397,6 +397,8 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const builtin_types = b.option(bool, "builtin-types", "Include the DDS-XTypes built-in types DDS::String, DDS::KeyedString, DDS::Bytes and DDS::KeyedBytes, registered with every participant when it is enabled (default: true)") orelse true;
+
     // ── Code generation: idl/builtin_types.idl → the built-in types ──────────
     //
     // DDS::String, KeyedString, Bytes and KeyedBytes (DDS-XTypes 1.3 §7.6.5),
@@ -409,6 +411,17 @@ pub fn build(b: *std.Build) void {
     gen_builtin.addArg("-o");
     const gen_builtin_dir = gen_builtin.addOutputDirectoryArg("zzdds-builtin-types");
     gen_builtin.addFileArg(b.path("idl/builtin_types.idl"));
+    // Their C++ binding: headers installed to include/, sources to src/ for
+    // the application to compile, as dcps_impl.cpp is.
+    const gen_builtin_cpp_dir: ?std.Build.LazyPath = if (builtin_types and cpp_binding) blk: {
+        const gen = b.addRunArtifact(zidl_exe);
+        gen.addArgs(&.{ "-b", "cpp", "--plugin", "zzdds", "--plugin-path" });
+        gen.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+        gen.addArg("-o");
+        const dir = gen.addOutputDirectoryArg("zzdds-builtin-types-cpp");
+        gen.addFileArg(b.path("idl/builtin_types.idl"));
+        break :blk dir;
+    } else null;
 
     // ── Code generation: idl/zzdds.idl → generated/zzdds.zig ─────────────────
     //
@@ -563,7 +576,6 @@ pub fn build(b: *std.Build) void {
     const xtypes = b.option(bool, "xtypes", "Include partial DDS-XTypes support: DataRepresentationQosPolicy, PID_TYPE_INFORMATION and PID_TYPE_CONSISTENCY in SEDP, matching on types, and the TypeLookup service unless -Dtype-lookup=false (default: true)") orelse true;
     const type_lookup = b.option(bool, "type-lookup", "Include the DDS-XTypes TypeLookup service, server and client, and matching on types it fetches; each participant's config can still turn it off. Requires -Dxtypes (default: the -Dxtypes setting)") orelse xtypes;
     if (type_lookup and !xtypes) @panic("-Dtype-lookup needs -Dxtypes");
-    const builtin_types = b.option(bool, "builtin-types", "Include the DDS-XTypes built-in types DDS::String, DDS::KeyedString, DDS::Bytes and DDS::KeyedBytes, registered with every participant when it is enabled (default: true)") orelse true;
     const content_subscription_profile = b.option(bool, "content-subscription-profile", "Enable Content-Subscription profile parser/evaluator for ContentFilteredTopic and QueryCondition; MultiTopic not implemented (DDS v1.4 Annex A, default: true)") orelse true;
 
     // `build_options_lib` is `build_options` for libzzdds itself, which alone
@@ -1349,6 +1361,19 @@ pub fn build(b: *std.Build) void {
             const cpp_view_smoke = b.addExecutable(.{ .name = "zzdds_cpp_view_smoke", .root_module = cpp_view_smoke_mod });
             binding_smoke_step.dependOn(&addTestRun(b, cpp_view_smoke, &dcps_test_domain).step);
 
+            // The built-in types, from the sources the C++ binding installs.
+            if (gen_builtin_cpp_dir) |dir| {
+                const m = b.createModule(.{ .target = target, .optimize = .Debug, .link_libc = true, .link_libcpp = true });
+                for ([_]std.Build.LazyPath{ b.path("test/bindings/smoke/cpp_builtin_types.cpp"), dir.path(b, "builtin_types_cdr.cpp"), dir.path(b, "builtin_types_zzdds.cpp"), alloc_smoke_dcps_impl_cpp, alloc_smoke_zzdds_impl_cpp }) |file| {
+                    m.addCSourceFile(.{ .file = file, .flags = &.{ "-std=c++17", "-Wall" } });
+                }
+                m.sanitize_thread = sanitize_thread;
+                for ([_]std.Build.LazyPath{ dir, alloc_smoke_merged.getDirectory(), zidl_dep.path("packages/zidl-cdr/include"), b.path("include") }) |inc| m.addIncludePath(inc);
+                m.linkLibrary(zzdds_lib);
+                const exe = b.addExecutable(.{ .name = "zzdds_cpp_builtin_types", .root_module = m });
+                binding_smoke_step.dependOn(&addTestRun(b, exe, &dcps_test_domain).step);
+            }
+
             // The tests below build the generated bindings and zzdds_cpp.hpp
             // twice: as usual, and with -fno-rtti -fno-exceptions, which they
             // must also compile and work under. A variant's runs follow the
@@ -1549,13 +1574,22 @@ pub fn build(b: *std.Build) void {
             \\set(ZZDDS_ZIDL_PLUGIN_EXECUTABLE "${{_ZZDDS_PREFIX}}/bin/{s}")
             \\set(ZZDDS_DCPS_IMPL_CPP   "${{_ZZDDS_PREFIX}}/src/dcps_impl.cpp")
             \\set(ZZDDS_ZZDDS_IMPL_CPP  "${{_ZZDDS_PREFIX}}/src/zzdds_impl.cpp")
+            \\# The C++ built-in types' sources (DDS::KeyedStringDataWriter and the rest):
+            \\# empty unless zzdds was built with them and the C++ binding.
+            \\set(ZZDDS_BUILTIN_TYPES_CPP {s})
             \\set(ZZDDS_VERSION         "{s}")
             \\set(ZZDDS_FOUND           TRUE)
             \\
             \\unset(_ZZDDS_DIR)
             \\unset(_ZZDDS_PREFIX)
             \\
-        , .{ zidl_exe.out_filename, zidl_plugin_exe.out_filename, package_version });
+        , .{
+            zidl_exe.out_filename,
+            zidl_plugin_exe.out_filename,
+            // Empty without them, so a consumer can always add the list.
+            if (builtin_types and cpp_binding) "\"${_ZZDDS_PREFIX}/src/builtin_types_cdr.cpp\" \"${_ZZDDS_PREFIX}/src/builtin_types_zzdds.cpp\"" else "\"\"",
+            package_version,
+        });
         const cmake_wf = b.addWriteFiles();
         const cmake_lp = cmake_wf.add("zzdds-config.cmake", cmake_cfg_content);
         const install_cmake = b.addInstallFileWithDir(cmake_lp, .{ .custom = "lib/cmake/ZZDDS" }, "zzdds-config.cmake");
@@ -1671,6 +1705,15 @@ pub fn build(b: *std.Build) void {
             "zzdds_impl.cpp",
         );
         b.getInstallStep().dependOn(&install_zzdds_impl_cpp.step);
+
+        if (gen_builtin_cpp_dir) |dir| {
+            for ([_][]const u8{ "builtin_types.hpp", "builtin_types_zzdds.hpp" }) |h| {
+                b.getInstallStep().dependOn(&b.addInstallFileWithDir(dir.path(b, h), .header, h).step);
+            }
+            for ([_][]const u8{ "builtin_types_cdr.cpp", "builtin_types_zzdds.cpp" }) |c| {
+                b.getInstallStep().dependOn(&b.addInstallFileWithDir(dir.path(b, c), .{ .custom = "src" }, c).step);
+            }
+        }
     }
 
     // ── Java language binding ─────────────────────────────────────────────────
@@ -1718,6 +1761,24 @@ pub fn build(b: *std.Build) void {
         gen_zzdds_ext_java.addFileArg(b.path("idl/zzdds.idl"));
 
         gen_only_step.dependOn(&gen_zzdds_ext_java.step);
+
+        // Built-in types (XTypes 1.3 §7.6.5) → io.zzdds.builtin, in zzdds.jar.
+        var gen_builtin_java_dir: ?std.Build.LazyPath = null;
+        if (builtin_types) {
+            const gen_builtin_java = b.addRunArtifact(zidl_exe);
+            gen_builtin_java.addArgs(&.{ "-b", "java", "--plugin", "zzdds", "--plugin-path" });
+            gen_builtin_java.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+            gen_builtin_java.addArgs(&.{ "--java-package", "io.zzdds.builtin", "--java-import-package", "DDS=io.zzdds.dcps", "-o" });
+            const dir = gen_builtin_java.addOutputDirectoryArg("zzdds-builtin-java");
+            gen_builtin_java.addFileArg(b.path("idl/builtin_types.idl"));
+            gen_only_step.dependOn(&gen_builtin_java.step);
+            b.getInstallStep().dependOn(&b.addInstallDirectory(.{
+                .source_dir = dir,
+                .install_dir = .{ .custom = "java" },
+                .install_subdir = "io/zzdds/builtin",
+            }).step);
+            gen_builtin_java_dir = dir;
+        }
 
         // Install generated Java sources → zig-out/java/io/zzdds/{dcps,ext}/
         // — matching each file's own --java-package so a plain `javac`/`java`
@@ -1807,6 +1868,7 @@ pub fn build(b: *std.Build) void {
             // Java binding smoke test + prebuilt share/java/zzdds.jar — see
             // JavaSmoke.java's own doc comment for why the smoke test runs end-to-end.
             if (b.findProgram(.{ .names = &.{"javac"} })) |javac| {
+                var zzdds_jar_built: ?std.Build.LazyPath = null;
                 if (b.findProgram(.{ .names = &.{ "python3", "python" } })) |py_for_jar| {
                     const build_java_jar = b.addSystemCommand(&.{py_for_jar});
                     build_java_jar.addFileArg(b.path("scripts/build_java_sdk_jar.py"));
@@ -1817,6 +1879,10 @@ pub fn build(b: *std.Build) void {
                     build_java_jar.addDirectoryArg(gen_zzdds_ext_java_dir);
                     build_java_jar.addArg("--runtime-src");
                     build_java_jar.addFileArg(b.path("java_runtime/ZzddsRuntime.java"));
+                    if (gen_builtin_java_dir) |dir| {
+                        build_java_jar.addArg("--extra-dir");
+                        build_java_jar.addDirectoryArg(dir);
+                    }
                     if (java_cdr) |runtime_jar| {
                         build_java_jar.addArg("--zidl-cdr-jar");
                         build_java_jar.addFileArg(runtime_jar.jar);
@@ -1830,6 +1896,7 @@ pub fn build(b: *std.Build) void {
                         "zzdds.jar",
                     );
                     b.getInstallStep().dependOn(&install_zzdds_jar.step);
+                    zzdds_jar_built = zzdds_jar;
                 }
                 const gen_smoke_java = b.addRunArtifact(zidl_exe);
                 gen_smoke_java.addArgs(&.{ "-b", "java", "--plugin", "zzdds", "--plugin-path" });
@@ -1935,6 +2002,27 @@ pub fn build(b: *std.Build) void {
                 run_java_smoke.step.dependOn(&install_zzdds_jni_lib.step);
                 run_java_smoke.step.dependOn(zzdds_lib_install_step.?);
                 binding_smoke_step.dependOn(&run_java_smoke.step);
+
+                // The built-in types, from zzdds.jar as users get them.
+                if (gen_builtin_java_dir != null) if (zzdds_jar_built) |zzdds_jar| {
+                    const compile_java_builtin = b.addSystemCommand(&.{ javac, "-d", "build-tmp/java-builtin-types", "-cp" });
+                    compile_java_builtin.addFileArg(zzdds_jar);
+                    compile_java_builtin.addFileArg(b.path("test/bindings/smoke/JavaBuiltinTypes.java"));
+                    const run_java_builtin = b.addRunArtifact(launcher);
+                    run_java_builtin.addDirectoryArg2(library_dir, .{ .make_absolute = true });
+                    run_java_builtin.addArgs(&.{ maybe_java_for_jni.?, "--enable-native-access=ALL-UNNAMED", "-Xss8m", "-cp", "build-tmp/java-builtin-types", "--zidl-cdr-runtime" });
+                    run_java_builtin.addFileArg(zzdds_jar);
+                    if (java_cdr) |runtime_jar| {
+                        run_java_builtin.addArg("--zidl-cdr-runtime");
+                        run_java_builtin.addFileArg(runtime_jar.jar);
+                    }
+                    run_java_builtin.addDirectoryArg2(library_dir, .{ .prefix = "-Djava.library.path=", .make_absolute = true });
+                    run_java_builtin.addArg("JavaBuiltinTypes");
+                    run_java_builtin.step.dependOn(&compile_java_builtin.step);
+                    run_java_builtin.step.dependOn(&install_zzdds_jni_lib.step);
+                    run_java_builtin.step.dependOn(zzdds_lib_install_step.?);
+                    binding_smoke_step.dependOn(&run_java_builtin.step);
+                };
             } else {
                 std.log.warn("javac not found — skipping Java binding smoke test", .{});
             }
@@ -2000,6 +2088,26 @@ pub fn build(b: *std.Build) void {
         b.getInstallStep().dependOn(&install_pyi.step);
         b.getInstallStep().dependOn(&install_zidl_cli.step);
         b.getInstallStep().dependOn(&install_zidl_cdr_py.step);
+
+        // Built-in types (XTypes 1.3 §7.6.5): zzdds.builtin_types and its
+        // typed wrappers, zzdds.builtin_types_zzdds.
+        var install_builtin_py: ?*std.Build.Step = null;
+        if (builtin_types) {
+            const gen_builtin_py = b.addRunArtifact(zidl_exe);
+            gen_builtin_py.addArgs(&.{ "-b", "python", "--plugin", "zzdds", "--plugin-path" });
+            gen_builtin_py.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+            gen_builtin_py.addArg("-o");
+            const gen_builtin_py_dir = gen_builtin_py.addOutputDirectoryArg("zzdds-builtin-python");
+            gen_builtin_py.addFileArg(b.path("idl/builtin_types.idl"));
+            gen_only_step.dependOn(&gen_builtin_py.step);
+            const step = b.step("install-python-builtin-types", "Install the Python built-in types modules");
+            for ([_][]const u8{ "builtin_types.py", "builtin_types_zzdds.py" }) |f| {
+                const install = b.addInstallFileWithDir(gen_builtin_py_dir.path(b, f), .{ .custom = "python/zzdds" }, f);
+                b.getInstallStep().dependOn(&install.step);
+                step.dependOn(&install.step);
+            }
+            install_builtin_py = step;
+        }
 
         const maybe_python = b.findProgram(.{ .names = &.{ "python3", "python" } });
         const py_include = if (maybe_python) |py_path| findPythonIncludeDir(b, py_path) else null;
@@ -2119,6 +2227,19 @@ pub fn build(b: *std.Build) void {
                 run_py_smoke.step.dependOn(&install_zzdds_py_ext.step);
                 binding_smoke_step.dependOn(&run_py_smoke.step);
 
+                if (install_builtin_py) |install| {
+                    const run_py_builtin = b.addRunArtifact(py_launcher);
+                    run_py_builtin.addDirectoryArg2(py_lib_dir, .{ .make_absolute = true });
+                    run_py_builtin.addArgs(&.{ maybe_python.?, "-B" });
+                    run_py_builtin.addFileArg(b.path("test/bindings/smoke/python_builtin_types.py"));
+                    run_py_builtin.addDirectoryArg2(py_install_dir, .{ .make_absolute = true });
+                    run_py_builtin.step.dependOn(zzdds_lib_install_step.?);
+                    for ([_]*std.Build.Step{ &install_dcps_py.step, &install_ext_py.step, &install_init_py.step, &install_rt_py.step, &install_zidl_cdr_py.step, &install_zzdds_py_ext.step, install }) |dep| {
+                        run_py_builtin.step.dependOn(dep);
+                    }
+                    binding_smoke_step.dependOn(&run_py_builtin.step);
+                }
+
                 const py_smoke_step = b.step("test-python-smoke", "Run end-to-end Python binding smoke test");
                 py_smoke_step.dependOn(&run_py_smoke.step);
             }
@@ -2158,6 +2279,37 @@ pub fn build(b: *std.Build) void {
         gen_zzdds_ext_rs.addFileArg(b.path("idl/zzdds.idl"));
         gen_only_step.dependOn(&gen_zzdds_ext_rs.step);
 
+        // Built-in types (XTypes 1.3 §7.6.5) → zzdds::builtin_types, whose
+        // root pulls in the generated codec and companion when they're built.
+        const builtin_rs_root = b.addWriteFiles().add("builtin_types.rs", if (builtin_types)
+            \\//! The built-in types of DDS-XTypes 1.3 §7.6.5 and Annex E. Every
+            \\//! participant has them registered; the `*DataWriterOps` traits add
+            \\//! Annex E's writer operations to their writers.
+            \\
+            \\#[path = "builtin_types_core.rs"]
+            \\mod builtin_types;
+            \\#[path = "builtin_types_zzdds.rs"]
+            \\mod builtin_types_zzdds;
+            \\
+            \\pub use builtin_types_zzdds::DDS;
+            \\
+        else
+            \\//! zzdds was built with `-Dbuiltin-types=false`: no built-in types.
+            \\
+        );
+        var builtin_rs_files: [2]?std.Build.LazyPath = .{ null, null };
+        if (builtin_types) {
+            const gen_builtin_rs = b.addRunArtifact(zidl_exe);
+            gen_builtin_rs.addArgs(&.{ "-b", "rust", "--plugin", "zzdds", "--plugin-path" });
+            gen_builtin_rs.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+            gen_builtin_rs.addArg("-o");
+            const dir = gen_builtin_rs.addOutputDirectoryArg("zzdds-builtin-rust");
+            gen_builtin_rs.addFileArg(b.path("idl/builtin_types.idl"));
+            gen_only_step.dependOn(&gen_builtin_rs.step);
+            builtin_rs_files = .{ dir.path(b, "builtin_types.rs"), dir.path(b, "builtin_types_zzdds.rs") };
+        }
+        const builtin_rs_names = [_][]const u8{ "builtin_types_core.rs", "builtin_types_zzdds.rs" };
+
         // Install Cargo crates → zig-out/rust/zzdds/ and zig-out/rust/zidl-cdr/
         const manifest = std.mem.replaceOwned(u8, b.allocator, @embedFile("rust_runtime/Cargo.toml.in"), "@VERSION@", cargoVersion(b, package_version)) catch @panic("OOM");
         const cargo_file = b.addWriteFiles().add("Cargo.toml", manifest);
@@ -2183,6 +2335,10 @@ pub fn build(b: *std.Build) void {
         b.getInstallStep().dependOn(&install_rs_rt.step);
         b.getInstallStep().dependOn(&install_rs_dcps.step);
         b.getInstallStep().dependOn(&install_rs_ext.step);
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(builtin_rs_root, .{ .custom = "rust/zzdds/src" }, "builtin_types.rs").step);
+        for (builtin_rs_files, builtin_rs_names) |file, name| if (file) |f| {
+            b.getInstallStep().dependOn(&b.addInstallFileWithDir(f, .{ .custom = "rust/zzdds/src" }, name).step);
+        };
         b.getInstallStep().dependOn(&install_zidl_cdr_rs_toml.step);
         b.getInstallStep().dependOn(&install_zidl_cdr_rs_src.step);
 
@@ -2209,6 +2365,10 @@ pub fn build(b: *std.Build) void {
             _ = stage_zzdds_rs.addCopyFile(b.path("rust_runtime/src/runtime.rs"), "runtime.rs");
             _ = stage_zzdds_rs.addCopyFile(gen_rs_dir.path(b, "dcps.rs"), "dcps.rs");
             _ = stage_zzdds_rs.addCopyFile(gen_zzdds_ext_rs_dir.path(b, "zzdds.rs"), "ext_gen.rs");
+            _ = stage_zzdds_rs.addCopyFile(builtin_rs_root, "builtin_types.rs");
+            for (builtin_rs_files, builtin_rs_names) |file, name| if (file) |f| {
+                _ = stage_zzdds_rs.addCopyFile(f, name);
+            };
 
             const build_zzdds_rlib = b.addSystemCommand(&.{
                 rustc_path,
@@ -2321,6 +2481,35 @@ pub fn build(b: *std.Build) void {
             run_rs_smoke.step.dependOn(&install_zidl_cdr_rs_toml.step);
             run_rs_smoke.step.dependOn(&install_zidl_cdr_rs_src.step);
             binding_smoke_step.dependOn(&run_rs_smoke.step);
+
+            if (builtin_types) {
+                const build_rust_builtin = b.addSystemCommand(&.{ rustc_path, "--edition", "2021" });
+                build_rust_builtin.addFileArg(b.path("test/bindings/smoke/rust_builtin_types.rs"));
+                build_rust_builtin.addPrefixedFileArg("--extern=zidl_cdr=", zidl_cdr_rlib);
+                build_rust_builtin.addPrefixedFileArg("--extern=zzdds=", zzdds_rlib);
+                // zzdds's own dependency, which this test doesn't name.
+                build_rust_builtin.addArg("-L");
+                build_rust_builtin.addPrefixedDirectoryArg("dependency=", zidl_cdr_rlib.dirname());
+                build_rust_builtin.addArg("-L");
+                build_rust_builtin.addPrefixedDirectoryArg("native=", rs_link_dir);
+                build_rust_builtin.addArgs(&.{ "-l", "zzdds" });
+                if (target.result.os.tag == .windows) {
+                    build_rust_builtin.addArgs(&.{ "-C", "link-arg=/STACK:8388608" });
+                } else {
+                    build_rust_builtin.addArg("-C");
+                    build_rust_builtin.addPrefixedDirectoryArg("link-arg=-Wl,-rpath,", rs_lib_dir);
+                }
+                build_rust_builtin.addArg("-o");
+                const rust_builtin_bin = build_rust_builtin.addOutputFileArg(
+                    if (target.result.os.tag == .windows) "zzdds-rust-builtin-types.exe" else "zzdds-rust-builtin-types",
+                );
+                build_rust_builtin.step.dependOn(zzdds_lib_install_step.?);
+                const run_rs_builtin = b.addRunArtifact(rs_launcher);
+                run_rs_builtin.addDirectoryArg2(rs_lib_dir, .{ .make_absolute = true });
+                run_rs_builtin.addFileArg(rust_builtin_bin);
+                run_rs_builtin.step.dependOn(zzdds_lib_install_step.?);
+                binding_smoke_step.dependOn(&run_rs_builtin.step);
+            }
 
             const rs_smoke_step = b.step("test-rust-smoke", "Run end-to-end Rust binding smoke test");
             rs_smoke_step.dependOn(&run_rs_smoke.step);

@@ -109,6 +109,94 @@ fn emitFields(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Str
     }
 }
 
+/// The operations DDS-XTypes 1.3 Annex E adds to a built-in type's writer,
+/// ending the writer class. A window of `data` outside it is
+/// RETCODE_BAD_PARAMETER (3); `get_key_value_w_key` returns the return code
+/// and the key, as Python has no inout string.
+fn builtinWriterOps(alloc: std.mem.Allocator, kind: ir.Builtin, py_type: []const u8) ![]const u8 {
+    var out: Buffer = .empty;
+    if (kind == .string) return "";
+    try out.appendSlice(alloc, "    # DDS-XTypes 1.3 Annex E.\n");
+    if (kind.bytes_payload()) try out.appendSlice(alloc,
+        \\    @staticmethod
+        \\    def _byte_window(data: bytes | bytearray | memoryview, offset: int, length: int) -> bytes | None:
+        \\        # Offsets count bytes, whatever the buffer's item size.
+        \\        try:
+        \\            view = memoryview(data).cast("B")
+        \\        except TypeError:
+        \\            view = memoryview(bytes(data))
+        \\        if offset < 0 or length < 0 or offset + length > len(view):
+        \\            return None
+        \\        return bytes(view[offset : offset + length])
+        \\
+        \\
+    );
+    if (kind.keyed()) try out.print(alloc,
+        \\    def register_instance_w_key(self, key: str) -> int:
+        \\        return self.register_instance({[t]s}(key=key))
+        \\
+        \\    def register_instance_w_key_w_timestamp(self, key: str, sec: int, nanosec: int) -> int:
+        \\        return self.register_instance_w_timestamp({[t]s}(key=key), sec, nanosec)
+        \\
+        \\    def unregister_instance_w_key(self, key: str) -> int:
+        \\        return self.unregister_instance({[t]s}(key=key))
+        \\
+        \\    def unregister_instance_w_key_w_timestamp(self, key: str, sec: int, nanosec: int) -> int:
+        \\        return self.unregister_w_timestamp({[t]s}(key=key), 0, sec, nanosec)
+        \\
+        \\    def dispose_w_key(self, key: str) -> int:
+        \\        return self.dispose({[t]s}(key=key))
+        \\
+        \\    def dispose_w_key_w_timestamp(self, key: str, sec: int, nanosec: int) -> int:
+        \\        return self.dispose_w_timestamp({[t]s}(key=key), 0, sec, nanosec)
+        \\
+        \\    def get_key_value_w_key(self, handle: int) -> tuple[int, str]:
+        \\        holder = {[t]s}()
+        \\        rc = self.get_key_value(holder, handle)
+        \\        return rc, holder.key
+        \\
+        \\    def lookup_instance_w_key(self, key: str) -> int:
+        \\        return self.lookup_instance({[t]s}(key=key))
+        \\
+        \\
+    , .{ .t = py_type });
+    switch (kind) {
+        .string => {},
+        .keyed_string => try out.print(alloc,
+            \\    def write_string_w_key(self, key: str, value: str, handle: int = 0) -> int:
+            \\        return self.write({[t]s}(key=key, value=value), handle)
+            \\
+            \\    def write_string_w_key_w_timestamp(self, key: str, value: str, handle: int, sec: int, nanosec: int) -> int:
+            \\        return self.write_w_timestamp({[t]s}(key=key, value=value), handle, sec, nanosec)
+            \\
+            \\
+        , .{ .t = py_type }),
+        .keyed_bytes => try out.print(alloc,
+            \\    def write_bytes_w_key(self, key: str, data: bytes | bytearray | memoryview, offset: int, length: int, handle: int = 0) -> int:
+            \\        window = self._byte_window(data, offset, length)
+            \\        return 3 if window is None else self.write({[t]s}(key=key, value=window), handle)
+            \\
+            \\    def write_bytes_w_key_w_timestamp(self, key: str, data: bytes | bytearray | memoryview, offset: int, length: int, handle: int, sec: int, nanosec: int) -> int:
+            \\        window = self._byte_window(data, offset, length)
+            \\        return 3 if window is None else self.write_w_timestamp({[t]s}(key=key, value=window), handle, sec, nanosec)
+            \\
+            \\
+        , .{ .t = py_type }),
+        .bytes => try out.print(alloc,
+            \\    def write_w_bytes(self, data: bytes | bytearray | memoryview, offset: int, length: int, handle: int = 0) -> int:
+            \\        window = self._byte_window(data, offset, length)
+            \\        return 3 if window is None else self.write({[t]s}(value=window), handle)
+            \\
+            \\    def write_w_bytes_w_timestamp(self, data: bytes | bytearray | memoryview, offset: int, length: int, handle: int, sec: int, nanosec: int) -> int:
+            \\        window = self._byte_window(data, offset, length)
+            \\        return 3 if window is None else self.write_w_timestamp({[t]s}(value=window), handle, sec, nanosec)
+            \\
+            \\
+        , .{ .t = py_type }),
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 /// `register`. zidl's Python codec gives the data
 /// type `_xtypes.TYPE_INFORMATION`/`_xtypes.TYPE_OBJECTS` bytes exactly when the request sets
 /// `has_type_metadata`; then a successful registration also registers them.
@@ -327,7 +415,7 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\        return _zzdds_rt.lookup_instance_writer_raw(self._writer, key.compute_key_hash())
         \\
         \\
-        \\class {[cn]s}DataReader:
+        \\{[be]s}class {[cn]s}DataReader:
         \\    _ANY_STATE: ClassVar[int] = 0xFFFF
         \\    _HANDLE_NIL: ClassVar[int] = 0
         \\
@@ -568,13 +656,23 @@ fn emitTopic(alloc: std.mem.Allocator, req: *const ir.Request, s: *const ir.Stru
         \\    def lookup_instance(self, key: {[pt]s}) -> int:
         \\        return _zzdds_rt.lookup_instance_reader_raw(self._reader, key.compute_key_hash())
         \\
-    , .{ .cn = c_name, .pt = py_type, .reg = try registerMethods(alloc, s.has_type_metadata) });
+    , .{ .cn = c_name, .pt = py_type, .reg = try registerMethods(alloc, s.has_type_metadata), .be = if (ir.builtinKind(s)) |kind| try builtinWriterOps(alloc, kind, py_type) else "" });
     // Preserve the scoped spelling alongside the flattened wrapper names.
     if (std.mem.indexOf(u8, s.qualified_name, "::") != null) {
         inline for (.{ "TypeSupport", "DataWriter", "DataReader" }) |suffix| {
             try out.print(alloc, "{s}{s} = {s}{s}\n", .{ py_type, suffix, c_name, suffix });
         }
     }
+}
+
+test "python emitter gives the Annex E types their writer operations" {
+    var parsed = try ir.parseRequest(std.testing.allocator, ir.annexETestRequest("python", "builtin_types.py"));
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    try ir.expectAnnexEWriters(try ir.annexESections(files.items[0].content, .{ "class DDS_StringDataWriter:", "class DDS_KeyedStringDataWriter:", "class DDS_BytesDataWriter:", "class DDS_KeyedBytesDataWriter:" }));
 }
 
 test "Python companions resolve split modules, scoped types, inherited filters and keywords" {

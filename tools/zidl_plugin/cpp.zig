@@ -142,6 +142,46 @@ const Generator = struct {
         self.indent_depth += 1;
     }
 
+    /// The operations DDS-XTypes 1.3 Annex E adds to a built-in type's
+    /// writer, inline in its class. A `handle` other than DDS_HANDLE_NIL must
+    /// be the instance of `key`: BAD_PARAMETER otherwise.
+    fn emitBuiltinWriterOps(self: *Generator, kind: ir.Builtin, cpp_qname: []const u8) !void {
+        if (kind == .string) return;
+        try self.write("    /* DDS-XTypes 1.3 Annex E. */\n");
+        if (kind.bytes_payload()) {
+            try self.write("    static bool byte_window_(const uint8_t *bytes, int32_t offset, int32_t length) { return offset >= 0 && length >= 0 && (bytes || length == 0); }\n");
+            try self.print("    static void set_bytes_({s}& s, const uint8_t *bytes, int32_t offset, int32_t length) {{ if (length > 0) s.value.assign(bytes + offset, bytes + offset + length); }}\n", .{cpp_qname});
+        }
+        if (kind.keyed()) {
+            try self.print("    static {s} key_holder_(const std::string& key) {{ {s} s; s.key = key; return s; }}\n", .{ cpp_qname, cpp_qname });
+            try self.print("    bool handle_ok_(const {s}& s, DDS_InstanceHandle_t handle) {{ return handle == DDS_HANDLE_NIL || lookup_instance(s) == handle; }}\n", .{cpp_qname});
+            try self.write("    DDS_InstanceHandle_t register_instance_w_key(const std::string& key) { return register_instance(key_holder_(key)); }\n");
+            try self.write("    DDS_InstanceHandle_t register_instance_w_key_w_timestamp(const std::string& key, DDS_Time_t timestamp) { return register_instance_w_timestamp(key_holder_(key), timestamp); }\n");
+            try self.write("    int unregister_instance_w_key(const std::string& key) { return unregister_instance(key_holder_(key)); }\n");
+            try self.write("    int unregister_instance_w_key_w_timestamp(const std::string& key, DDS_Time_t timestamp) { return unregister_instance_w_timestamp(key_holder_(key), timestamp); }\n");
+            try self.write("    int dispose_w_key(const std::string& key) { return dispose(key_holder_(key)); }\n");
+            try self.write("    int dispose_w_key_w_timestamp(const std::string& key, DDS_Time_t timestamp) { return dispose_w_timestamp(key_holder_(key), timestamp); }\n");
+            try self.print("    DDS_ReturnCode_t get_key_value_w_key(std::string& key, DDS_InstanceHandle_t handle) {{ {s} s; const DDS_ReturnCode_t rc = get_key_value(s, handle); if (rc == DDS_RETCODE_OK) key = std::move(s.key); return rc; }}\n", .{cpp_qname});
+            try self.write("    DDS_InstanceHandle_t lookup_instance_w_key(const std::string& key) { return lookup_instance(key_holder_(key)); }\n");
+        }
+        switch (kind) {
+            .string => {},
+            .keyed_string => {
+                try self.write("    int write_string_w_key(const std::string& key, const std::string& str, DDS_InstanceHandle_t handle) { auto s = key_holder_(key); s.value = str; return handle_ok_(s, handle) ? write(s) : DDS_RETCODE_BAD_PARAMETER; }\n");
+                try self.write("    int write_string_w_key_w_timestamp(const std::string& key, const std::string& str, DDS_InstanceHandle_t handle, DDS_Time_t timestamp) { auto s = key_holder_(key); s.value = str; return handle_ok_(s, handle) ? write_w_timestamp(s, timestamp) : DDS_RETCODE_BAD_PARAMETER; }\n");
+            },
+            .keyed_bytes => {
+                try self.write("    int write_bytes_w_key(const std::string& key, const uint8_t *bytes, int32_t offset, int32_t length, DDS_InstanceHandle_t handle) { if (!byte_window_(bytes, offset, length)) return DDS_RETCODE_BAD_PARAMETER; auto s = key_holder_(key); set_bytes_(s, bytes, offset, length); return handle_ok_(s, handle) ? write(s) : DDS_RETCODE_BAD_PARAMETER; }\n");
+                try self.write("    int write_bytes_w_key_w_timestamp(const std::string& key, const uint8_t *bytes, int32_t offset, int32_t length, DDS_InstanceHandle_t handle, DDS_Time_t timestamp) { if (!byte_window_(bytes, offset, length)) return DDS_RETCODE_BAD_PARAMETER; auto s = key_holder_(key); set_bytes_(s, bytes, offset, length); return handle_ok_(s, handle) ? write_w_timestamp(s, timestamp) : DDS_RETCODE_BAD_PARAMETER; }\n");
+            },
+            .bytes => {
+                // Keyless: the one instance's handle, or none.
+                try self.print("    int write_w_bytes(const uint8_t *bytes, int32_t offset, int32_t length, DDS_InstanceHandle_t handle) {{ if (!byte_window_(bytes, offset, length)) return DDS_RETCODE_BAD_PARAMETER; {s} s; set_bytes_(s, bytes, offset, length); return handle == DDS_HANDLE_NIL || lookup_instance(s) == handle ? write(s) : DDS_RETCODE_BAD_PARAMETER; }}\n", .{cpp_qname});
+                try self.print("    int write_w_bytes_w_timestamp(const uint8_t *bytes, int32_t offset, int32_t length, DDS_InstanceHandle_t handle, DDS_Time_t timestamp) {{ if (!byte_window_(bytes, offset, length)) return DDS_RETCODE_BAD_PARAMETER; {s} s; set_bytes_(s, bytes, offset, length); return handle == DDS_HANDLE_NIL || lookup_instance(s) == handle ? write_w_timestamp(s, timestamp) : DDS_RETCODE_BAD_PARAMETER; }}\n", .{cpp_qname});
+            },
+        }
+    }
+
     fn emitStructZzddsWrapperDecls(self: *Generator, s: *const ir.StructDecl, cpp_qname: []const u8) !void {
         const class_name = s.name;
         const api = self.req.options.export_macro;
@@ -181,6 +221,7 @@ const Generator = struct {
         try self.print("    int write_w_handle(const {s}& value, DDS_InstanceHandle_t handle);\n", .{cpp_qname});
         try self.print("    int dispose_w_handle(const {s}& key, DDS_InstanceHandle_t handle);\n", .{cpp_qname});
         try self.print("    int unregister_instance_w_handle(const {s}& key, DDS_InstanceHandle_t handle);\n", .{cpp_qname});
+        if (ir.builtinKind(s)) |kind| try self.emitBuiltinWriterOps(kind, cpp_qname);
         if (self.req.options.generate_views) {
             // A builder and the write loan it is serialized into: the
             // reservations point into the loan while it is active, which
@@ -1295,6 +1336,20 @@ const Generator = struct {
         }
     }
 };
+
+test "cpp emitter gives the Annex E types their writer operations" {
+    var parsed = try ir.parseRequest(std.testing.allocator, ir.annexETestRequest("cpp", "builtin_types.hpp"));
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var files: std.ArrayListUnmanaged(ir.GeneratedFile) = .empty;
+    try generate(arena.allocator(), &parsed.request, &files);
+    var hpp: []const u8 = "";
+    for (files.items) |f| if (std.mem.endsWith(u8, f.path, "_zzdds.hpp")) {
+        hpp = f.content;
+    };
+    try ir.expectAnnexEWriters(try ir.annexESections(hpp, .{ "class StringDataWriter ", "class KeyedStringDataWriter ", "class BytesDataWriter ", "class KeyedBytesDataWriter " }));
+}
 
 test "C++ companions preserve module scope, inherited keys, filters and view helpers" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
