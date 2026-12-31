@@ -397,47 +397,88 @@ test "a writer's older type reads as the reader's, with defaults for what it lac
     }
 }
 
+/// Every field of `names` that compiles, read in batches from every
+/// truncation of `bytes` and with each of its bytes flipped. Copies are
+/// exact-sized, so reading past the end is caught.
+fn damage(g: *const dt.Graph, bytes: []const u8, names: []const []const u8) !void {
+    var all: [64]dv.Path = undefined;
+    var n: usize = 0;
+    for (names) |f| {
+        all[n] = dv.Path.compile(g, f) orelse continue;
+        n += 1;
+    }
+    var scratch: [dv.max_paths][64]u8 = undefined;
+    var slices: [dv.max_paths][]u8 = undefined;
+    for (&slices, &scratch) |*s, *b| s.* = b;
+    var out: [dv.max_paths]dv.Outcome = undefined;
+    for (0..bytes.len + 1) |len| {
+        const cut = try alloc.dupe(u8, bytes[0..len]);
+        defer alloc.free(cut);
+        var i: usize = 0;
+        while (i < n) : (i += dv.max_paths) {
+            const k = @min(n - i, dv.max_paths);
+            dv.readAll(g, cut, all[i..][0..k], out[0..k], slices[0..k]);
+        }
+    }
+    const copy = try alloc.dupe(u8, bytes);
+    defer alloc.free(copy);
+    for (copy) |*b| {
+        const orig = b.*;
+        b.* ^= 0xFF;
+        var i: usize = 0;
+        while (i < n) : (i += dv.max_paths) {
+            const k = @min(n - i, dv.max_paths);
+            dv.readAll(g, copy, all[i..][0..k], out[0..k], slices[0..k]);
+        }
+        b.* = orig;
+    }
+    // Undamaged, every field decodes.
+    var i: usize = 0;
+    while (i < n) : (i += dv.max_paths) {
+        const k = @min(n - i, dv.max_paths);
+        dv.readAll(g, bytes, all[i..][0..k], out[0..k], slices[0..k]);
+        for (out[0..k]) |o| try testing.expect(o != .malformed);
+    }
+}
+
 test "a malformed payload never reads past its end" {
     var m: std.StringArrayHashMapUnmanaged(i32) = .empty;
     defer m.deinit(alloc);
     const g = try graphOf(DV.FinalAll);
     defer g.deinit();
+    const ga = try graphOf(DV.AppAll);
+    defer ga.deinit();
     const gm = try graphOf(DV.MutAll);
     defer gm.deinit();
+    const gs = try graphOf(DV.Skips);
+    defer gs.deinit();
+    const app: DV.AppAll = .{
+        .au1 = .{ ._d = 1, ._u = .{ .i = .{ .x = 3, .s = "u" } } },
+        .opt = 77,
+        .ai = .{ .y = 5, .z = 0.5 },
+        .s = "app",
+        .oinner = .{ .x = 4, .s = "o" },
+        .mi = .{ .w = 6, .t = "t" },
+    };
     const mut: DV.MutAll = .{ .opt = "x", .inn = .{ .x = 8, .s = "in" } };
-    var paths: [dv.max_paths]dv.Path = undefined;
-    for (final_fields[0..dv.max_paths], &paths) |f, *p| p.* = dv.Path.compile(g, f).?;
-    var mpaths: [4]dv.Path = undefined;
-    for ([_][]const u8{ "inn.s", "opt", "u64", "fl" }, &mpaths) |f, *p| p.* = dv.Path.compile(gm, f).?;
-    var scratch: [dv.max_paths][64]u8 = undefined;
-    var slices: [dv.max_paths][]u8 = undefined;
-    for (&slices, &scratch) |*s, *b| s.* = b;
-    var out: [dv.max_paths]dv.Outcome = undefined;
+    const skips: DV.Skips = .{ .mu1 = .{ ._d = .GREEN, ._u = .{ .g = "g" } }, .ws1 = &wide, .inners = .{ .{ .x = 1, .s = "a" }, .{ .x = 2, .s = "b" } } };
+    const app_fields = [_][]const u8{ "i32", "opt", "none", "ai.y", "ai.z", "s", "oinner.x", "oinner.s", "col", "d", "mi.w", "mi.t" };
+    const mut_fields = [_][]const u8{ "i32", "opt", "none", "s", "ai.z", "fl", "u64", "inn.x", "inn.s" };
+    const skip_fields = [_][]const u8{ "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12", "a13", "a14", "a15", "a16", "a17" };
+    const final_all = final_fields ++ [_][]const u8{ "al", "inn.x", "inn.s" };
     inline for (encodings) |enc| {
-        const whole = try encode(DV.FinalAll, .final, enc, try finalSample(&m));
-        defer alloc.free(whole);
-        const mwhole = try encode(DV.MutAll, .mutable, enc, mut);
-        defer alloc.free(mwhole);
-        for ([_]struct { g: *const dt.Graph, bytes: []const u8, paths: []const dv.Path }{
-            .{ .g = g, .bytes = whole, .paths = &paths },
-            .{ .g = gm, .bytes = mwhole, .paths = &mpaths },
-        }) |c| {
-            // Every truncation, copied so reading past it is caught.
-            for (0..c.bytes.len) |len| {
-                const cut = try alloc.dupe(u8, c.bytes[0..len]);
-                defer alloc.free(cut);
-                dv.readAll(c.g, cut, c.paths, out[0..c.paths.len], slices[0..c.paths.len]);
-            }
-            // Every byte flipped.
-            const copy = try alloc.dupe(u8, c.bytes);
-            defer alloc.free(copy);
-            for (copy) |*b| {
-                const orig = b.*;
-                b.* ^= 0xFF;
-                dv.readAll(c.g, copy, c.paths, out[0..c.paths.len], slices[0..c.paths.len]);
-                b.* = orig;
-            }
-        }
+        const fp = try encode(DV.FinalAll, .final, enc, try finalSample(&m));
+        defer alloc.free(fp);
+        try damage(g, fp, &final_all);
+        const ap = try encode(DV.AppAll, .appendable, enc, app);
+        defer alloc.free(ap);
+        try damage(ga, ap, &app_fields);
+        const mp = try encode(DV.MutAll, .mutable, enc, mut);
+        defer alloc.free(mp);
+        try damage(gm, mp, &mut_fields);
+        const sp = try encode(DV.Skips, .final, enc, skips);
+        defer alloc.free(sp);
+        try damage(gs, sp, &skip_fields);
     }
 }
 

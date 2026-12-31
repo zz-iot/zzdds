@@ -74,7 +74,7 @@ pub const Path = struct {
         while (it.next()) |part| {
             if (p.len == max_steps) return null;
             const m = g.member(t, part) orelse return null;
-            p.steps[p.len] = @intCast(m.index);
+            p.steps[p.len] = std.math.cast(u16, m.index) orelse return null;
             p.len += 1;
             t = m.member.type;
         }
@@ -467,4 +467,21 @@ fn discriminator(g: *const Graph, r: *Reader, t: Index) !i64 {
         .enumeration => @intCast(try readUnsigned(r, holderWidth(ty.data.enumeration.bit_bound))),
         else => error.InvalidDiscriminator,
     };
+}
+
+test "a member past the 65536th compiles to no path" {
+    const a = std.testing.allocator;
+    const g = try a.create(Graph);
+    g.arena = .init(a);
+    defer g.deinit();
+    const arena = g.arena.allocator();
+    const members = try arena.alloc(dt.Member, 70_000);
+    for (members, 0..) |*m, i| m.* = .{ .name = try std.fmt.allocPrint(arena, "m{d}", .{i}), .id = @intCast(i), .flags = 0, .type = 1 };
+    const types = try arena.alloc(dt.Type, 2);
+    types[0] = .{ .kind = .structure, .data = .{ .structure = .{ .extensibility = .final, .members = members } } };
+    types[1] = .{ .kind = .int32 };
+    g.types = types;
+    g.root = 0;
+    try std.testing.expect(Path.compile(g, "m65535") != null);
+    try std.testing.expect(Path.compile(g, "m65536") == null);
 }
