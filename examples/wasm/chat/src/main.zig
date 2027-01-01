@@ -158,7 +158,7 @@ export fn zzdds_on_recv(src_ip_be: u32, src_port: u16, ptr: [*]const u8, len: us
 
 export fn chat_tick() i32 {
     const app = app_ptr orelse return -1;
-    _ = app.rt.drive(64, 0) catch {};
+    const drive_res = app.rt.drive(64, 0) catch dds.runtime.DriveResult{};
 
     var msg: chat.zzdds_wasm_chat.ChatMessage = .{};
     var info: dds.DDS.SampleInfo = .{};
@@ -172,6 +172,7 @@ export fn chat_tick() i32 {
         info = .{};
     }
 
+    if (drive_res.immediate_work) return 0;
     const now_ns = wasm.wasm_host.monoClock().nowNs();
     return wasm.wasm_host.nextDelayMs(&app.rt, now_ns, 250);
 }
