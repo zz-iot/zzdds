@@ -40,6 +40,7 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_WS_RX_BYTES: usize = 256 * 1024;
 const MAX_TX_BUF_BYTES: usize = 512 * 1024;
 const HANDSHAKE_TIMEOUT_MS: i64 = 5_000;
+const STATIC_STALL_TIMEOUT_MS: i64 = 10_000;
 
 const MSG_NOSIGNAL: c_int = if (builtin.os.tag == .linux) 0x4000 else 0;
 const IP_ADD_MEMBERSHIP: u32 = if (builtin.os.tag == .linux) 35 else 12;
@@ -138,28 +139,27 @@ const Client = struct {
     udp_user_fd: posix.fd_t = -1,
     state: ClientState = .http_handshake,
     connected_ms: i64 = 0,
+    last_tx_ms: i64 = 0,
     ip: [4]u8 = .{ 0, 0, 0, 0 },
     port: u16 = 0,
     rx_buf: std.ArrayListUnmanaged(u8) = .empty,
     tx_buf: std.ArrayListUnmanaged(u8) = .empty,
-    static_body: ?[]u8 = null,
-    static_off: usize = 0,
+    static_fd: posix.fd_t = -1,
+    static_rem: u64 = 0,
 
     fn close(self: *Client, alloc: std.mem.Allocator) void {
         if (!self.active) return;
         if (self.fd >= 0) _ = c.close(self.fd);
         if (self.udp_meta_fd >= 0) _ = c.close(self.udp_meta_fd);
         if (self.udp_user_fd >= 0) _ = c.close(self.udp_user_fd);
-        if (self.static_body) |b| alloc.free(b);
+        if (self.static_fd >= 0) _ = c.close(self.static_fd);
         self.rx_buf.deinit(alloc);
         self.tx_buf.deinit(alloc);
         self.* = .{};
     }
 
     fn hasPendingTx(self: *const Client) bool {
-        if (self.tx_buf.items.len > 0) return true;
-        if (self.static_body) |b| return self.static_off < b.len;
-        return false;
+        return self.tx_buf.items.len > 0 or (self.static_fd >= 0 and self.static_rem > 0);
     }
 
     /// Queue bytes for nonblocking delivery; returns false if the client's TX
@@ -184,30 +184,18 @@ const Client = struct {
         return true;
     }
 
-    /// Flush queued TX bytes and any streamed static file body without blocking.
-    /// Returns false on fatal send error.
-    fn flushTx(self: *Client, alloc: std.mem.Allocator) bool {
-        while (self.tx_buf.items.len > 0) {
-            const n = c.send(self.fd, self.tx_buf.items.ptr, self.tx_buf.items.len, MSG_NOSIGNAL);
-            if (n > 0) {
-                const sent: usize = @intCast(n);
-                const left = self.tx_buf.items.len - sent;
-                if (left > 0) std.mem.copyForwards(u8, self.tx_buf.items[0..left], self.tx_buf.items[sent..]);
-                self.tx_buf.items.len = left;
-            } else if (n < 0) {
-                const err = posix.errno(n);
-                if (err == .AGAIN or err == .INTR) return true;
-                return false;
-            } else {
-                return false;
-            }
-        }
-        if (self.static_body) |body| {
-            while (self.static_off < body.len) {
-                const chunk = body[self.static_off..@min(self.static_off + 65536, body.len)];
-                const n = c.send(self.fd, chunk.ptr, chunk.len, MSG_NOSIGNAL);
+    /// Flush queued TX bytes and stream any open static file in bounded 64 KiB
+    /// chunks without holding the full file in RAM. Returns false on fatal error.
+    fn flushTx(self: *Client, alloc: std.mem.Allocator, now_ms: i64) bool {
+        while (true) {
+            while (self.tx_buf.items.len > 0) {
+                const n = c.send(self.fd, self.tx_buf.items.ptr, self.tx_buf.items.len, MSG_NOSIGNAL);
                 if (n > 0) {
-                    self.static_off += @intCast(n);
+                    self.last_tx_ms = now_ms;
+                    const sent: usize = @intCast(n);
+                    const left = self.tx_buf.items.len - sent;
+                    if (left > 0) std.mem.copyForwards(u8, self.tx_buf.items[0..left], self.tx_buf.items[sent..]);
+                    self.tx_buf.items.len = left;
                 } else if (n < 0) {
                     const err = posix.errno(n);
                     if (err == .AGAIN or err == .INTR) return true;
@@ -216,11 +204,23 @@ const Client = struct {
                     return false;
                 }
             }
-            alloc.free(body);
-            self.static_body = null;
-            self.static_off = 0;
+            if (self.static_fd < 0 or self.static_rem == 0) {
+                if (self.static_fd >= 0) {
+                    _ = c.close(self.static_fd);
+                    self.static_fd = -1;
+                }
+                return true;
+            }
+            var chunk: [65536]u8 = undefined;
+            const want: usize = @intCast(@min(self.static_rem, chunk.len));
+            const r = c.read(self.static_fd, &chunk, want);
+            if (r <= 0) return false;
+            const got: usize = @intCast(r);
+            self.static_rem -= got;
+            if (!self.queueSend(alloc, chunk[0..got])) return false;
+            if (self.tx_buf.items.len > 0) return true;
+            self.last_tx_ms = now_ms;
         }
-        return true;
     }
 };
 
@@ -398,38 +398,60 @@ fn serveStaticFile(io: std.Io, alloc: std.mem.Allocator, client: *Client, web_di
     if (std.mem.indexOf(u8, clean, "..") != null or clean.len == 0 or clean[0] != '/') {
         _ = client.queueSend(alloc, "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request");
         client.state = .http_closing;
-        return client.tx_buf.items.len > 0;
+        client.last_tx_ms = nowMs(io);
+        return client.hasPendingTx();
     }
     const rel = clean[1..];
     const full_path = std.fmt.allocPrint(alloc, "{s}/{s}", .{ web_dir, rel }) catch {
         _ = client.queueSend(alloc, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         client.state = .http_closing;
-        return client.tx_buf.items.len > 0;
+        client.last_tx_ms = nowMs(io);
+        return client.hasPendingTx();
     };
     defer alloc.free(full_path);
 
-    const body = std.Io.Dir.cwd().readFileAlloc(io, full_path, alloc, .limited(16 * 1024 * 1024)) catch {
+    const file = std.Io.Dir.cwd().openFile(io, full_path, .{}) catch {
         _ = client.queueSend(alloc, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
         client.state = .http_closing;
-        return client.tx_buf.items.len > 0;
+        client.last_tx_ms = nowMs(io);
+        return client.hasPendingTx();
     };
+    const st = file.stat(io) catch {
+        file.close(io);
+        _ = client.queueSend(alloc, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
+        client.state = .http_closing;
+        client.last_tx_ms = nowMs(io);
+        return client.hasPendingTx();
+    };
+    if (st.kind != .file) {
+        file.close(io);
+        _ = client.queueSend(alloc, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
+        client.state = .http_closing;
+        client.last_tx_ms = nowMs(io);
+        return client.hasPendingTx();
+    }
+    const file_fd: posix.fd_t = file.handle;
+    const file_size: u64 = st.size;
+
     var hdr_buf: [512]u8 = undefined;
     const hdr = std.fmt.bufPrint(
         &hdr_buf,
         "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-        .{ contentTypeFor(clean), body.len },
+        .{ contentTypeFor(clean), file_size },
     ) catch {
-        alloc.free(body);
+        _ = c.close(file_fd);
         return false;
     };
     if (!client.queueSend(alloc, hdr)) {
-        alloc.free(body);
+        _ = c.close(file_fd);
         return false;
     }
-    client.static_body = body;
-    client.static_off = 0;
+    const now = nowMs(io);
+    client.static_fd = file_fd;
+    client.static_rem = file_size;
     client.state = .http_closing;
-    if (!client.flushTx(alloc)) return false;
+    client.last_tx_ms = now;
+    if (!client.flushTx(alloc, now)) return false;
     return client.hasPendingTx();
 }
 
@@ -501,7 +523,8 @@ fn handleHttpRequest(
     if (!std.mem.eql(u8, method, "GET")) {
         _ = client.queueSend(alloc, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         client.state = .http_closing;
-        return client.tx_buf.items.len > 0;
+        client.last_tx_ms = nowMs(io);
+        return client.hasPendingTx();
     }
 
     if (std.mem.eql(u8, req_path, "/rtps")) {
@@ -509,12 +532,14 @@ fn handleHttpRequest(
         if (!hasValidAuthToken(header_block, raw_path, opts.auth_token) or !isOriginAllowed(header_block, require_origin)) {
             _ = client.queueSend(alloc, "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden");
             client.state = .http_closing;
+            client.last_tx_ms = nowMs(io);
             return client.hasPendingTx();
         }
         const ws_key = findHeaderValue(header_block, "Sec-WebSocket-Key") orelse {
             _ = client.queueSend(alloc, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             client.state = .http_closing;
-            return client.tx_buf.items.len > 0;
+            client.last_tx_ms = nowMs(io);
+            return client.hasPendingTx();
         };
 
         var sha = std.crypto.hash.Sha1.init(.{});
@@ -721,7 +746,10 @@ pub fn main(init: std.process.Init) !void {
     while (true) {
         const now = nowMs(io);
         for (&clients) |*cl| {
-            if (cl.active and cl.state == .http_handshake and now - cl.connected_ms > HANDSHAKE_TIMEOUT_MS) {
+            if (!cl.active) continue;
+            if (cl.state == .http_handshake and now - cl.connected_ms > HANDSHAKE_TIMEOUT_MS) {
+                cl.close(alloc);
+            } else if (cl.state == .http_closing and now - cl.last_tx_ms > STATIC_STALL_TIMEOUT_MS) {
                 cl.close(alloc);
             }
         }
@@ -824,7 +852,7 @@ pub fn main(init: std.process.Init) !void {
                     var alive = true;
 
                     if ((revents & posix.POLL.OUT) != 0) {
-                        if (!cl.flushTx(alloc)) alive = false;
+                        if (!cl.flushTx(alloc, nowMs(io))) alive = false;
                         if (alive and cl.state == .http_closing and !cl.hasPendingTx()) {
                             alive = false;
                         }

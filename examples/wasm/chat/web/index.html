@@ -47,7 +47,10 @@
     const randId = Math.floor(100 + Math.random() * 900);
     const senderName = `browser-${randId}`;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${proto}//${location.host}/rtps`;
+    const token = new URLSearchParams(location.search).get("token");
+    const wsUrl = token
+      ? `${proto}//${location.host}/rtps?token=${encodeURIComponent(token)}`
+      : `${proto}//${location.host}/rtps`;
 
     const client = new ZzddsWasmClient({
       wasmUrl: "./zzdds_wasm_chat.wasm",
