@@ -495,6 +495,9 @@ pub const XTypesConfig = struct {
     /// Null runs the TypeLookup service if the library includes it
     /// (-Dtype-lookup).
     type_lookup_enabled: ?bool = null,
+    /// Null reads filtered fields through the type model if the library
+    /// includes it (-Ddynamic-types).
+    dynamic_data_filtering: ?bool = null,
 
     /// Whether the participant runs the TypeLookup service, or
     /// error.Unsupported if it asks for one the library doesn't include.
@@ -504,7 +507,26 @@ pub const XTypesConfig = struct {
         if (want and !built) return error.Unsupported;
         return want;
     }
+
+    /// Whether filters read fields through the type model, or
+    /// error.Unsupported if it is asked for in a library without it.
+    pub fn dynamicData(self: *const XTypesConfig) error{Unsupported}!bool {
+        const built = @import("build_options").dynamic_types;
+        const want = self.dynamic_data_filtering orelse return built;
+        if (want and !built) return error.Unsupported;
+        return want;
+    }
 };
+
+test "XTypesConfig: dynamic data filtering follows the build unless turned off, and can't be turned on without it" {
+    const built = @import("build_options").dynamic_types;
+    try std.testing.expectEqual(built, try (XTypesConfig{}).dynamicData());
+    try std.testing.expectEqual(false, try (XTypesConfig{ .dynamic_data_filtering = false }).dynamicData());
+    if (built)
+        try std.testing.expectEqual(true, try (XTypesConfig{ .dynamic_data_filtering = true }).dynamicData())
+    else
+        try std.testing.expectError(error.Unsupported, (XTypesConfig{ .dynamic_data_filtering = true }).dynamicData());
+}
 
 test "XTypesConfig: the TypeLookup service follows the build unless turned off, and can't be turned on without it" {
     const built = @import("build_options").type_lookup;

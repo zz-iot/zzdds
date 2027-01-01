@@ -1,6 +1,6 @@
 # DynamicType and DynamicData, phase 1: reading fields from serialized samples
 
-Status: accepted 2026-12-31 (decisions below). Phase 1 is implemented; phase 2 is next. Targets DDS-XTypes 1.3; section numbers below are 1.3's.
+Status: accepted 2026-12-31 (decisions below). Phases 1 and 2a are implemented; 2b is next. Targets DDS-XTypes 1.3; section numbers below are 1.3's.
 
 Phase 1 meets the requirements in the roadmap's
 [serialized DynamicData for filtering](../roadmap.md#serialized-dynamicdata-for-filtering):
@@ -148,12 +148,21 @@ has one, the type's graph. Dynamic access needs three things:
 A type support states a preference (`TypeSupport.field_access: generated | dynamic |
 auto`). `auto` takes the default from section 5. The getter composes the two paths:
 
-- With dynamic preferred, the view answers first. A path it compiled to `unavailable`
-  falls through to the generated getter, if there is one.
+- With dynamic preferred, the view answers first. A name it doesn't compile, or a field it
+  reads as `defaulted` or `unavailable`, goes to the generated getter, if there is one.
+  `absent` and `malformed` are final.
 - With generated preferred, the generated getter answers first, and the view answers what
-  the generated getter can't reach, such as nested paths.
+  it has no value for, such as nested members. There, `defaulted` is no value: the
+  generated getter, which knows a member's `@default`, already had its chance.
+- A type support without `get_field` is read through the view alone.
 - Without metadata, or with dynamic access off, the generated getter is used alone, as
   today.
+
+A field with no value makes the expression fail to evaluate, and a filter that fails to
+evaluate passes the sample, as it always has. The getter is in `src/dcps/dynamic_field.zig`.
+Each type's graph is built once, as the first reader that needs it is created, and kept
+until the participant is deleted. A graph that can't be built, such as one whose type uses
+annotations, is logged and leaves the type's readers with the generated getter.
 
 Nothing a reader's getter depends on can be replaced:
 
@@ -202,8 +211,9 @@ over the types in `test/xtypes/dynamic_view_types.idl`.
 - `-Ddynamic-types` includes the type model and the view. It requires `-Dxtypes` and
   defaults to its setting, as `-Dtype-lookup` does. `-Ddynamic-types=true` with
   `-Dxtypes=false` fails the build. This is the first of plan item D1's sub-flags.
-- `[xtypes] dynamic_data_filtering` (`ZZDDS_XTYPES_DYNAMIC_DATA_FILTERING`) turns dynamic
-  access on or off per participant. It is resolved once, like every config setting.
+- `[xtypes] dynamic_data_filtering` turns dynamic access on or off per participant. Unset,
+  it follows `-Ddynamic-types`; `true` in a library without it fails participant creation.
+  It is resolved once, like every config setting.
 - Until phase 3, `auto` prefers the generated getter. The view answers only what that
   getter can't: nested paths, or a type support with no `get_field`. Phase 3's benchmarks
   then choose `auto` for each binding.
@@ -230,9 +240,11 @@ are where the view should gain most.
 1. **Type model and view.** Complete TypeObject decoding, the type graph, the serialized
    view, and the parity, malformed-payload and assignability tests, in Zig. Nothing is
    wired to readers yet.
-2. **Wiring.** Getter selection, `TypeSupport.field_access`, `-Ddynamic-types`, the runtime
-   switch, refreshing when metadata arrives, nested paths through filters, and integration
-   tests in each binding.
+2. **Wiring.**
+   - 2a, in Zig: getter selection, `TypeSupport.field_access`, `-Ddynamic-types`, the
+     runtime switch, refreshing when metadata arrives, and nested paths through filters
+     (`test/dcps/dynamic_filter_test.zig`).
+   - 2b: `field_access` through the C ABI, and integration tests in each binding.
 3. **Benchmarks** per binding, and `auto`'s defaults.
 
 Later phases of plan item C:

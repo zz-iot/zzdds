@@ -93,6 +93,14 @@ with a non-empty expression returns nil. An empty expression still works as a
 state filter. A [content-filtered reader](../test/dcps/get_field_refresh_test.zig)
 without a getter skips the expression until a getter is registered. During
 evaluation, errors such as an unknown field pass the sample through.
+
+When a type's XTypes metadata is registered, as generated registrations do, filters also
+read fields through its complete TypeObjects: nested members such as `inner.x`, which the
+generated getters don't reach, and every field of a type support without `get_field`
+([tests](../test/dcps/dynamic_filter_test.zig); [design](design/dynamic-data.md)). The
+generated getter still answers first (`TypeSupport.field_access`). `-Ddynamic-types=false`
+leaves this out, and `xtypes.dynamic_data_filtering = false` turns it off for a
+participant.
 See [language bindings](language-bindings.md) for callback contracts and copy costs.
 
 ### Raw read and take loans

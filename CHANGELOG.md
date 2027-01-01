@@ -8,6 +8,17 @@ see [`docs/implementation_status.md`](docs/implementation_status.md); for planne
 Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 `0.2.1-zig.0.16.0-dev`).
 
+## 2027-01-01
+
+- **Filters read fields through types' TypeObjects.** When a type's XTypes metadata is
+  registered, as generated registrations do, ContentFilteredTopic and QueryCondition
+  expressions can name nested members (`inner.x`), and a type support without `get_field`
+  can be filtered at all. The generated getter still answers first;
+  `TypeSupport.field_access = .dynamic` asks the type's TypeObjects first. Metadata
+  registered after a reader exists reaches it. `-Ddynamic-types=false` (it needs
+  `-Dxtypes`) leaves this out, and `[xtypes] dynamic_data_filtering = false` turns it off
+  for a participant. See `docs/design/dynamic-data.md`.
+
 ## 2026-12-31
 
 - **Built-in types** (XTypes 1.3 §7.6.5, Annex E). Every participant has

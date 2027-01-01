@@ -235,7 +235,7 @@ module zzdds {
     };
 
     // DDS-XTypes features a participant runs, within what the library was
-    // built with (-Dxtypes, -Dtype-lookup).
+    // built with (-Dxtypes, -Dtype-lookup, -Ddynamic-types).
     struct XTypesConfig {
         // The TypeLookup service (XTypes 1.3 §7.6.3.3), server and client.
         // Unset, it runs if the library includes it; set TRUE in a library
@@ -243,6 +243,13 @@ module zzdds {
         // neither serves nor fetches types: endpoints whose type identifiers
         // differ match on their type names (docs/design/type-consistency.md).
         @optional boolean type_lookup_enabled;
+        // Reading the fields a ContentFilteredTopic or QueryCondition names
+        // from serialized samples, through the type's complete TypeObjects
+        // (docs/design/dynamic-data.md). Unset, it is on if the library
+        // includes it (-Ddynamic-types); set TRUE in a library without it,
+        // participant creation fails. Off, filters use the generated field
+        // getters alone.
+        @optional boolean dynamic_data_filtering;
     };
 
     struct DomainParticipantConfig {

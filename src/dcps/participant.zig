@@ -31,6 +31,7 @@ const publisher_mod = @import("publisher.zig");
 const subscriber_mod = @import("subscriber.zig");
 const topic_mod = @import("topic.zig");
 const filter_mod = @import("filter.zig");
+const dynamic_field = @import("dynamic_field.zig");
 const key_value = @import("key_value.zig");
 const qos_change = @import("qos_change.zig");
 const waitset = @import("waitset.zig");
@@ -1028,6 +1029,11 @@ pub const TypeSupport = struct {
     /// (`registerBuiltinTypes`). Registering a built-in type's name again,
     /// keyed as it is, succeeds and changes nothing.
     builtin: bool = false,
+    /// Which of the type's getters answers a filter first, when the
+    /// participant can read fields through the type's complete TypeObjects
+    /// (`-Ddynamic-types`, `xtypes.dynamic_data_filtering`). The other
+    /// answers what the first can't, such as a nested member.
+    field_access: dynamic_field.FieldAccess = .auto,
     fn fieldGetter(self: TypeSupport) ?filter_mod.CdrFieldGetter {
         const func = self.get_field orelse return null;
         const pin = if (self.sample_processor) |p| (if (p.ctx == self.ctx) p else null) else null;
@@ -1307,6 +1313,12 @@ pub const DomainParticipantImpl = struct {
     /// `xtypes.type_lookup_enabled`, within `-Dtype-lookup`). Without it,
     /// endpoints whose type identifiers differ match on their type names.
     type_lookup: bool,
+    /// Whether filters read fields through types' complete TypeObjects
+    /// (config `xtypes.dynamic_data_filtering`, within `-Ddynamic-types`).
+    dynamic_data: bool,
+    /// The graphs of types filters read through, by type name, built as a
+    /// reader of the type first needs one. Guarded by `mu`.
+    dynamic_graphs: std.StringHashMapUnmanaged(*dynamic_field.SharedGraph) = .empty,
 
     /// Maps type_name → TypeSupport callbacks.
     /// Populated by registerTypeSupport(); consulted when a received change has no inline key_hash.
@@ -1551,6 +1563,7 @@ pub const DomainParticipantImpl = struct {
             .type_metadata = xtypes.Registry.init(alloc),
             // The factory refuses a config asking for a service the library lacks.
             .type_lookup = config.xtypes.typeLookup() catch false,
+            .dynamic_data = config.xtypes.dynamicData() catch false,
             .type_support_registry = .empty,
             .key_projection_owners = .empty,
             .default_pub_qos = .{ .value = .{} },
@@ -2495,6 +2508,14 @@ pub const DomainParticipantImpl = struct {
         self.retired_discovery_listeners.deinit(self.alloc);
         self.discovery_listener_box.releaseHold(self.alloc);
 
+        {
+            var it = self.dynamic_graphs.iterator();
+            while (it.next()) |e| {
+                e.value_ptr.*.release();
+                self.alloc.free(e.key_ptr.*);
+            }
+            self.dynamic_graphs.deinit(self.alloc);
+        }
         self.type_metadata.deinit();
 
         // Any remaining active writers/readers (normally all removed by pub/sub deinit).
@@ -2778,7 +2799,76 @@ pub const DomainParticipantImpl = struct {
         const new = self.type_metadata.minimalKey(type_name) == null;
         try self.type_metadata.register(type_name, type_information, type_objects);
         // Pairs decided by type name until now are decided by type.
-        if (new) self.rejudge(.{ .local_type = type_name });
+        if (new) {
+            self.refreshReaderGetters(type_name);
+            self.rejudge(.{ .local_type = type_name });
+        }
+    }
+
+    /// A reader's field getter, holding a reference the caller releases
+    /// with `releaseReaderGetter`. With the type's complete TypeObjects,
+    /// and dynamic data on, it reads through them as well as through the
+    /// type support's generated getter; otherwise it is the generated one.
+    /// Call with `mu` held.
+    fn readerGetterLocked(self: *Self, type_name: []const u8) ?filter_mod.CdrFieldGetter {
+        const registered = self.type_support_registry.get(type_name);
+        const generated: ?filter_mod.CdrFieldGetter = if (registered) |ts| ts.fieldGetter() else null;
+        if (comptime !build_opts.dynamic_types) return generated;
+        if (!self.dynamic_data) return generated;
+        const graph = self.dynamicGraphLocked(type_name) orelse return generated;
+        const access: dynamic_field.FieldAccess = if (registered) |ts| ts.field_access.resolve() else .dynamic;
+        const composed = dynamic_field.Composed.create(self.alloc, graph, generated, access) catch return generated;
+        return composed.getter();
+    }
+
+    fn releaseReaderGetter(getter: ?filter_mod.CdrFieldGetter) void {
+        const g = getter orelse return;
+        if (dynamic_field.Composed.of(g)) |c| dynamic_field.Composed.release(c);
+    }
+
+    /// The graph of a type whose metadata is registered, built once. Null
+    /// without metadata, or if it can't be built: filters then use the
+    /// generated getter alone. Call with `mu` held.
+    fn dynamicGraphLocked(self: *Self, type_name: []const u8) ?*dynamic_field.SharedGraph {
+        if (self.dynamic_graphs.get(type_name)) |g| return g;
+        const info = self.type_metadata.typeInformation(type_name) orelse return null;
+        const root = xtypes.metadata.completeKeyOf(info) orelse return null;
+        const graph = dynamic_field.SharedGraph.create(self.alloc, self.type_metadata.source(), root) catch |err| {
+            log_mod.dcps.warn("dynamic data: type '{s}' can't be read through its TypeObjects ({t}); its filters use its generated getter alone", .{ type_name, err });
+            return null;
+        };
+        const key = self.alloc.dupe(u8, type_name) catch {
+            graph.release();
+            return null;
+        };
+        self.dynamic_graphs.put(self.alloc, key, graph) catch {
+            self.alloc.free(key);
+            graph.release();
+            return null;
+        };
+        return graph;
+    }
+
+    /// Gives the readers of a type whose metadata was just registered a
+    /// getter that reads through it.
+    fn refreshReaderGetters(self: *Self, type_name: []const u8) void {
+        if (comptime !build_opts.dynamic_types) return;
+        if (!self.dynamic_data) return;
+        self.mu.lock();
+        defer self.mu.unlock();
+        var getter: ?filter_mod.CdrFieldGetter = null;
+        defer releaseReaderGetter(getter);
+        var it = self.active_readers.valueIterator();
+        while (it.next()) |ar| {
+            const refresh = ar.refresh_get_field.refresh orelse continue;
+            if (!std.mem.eql(u8, ar.type_name, type_name)) continue;
+            if (getter == null) {
+                getter = self.readerGetterLocked(type_name);
+                // Without a graph, nothing changed.
+                if (dynamic_field.Composed.of(getter orelse return) == null) return;
+            }
+            refresh(ar.refresh_get_field.ctx, getter);
+        }
     }
 
     /// Which remote endpoints `rejudge` decides again.
@@ -6317,8 +6407,8 @@ pub const DomainParticipantImpl = struct {
         // to assign -- see ParticipantCbs.register_get_field_refresh's doc
         // comment for why these must not be two separate lock acquisitions,
         // and why this must not be a return value assigned outside them.
-        const registered = self.type_support_registry.get(type_name);
-        const current: ?filter_mod.CdrFieldGetter = if (registered) |ts| ts.fieldGetter() else null;
+        const current = self.readerGetterLocked(type_name);
+        defer releaseReaderGetter(current);
         refresh_fn(notify_ctx, current);
     }
 

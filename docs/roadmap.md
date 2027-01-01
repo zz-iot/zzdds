@@ -615,8 +615,10 @@ Java, or requiring users to compile native code for each IDL type.
 
 Design and phasing: [`design/dynamic-data.md`](design/dynamic-data.md). Phase 1, the type
 model built from complete TypeObjects and the view over serialized samples, is in
-`src/xtypes/dynamic_type.zig` and `src/xtypes/dynamic_view.zig`. Readers don't use it
-yet; phase 2 wires it to filters.
+`src/xtypes/dynamic_type.zig` and `src/xtypes/dynamic_view.zig`. Phase 2a gives readers'
+filters a getter that reads through it (`src/dcps/dynamic_field.zig`). Left: phase 2b,
+`field_access` through the C ABI and integration tests in each binding; then the phase 3
+benchmarks.
 
 - Reuse [`CdrFieldGetter`](../src/dcps/filter.zig) and the existing expression
   evaluator. Resolve names to members against the current type support,
