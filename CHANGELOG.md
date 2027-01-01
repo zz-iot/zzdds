@@ -17,7 +17,8 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
   `TypeSupport.field_access = .dynamic` asks the type's TypeObjects first. Metadata
   registered after a reader exists reaches it. `-Ddynamic-types=false` (it needs
   `-Dxtypes`) leaves this out, and `[xtypes] dynamic_data_filtering = false` turns it off
-  for a participant. See `docs/design/dynamic-data.md`.
+  for a participant. Each binding's smoke test filters on a nested member. See
+  `docs/design/dynamic-data.md`.
 
 ## 2026-12-31
 

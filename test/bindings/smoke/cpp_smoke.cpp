@@ -6,8 +6,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <memory>
 #include <string>
+#include <thread>
 
 static void check(int rc) {
     assert(rc == ZIDL_CDR_OK);
@@ -82,6 +84,69 @@ static void mutable_topics(DDS_Publisher pub, DDS_Topic topic, DDS_Topic keyless
     assert(h != DDS_HANDLE_NIL);
     len = kept(kdw, h, buf, sizeof(buf), &key_only);
     assert(key_only == 1 && len == 8 && std::memcmp(buf, empty, 8) == 0);
+}
+
+// A ContentFilteredTopic on a nested member: generated getters don't reach
+// it, so the reader's participant reads it through the type's TypeObjects.
+static void nested_filter(DDS_DomainParticipantFactory factory) {
+    DDS_DomainParticipant dp_w = DDS_DomainParticipantFactory_create_participant(factory, test_domain(), nullptr, nullptr, 0);
+    DDS_DomainParticipant dp_r = DDS_DomainParticipantFactory_create_participant(factory, test_domain(), nullptr, nullptr, 0);
+    assert(dp_w != nullptr && dp_r != nullptr);
+    assert(BindingSmokeNestedTypeSupport::register_type(dp_w, "BindingSmokeNested") == DDS_RETCODE_OK);
+    assert(BindingSmokeNestedTypeSupport::register_type(dp_r, "BindingSmokeNested") == DDS_RETCODE_OK);
+    DDS_Topic topic_w = DDS_DomainParticipant_create_topic(dp_w, "CppSmokeNested", "BindingSmokeNested", nullptr, nullptr, 0);
+    DDS_Topic topic_r = DDS_DomainParticipant_create_topic(dp_r, "CppSmokeNested", "BindingSmokeNested", nullptr, nullptr, 0);
+    assert(topic_w != nullptr && topic_r != nullptr);
+    DDS_ContentFilteredTopic cft = DDS_DomainParticipant_create_contentfilteredtopic(dp_r, "CppSmokeNestedCft", topic_r, "inner.x = 7", nullptr);
+    assert(cft != nullptr);
+
+    // Transient-local, so what is written before the pair matches arrives.
+    DDS_Publisher pub = DDS_DomainParticipant_create_publisher(dp_w, nullptr, nullptr, 0);
+    DDS_Subscriber sub = DDS_DomainParticipant_create_subscriber(dp_r, nullptr, nullptr, 0);
+    assert(pub != nullptr && sub != nullptr);
+    DDS_DataWriterQos wq;
+    assert(DDS_Publisher_get_default_datawriter_qos(pub, &wq) == DDS_RETCODE_OK);
+    wq.reliability.kind = DDS_ReliabilityQosPolicyKind_RELIABLE_RELIABILITY_QOS;
+    wq.durability.kind = DDS_DurabilityQosPolicyKind_TRANSIENT_LOCAL_DURABILITY_QOS;
+    DDS_DataReaderQos rq;
+    assert(DDS_Subscriber_get_default_datareader_qos(sub, &rq) == DDS_RETCODE_OK);
+    rq.reliability.kind = DDS_ReliabilityQosPolicyKind_RELIABLE_RELIABILITY_QOS;
+    rq.durability.kind = DDS_DurabilityQosPolicyKind_TRANSIENT_LOCAL_DURABILITY_QOS;
+    DDS_DataReader dr = DDS_Subscriber_create_datareader(sub, DDS_ContentFilteredTopic_as_DDS_TopicDescription(cft), &rq, nullptr, 0);
+    DDS_DataWriter dw = DDS_Publisher_create_datawriter(pub, topic_w, &wq, nullptr, 0);
+    assert(dr != nullptr && dw != nullptr);
+    BindingSmokeNestedDataReader reader(dr);
+    BindingSmokeNestedDataWriter writer(dw);
+
+    BindingSmokeNested out_sample{};
+    out_sample.id = 1u;
+    out_sample.inner.x = 8;
+    out_sample.inner.tag = "out";
+    BindingSmokeNested in_sample{};
+    in_sample.id = 2u;
+    in_sample.inner.x = 7;
+    in_sample.inner.tag = "in";
+    assert(writer.write(out_sample) == DDS_RETCODE_OK);
+    assert(writer.write(in_sample) == DDS_RETCODE_OK);
+
+    BindingSmokeNestedDataReader::Sample got{};
+    uint8_t buf[256];
+    size_t len = 0;
+    DDS_ReturnCode_t rc = DDS_RETCODE_NO_DATA;
+    for (int i = 0; i < 1000; i++) {
+        got = {};
+        rc = reader.take(got, buf, sizeof(buf), &len);
+        if (rc == DDS_RETCODE_OK && got.info.valid_data) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(rc == DDS_RETCODE_OK && got.info.valid_data);
+    assert(got.value.id == 2u && got.value.inner.x == 7 && got.value.inner.tag == "in");
+    assert(reader.take(got, buf, sizeof(buf), &len) == DDS_RETCODE_NO_DATA);
+
+    assert(DDS_DomainParticipant_delete_contained_entities(dp_w) == DDS_RETCODE_OK);
+    assert(DDS_DomainParticipant_delete_contained_entities(dp_r) == DDS_RETCODE_OK);
+    assert(DDS_DomainParticipantFactory_delete_participant(factory, dp_w) == DDS_RETCODE_OK);
+    assert(DDS_DomainParticipantFactory_delete_participant(factory, dp_r) == DDS_RETCODE_OK);
 }
 
 int main() {
@@ -177,6 +242,7 @@ int main() {
     mutable_topics(pub, topic, keyless_topic, ZIDL_XCDR2);
     assert(DDS_DomainParticipant_delete_contained_entities(dp) == DDS_RETCODE_OK);
     assert(DDS_DomainParticipantFactory_delete_participant(dds_factory, dp) == DDS_RETCODE_OK);
+    nested_filter(dds_factory);
     zzdds_DomainParticipantFactory_release(factory);
 
     return 0;

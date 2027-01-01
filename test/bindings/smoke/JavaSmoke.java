@@ -434,6 +434,57 @@ public class JavaSmoke {
                 new byte[] { 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 });
     }
 
+    /** A ContentFilteredTopic on a nested member: generated getters don't
+     *  reach it, so the reader's participant reads it through the type's
+     *  TypeObjects. */
+    static void checkNestedFilter(Dcps.DDS.DomainParticipant dpWriter, Dcps.DDS.DomainParticipant dpReader,
+                                  Dcps.DDS.Publisher publisher, Dcps.DDS.Subscriber subscriber) throws Exception {
+        final int ok = Dcps.DDS.RETCODE_OK.value;
+        check(BindingSmokeNestedTypeSupport.register(dpWriter, null) == ok, "TypeSupport.register (nested, writer side)");
+        check(BindingSmokeNestedTypeSupport.register(dpReader, null) == ok, "TypeSupport.register (nested, reader side)");
+        Dcps.DDS.Topic topicW = dpWriter.create_topic("JavaSmokeNested", "BindingSmokeNested", null, null, 0);
+        Dcps.DDS.Topic topicR = dpReader.create_topic("JavaSmokeNested", "BindingSmokeNested", null, null, 0);
+        check(topicW != null && topicR != null, "create_topic (nested)");
+        Dcps.DDS.ContentFilteredTopic cft = dpReader.create_contentfilteredtopic(
+            "JavaSmokeNestedCft", topicR, "inner.x = 7", java.util.Collections.emptyList());
+        check(cft != null, "create_contentfilteredtopic (nested member)");
+        // Transient-local, so what is written before the pair matches arrives.
+        Dcps.DDS.DataReaderQos rq = new Dcps.DDS.DataReaderQos();
+        subscriber.get_default_datareader_qos(rq);
+        rq.get_reliability().set_kind(Dcps.DDS.ReliabilityQosPolicyKind.RELIABLE_RELIABILITY_QOS);
+        rq.get_durability().set_kind(Dcps.DDS.DurabilityQosPolicyKind.TRANSIENT_LOCAL_DURABILITY_QOS);
+        Dcps.DDS.DataWriterQos wq = new Dcps.DDS.DataWriterQos();
+        publisher.get_default_datawriter_qos(wq);
+        wq.get_reliability().set_kind(Dcps.DDS.ReliabilityQosPolicyKind.RELIABLE_RELIABILITY_QOS);
+        wq.get_durability().set_kind(Dcps.DDS.DurabilityQosPolicyKind.TRANSIENT_LOCAL_DURABILITY_QOS);
+        Dcps.DDS.DataReader rawR = subscriber.create_datareader(cft, rq, null, 0);
+        Dcps.DDS.DataWriter rawW = publisher.create_datawriter(topicW, wq, null, 0);
+        check(rawR != null && rawW != null, "create nested reader and writer");
+        BindingSmokeNestedDataReader reader = new BindingSmokeNestedDataReader(rawR);
+        BindingSmokeNestedDataWriter writer = new BindingSmokeNestedDataWriter(rawW);
+        for (int x : new int[] { 8, 7 }) {
+            Binding_smoke.BindingSmokeInner inner = new Binding_smoke.BindingSmokeInner();
+            inner.set_x(x);
+            inner.set_tag(x == 7 ? "in" : "out");
+            Binding_smoke.BindingSmokeNested sample = new Binding_smoke.BindingSmokeNested();
+            sample.set_id(x == 7 ? 2 : 1);
+            sample.set_inner(inner);
+            check(writer.write(sample, 0L) == ok, "write inner.x = " + x);
+        }
+        BindingSmokeNestedDataReader.Sample got = null;
+        for (int i = 0; i < 100 && (got == null || !got.validData); i++) {
+            got = reader.take();
+            if (got == null) Thread.sleep(100);
+        }
+        check(got != null && got.validData, "the nested filter passed a sample");
+        check(got.data.get_id() == 2 && got.data.get_inner().get_x() == 7 && "in".equals(got.data.get_inner().get_tag()),
+              "the nested filter passed only inner.x = 7, got id " + got.data.get_id());
+        check(reader.take() == null, "the nested filter passed nothing else");
+        check(subscriber.delete_datareader(rawR) == ok && publisher.delete_datawriter(rawW) == ok, "delete nested endpoints");
+        check(dpReader.delete_contentfilteredtopic(cft) == ok, "delete nested ContentFilteredTopic");
+        check(dpReader.delete_topic(topicR) == ok && dpWriter.delete_topic(topicW) == ok, "delete nested topics");
+    }
+
     /** A writer whose DATA_REPRESENTATION is {@code version} alone. The
      *  wrapper writes what it offers. */
     static Dcps.DDS.DataWriter writerOf(Dcps.DDS.Publisher publisher, Dcps.DDS.Topic topic, int version) {
@@ -933,6 +984,8 @@ public class JavaSmoke {
         System.out.println("  rejected listener registrations are released: OK");
         checkFailingChildListener(dpWriter, publisher, dpReader);
         System.out.println("  a throwing child listener makes notify_datareaders return ERROR: OK");
+        checkNestedFilter(dpWriter, dpReader, publisher, subscriber);
+        System.out.println("  ContentFilteredTopic on a nested member: OK");
 
         int deleteRc = publisher.delete_datawriter(rawWriter);
         check(deleteRc == 0, "delete_datawriter() rc == 0 (would be PRECONDITION_NOT_MET if any loan_raw call above leaked its outstanding-loan count)");
