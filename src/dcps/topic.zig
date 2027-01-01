@@ -396,6 +396,7 @@ pub const TopicImpl = struct {
     /// What a DataWriter of this Topic whose own DATA_REPRESENTATION is
     /// `writer` offers (`qos_match.writerOffer`). Takes only `qos_mu`.
     pub fn representationOffer(self: *Self, writer: []const i16) i16 {
+        if (comptime !@import("build_options").xtypes) return 0;
         self.qos_mu.lock();
         defer self.qos_mu.unlock();
         const v = &self.qos.data_representation.value;

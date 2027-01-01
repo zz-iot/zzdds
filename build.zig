@@ -390,6 +390,7 @@ pub fn build(b: *std.Build) void {
     const generated_dcps_mod = b.addModule("zzdds_generated", .{
         .root_source_file = gen_output_dir.path(b, "dcps.zig"),
         .target = target,
+        .optimize = optimize,
         .sanitize_thread = sanitize_thread,
         .imports = &.{
             .{ .name = "zidl_cdr", .module = runtime.codec },
@@ -476,6 +477,7 @@ pub fn build(b: *std.Build) void {
     const generated_zzdds_mod = b.addModule("zzdds_ext_generated", .{
         .root_source_file = generated_zzdds_root,
         .target = target,
+        .optimize = optimize,
         .sanitize_thread = sanitize_thread,
         .imports = &.{
             .{ .name = "zidl_cdr", .module = runtime.codec },
@@ -507,6 +509,7 @@ pub fn build(b: *std.Build) void {
     const generated_rtps_disc_mod = b.createModule(.{
         .root_source_file = gen_rtps_disc_dir.path(b, "rtps_discovery.zig"),
         .target = target,
+        .optimize = optimize,
         .sanitize_thread = sanitize_thread,
         .imports = &.{
             .{ .name = "zidl_cdr", .module = runtime.codec },
@@ -527,6 +530,7 @@ pub fn build(b: *std.Build) void {
     const generated_broker_mod = b.createModule(.{
         .root_source_file = broker_gen_path,
         .target = target,
+        .optimize = optimize,
         .sanitize_thread = sanitize_thread,
         .imports = &.{
             .{ .name = "zidl_cdr", .module = runtime.codec },
@@ -836,6 +840,7 @@ pub fn build(b: *std.Build) void {
         const generated_dcps_mod_lib = b.createModule(.{
             .root_source_file = gen_output_dir.path(b, "dcps.zig"),
             .target = target,
+            .optimize = optimize,
             .sanitize_thread = sanitize_thread,
             .imports = &.{
                 .{ .name = "zidl_cdr", .module = runtime.codec },
@@ -845,6 +850,7 @@ pub fn build(b: *std.Build) void {
         const generated_zzdds_mod_lib = b.createModule(.{
             .root_source_file = generated_zzdds_root,
             .target = target,
+            .optimize = optimize,
             .sanitize_thread = sanitize_thread,
             .imports = &.{
                 .{ .name = "zidl_cdr", .module = runtime.codec },
@@ -3477,7 +3483,7 @@ pub fn build(b: *std.Build) void {
     // (docs/design/platform-abstraction.md#ci-and-validation).
     const check_freestanding_step = b.step(
         "check-freestanding",
-        "Cross-link thumb-freestanding-eabihf and riscv32-freestanding smoke ELFs and verify symbol tables",
+        "Cross-link thumb-freestanding-eabihf, riscv32-freestanding, and wasm32-freestanding smoke binaries and verify symbol tables",
     );
     const gen_fs_smoke = b.addRunArtifact(zidl_exe);
     gen_fs_smoke.addArgs(&.{ "-b", "zig", "--plugin", "zzdds", "--plugin-path" });
@@ -3517,6 +3523,13 @@ pub fn build(b: *std.Build) void {
                 .abi = .eabi,
                 .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
                 .cpu_features_add = std.Target.riscv.featureSet(&.{ .m, .a, .c }),
+            },
+        },
+        .{
+            .name = "zzdds_smoke_wasm32",
+            .query = .{
+                .cpu_arch = .wasm32,
+                .os_tag = .freestanding,
             },
         },
     };
@@ -3652,6 +3665,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         fs_exe.entry = .{ .symbol_name = "_start" };
+        if (spec.query.cpu_arch == .wasm32) fs_exe.rdynamic = true;
         run_check_elf.addArtifactArg(fs_exe);
     }
     check_freestanding_step.dependOn(&run_check_elf.step);

@@ -2495,7 +2495,7 @@ pub const DomainParticipantImpl = struct {
             aw.proto.deinit();
             freePartitionNames(self.alloc, aw.partition_names);
             freeOctets(self.alloc, aw.group_data);
-            aw.qos.data_representation.value.deinit(self.alloc);
+            if (comptime build_opts.xtypes) aw.qos.data_representation.value.deinit(self.alloc);
             freeUserData(self.alloc, aw.qos.user_data);
         }
         self.active_writers.deinit(self.alloc);
@@ -2504,7 +2504,7 @@ pub const DomainParticipantImpl = struct {
             ar.proto.deinit();
             freePartitionNames(self.alloc, ar.partition_names);
             freeOctets(self.alloc, ar.group_data);
-            ar.qos.data_representation.value.deinit(self.alloc);
+            if (comptime build_opts.xtypes) ar.qos.data_representation.value.deinit(self.alloc);
             freeUserData(self.alloc, ar.qos.user_data);
         }
         self.active_readers.deinit(self.alloc);
@@ -2991,8 +2991,10 @@ pub const DomainParticipantImpl = struct {
         // a newly-discovered remote reader) and gets garbage -- confirmed via
         // a real repro: -x 2 matching flakiness traced to exactly this.
         var owned_qos = qos;
-        owned_qos.data_representation.value = try qos.data_representation.value.clone(self.alloc);
-        errdefer owned_qos.data_representation.value.deinit(self.alloc);
+        if (comptime build_opts.xtypes) {
+            owned_qos.data_representation.value = try qos.data_representation.value.clone(self.alloc);
+        }
+        errdefer if (comptime build_opts.xtypes) owned_qos.data_representation.value.deinit(self.alloc);
         owned_qos.user_data = try cloneUserData(self.alloc, qos.user_data);
         errdefer freeUserData(self.alloc, owned_qos.user_data);
 
@@ -3020,7 +3022,7 @@ pub const DomainParticipantImpl = struct {
         var found_proto: ?proto.ProtocolWriter = null;
         var found_parts: []const []const u8 = &.{};
         var found_group_data: []const u8 = &.{};
-        var found_repr: DDS.DataRepresentationIdSeq = .{};
+        var found_repr: if (build_opts.xtypes) DDS.DataRepresentationIdSeq else void = if (build_opts.xtypes) .{} else {};
         var found_user_data: DDS.UserDataQosPolicy = .{};
 
         self.mu.lock();
@@ -3031,7 +3033,7 @@ pub const DomainParticipantImpl = struct {
                 found_proto = aw.proto;
                 found_parts = aw.partition_names;
                 found_group_data = aw.group_data;
-                found_repr = aw.qos.data_representation.value;
+                if (comptime build_opts.xtypes) found_repr = aw.qos.data_representation.value;
                 found_user_data = aw.qos.user_data;
                 break;
             }
@@ -3047,7 +3049,7 @@ pub const DomainParticipantImpl = struct {
 
         freePartitionNames(self.alloc, found_parts);
         freeOctets(self.alloc, found_group_data);
-        found_repr.deinit(self.alloc);
+        if (comptime build_opts.xtypes) found_repr.deinit(self.alloc);
         freeUserData(self.alloc, found_user_data);
         if (found_guid) |g| if (!handed_off) self.retractDeleted(.writer, g);
         if (found_proto) |p| p.deinit();
@@ -3115,8 +3117,10 @@ pub const DomainParticipantImpl = struct {
         // in ActiveReader, or a later discovery/qos_adapter.zig call reads a
         // dangling buffer.
         var owned_qos = qos;
-        owned_qos.data_representation.value = try qos.data_representation.value.clone(self.alloc);
-        errdefer owned_qos.data_representation.value.deinit(self.alloc);
+        if (comptime build_opts.xtypes) {
+            owned_qos.data_representation.value = try qos.data_representation.value.clone(self.alloc);
+        }
+        errdefer if (comptime build_opts.xtypes) owned_qos.data_representation.value.deinit(self.alloc);
         owned_qos.user_data = try cloneUserData(self.alloc, qos.user_data);
         errdefer freeUserData(self.alloc, owned_qos.user_data);
 
@@ -3146,7 +3150,7 @@ pub const DomainParticipantImpl = struct {
         var found_proto: ?proto.ProtocolReader = null;
         var found_parts: []const []const u8 = &.{};
         var found_group_data: []const u8 = &.{};
-        var found_repr: DDS.DataRepresentationIdSeq = .{};
+        var found_repr: if (build_opts.xtypes) DDS.DataRepresentationIdSeq else void = if (build_opts.xtypes) .{} else {};
         var found_user_data: DDS.UserDataQosPolicy = .{};
 
         self.mu.lock();
@@ -3157,7 +3161,7 @@ pub const DomainParticipantImpl = struct {
                 found_proto = ar.proto;
                 found_parts = ar.partition_names;
                 found_group_data = ar.group_data;
-                found_repr = ar.qos.data_representation.value;
+                if (comptime build_opts.xtypes) found_repr = ar.qos.data_representation.value;
                 found_user_data = ar.qos.user_data;
                 break;
             }
@@ -3175,7 +3179,7 @@ pub const DomainParticipantImpl = struct {
 
         freePartitionNames(self.alloc, found_parts);
         freeOctets(self.alloc, found_group_data);
-        found_repr.deinit(self.alloc);
+        if (comptime build_opts.xtypes) found_repr.deinit(self.alloc);
         freeUserData(self.alloc, found_user_data);
         if (found_guid) |g| if (!handed_off) self.retractDeleted(.reader, g);
         if (found_proto) |p| p.deinit();
@@ -5468,14 +5472,17 @@ pub const DomainParticipantImpl = struct {
     /// A copy of an endpoint's `qos` owning what the caller only lends.
     fn ownQos(alloc: std.mem.Allocator, qos: anytype) !@TypeOf(qos) {
         var owned = qos;
-        owned.data_representation.value = try qos.data_representation.value.clone(alloc);
-        errdefer owned.data_representation.value.deinit(alloc);
+        if (comptime build_opts.xtypes) {
+            owned.data_representation.value = try qos.data_representation.value.clone(alloc);
+        }
+        errdefer if (comptime build_opts.xtypes) owned.data_representation.value.deinit(alloc);
         owned.user_data = try cloneUserData(alloc, qos.user_data);
         return owned;
     }
 
     /// What the local writer `aw` offers: its QoS keeps that alone.
     fn writerOffer(aw: *const ActiveWriter) i16 {
+        if (comptime !build_opts.xtypes) return 0;
         return qm_mod.firstRepr(aw.qos.data_representation.value);
     }
 
@@ -5487,12 +5494,12 @@ pub const DomainParticipantImpl = struct {
     /// `qos` with `kept`'s DATA_REPRESENTATION, borrowed.
     fn keepRepresentation(qos: anytype, kept: @TypeOf(qos)) @TypeOf(qos) {
         var out = qos;
-        out.data_representation = kept.data_representation;
+        if (comptime build_opts.xtypes) out.data_representation = kept.data_representation;
         return out;
     }
 
     fn freeOwnedQos(alloc: std.mem.Allocator, qos: anytype) void {
-        qos.data_representation.value.deinit(alloc);
+        if (comptime build_opts.xtypes) qos.data_representation.value.deinit(alloc);
         freeUserData(alloc, qos.user_data);
     }
 
