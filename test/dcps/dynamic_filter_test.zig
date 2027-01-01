@@ -10,6 +10,7 @@ const zidl_cdr = @import("zidl_cdr");
 const DDS = @import("zzdds_generated").DDS;
 const test_domain = @import("test_domain");
 const DV = @import("dynamic_view_types").DV;
+const ManualRuntime = @import("manual_runtime").ManualRuntime;
 
 const filter = zzdds.dcps.filter;
 const FilterValue = filter.FilterValue;
@@ -17,6 +18,8 @@ const ContentFilteredTopicImpl = zzdds.dcps.ContentFilteredTopicImpl;
 const DomainParticipantImpl = zzdds.dcps.DomainParticipantImpl;
 const DataReaderImpl = zzdds.dcps.DataReaderImpl;
 const DomainParticipantFactoryImpl = zzdds.dcps.DomainParticipantFactoryImpl;
+const DataWriterImpl = zzdds.dcps.DataWriterImpl;
+const RtpsTimestamp = zzdds.util.time.RtpsTimestamp;
 const noop_security = zzdds.noop_security.noop_security_plugins;
 const alloc = testing.allocator;
 
@@ -167,11 +170,6 @@ test "a type support without get_field filters through the view alone" {
     try testing.expectEqual(@as(?bool, true), passes(one, yes));
     try testing.expectEqual(@as(?bool, true), passes(both, yes));
     try testing.expectEqual(@as(?bool, false), passes(both, no));
-
-    // A QueryCondition needs a getter: the view is one.
-    const dr = fx.sub.create_datareader(fx.topic.vtable.as_TopicDescription(fx.topic.ptr), .{}, null, 0);
-    const qc = dr.create_querycondition(DDS.ANY_SAMPLE_STATE, DDS.ANY_VIEW_STATE, DDS.ANY_INSTANCE_STATE, "ai.y = 5", null);
-    try testing.expect(qc.ptr != zzdds.dcps.NIL_PTR);
 }
 
 test "field_access chooses which getter answers first" {
@@ -226,5 +224,124 @@ test "with the view first, a member an older writer's type lacks goes to the gen
         try testing.expectEqual(@as(?bool, false), passes(fx.reader("OldB" ++ @tagName(version), "b <> 99"), payload));
         try testing.expectEqual(@as(?bool, false), passes(fx.reader("OldAB" ++ @tagName(version), "a = 1 AND b <> 99"), payload));
         try testing.expectEqual(@as(?bool, true), passes(fx.reader("OldA" ++ @tagName(version), "a = 1"), payload));
+    }
+}
+
+test "registering the same type support again with another field_access fails" {
+    var fx = try Fixture.init(.{}, .custom, custom(null, .auto));
+    defer fx.deinit();
+    try testing.expect(zzdds.registerTypeSupport(fx.dp, type_name, custom(null, .auto)));
+    try testing.expect(!zzdds.registerTypeSupport(fx.dp, type_name, custom(null, .dynamic)));
+}
+
+/// Metadata whose complete type is an alias of itself.
+fn selfAlias() !zzdds.xtypes.metadata.TestMetadata {
+    const xt = zzdds.xtypes;
+    const k = xt.metadata.testHash(xt.wire.EK_COMPLETE, 1);
+    var w: xt.wire.Writer = .{};
+    defer w.deinit(alloc);
+    try w.u8_(alloc, xt.wire.EK_COMPLETE);
+    try w.u8_(alloc, xt.type_object.TK_ALIAS);
+    try w.u16_(alloc, 0);
+    const header = try w.reserve(alloc);
+    w.patch(header);
+    const body = try w.reserve(alloc);
+    try w.u16_(alloc, 0);
+    try xt.wire.writeIdentifier(&w, alloc, k);
+    w.patch(body);
+    const minimal = [_]xt.metadata.TestMetadata.Type{.{ .key = xt.metadata.testHash(xt.wire.EK_MINIMAL, 1), .object = &.{ xt.wire.EK_MINIMAL, xt.type_object.TK_ALIAS } }};
+    const complete = [_]xt.metadata.TestMetadata.Type{.{ .key = k, .object = w.buf.items }};
+    return xt.metadata.TestMetadata.build(alloc, &minimal, &complete);
+}
+
+test "a type whose graph can't be built keeps its generated getter, and isn't built again" {
+    var fx = try Fixture.init(.{}, .custom, custom(always99, .dynamic));
+    defer fx.deinit();
+    // A complete type that is an alias of itself: the graph builder refuses it.
+    const meta = try selfAlias();
+    defer meta.deinit(alloc);
+    try zzdds.registerTypeMetadata(fx.dp, type_name, meta.type_information, meta.type_objects);
+    const payload = try encode(.xcdr2, sample(3, 5));
+    defer alloc.free(payload);
+    // The generated getter alone: 99 for every name, nested or not.
+    try testing.expectEqual(@as(?bool, true), passes(fx.reader("Deep1", "x = 99 AND d.x = 99"), payload));
+    const dp: *DomainParticipantImpl = @ptrCast(@alignCast(fx.dp.ptr));
+    try testing.expectEqual(@as(?*zzdds.dcps.SharedGraph, null), dp.dynamic_graphs.get(type_name).?);
+    try testing.expectEqual(@as(?bool, true), passes(fx.reader("Deep2", "x = 99"), payload));
+    try testing.expectEqual(@as(u32, 1), dp.dynamic_graphs.count());
+}
+
+test "a QueryCondition on a nested member selects through the view" {
+    var mr: ManualRuntime = undefined;
+    mr.init();
+    defer mr.deinit();
+    var delivery = try zzdds.intraprocess.IntraProcessDelivery.init(alloc);
+    defer delivery.deinit();
+    const Side = struct {
+        t: *zzdds.intraprocess.MemoryTransport,
+        d: *zzdds.intraprocess.DirectDiscovery,
+        factory: *DomainParticipantFactoryImpl,
+        dp: DDS.DomainParticipant,
+        topic: DDS.Topic,
+
+        fn init(del: *zzdds.intraprocess.IntraProcessDelivery, ts: ?zzdds.dcps.TypeSupport) !@This() {
+            const t = try del.newTransport();
+            const d = try del.newDiscovery();
+            const factory = try DomainParticipantFactoryImpl.init(alloc, t.transport(), d.toDiscovery(), noop_security, .spec_random, .{});
+            const dp = factory.toDDSFactory().create_participant(test_domain.get(), .{}, null, 0);
+            if (ts) |support| {
+                if (!zzdds.registerTypeSupport(dp, type_name, support)) return error.RegistrationFailed;
+                try zzdds.registerTypeMetadata(dp, type_name, DV.AppAll._xtypes.type_information, DV.AppAll._xtypes.type_objects);
+            }
+            return .{ .t = t, .d = d, .factory = factory, .dp = dp, .topic = dp.create_topic("DynamicQueryTopic", type_name, .{}, null, 0) };
+        }
+
+        fn deinit(self: *@This(), m: *ManualRuntime) void {
+            _ = self.dp.delete_contained_entities();
+            _ = self.factory.toDDSFactory().delete_participant(self.dp);
+            m.settle();
+            self.factory.deinit();
+            self.d.deinit();
+            self.t.deinit();
+        }
+    };
+    var w = try Side.init(&delivery, null);
+    defer w.deinit(&mr);
+    var r = try Side.init(&delivery, custom(null, .auto));
+    defer r.deinit(&mr);
+
+    var qos: DDS.DataReaderQos = .{};
+    qos.history.kind = .KEEP_ALL_HISTORY_QOS;
+    var wqos: DDS.DataWriterQos = .{};
+    wqos.history.kind = .KEEP_ALL_HISTORY_QOS;
+    const dr = r.dp.create_subscriber(.{}, null, 0).create_datareader(r.topic.vtable.as_TopicDescription(r.topic.ptr), qos, null, 0);
+    const dw_raw = w.dp.create_publisher(.{}, null, 0).create_datawriter(w.topic, wqos, null, 0);
+    const dw: *DataWriterImpl = @ptrCast(@alignCast(dw_raw.ptr));
+    mr.settle();
+
+    const qc = dr.create_querycondition(DDS.ANY_SAMPLE_STATE, DDS.ANY_VIEW_STATE, DDS.ANY_INSTANCE_STATE, "ai.y = 5", null);
+    try testing.expect(qc.ptr != zzdds.dcps.NIL_PTR);
+    defer _ = dr.delete_readcondition(qc.vtable.as_ReadCondition(qc.ptr));
+
+    for ([_]i32{ 5, 6, 5, 7 }) |y| {
+        const payload = try encode(.xcdr2, sample(@intCast(y), y));
+        defer alloc.free(payload);
+        _ = try dw.writeRaw(.alive, RtpsTimestamp.now(), std.mem.zeroes([16]u8), payload);
+    }
+    mr.settle();
+
+    var taken: std.ArrayListUnmanaged(zzdds.OwnedRawSample) = .empty;
+    defer {
+        for (taken.items) |t| t.deinit();
+        taken.deinit(alloc);
+    }
+    try zzdds.takeWithQueryConditionRaw(dr, qc, &taken, -1, alloc);
+    try testing.expectEqual(@as(usize, 2), taken.items.len);
+    for (taken.items) |t| {
+        var rd = try zidl_cdr.CdrReader.init(t.data);
+        var v: DV.AppAll = .{};
+        try DV.AppAll.deserializeInto(&v, &rd, alloc);
+        defer v.deinit(alloc);
+        try testing.expectEqual(@as(i32, 5), v.ai.y);
     }
 }

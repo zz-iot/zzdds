@@ -1080,7 +1080,8 @@ const CheckedNativeSupport = struct {
         const x = cast(a).user;
         const y = cast(b).user;
         if (x.process != y.process or x.get_field != y.get_field or x.get_fields != y.get_fields or
-            x.deinit != y.deinit or x.has_key != y.has_key or x.same_registration != y.same_registration) return false;
+            x.deinit != y.deinit or x.has_key != y.has_key or x.same_registration != y.same_registration or
+            x.field_access != y.field_access) return false;
         if (x.ctx == y.ctx) return true;
         const f = x.same_registration orelse return false;
         return f(x.ctx, y.ctx);
@@ -1317,8 +1318,10 @@ pub const DomainParticipantImpl = struct {
     /// (config `xtypes.dynamic_data_filtering`, within `-Ddynamic-types`).
     dynamic_data: bool,
     /// The graphs of types filters read through, by type name, built as a
-    /// reader of the type first needs one. Guarded by `mu`.
-    dynamic_graphs: std.StringHashMapUnmanaged(*dynamic_field.SharedGraph) = .empty,
+    /// reader of the type first needs one. Null for a type whose graph
+    /// can't be built: its metadata never changes, so neither will that.
+    /// Guarded by `mu`.
+    dynamic_graphs: std.StringHashMapUnmanaged(?*dynamic_field.SharedGraph) = .empty,
 
     /// Maps type_name → TypeSupport callbacks.
     /// Populated by registerTypeSupport(); consulted when a received change has no inline key_hash.
@@ -2511,7 +2514,7 @@ pub const DomainParticipantImpl = struct {
         {
             var it = self.dynamic_graphs.iterator();
             while (it.next()) |e| {
-                e.value_ptr.*.release();
+                if (e.value_ptr.*) |g| g.release();
                 self.alloc.free(e.key_ptr.*);
             }
             self.dynamic_graphs.deinit(self.alloc);
@@ -2833,17 +2836,22 @@ pub const DomainParticipantImpl = struct {
         if (self.dynamic_graphs.get(type_name)) |g| return g;
         const info = self.type_metadata.typeInformation(type_name) orelse return null;
         const root = xtypes.metadata.completeKeyOf(info) orelse return null;
-        const graph = dynamic_field.SharedGraph.create(self.alloc, self.type_metadata.source(), root) catch |err| {
-            log_mod.dcps.warn("dynamic data: type '{s}' can't be read through its TypeObjects ({t}); its filters use its generated getter alone", .{ type_name, err });
-            return null;
+        // Running out of memory is retried by the next reader; anything
+        // else is remembered, and logged once.
+        const graph: ?*dynamic_field.SharedGraph = dynamic_field.SharedGraph.create(self.alloc, self.type_metadata.source(), root) catch |err| switch (err) {
+            error.OutOfMemory => return null,
+            else => blk: {
+                log_mod.dcps.warn("dynamic data: type '{s}' can't be read through its TypeObjects ({t}); its filters use its generated getter alone", .{ type_name, err });
+                break :blk null;
+            },
         };
         const key = self.alloc.dupe(u8, type_name) catch {
-            graph.release();
+            if (graph) |g| g.release();
             return null;
         };
         self.dynamic_graphs.put(self.alloc, key, graph) catch {
             self.alloc.free(key);
-            graph.release();
+            if (graph) |g| g.release();
             return null;
         };
         return graph;

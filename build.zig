@@ -3089,6 +3089,7 @@ pub fn build(b: *std.Build) void {
                         .{ .name = "zidl_cdr", .module = runtime.codec },
                         .{ .name = "test_domain", .module = test_domain_mod },
                         .{ .name = "dynamic_view_types", .module = types_mod },
+                        .{ .name = "manual_runtime", .module = manual_runtime_mod },
                     },
                 }),
             });
@@ -3441,6 +3442,10 @@ pub fn build(b: *std.Build) void {
                         .{ .name = "zidl_cdr", .module = runtime_llvm_safe.codec },
                         .{ .name = "test_domain", .module = test_domain_mod },
                         .{ .name = "dynamic_view_types", .module = types_mod },
+                        .{ .name = "manual_runtime", .module = b.createModule(.{
+                            .root_source_file = b.path("test/support/manual_runtime.zig"),
+                            .imports = &.{.{ .name = "zzdds", .module = zzdds_mod_llvm_safe }},
+                        }) },
                     },
                 }),
             });
