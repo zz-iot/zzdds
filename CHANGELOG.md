@@ -10,6 +10,12 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2027-01-01
 
+- **Filter benchmarks, and field access in the C ABI.** `zzdds_set_type_field_access`
+  chooses which of a type's getters answers a filter first, and `zzdds_cdr_filter_*`
+  evaluates a ContentFilteredTopic's filter over serialized samples, as its reader would.
+  `zig build bench-filter` times the generated getters against the type's TypeObjects in
+  Zig, C and C++; in all three the generated getters are faster, so `auto` keeps them.
+  See `docs/design/dynamic-data.md`, section 6.
 - **Filters read fields through types' TypeObjects.** When a type's XTypes metadata is
   registered, as generated registrations do, ContentFilteredTopic and QueryCondition
   expressions can name nested members (`inner.x`), and a type support without `get_field`

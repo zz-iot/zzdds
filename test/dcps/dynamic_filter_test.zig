@@ -345,3 +345,24 @@ test "a QueryCondition on a nested member selects through the view" {
         try testing.expectEqual(@as(i32, 5), v.ai.y);
     }
 }
+
+test "a CdrFilter reads through the getter a reader would get, and field_access is fixed once a topic exists" {
+    const payload = try encode(.xcdr2, sample(3, 5));
+    defer alloc.free(payload);
+    inline for (.{ .auto, .dynamic }) |access| {
+        var fx = try Fixture.init(.{}, .custom, custom(always99, access));
+        defer fx.deinit();
+        try zzdds.registerTypeMetadata(fx.dp, type_name, DV.AppAll._xtypes.type_information, DV.AppAll._xtypes.type_objects);
+        const impl: *DomainParticipantImpl = @ptrCast(@alignCast(fx.dp.ptr));
+        const other: zzdds.dcps.FieldAccess = if (access == .auto) .dynamic else .generated;
+        try testing.expectError(error.TypeInUse, impl.setFieldAccess(type_name, other));
+        try impl.setFieldAccess(type_name, access);
+        try testing.expectError(error.TypeNotRegistered, impl.setFieldAccess("Unregistered", other));
+
+        const cft = fx.dp.create_contentfilteredtopic("CdrTop", fx.topic, "i32 = 3 AND ai.y = 5", &DDS.StringSeq{});
+        var f = try impl.cdrFilter(@ptrCast(@alignCast(cft.ptr)));
+        defer f.deinit();
+        // The generated getter first answers 99; the view first reads 3 and 5.
+        try testing.expectEqual(access == .dynamic, f.matches(payload));
+    }
+}

@@ -1,0 +1,16 @@
+// Filter benchmarks (docs/design/dynamic-data.md, section 6): a filter on
+// `a` and `target` skips `filler` to reach `target`, small in one type and
+// large in the other.
+module BenchFilter {
+    @appendable struct Small {
+        long a;
+        long filler;
+        long target;
+    };
+
+    @appendable struct Large {
+        long a;
+        sequence<octet> filler;
+        long target;
+    };
+};

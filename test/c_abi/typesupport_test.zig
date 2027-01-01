@@ -718,3 +718,101 @@ test "a batch callback requires a scalar getter on both registration paths" {
     try testing.expectEqual(-1, ts.zzdds_register_type_support_checked_ctx_batch(h, "Bad", CheckedContext.process, 0, null, BatchState.project, null, null));
     try testing.expect(!fx.impl().type_support_registry.contains("Bad"));
 }
+
+test "c_abi zzdds_set_type_field_access sets a registered type's access until a topic of it exists" {
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const set = c_abi_ts.zzdds_set_type_field_access;
+    try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "FilterableType", stubProcessSample, 1, stubGetFieldFromCdr));
+    const access = struct {
+        fn of(f: *Fixture) zzdds.dcps.FieldAccess {
+            return f.impl().type_support_registry.get("FilterableType").?.field_access;
+        }
+    }.of;
+
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, set(null, "FilterableType", c_abi_ts.ZZDDS_FIELD_ACCESS_DYNAMIC));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, set(fx.dp_boxed, null, c_abi_ts.ZZDDS_FIELD_ACCESS_DYNAMIC));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, set(fx.dp_boxed, "Unregistered", c_abi_ts.ZZDDS_FIELD_ACCESS_DYNAMIC));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, set(fx.dp_boxed, "FilterableType", 3));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, set(fx.dp_boxed, "FilterableType", -1));
+    try testing.expectEqual(zzdds.dcps.FieldAccess.auto, access(&fx));
+
+    try testing.expectEqual(DDS.RETCODE_OK, set(fx.dp_boxed, "FilterableType", c_abi_ts.ZZDDS_FIELD_ACCESS_GENERATED));
+    try testing.expectEqual(zzdds.dcps.FieldAccess.generated, access(&fx));
+    try testing.expectEqual(DDS.RETCODE_OK, set(fx.dp_boxed, "FilterableType", c_abi_ts.ZZDDS_FIELD_ACCESS_DYNAMIC));
+    try testing.expectEqual(zzdds.dcps.FieldAccess.dynamic, access(&fx));
+    // A repeat registration compares the registrations, not the access.
+    try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "FilterableType", stubProcessSample, 1, stubGetFieldFromCdr));
+    try testing.expectEqual(zzdds.dcps.FieldAccess.dynamic, access(&fx));
+
+    // Once a topic of the type exists, only the access it has is fine.
+    const topic = fx.dp.create_topic("FilterableTopic", "FilterableType", .{}, null, 0);
+    try testing.expect(topic.ptr != zzdds.dcps.NIL_PTR);
+    try testing.expectEqual(DDS.RETCODE_OK, set(fx.dp_boxed, "FilterableType", c_abi_ts.ZZDDS_FIELD_ACCESS_DYNAMIC));
+    try testing.expectEqual(DDS.RETCODE_PRECONDITION_NOT_MET, set(fx.dp_boxed, "FilterableType", c_abi_ts.ZZDDS_FIELD_ACCESS_AUTO));
+    try testing.expectEqual(zzdds.dcps.FieldAccess.dynamic, access(&fx));
+    try testing.expectEqual(DDS.RETCODE_OK, fx.dp.delete_topic(topic));
+}
+
+var counted_gets: usize = 0;
+fn countingGetFieldFromCdr(payload: [*]const u8, payload_len: usize, field: [*]const u8, field_len: usize, out: *c_abi_ts.ZzddsFilterValue, scratch: [*]u8, scratch_len: usize) callconv(.c) bool {
+    counted_gets += 1;
+    return stubGetFieldFromCdr(payload, payload_len, field, field_len, out, scratch, scratch_len);
+}
+
+test "c_abi zzdds_cdr_filter matches serialized samples as a reader of its ContentFilteredTopic" {
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "FilterableType", stubProcessSample, 1, countingGetFieldFromCdr));
+    const topic = fx.dp.create_topic("FilterableTopic", "FilterableType", .{}, null, 0);
+    const cft = fx.dp.create_contentfilteredtopic("FilterableCft", topic, "x = 42", null);
+    try testing.expect(cft.ptr != zzdds.dcps.NIL_PTR);
+    const cft_handle = cft.vtable.get_c_abi_handle(cft.ptr);
+
+    try testing.expect(c_abi_ts.zzdds_cdr_filter_create(null) == null);
+    const filter = c_abi_ts.zzdds_cdr_filter_create(cft_handle) orelse return error.NoFilter;
+    const x42 = [_]u8{ 0x00, 0x07, 0x00, 0x00, 42 };
+    const x41 = [_]u8{ 0x00, 0x07, 0x00, 0x00, 41 };
+    counted_gets = 0;
+    try testing.expect(c_abi_ts.zzdds_cdr_filter_match(filter, &x42, x42.len));
+    try testing.expect(!c_abi_ts.zzdds_cdr_filter_match(filter, &x41, x41.len));
+    try testing.expectEqual(@as(usize, 2), counted_gets);
+    // A sample the getter can't read can't be evaluated, and passes.
+    try testing.expect(c_abi_ts.zzdds_cdr_filter_match(filter, null, 0));
+    try testing.expect(c_abi_ts.zzdds_cdr_filter_match(null, &x41, x41.len));
+
+    // It counts as a reader of the ContentFilteredTopic.
+    try testing.expectEqual(DDS.RETCODE_PRECONDITION_NOT_MET, fx.dp.delete_contentfilteredtopic(cft));
+    c_abi_ts.zzdds_cdr_filter_delete(filter);
+    c_abi_ts.zzdds_cdr_filter_delete(null);
+    try testing.expectEqual(DDS.RETCODE_OK, fx.dp.delete_contentfilteredtopic(cft));
+    try testing.expectEqual(DDS.RETCODE_OK, fx.dp.delete_topic(topic));
+}
+
+test "c_abi zzdds_cdr_filter passes every sample of a type without a field getter, and takes only its participant's ContentFilteredTopics" {
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "PlainType", stubProcessSample, 1, null));
+    const topic = fx.dp.create_topic("PlainTopic", "PlainType", .{}, null, 0);
+    const cft = fx.dp.create_contentfilteredtopic("PlainCft", topic, "x = 42", null);
+    const filter = c_abi_ts.zzdds_cdr_filter_create(cft.vtable.get_c_abi_handle(cft.ptr)) orelse return error.NoFilter;
+    const x41 = [_]u8{ 0x00, 0x07, 0x00, 0x00, 41 };
+    try testing.expect(c_abi_ts.zzdds_cdr_filter_match(filter, &x41, x41.len));
+    c_abi_ts.zzdds_cdr_filter_delete(filter);
+
+    try testing.expectEqual(DDS.RETCODE_OK, fx.dp.delete_contentfilteredtopic(cft));
+    try testing.expectEqual(DDS.RETCODE_OK, fx.dp.delete_topic(topic));
+
+    // Another participant's ContentFilteredTopic isn't this one's to filter.
+    var fx2 = try Fixture.init(testing.allocator);
+    defer fx2.deinit();
+    const other = fx2.dp;
+    const other_boxed = fx2.dp_boxed;
+    try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(other_boxed, "PlainType", stubProcessSample, 1, null));
+    const other_topic = other.create_topic("PlainTopic", "PlainType", .{}, null, 0);
+    const other_cft = other.create_contentfilteredtopic("PlainCft", other_topic, "x = 42", null);
+    try testing.expect(other_cft.ptr != zzdds.dcps.NIL_PTR);
+    try testing.expectError(error.NotFound, fx.impl().cdrFilter(@ptrCast(@alignCast(other_cft.ptr))));
+    try testing.expectEqual(DDS.RETCODE_OK, other.delete_contentfilteredtopic(other_cft));
+    try testing.expectEqual(DDS.RETCODE_OK, other.delete_topic(other_topic));
+}

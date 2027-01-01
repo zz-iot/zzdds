@@ -349,6 +349,12 @@ jobs:
             exit 1
           fi
 
+      # The filter benchmarks' checks, with few iterations: reading through
+      # TypeObjects calls no generated getter and allocates nothing. Their
+      # timings mean nothing here and gate nothing.
+      - name: Filter benchmark checks
+        run: zig build bench-filter -Dc-binding=true -Dcpp-binding=true -Dpython-binding=true -Drust-binding=true -Dbench-quick=true
+
   # ── Unit tests: rest of the Linux x86_64 matrix (gates nothing) ───────────
   test-linux-matrix:
     name: Linux x86_64 (build matrix)

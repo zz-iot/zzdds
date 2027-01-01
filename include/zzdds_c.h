@@ -318,6 +318,32 @@ typedef DDS_ReturnCode_t (*zzdds_project_key_fn)(void *ctx, const uint8_t *sampl
  * leave ctx with the caller. */
 DDS_ReturnCode_t zzdds_set_key_projection(DDS_DomainParticipant participant, const char *type_name, zzdds_project_key_fn func, void *ctx, void (*ctx_deinit)(void *));
 
+/* Which of a type's field getters answers a filter first, when zzdds can read
+ * fields through the type's registered TypeObjects: the generated get_field
+ * function, or the TypeObjects. The other answers what the first can't, such
+ * as a nested member. AUTO is zzdds's choice, today the generated one. */
+#define ZZDDS_FIELD_ACCESS_AUTO 0
+#define ZZDDS_FIELD_ACCESS_GENERATED 1
+#define ZZDDS_FIELD_ACCESS_DYNAMIC 2
+
+/* Sets the registered type type_name's field access, one of the above, for
+ * readers created afterwards. DDS_RETCODE_OK, also for the access it already
+ * has; PRECONDITION_NOT_MET once a topic of the type exists; BAD_PARAMETER for
+ * a NULL argument, an unregistered type or an unknown access. */
+DDS_ReturnCode_t zzdds_set_type_field_access(DDS_DomainParticipant participant, const char *type_name, int access);
+
+/* A ContentFilteredTopic's filter over serialized samples, through the field
+ * getter a reader of it created now would get. It counts as a reader of cft
+ * until zzdds_cdr_filter_delete, which comes before the participant's
+ * deletion. NULL for a NULL or deleted cft, or out of memory. */
+typedef struct zzdds_cdr_filter zzdds_cdr_filter;
+zzdds_cdr_filter *zzdds_cdr_filter_create(DDS_ContentFilteredTopic cft);
+/* Whether a reader of the filter's ContentFilteredTopic would deliver the
+ * sample payload[0..len], with its encapsulation header. True when the type
+ * has no field getter, as at a reader, and for a NULL filter. */
+bool zzdds_cdr_filter_match(const zzdds_cdr_filter *filter, const uint8_t *payload, size_t len);
+void zzdds_cdr_filter_delete(zzdds_cdr_filter *filter);
+
 /* Registers the XTypes metadata of the topic type type_name on participant:
  * the <Type>_type_information and <Type>_type_objects arrays zidl generates
  * for it (XCDR2 little-endian, no encapsulation header), copied. Endpoints of

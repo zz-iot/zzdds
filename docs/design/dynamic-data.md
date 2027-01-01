@@ -1,6 +1,6 @@
 # DynamicType and DynamicData, phase 1: reading fields from serialized samples
 
-Status: accepted 2026-12-31 (decisions below). Phases 1 and 2 are implemented; phase 3 is next. Targets DDS-XTypes 1.3; section numbers below are 1.3's.
+Status: accepted 2026-12-31 (decisions below). Phases 1 and 2 are implemented; phase 3a is implemented, 3b is next. Targets DDS-XTypes 1.3; section numbers below are 1.3's.
 
 Phase 1 meets the requirements in the roadmap's
 [serialized DynamicData for filtering](../roadmap.md#serialized-dynamicdata-for-filtering):
@@ -235,6 +235,36 @@ Each run also checks two things:
 The results set `auto` for each binding. Python and Java, which copy the sample today,
 are where the view should gain most.
 
+`zig build bench-filter` runs them, one program per binding built, one at a time
+(`bench/filter/`). Each registers the two types of `bench_filter.idl` twice, once with
+each access, and times the filter `a = 1 AND target = 7` over XCDR2 samples: the median
+of 15 rounds of 20,000 matches, after one untimed round. The bindings time
+`zzdds_cdr_filter_match`, which evaluates a ContentFilteredTopic's filter through the
+getter its reader would get; Zig times `DomainParticipantImpl.CdrFilter`. Timings want
+`-Doptimize=ReleaseFast`. The view is shared by every binding, so the memory check runs
+in Zig, whose participant allocates through a counting allocator; each program counts
+its generated getters' calls.
+
+Decisions (user, 2027-01-01):
+
+- The benchmarks are a local step. CI runs them with `-Dbench-quick`, 3 rounds of 20,
+  for their checks alone; their timings gate nothing.
+- The view becomes a binding's `auto` only if it is faster in all four cases.
+
+Results, ReleaseFast on one x86_64 Linux machine, nanoseconds per match (generated /
+view):
+
+| Binding | Small, match | Small, reject | Large, match | Large, reject | `auto` |
+|---|---|---|---|---|---|
+| Zig | 415 / 585 | 224 / 437 | 344 / 463 | 341 / 511 | generated |
+| C | 558 / 625 | 379 / 537 | 517 / 645 | 387 / 561 | generated |
+| C++ | 428 / 597 | 349 / 524 | 540 / 627 | 434 / 511 | generated |
+
+Where the generated getter is native, it reads two members faster than the view walks
+to them; a profile spreads the view's extra time over name lookups (`Path.compile` on
+every match), the walk and the cursor, with no single cause. Skipping 4 KiB costs either
+path little: the generated getters deserialize only the members asked for.
+
 ## Phasing
 
 1. **Type model and view.** Complete TypeObject decoding, the type graph, the serialized
@@ -247,8 +277,11 @@ are where the view should gain most.
    - 2b: a nested-member ContentFilteredTopic in each binding's smoke test
      (`test/bindings/smoke/`), through the generated registration. `field_access` stays
      Zig-only, at `auto`, until phase 3.
-3. **Benchmarks** per binding, `auto`'s defaults, and `field_access` through the C ABI
-   and the bindings.
+3. **Benchmarks.**
+   - 3a: `zzdds_set_type_field_access` and `zzdds_cdr_filter_*` in the C ABI, and the
+     Zig, C and C++ benchmarks.
+   - 3b: the Python, Java and Rust benchmarks, those bindings' access to both calls,
+     and each binding's `auto`.
 
 Later phases of plan item C:
 
