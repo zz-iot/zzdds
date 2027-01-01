@@ -4023,6 +4023,236 @@ pub fn build(b: *std.Build) void {
         run_check_elf.addArtifactArg(fs_exe);
     }
     check_freestanding_step.dependOn(&run_check_elf.step);
+
+    // ── WebAssembly runtime module, unit tests, dev relay, and chat example ──
+    const zzdds_wasm_mod = b.addModule("zzdds_wasm", .{
+        .root_source_file = b.path("wasm_runtime/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .single_threaded = if (freestanding) true else null,
+        .link_libc = !freestanding,
+        .imports = &.{
+            .{ .name = "zzdds", .module = zzdds_mod },
+        },
+    });
+
+    const wasm_adapter_tests = b.addTest(.{
+        .name = "wasm_adapter_test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/wasm/adapter_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zzdds", .module = zzdds_mod },
+                .{ .name = "zzdds_wasm", .module = zzdds_wasm_mod },
+            },
+        }),
+    });
+    wasm_adapter_tests.root_module.link_libc = true;
+    const run_wasm_adapter_tests = b.addRunArtifact(wasm_adapter_tests);
+    const test_wasm_step = b.step("test-wasm", "Run host unit tests for wasm_runtime");
+    test_wasm_step.dependOn(&run_wasm_adapter_tests.step);
+    test_step.dependOn(&run_wasm_adapter_tests.step);
+
+    const wasm_mod_llvm_safe = b.createModule(.{
+        .root_source_file = b.path("wasm_runtime/src/root.zig"),
+        .target = target_llvm_safe,
+        .imports = &.{
+            .{ .name = "zzdds", .module = zzdds_mod_llvm_safe },
+        },
+    });
+    const wasm_adapter_tests_llvm = b.addTest(.{
+        .name = "wasm_adapter_test",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/wasm/adapter_test.zig"),
+            .target = target_llvm_safe,
+            .imports = &.{
+                .{ .name = "zzdds", .module = zzdds_mod_llvm_safe },
+                .{ .name = "zzdds_wasm", .module = wasm_mod_llvm_safe },
+            },
+        }),
+    });
+    wasm_adapter_tests_llvm.root_module.link_libc = true;
+    emit_tests_llvm_step.dependOn(&b.addInstallArtifact(wasm_adapter_tests_llvm, .{
+        .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+    }).step);
+
+    const wasm_chat_step = b.step("wasm-chat", "Build the wasm32-freestanding chat demo and WebSocket dev relay");
+    const wasm_chat_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const wasm_chat_opts = b.addOptions();
+    wasm_chat_opts.addOption(bool, "config_authoring", config_authoring);
+    wasm_chat_opts.addOption(bool, "constrained_profile", false);
+    wasm_chat_opts.addOption(usize, "rtps_scratch_size", 6144);
+    wasm_chat_opts.addOption(usize, "rtps_max_iovecs", 128);
+    wasm_chat_opts.addOption(usize, "max_flattened_send", 65536);
+    wasm_chat_opts.addOption(bool, "ipv4", true);
+    wasm_chat_opts.addOption(bool, "ipv6", false);
+    wasm_chat_opts.addOption(bool, "interface_monitor", false);
+    wasm_chat_opts.addOption(bool, "wire_trace", false);
+    wasm_chat_opts.addOption(bool, "xtypes", xtypes);
+    wasm_chat_opts.addOption(bool, "type_lookup", false);
+    wasm_chat_opts.addOption(bool, "content_subscription_profile", false);
+    wasm_chat_opts.addOption(bool, "debug_allocator", false);
+    wasm_chat_opts.addOption(bool, "debug_allocator_stack_traces", false);
+    wasm_chat_opts.addOption(bool, "c_abi", false);
+    wasm_chat_opts.addOption(bool, "cdr_exports_in_library", false);
+    wasm_chat_opts.addOption(bool, "typesupport_library", false);
+    wasm_chat_opts.addOption(bool, "typesupport_dynamic", false);
+    wasm_chat_opts.addOption(bool, "resource_authoring", false);
+    wasm_chat_opts.addOption(bool, "resource_construction", false);
+    wasm_chat_opts.addOption(bool, "builtin_types", builtin_types);
+    wasm_chat_opts.addOption(bool, "dynamic_types", false);
+
+    const wc_codec = b.createModule(.{
+        .root_source_file = zidl_dep.path("packages/zidl-cdr/src/root.zig"),
+        .target = wasm_chat_target,
+        .optimize = .ReleaseSmall,
+        .single_threaded = true,
+        .link_libc = false,
+    });
+    const wc_bindings = b.createModule(.{
+        .root_source_file = zidl_dep.path("packages/zidl-bindings/src/root.zig"),
+        .target = wasm_chat_target,
+        .optimize = .ReleaseSmall,
+        .single_threaded = true,
+        .link_libc = false,
+        .imports = &.{.{ .name = "zidl_cdr", .module = wc_codec }},
+    });
+    const wc_dcps = b.createModule(.{
+        .root_source_file = gen_output_dir.path(b, "dcps.zig"),
+        .target = wasm_chat_target,
+        .optimize = .ReleaseSmall,
+        .single_threaded = true,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "zidl_cdr", .module = wc_codec },
+            .{ .name = "zidl_bindings", .module = wc_bindings },
+        },
+    });
+    const wc_ext = b.createModule(.{
+        .root_source_file = generated_zzdds_root,
+        .target = wasm_chat_target,
+        .optimize = .ReleaseSmall,
+        .single_threaded = true,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "zidl_cdr", .module = wc_codec },
+            .{ .name = "zidl_bindings", .module = wc_bindings },
+            .{ .name = "zzdds_generated", .module = wc_dcps },
+        },
+    });
+    const wc_disc = b.createModule(.{
+        .root_source_file = gen_rtps_disc_dir.path(b, "rtps_discovery.zig"),
+        .target = wasm_chat_target,
+        .optimize = .ReleaseSmall,
+        .single_threaded = true,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "zidl_cdr", .module = wc_codec },
+            .{ .name = "zidl_bindings", .module = wc_bindings },
+        },
+    });
+    const wc_broker = b.createModule(.{
+        .root_source_file = broker_gen_path,
+        .target = wasm_chat_target,
+        .optimize = .ReleaseSmall,
+        .single_threaded = true,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "zidl_cdr", .module = wc_codec },
+            .{ .name = "zidl_bindings", .module = wc_bindings },
+        },
+    });
+    const wc_zzdds = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = wasm_chat_target,
+        .optimize = .ReleaseSmall,
+        .single_threaded = true,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "zidl_cdr", .module = wc_codec },
+            .{ .name = "zidl_bindings", .module = wc_bindings },
+            .{ .name = "zzdds_generated", .module = wc_dcps },
+            .{ .name = "zzdds_ext_generated", .module = wc_ext },
+            .{ .name = "zzdds_disc_generated", .module = wc_disc },
+            .{ .name = "zzdds_broker_generated", .module = wc_broker },
+        },
+    });
+    wc_zzdds.addOptions("build_options", wasm_chat_opts);
+    wc_dcps.addImport("zzdds_provider", wc_zzdds);
+    if (builtin_types) addBuiltinTypes(b, gen_builtin_dir, wc_zzdds);
+    wc_ext.addImport("zzdds_provider", wc_zzdds);
+
+    const wc_wasm_mod = b.createModule(.{
+        .root_source_file = b.path("wasm_runtime/src/root.zig"),
+        .target = wasm_chat_target,
+        .optimize = .ReleaseSmall,
+        .single_threaded = true,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "zzdds", .module = wc_zzdds },
+        },
+    });
+
+    const gen_wasm_chat = b.addRunArtifact(zidl_exe);
+    gen_wasm_chat.addArgs(&.{ "-b", "zig", "--plugin", "zzdds", "--plugin-path" });
+    gen_wasm_chat.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+    gen_wasm_chat.addArgs(&.{ "--no-typeobject-support", "--single-file", "-o" });
+    const gen_wasm_chat_dir = gen_wasm_chat.addOutputDirectoryArg("zzdds-wasm-chat");
+    gen_wasm_chat.addFileArg(b.path("examples/wasm/chat/idl/chat.idl"));
+
+    const wc_chat_types = b.createModule(.{
+        .root_source_file = gen_wasm_chat_dir.path(b, "chat_zzdds.zig"),
+        .target = wasm_chat_target,
+        .optimize = .ReleaseSmall,
+        .single_threaded = true,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "zidl_cdr", .module = wc_codec },
+            .{ .name = "zidl_bindings", .module = wc_bindings },
+            .{ .name = "zzdds", .module = wc_zzdds },
+        },
+    });
+
+    const wasm_chat_exe = b.addExecutable(.{
+        .name = "zzdds_wasm_chat",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/wasm/chat/src/main.zig"),
+            .target = wasm_chat_target,
+            .optimize = .ReleaseSmall,
+            .single_threaded = true,
+            .link_libc = false,
+            .strip = true,
+            .imports = &.{
+                .{ .name = "zzdds", .module = wc_zzdds },
+                .{ .name = "zzdds_wasm", .module = wc_wasm_mod },
+                .{ .name = "chat_types", .module = wc_chat_types },
+            },
+        }),
+    });
+    wasm_chat_exe.entry = .disabled;
+    wasm_chat_exe.rdynamic = true;
+
+    wasm_chat_step.dependOn(&b.addInstallFileWithDir(wasm_chat_exe.getEmittedBin(), .{ .custom = "wasm-chat" }, "zzdds_wasm_chat.wasm").step);
+    wasm_chat_step.dependOn(&b.addInstallFileWithDir(b.path("examples/wasm/chat/web/index.html"), .{ .custom = "wasm-chat" }, "index.html").step);
+    wasm_chat_step.dependOn(&b.addInstallFileWithDir(b.path("wasm_runtime/js/zzdds-wasm.js"), .{ .custom = "wasm-chat" }, "zzdds-wasm.js").step);
+
+    if (!freestanding and target.result.os.tag != .windows) {
+        const wasm_relay_exe = b.addExecutable(.{
+            .name = "zzdds-ws-relay",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/wasm_relay.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        wasm_chat_step.dependOn(&b.addInstallArtifact(wasm_relay_exe, .{}).step);
+    }
 }
 
 /// The built-in types module for `root`, a zzdds module, built with its
