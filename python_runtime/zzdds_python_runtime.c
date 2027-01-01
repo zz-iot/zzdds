@@ -1341,9 +1341,36 @@ static PyObject *rt_set_type_field_access(PyObject *mod, PyObject *args) {
     return PyLong_FromLong(zzdds_set_type_field_access(dp, type_name, access));
 }
 
-/* A ContentFilteredTopic's filter over serialized samples (zzdds_cdr_filter):
- * a capsule, or None. The caller deletes it, before the participant. */
+/* A ContentFilteredTopic's filter over serialized samples (zzdds_cdr_filter),
+ * owned by a capsule, or None. Its state changes under the GIL: closing
+ * refuses new matches, and the last match running deletes the filter, so a
+ * close on another thread, or through a copy sharing the capsule, never frees
+ * a filter in use. A capsule collected unclosed deletes it. */
 static const char *const CDR_FILTER_CAPSULE = "zzdds.cdr_filter";
+
+typedef struct {
+    zzdds_cdr_filter *filter; /* NULL once deleted */
+    Py_ssize_t active;        /* matches running without the GIL */
+    int closed;
+} py_cdr_filter;
+
+/* With the GIL held. */
+static void py_cdr_filter_release_if_idle(py_cdr_filter *owner) {
+    if (owner->closed && owner->active == 0 && owner->filter) {
+        zzdds_cdr_filter *f = owner->filter;
+        owner->filter = NULL;
+        zzdds_cdr_filter_delete(f);
+    }
+}
+
+static void py_cdr_filter_capsule_destructor(PyObject *cap) {
+    py_cdr_filter *owner = (py_cdr_filter *)PyCapsule_GetPointer(cap, CDR_FILTER_CAPSULE);
+    if (!owner) { PyErr_Clear(); return; }
+    /* A running match holds a reference to the capsule, so none is active. */
+    owner->closed = 1;
+    py_cdr_filter_release_if_idle(owner);
+    free(owner);
+}
 
 static PyObject *rt_cdr_filter_create(PyObject *mod, PyObject *args) {
     (void)mod;
@@ -1352,7 +1379,12 @@ static PyObject *rt_cdr_filter_create(PyObject *mod, PyObject *args) {
     DDS_ContentFilteredTopic cft = (DDS_ContentFilteredTopic)zidl_py_rt_handle_ptr(py_cft, NULL);
     zzdds_cdr_filter *f = cft ? zzdds_cdr_filter_create(cft) : NULL;
     if (!f) Py_RETURN_NONE;
-    return PyCapsule_New(f, CDR_FILTER_CAPSULE, NULL);
+    py_cdr_filter *owner = (py_cdr_filter *)calloc(1, sizeof(py_cdr_filter));
+    if (!owner) { zzdds_cdr_filter_delete(f); return PyErr_NoMemory(); }
+    owner->filter = f;
+    PyObject *cap = PyCapsule_New(owner, CDR_FILTER_CAPSULE, py_cdr_filter_capsule_destructor);
+    if (!cap) { zzdds_cdr_filter_delete(f); free(owner); }
+    return cap;
 }
 
 /* Whether the filter's reader would deliver the serialized sample. Without
@@ -1362,23 +1394,35 @@ static PyObject *rt_cdr_filter_match(PyObject *mod, PyObject *args) {
     PyObject *cap = NULL;
     Py_buffer payload;
     if (!PyArg_ParseTuple(args, "Oy*", &cap, &payload)) return NULL;
-    zzdds_cdr_filter *f = (zzdds_cdr_filter *)PyCapsule_GetPointer(cap, CDR_FILTER_CAPSULE);
-    if (!f) { PyBuffer_Release(&payload); return NULL; }
+    py_cdr_filter *owner = (py_cdr_filter *)PyCapsule_GetPointer(cap, CDR_FILTER_CAPSULE);
+    if (!owner) { PyBuffer_Release(&payload); return NULL; }
+    if (owner->closed) {
+        PyBuffer_Release(&payload);
+        PyErr_SetString(PyExc_ValueError, "CdrFilter is closed");
+        return NULL;
+    }
+    zzdds_cdr_filter *f = owner->filter;
+    owner->active++;
     bool matched;
     Py_BEGIN_ALLOW_THREADS
     matched = zzdds_cdr_filter_match(f, (const uint8_t *)payload.buf, (size_t)payload.len);
     Py_END_ALLOW_THREADS
+    owner->active--;
+    py_cdr_filter_release_if_idle(owner);
     PyBuffer_Release(&payload);
     return PyBool_FromLong(matched ? 1 : 0);
 }
 
+/* Closes the filter: no new matches, and the filter is deleted once the
+ * matches running finish. Closing again does nothing. */
 static PyObject *rt_cdr_filter_delete(PyObject *mod, PyObject *args) {
     (void)mod;
     PyObject *cap = NULL;
     if (!PyArg_ParseTuple(args, "O", &cap)) return NULL;
-    zzdds_cdr_filter *f = (zzdds_cdr_filter *)PyCapsule_GetPointer(cap, CDR_FILTER_CAPSULE);
-    if (!f) return NULL;
-    zzdds_cdr_filter_delete(f);
+    py_cdr_filter *owner = (py_cdr_filter *)PyCapsule_GetPointer(cap, CDR_FILTER_CAPSULE);
+    if (!owner) return NULL;
+    owner->closed = 1;
+    py_cdr_filter_release_if_idle(owner);
     Py_RETURN_NONE;
 }
 

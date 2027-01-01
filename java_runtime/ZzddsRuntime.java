@@ -87,6 +87,8 @@ public final class ZzddsRuntime {
      * encapsulation header, read where it is. */
     public static native boolean cdrFilterMatch(long filter, java.nio.ByteBuffer payload, int length);
 
+    /** Deletes the filter. As in C, the handle is raw: delete it once every
+     * match on it has returned, and use it no more. */
     public static native void cdrFilterDelete(long filter);
 
     /** The raw path to `register_instance`: the handle of `keyHash`'s

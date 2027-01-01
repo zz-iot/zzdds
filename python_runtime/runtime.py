@@ -140,8 +140,9 @@ def set_type_field_access(participant: _dcps.DDS.DomainParticipant, type_name: s
 class CdrFilter:
     """A ContentFilteredTopic's filter over serialized samples, through the
     field getter a reader of it created now would get. It counts as a reader
-    of the ContentFilteredTopic until `close`, which comes before the
-    participant's deletion."""
+    of the ContentFilteredTopic until closed, by `close` or once collected,
+    which comes before the participant's deletion. Closing, from any thread
+    or copy, refuses new matches; matches running finish first."""
 
     def __init__(self, cft: _dcps.DDS.ContentFilteredTopic) -> None:
         self._f = _cmod._rt_cdr_filter_create(cft)
@@ -150,15 +151,11 @@ class CdrFilter:
 
     def match(self, payload: bytes | bytearray | memoryview) -> bool:
         """Whether the reader would deliver the sample `payload`, with its
-        encapsulation header."""
-        if self._f is None:
-            raise ValueError("CdrFilter is closed")
+        encapsulation header. ValueError once closed."""
         return bool(_cmod._rt_cdr_filter_match(self._f, payload))
 
     def close(self) -> None:
-        if self._f is not None:
-            _cmod._rt_cdr_filter_delete(self._f)
-            self._f = None
+        _cmod._rt_cdr_filter_delete(self._f)
 
     def __enter__(self) -> "CdrFilter":
         return self

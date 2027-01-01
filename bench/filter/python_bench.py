@@ -7,8 +7,11 @@ by `zig build bench-filter -Dpython-binding=true`."""
 
 from __future__ import annotations
 
+import copy
+import gc
 import os
 import sys
+import threading
 import time
 import types
 
@@ -159,6 +162,42 @@ def main() -> int:
         check(False, "a closed filter matched")
     except ValueError:
         pass
+    # A copy shares the filter, closed included.
+    edge = runtime.CdrFilter(edge_cft)
+    twin = copy.copy(edge)
+    edge.close()
+    try:
+        twin.match(cases[0][2])
+        check(False, "a copy of a closed filter matched")
+    except ValueError:
+        pass
+    twin.close()
+    # A filter collected unclosed stops counting as a reader.
+    runtime.CdrFilter(edge_cft)
+    gc.collect()
+    # Closing while another thread matches: its running match finishes, and
+    # its next is refused. The generated getter takes the GIL in each match,
+    # which lets the close in.
+    generated_cft = dp.create_contentfilteredtopic("BenchFilterEdgesGenerated", edge_topic, EXPRESSION, [])
+    busy = runtime.CdrFilter(generated_cft)
+    started = threading.Event()
+    outcome = []
+
+    def spin() -> None:
+        try:
+            while True:
+                busy.match(cases[0][2])
+                started.set()
+        except ValueError:
+            outcome.append("refused")
+
+    worker = threading.Thread(target=spin)
+    worker.start()
+    check(started.wait(10), "the matching thread started")
+    busy.close()
+    worker.join(10)
+    check(not worker.is_alive() and outcome == ["refused"], "a close while matching refuses the next match")
+    check(dp.delete_contentfilteredtopic(generated_cft) == DDS.RETCODE_OK, "delete a ContentFilteredTopic closed while matching")
     check(dp.delete_contentfilteredtopic(edge_cft) == DDS.RETCODE_OK, "delete a ContentFilteredTopic whose filter is closed")
     try:
         runtime.CdrFilter(edge_cft)
