@@ -384,6 +384,11 @@ jobs:
       - name: C/C++/Python/Rust binding smoke tests (DebugAllocator)
         run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Dpython-binding=true -Drust-binding=true -Ddebug-allocator=true
 
+      - name: WASM chat build + WebSocket E2E test
+        run: |
+          zig build wasm-chat
+          node test/wasm/e2e_chat_test.mjs
+
   # ── Unit tests: remaining platforms (independent of interop) ──────────────
   test-other:
     name: ${{ matrix.name }}
@@ -1544,7 +1549,7 @@ jobs:
           count=0
           for bin in zig-out/tests-llvm/* zig-out/provider-tests/*; do
             test -x "$bin"
-            kcov --include-path="$(pwd)/src,$(pwd)/tools/zidl_plugin" --strip-path="$(pwd)" \
+            kcov --include-path="$(pwd)/src,$(pwd)/tools/zidl_plugin,$(pwd)/wasm_runtime/src" --strip-path="$(pwd)" \
               --exclude-line=unreachable,@panic coverage/ "$bin"
             count=$((count + 1))
           done

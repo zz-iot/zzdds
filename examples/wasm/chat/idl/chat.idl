@@ -1,0 +1,8 @@
+module zzdds_wasm_chat {
+    @final
+    struct ChatMessage {
+        @key string<64> sender;
+        uint32 seq;
+        string<512> text;
+    };
+};

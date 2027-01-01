@@ -15,11 +15,13 @@
         "include",
         "python_runtime",
         "rust_runtime",
+        "wasm_runtime",
         "src",
         "idl",
         "test",
         "examples/zig/typesupport-library",
         "examples/zig/resource-inspect",
+        "examples/wasm/chat",
         // Runtime config migration tests compare the shipped example files.
         "examples/config",
         "examples/c/custom-allocator/zzdds.toml",
@@ -35,6 +37,7 @@
         "tools/broker.example.toml",
         "tools/gen_windows_def.zig",
         "tools/run_with_library_path.zig",
+        "tools/wasm_relay.zig",
         "tools/zidl_plugin",
     },
 }
