@@ -31,10 +31,13 @@ mod binding_smoke;
 mod binding_smoke_zzdds;
 use binding_smoke_zzdds::{
     BindingSmokeBigKey, BindingSmokeBigKeyDataWriter, BindingSmokeBigKeyTypeSupport,
-    BindingSmokeBlob, BindingSmokeBlobDataWriter, BindingSmokeBlobTypeSupport, BindingSmokeMutable,
+    BindingSmokeBlob, BindingSmokeBlobDataWriter, BindingSmokeBlobTypeSupport, BindingSmokeInner,
+    BindingSmokeMutable,
     BindingSmokeMutableDataReader, BindingSmokeMutableDataWriter, BindingSmokeMutableKeyless,
     BindingSmokeMutableKeylessDataReader, BindingSmokeMutableKeylessDataWriter,
-    BindingSmokeMutableKeylessTypeSupport, BindingSmokeMutableTypeSupport, BindingSmokeStatus,
+    BindingSmokeMutableKeylessTypeSupport, BindingSmokeMutableTypeSupport, BindingSmokeNested,
+    BindingSmokeNestedDataReader, BindingSmokeNestedDataWriter, BindingSmokeNestedTypeSupport,
+    BindingSmokeStatus,
     BindingSmokeStatusDataReader, BindingSmokeStatusDataWriter, BindingSmokeStatusTypeSupport,
 };
 
@@ -329,6 +332,7 @@ fn main() {
         assert_eq!(BindingSmokeBigKeyTypeSupport::register(dp), DDS::RETCODE_OK);
         assert_eq!(BindingSmokeMutableTypeSupport::register(dp), DDS::RETCODE_OK);
         assert_eq!(BindingSmokeMutableKeylessTypeSupport::register(dp), DDS::RETCODE_OK);
+        assert_eq!(BindingSmokeNestedTypeSupport::register(dp), DDS::RETCODE_OK);
     }
     // Type metadata reaches zzdds, which refuses bytes that don't parse.
     assert_eq!(
@@ -844,6 +848,27 @@ fn main() {
         assert_eq!(take_within(|| k_reader.take().expect("keyless take")).count, encap as u32);
     }
     println!("  mutable topics, XCDR1 and XCDR2: OK");
+
+    // A ContentFilteredTopic on a nested member: generated getters don't
+    // reach it, so the reader's participant reads it through the type's
+    // TypeObjects.
+    {
+        let tw = dp_w.create_topic("RsSmokeNested", "BindingSmokeNested", &topic_qos, None, 0).expect("nested topic_w");
+        let tr = dp_r.create_topic("RsSmokeNested", "BindingSmokeNested", &topic_qos, None, 0).expect("nested topic_r");
+        let cft = dp_r
+            .create_contentfilteredtopic("RsSmokeNestedCft", &tr, "inner.x = 7", &Vec::new())
+            .expect("nested cft");
+        let reader = BindingSmokeNestedDataReader::new(sub.create_datareader(&cft, &rq, None, 0).expect("nested reader"));
+        let writer = BindingSmokeNestedDataWriter::new(pub_.create_datawriter(&tw, &wq, None, 0).expect("nested writer"));
+        for (id, x, tag) in [(1u32, 8i32, "out"), (2, 7, "in")] {
+            let sample = BindingSmokeNested { id, inner: BindingSmokeInner { x, tag: tag.into() } };
+            assert_eq!(writer.write(&sample, DDS::HANDLE_NIL), DDS::RETCODE_OK);
+        }
+        let got = take_within(|| reader.take().expect("nested take"));
+        assert_eq!((got.id, got.inner.x, got.inner.tag.as_str()), (2, 7, "in"));
+        assert!(reader.take().expect("nested take").is_none(), "the nested filter passed nothing else");
+    }
+    println!("  ContentFilteredTopic on a nested member: OK");
 
     // ── 5. ContentFilteredTopic automatic filtering + cft_match_sample ────────
     let cft = dp_r

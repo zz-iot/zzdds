@@ -27,3 +27,15 @@
 @mutable struct BindingSmokeMutableKeyless {
     unsigned long count;
 };
+
+// A filter on a nested member, which generated field getters don't reach: the
+// reader's participant reads it through the type's TypeObjects.
+@final struct BindingSmokeInner {
+    long x;
+    string<16> tag;
+};
+
+@appendable struct BindingSmokeNested {
+    @key unsigned long id;
+    BindingSmokeInner inner;
+};

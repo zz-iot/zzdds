@@ -1,6 +1,6 @@
 # DynamicType and DynamicData, phase 1: reading fields from serialized samples
 
-Status: accepted 2026-12-31 (decisions below). Phases 1 and 2a are implemented; 2b is next. Targets DDS-XTypes 1.3; section numbers below are 1.3's.
+Status: accepted 2026-12-31 (decisions below). Phases 1 and 2 are implemented; phase 3 is next. Targets DDS-XTypes 1.3; section numbers below are 1.3's.
 
 Phase 1 meets the requirements in the roadmap's
 [serialized DynamicData for filtering](../roadmap.md#serialized-dynamicdata-for-filtering):
@@ -244,8 +244,11 @@ are where the view should gain most.
    - 2a, in Zig: getter selection, `TypeSupport.field_access`, `-Ddynamic-types`, the
      runtime switch, refreshing when metadata arrives, and nested paths through filters
      (`test/dcps/dynamic_filter_test.zig`).
-   - 2b: `field_access` through the C ABI, and integration tests in each binding.
-3. **Benchmarks** per binding, and `auto`'s defaults.
+   - 2b: a nested-member ContentFilteredTopic in each binding's smoke test
+     (`test/bindings/smoke/`), through the generated registration. `field_access` stays
+     Zig-only, at `auto`, until phase 3.
+3. **Benchmarks** per binding, `auto`'s defaults, and `field_access` through the C ABI
+   and the bindings.
 
 Later phases of plan item C:
 

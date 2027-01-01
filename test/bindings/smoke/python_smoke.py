@@ -24,7 +24,9 @@ from binding_smoke import (
     BindingSmokeBigKey,
     BindingSmokeBlob,
     BindingSmokeMutable,
+    BindingSmokeInner,
     BindingSmokeMutableKeyless,
+    BindingSmokeNested,
     BindingSmokeStatus,
 )
 from binding_smoke_zzdds import (
@@ -40,6 +42,9 @@ from binding_smoke_zzdds import (
     BindingSmokeMutableKeylessDataWriter,
     BindingSmokeMutableKeylessTypeSupport,
     BindingSmokeMutableTypeSupport,
+    BindingSmokeNestedDataReader,
+    BindingSmokeNestedDataWriter,
+    BindingSmokeNestedTypeSupport,
     BindingSmokeStatusDataReader,
     BindingSmokeStatusDataWriter,
     BindingSmokeStatusTypeSupport,
@@ -112,6 +117,29 @@ def mutable_topics(dp_w, dp_r, pub, sub, wq, rq) -> None:
                 check(take_within(reader).count == version, f"XCDR{version} keyless round trip")
 
 
+def nested_filter(dp_w, dp_r, pub, sub, wq, rq) -> None:
+    """A ContentFilteredTopic on a nested member: generated getters don't reach
+    it, so the reader's participant reads it through the type's TypeObjects."""
+    topic_w = dp_w.create_topic("PySmokeNested", "BindingSmokeNested", None, None, 0)
+    topic_r = dp_r.create_topic("PySmokeNested", "BindingSmokeNested", None, None, 0)
+    check(topic_w is not None and topic_r is not None, "created nested topics")
+    cft = dp_r.create_contentfilteredtopic("PySmokeNestedCft", topic_r, "inner.x = 7", [])
+    check(cft is not None, "created nested-member ContentFilteredTopic")
+    raw_r = sub.create_datareader(cft, rq, None, 0)
+    check(raw_r is not None, "created nested-member CFT reader")
+    reader = BindingSmokeNestedDataReader(raw_r)
+    raw_w = pub.create_datawriter(topic_w, wq, None, 0)
+    check(raw_w is not None, "created nested writer")
+    writer = BindingSmokeNestedDataWriter(raw_w)
+    check(writer.write(BindingSmokeNested(id=1, inner=BindingSmokeInner(x=8, tag="out")), DDS.HANDLE_NIL) == DDS.RETCODE_OK,
+          "write inner.x = 8")
+    check(writer.write(BindingSmokeNested(id=2, inner=BindingSmokeInner(x=7, tag="in")), DDS.HANDLE_NIL) == DDS.RETCODE_OK,
+          "write inner.x = 7")
+    got = take_within(reader)
+    check(got.id == 2 and got.inner.x == 7 and got.inner.tag == "in", f"nested filter passed {got!r}")
+    check(reader.take() is None, "nested filter passed nothing else")
+
+
 def main() -> int:
     print("Python zzdds binding smoke test:")
     domain_id = int(os.environ.get("ZZDDS_TEST_DOMAIN_BASE", "42"))
@@ -156,6 +184,7 @@ def main() -> int:
         check(BindingSmokeMutableTypeSupport.register(dp) == DDS.RETCODE_OK, "register BindingSmokeMutable")
         check(BindingSmokeMutableKeylessTypeSupport.register(dp) == DDS.RETCODE_OK,
               "register BindingSmokeMutableKeyless")
+        check(BindingSmokeNestedTypeSupport.register(dp) == DDS.RETCODE_OK, "register BindingSmokeNested")
 
     pub = dp_w.create_publisher(None, None, 0)
     sub = dp_r.create_subscriber(None, None, 0)
@@ -490,6 +519,8 @@ def main() -> int:
     # ── 4b. Mutable topics: PL_CDR in XCDR1, PL_CDR2 in XCDR2 ─────────────────
     mutable_topics(dp_w, dp_r, pub, sub, wq, rq)
     print("  mutable topics, XCDR1 and XCDR2: OK")
+    nested_filter(dp_w, dp_r, pub, sub, wq, rq)
+    print("  ContentFilteredTopic on a nested member: OK")
 
     # ── 5. ContentFilteredTopic automatic reader-side filtering ───────────────
     cft = dp_r.create_contentfilteredtopic("PySmokeCft", topic_r, "id > 50 AND label = 'passes-filter'", [])
