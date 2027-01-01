@@ -239,6 +239,7 @@ test "resolveProcessConfigFrom: an [xtypes] section of the default participant c
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data =
         \\[default_participant_config.xtypes]
         \\type_lookup_enabled = false
+        \\dynamic_data_filtering = false
         \\
     });
     defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
@@ -246,9 +247,11 @@ test "resolveProcessConfigFrom: an [xtypes] section of the default participant c
     var cfg = try resolveProcessConfigFrom(arena.allocator(), path);
     defer cfg.deinit(arena.allocator());
     try std.testing.expectEqual(@as(?bool, false), cfg.default_participant_config.xtypes.type_lookup_enabled);
+    try std.testing.expectEqual(@as(?bool, false), cfg.default_participant_config.xtypes.dynamic_data_filtering);
     var unset = try resolveParticipantConfig(arena.allocator());
     defer unset.deinit(arena.allocator());
     try std.testing.expectEqual(@as(?bool, null), unset.xtypes.type_lookup_enabled);
+    try std.testing.expectEqual(@as(?bool, null), unset.xtypes.dynamic_data_filtering);
 }
 
 test "resolveParticipantConfigFrom: reads discovery overrides and a [discovery.broker] section" {

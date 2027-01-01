@@ -318,6 +318,7 @@ history_depth = 1
 
 [xtypes]
 # type_lookup_enabled = true  # unset: the -Dtype-lookup setting; true without it fails creation
+# dynamic_data_filtering = true  # unset: the -Ddynamic-types setting; true without it fails creation
 
 [trace]                  # used only in a -Dwire-trace build; see Wire Trace
 sink = "none"            # "none" | "stderr" | "stdout" | a file path

@@ -576,6 +576,8 @@ pub fn build(b: *std.Build) void {
     const xtypes = b.option(bool, "xtypes", "Include partial DDS-XTypes support: DataRepresentationQosPolicy, PID_TYPE_INFORMATION and PID_TYPE_CONSISTENCY in SEDP, matching on types, and the TypeLookup service unless -Dtype-lookup=false (default: true)") orelse true;
     const type_lookup = b.option(bool, "type-lookup", "Include the DDS-XTypes TypeLookup service, server and client, and matching on types it fetches; each participant's config can still turn it off. Requires -Dxtypes (default: the -Dxtypes setting)") orelse xtypes;
     if (type_lookup and !xtypes) @panic("-Dtype-lookup needs -Dxtypes");
+    const dynamic_types = b.option(bool, "dynamic-types", "Include the DDS-XTypes type model built from complete TypeObjects, and reading filtered fields from serialized samples through it; each participant's config can still turn it off. Requires -Dxtypes (default: the -Dxtypes setting)") orelse xtypes;
+    if (dynamic_types and !xtypes) @panic("-Ddynamic-types needs -Dxtypes");
     const content_subscription_profile = b.option(bool, "content-subscription-profile", "Enable Content-Subscription profile parser/evaluator for ContentFilteredTopic and QueryCondition; MultiTopic not implemented (DDS v1.4 Annex A, default: true)") orelse true;
 
     // `build_options_lib` is `build_options` for libzzdds itself, which alone
@@ -594,6 +596,7 @@ pub fn build(b: *std.Build) void {
         opts.addOption(bool, "wire_trace", wire_trace);
         opts.addOption(bool, "xtypes", xtypes);
         opts.addOption(bool, "type_lookup", type_lookup);
+        opts.addOption(bool, "dynamic_types", dynamic_types);
         opts.addOption(bool, "builtin_types", builtin_types);
         opts.addOption(bool, "content_subscription_profile", content_subscription_profile);
         opts.addOption(bool, "debug_allocator", debug_allocator);
@@ -3046,6 +3049,11 @@ pub fn build(b: *std.Build) void {
 
     // The dynamic view, against the plugin's generated field getters. The
     // generated module is shared with the LLVM coverage build below.
+    // The dynamic view against generated getters, then through readers.
+    const dynamic_test_files = [_]struct { name: []const u8, src: []const u8 }{
+        .{ .name = "xtypes_dynamic_view_test", .src = "test/xtypes/dynamic_view_test.zig" },
+        .{ .name = "dcps_dynamic_filter_test", .src = "test/dcps/dynamic_filter_test.zig" },
+    };
     const dynamic_view_types_dir = blk: {
         const gen = b.addRunArtifact(zidl_exe);
         gen.addArgs(&.{ "-b", "zig", "--plugin", "zzdds", "--plugin-path" });
@@ -3066,25 +3074,32 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "zzdds", .module = zzdds_mod },
             },
         });
-        const t = b.addTest(.{
-            .name = "xtypes_dynamic_view_test",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("test/xtypes/dynamic_view_test.zig"),
-                .target = target,
-                .link_libc = true,
-                .imports = &.{
-                    .{ .name = "zzdds", .module = zzdds_mod },
-                    .{ .name = "zidl_cdr", .module = runtime.codec },
-                    .{ .name = "dynamic_view_types", .module = types_mod },
-                },
-            }),
-        });
-        const run = b.addRunArtifact(t);
-        step.dependOn(&run.step);
-        test_step.dependOn(&run.step);
-        emit_tests_step.dependOn(&b.addInstallArtifact(t, .{
-            .dest_dir = .{ .override = .{ .custom = "tests" } },
-        }).step);
+        for (dynamic_test_files) |f| {
+            // Readers read through the view only with -Ddynamic-types.
+            if (!dynamic_types and std.mem.eql(u8, f.name, "dcps_dynamic_filter_test")) continue;
+            const t = b.addTest(.{
+                .name = f.name,
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path(f.src),
+                    .target = target,
+                    .link_libc = true,
+                    .imports = &.{
+                        .{ .name = "zzdds", .module = zzdds_mod },
+                        .{ .name = "zzdds_generated", .module = generated_dcps_mod },
+                        .{ .name = "zidl_cdr", .module = runtime.codec },
+                        .{ .name = "test_domain", .module = test_domain_mod },
+                        .{ .name = "dynamic_view_types", .module = types_mod },
+                        .{ .name = "manual_runtime", .module = manual_runtime_mod },
+                    },
+                }),
+            });
+            const run = b.addRunArtifact(t);
+            step.dependOn(&run.step);
+            test_step.dependOn(&run.step);
+            emit_tests_step.dependOn(&b.addInstallArtifact(t, .{
+                .dest_dir = .{ .override = .{ .custom = "tests" } },
+            }).step);
+        }
     }
     {
         const step = b.step("test-checked-admission-generated", "Check generated native callbacks at legacy ingress");
@@ -3410,24 +3425,34 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "zzdds", .module = zzdds_mod_llvm_safe },
             },
         });
-        const t = b.addTest(.{
-            .name = "xtypes_dynamic_view_test",
-            .use_llvm = true,
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("test/xtypes/dynamic_view_test.zig"),
-                .target = target_llvm_safe,
-                .optimize = optimize,
-                .link_libc = true,
-                .imports = &.{
-                    .{ .name = "zzdds", .module = zzdds_mod_llvm_safe },
-                    .{ .name = "zidl_cdr", .module = runtime_llvm_safe.codec },
-                    .{ .name = "dynamic_view_types", .module = types_mod },
-                },
-            }),
-        });
-        emit_tests_llvm_step.dependOn(&b.addInstallArtifact(t, .{
-            .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
-        }).step);
+        for (dynamic_test_files) |f| {
+            // Readers read through the view only with -Ddynamic-types.
+            if (!dynamic_types and std.mem.eql(u8, f.name, "dcps_dynamic_filter_test")) continue;
+            const t = b.addTest(.{
+                .name = f.name,
+                .use_llvm = true,
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path(f.src),
+                    .target = target_llvm_safe,
+                    .optimize = optimize,
+                    .link_libc = true,
+                    .imports = &.{
+                        .{ .name = "zzdds", .module = zzdds_mod_llvm_safe },
+                        .{ .name = "zzdds_generated", .module = generated_dcps_mod_llvm_safe },
+                        .{ .name = "zidl_cdr", .module = runtime_llvm_safe.codec },
+                        .{ .name = "test_domain", .module = test_domain_mod },
+                        .{ .name = "dynamic_view_types", .module = types_mod },
+                        .{ .name = "manual_runtime", .module = b.createModule(.{
+                            .root_source_file = b.path("test/support/manual_runtime.zig"),
+                            .imports = &.{.{ .name = "zzdds", .module = zzdds_mod_llvm_safe }},
+                        }) },
+                    },
+                }),
+            });
+            emit_tests_llvm_step.dependOn(&b.addInstallArtifact(t, .{
+                .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+            }).step);
+        }
     }
 
     for (fuzz_test_files) |src| {
@@ -3859,6 +3884,7 @@ pub fn build(b: *std.Build) void {
     fs_opts.addOption(bool, "wire_trace", false);
     fs_opts.addOption(bool, "xtypes", xtypes);
     fs_opts.addOption(bool, "type_lookup", type_lookup);
+    fs_opts.addOption(bool, "dynamic_types", dynamic_types);
     fs_opts.addOption(bool, "builtin_types", builtin_types);
     fs_opts.addOption(bool, "content_subscription_profile", false);
     fs_opts.addOption(bool, "debug_allocator", false);
