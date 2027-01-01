@@ -190,6 +190,22 @@ extern "C" {
         get: ZzddsFieldGetFn,
     ) -> bool;
 
+    fn zzdds_set_type_field_access(
+        participant: *mut c_void,
+        type_name: *const c_char,
+        access: c_int,
+    ) -> DDS::ReturnCode_t;
+
+    fn zzdds_set_type_field_access_auto(
+        participant: *mut c_void,
+        type_name: *const c_char,
+        access: c_int,
+    ) -> DDS::ReturnCode_t;
+
+    fn zzdds_cdr_filter_create(cft: *mut c_void) -> *mut c_void;
+    fn zzdds_cdr_filter_match(filter: *const c_void, payload: *const u8, len: usize) -> bool;
+    fn zzdds_cdr_filter_delete(filter: *mut c_void);
+
     fn zzdds_waitset_attach_condition_with_release(
         waitset: *mut c_void,
         condition: *mut c_void,
@@ -646,6 +662,11 @@ pub fn register_type_support<T: TopicType>(
                 None,
             )
         };
+    }
+    if rc == DDS::RETCODE_OK {
+        // Reading the type's TypeObjects beats Rust's generated getters in
+        // every filter benchmark, so auto reads through them.
+        let _ = unsafe { zzdds_set_type_field_access_auto(raw_dp, c_name.as_ptr(), FieldAccess::Dynamic as c_int) };
     }
     rc
 }
@@ -2017,6 +2038,62 @@ where
 }
 
 /// Evaluate `cft`'s SQL filter expression against an in-memory sample via `get_field`.
+/// Which of a type's getters answers a filter first: the generated one, or
+/// the type's registered TypeObjects. `Auto` is the binding's choice: for
+/// types registered from Rust, the TypeObjects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldAccess {
+    Auto = 0,
+    Generated = 1,
+    Dynamic = 2,
+}
+
+/// Sets the registered type's field access, for readers created afterwards
+/// (`zzdds_set_type_field_access`): `RETCODE_OK`, or `PRECONDITION_NOT_MET`
+/// once a topic of the type exists.
+pub fn set_type_field_access(
+    participant: &impl DDS::DomainParticipantHandle,
+    type_name: &str,
+    access: FieldAccess,
+) -> DDS::ReturnCode_t {
+    let raw_dp = participant.as_DDS_DomainParticipant_raw();
+    if raw_dp.is_null() {
+        return DDS::RETCODE_ALREADY_DELETED;
+    }
+    let Ok(c_name) = CString::new(type_name) else {
+        return DDS::RETCODE_BAD_PARAMETER;
+    };
+    unsafe { zzdds_set_type_field_access(raw_dp, c_name.as_ptr(), access as c_int) }
+}
+
+/// A ContentFilteredTopic's filter over serialized samples, through the
+/// field getter a reader of it created now would get (`zzdds_cdr_filter`).
+/// It counts as a reader of the ContentFilteredTopic until dropped, which
+/// comes before the participant's deletion.
+pub struct CdrFilter {
+    raw: *mut c_void,
+}
+
+impl CdrFilter {
+    /// `None` for a deleted ContentFilteredTopic.
+    pub fn new(cft: &impl DDS::ContentFilteredTopicHandle) -> Option<Self> {
+        let raw = unsafe { zzdds_cdr_filter_create(cft.as_DDS_ContentFilteredTopic_raw()) };
+        (!raw.is_null()).then_some(Self { raw })
+    }
+
+    /// Whether the reader would deliver the sample `payload`, with its
+    /// encapsulation header.
+    pub fn matches(&self, payload: &[u8]) -> bool {
+        unsafe { zzdds_cdr_filter_match(self.raw, payload.as_ptr(), payload.len()) }
+    }
+}
+
+impl Drop for CdrFilter {
+    fn drop(&mut self) {
+        unsafe { zzdds_cdr_filter_delete(self.raw) }
+    }
+}
+
 pub fn cft_match_sample<F>(
     cft: &impl DDS::ContentFilteredTopicHandle,
     get_field: F,

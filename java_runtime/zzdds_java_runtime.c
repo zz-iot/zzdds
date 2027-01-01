@@ -992,7 +992,12 @@ JNIEXPORT jint JNICALL Java_io_zzdds_runtime_ZzddsRuntime_registerTypeSupport(
      * context is new, so a type registers once per participant. */
     if (rc != 0 && atomic_load(&ctx->refs) == 2) zzdds_java_ts_ctx_release(ctx);
     zzdds_java_ts_ctx_release(ctx);
-    if (rc == 0) zzdds_java_set_key_projection(env, p, type_name_c, typeClass);
+    if (rc == 0) {
+        zzdds_java_set_key_projection(env, p, type_name_c, typeClass);
+        /* Java's generated getters are slower than reading the type's
+         * TypeObjects in every filter benchmark, so auto reads through them. */
+        (void)zzdds_set_type_field_access_auto(p, type_name_c, ZZDDS_FIELD_ACCESS_DYNAMIC);
+    }
     free(type_name_c);
 
     return rc;
@@ -1240,6 +1245,61 @@ JNIEXPORT jboolean JNICALL Java_io_zzdds_runtime_ZzddsRuntime_cftMatchSample(
         (*env)->DeleteLocalRef(env, ctx.kept_arrays[i]);
     }
     return matched ? JNI_TRUE : JNI_FALSE;
+}
+
+/* Which of a registered type's getters answers a filter first
+ * (zzdds_set_type_field_access). */
+JNIEXPORT jint JNICALL Java_io_zzdds_runtime_ZzddsRuntime_setTypeFieldAccess(
+    JNIEnv *env, jclass self_cls, jobject participant, jstring typeName, jint access)
+{
+    (void)self_cls;
+    static zzdds_java_class_cache type_check_cache = {0};
+    if (!zzdds_java_require_non_null(env, participant, "participant")) return DDS_RETCODE_BAD_PARAMETER;
+    if (!zzdds_java_require_instance_of(env, participant, &type_check_cache, "io/zzdds/dcps/DomainParticipantImpl", "participant")) return DDS_RETCODE_BAD_PARAMETER;
+    if (!zzdds_java_require_non_null(env, (jobject)typeName, "typeName")) return DDS_RETCODE_BAD_PARAMETER;
+    void *p = zzdds_java_unbox(env, participant);
+    char *type_name_c = zidl_java_to_utf8(env, typeName, malloc);
+    if (type_name_c == NULL) return DDS_RETCODE_OUT_OF_RESOURCES;
+    DDS_ReturnCode_t rc = zzdds_set_type_field_access(p, type_name_c, (int)access);
+    free(type_name_c);
+    return rc;
+}
+
+/* A ContentFilteredTopic's filter over serialized samples (zzdds_cdr_filter),
+ * as a handle, or 0. The caller deletes it, before the participant. */
+JNIEXPORT jlong JNICALL Java_io_zzdds_runtime_ZzddsRuntime_cdrFilterCreate(
+    JNIEnv *env, jclass self_cls, jobject cft)
+{
+    (void)self_cls;
+    static zzdds_java_class_cache type_check_cache = {0};
+    if (!zzdds_java_require_non_null(env, cft, "cft")) return 0;
+    if (!zzdds_java_require_instance_of(env, cft, &type_check_cache, "io/zzdds/dcps/ContentFilteredTopicImpl", "cft")) return 0;
+    return (jlong)(intptr_t)zzdds_cdr_filter_create(zzdds_java_unbox(env, cft));
+}
+
+/* Whether the filter's reader would deliver the sample in the direct buffer
+ * payload[0..length], read where it is. */
+JNIEXPORT jboolean JNICALL Java_io_zzdds_runtime_ZzddsRuntime_cdrFilterMatch(
+    JNIEnv *env, jclass self_cls, jlong filter, jobject payload, jint length)
+{
+    (void)self_cls;
+    if (!zzdds_java_require_non_null(env, payload, "payload")) return JNI_FALSE;
+    const uint8_t *bytes = (const uint8_t *)(*env)->GetDirectBufferAddress(env, payload);
+    jlong capacity = (*env)->GetDirectBufferCapacity(env, payload);
+    if (bytes == NULL || length < 0 || (jlong)length > capacity) {
+        jclass iae = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
+        if (iae != NULL) (*env)->ThrowNew(env, iae, "payload must be a direct ByteBuffer holding length bytes");
+        return JNI_FALSE;
+    }
+    return zzdds_cdr_filter_match((const zzdds_cdr_filter *)(intptr_t)filter, bytes, (size_t)length) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_io_zzdds_runtime_ZzddsRuntime_cdrFilterDelete(
+    JNIEnv *env, jclass self_cls, jlong filter)
+{
+    (void)env;
+    (void)self_cls;
+    zzdds_cdr_filter_delete((zzdds_cdr_filter *)(intptr_t)filter);
 }
 
 /* ── zzdds extension-view narrowing ─────────────────────────────────────

@@ -10,6 +10,14 @@ Dated entries (no release tags past `v0.2.1-zig.0.16.0`; `build.zig.zon` is
 
 ## 2027-01-01
 
+- **Python, Java and Rust filters read through types' TypeObjects.** A ContentFilteredTopic
+  or QueryCondition over a type registered from Python, Java or Rust now reads its fields
+  through the type's registered TypeObjects first, rather than calling the generated
+  getter: 5 to 30 times faster in Python and Java, about a third faster in Rust. Each
+  runtime gains `set_type_field_access` and a `CdrFilter` over serialized samples, and
+  `zig build bench-filter` runs their benchmarks. Zig, C and C++ keep the generated
+  getter. See `docs/design/dynamic-data.md`, section 6.
+
 - **Filter benchmarks, and field access in the C ABI.** `zzdds_set_type_field_access`
   chooses which of a type's getters answers a filter first, and `zzdds_cdr_filter_*`
   evaluates a ContentFilteredTopic's filter over serialized samples, as its reader would.

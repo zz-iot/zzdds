@@ -345,6 +345,18 @@ pub const ZZDDS_FIELD_ACCESS_DYNAMIC: c_int = 2;
 /// PRECONDITION_NOT_MET once a topic of the type exists; BAD_PARAMETER for a
 /// NULL argument, an unregistered type or an unknown `access`.
 pub export fn zzdds_set_type_field_access(participant: ?*anyopaque, type_name: ?[*:0]const u8, access: c_int) callconv(.c) DDS.ReturnCode_t {
+    return setTypeAccess(participant, type_name, access, .explicit);
+}
+
+/// Sets what ZZDDS_FIELD_ACCESS_AUTO means for the registered type
+/// `type_name` (`TypeSupport.auto_field_access`): GENERATED, the default, or
+/// DYNAMIC; AUTO itself means GENERATED. A binding calls it as it registers
+/// a type. Results as zzdds_set_type_field_access's.
+pub export fn zzdds_set_type_field_access_auto(participant: ?*anyopaque, type_name: ?[*:0]const u8, access: c_int) callconv(.c) DDS.ReturnCode_t {
+    return setTypeAccess(participant, type_name, access, .auto);
+}
+
+fn setTypeAccess(participant: ?*anyopaque, type_name: ?[*:0]const u8, access: c_int, which: enum { explicit, auto }) DDS.ReturnCode_t {
     const handle = participant orelse return DDS.RETCODE_BAD_PARAMETER;
     const name = type_name orelse return DDS.RETCODE_BAD_PARAMETER;
     const a: dynamic_field.FieldAccess = switch (access) {
@@ -356,7 +368,11 @@ pub export fn zzdds_set_type_field_access(participant: ?*anyopaque, type_name: ?
     const p = zidl_bindings.unboxAsView(DDS.DomainParticipant, handle);
     if (nil.isNil(p)) return DDS.RETCODE_BAD_PARAMETER;
     const impl: *DomainParticipantImpl = @ptrCast(@alignCast(p.ptr));
-    impl.setFieldAccess(std.mem.span(name), a) catch |e| return switch (e) {
+    const set = switch (which) {
+        .explicit => impl.setFieldAccess(std.mem.span(name), a),
+        .auto => impl.setAutoFieldAccess(std.mem.span(name), a),
+    };
+    set catch |e| return switch (e) {
         error.TypeNotRegistered => DDS.RETCODE_BAD_PARAMETER,
         error.TypeInUse => DDS.RETCODE_PRECONDITION_NOT_MET,
     };

@@ -98,8 +98,10 @@ When a type's XTypes metadata is registered, as generated registrations do, filt
 read fields through its complete TypeObjects: nested members such as `inner.x`, which the
 generated getters don't reach, and every field of a type support without `get_field`
 ([tests](../test/dcps/dynamic_filter_test.zig); [design](design/dynamic-data.md)). The
-generated getter still answers first (`TypeSupport.field_access`, or
-`zzdds_set_type_field_access` in the C ABI). `-Ddynamic-types=false` leaves this out, and
+generated getter answers first for types registered from Zig, C and C++, and the
+TypeObjects for types registered from Python, Java and Rust, where the benchmarks found
+them faster (`TypeSupport.field_access`, `zzdds_set_type_field_access` in the C ABI, and
+`set_type_field_access` in those runtimes). `-Ddynamic-types=false` leaves this out, and
 `xtypes.dynamic_data_filtering = false` turns it off for a participant.
 `zzdds_cdr_filter_match` evaluates a ContentFilteredTopic's filter over a serialized
 sample, as its reader would; `zig build bench-filter` uses it to compare the two paths.

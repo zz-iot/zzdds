@@ -14,7 +14,10 @@ const FieldResult = filter.FieldResult;
 
 /// Which of a type's two getters answers first (`TypeSupport.field_access`).
 pub const FieldAccess = enum {
-    /// The build's choice. Until the benchmarks of phase 3, `generated`.
+    /// The registering binding's choice (`TypeSupport.auto_field_access`):
+    /// the view for bindings whose generated getter runs in a managed
+    /// runtime, which the filter benchmarks show is slower in every case;
+    /// otherwise the generated getter.
     auto,
     /// The generated getter; the view answers what it can't, such as
     /// nested members.
@@ -22,9 +25,9 @@ pub const FieldAccess = enum {
     /// The view; the generated getter answers what it can't.
     dynamic,
 
-    /// `auto` made definite.
-    pub fn resolve(self: FieldAccess) FieldAccess {
-        return if (self == .auto) .generated else self;
+    /// `auto` made definite, as `auto_as`.
+    pub fn resolve(self: FieldAccess, auto_as: FieldAccess) FieldAccess {
+        return if (self != .auto) self else if (auto_as == .auto) .generated else auto_as;
     }
 };
 

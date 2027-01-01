@@ -754,6 +754,39 @@ test "c_abi zzdds_set_type_field_access sets a registered type's access until a 
     try testing.expectEqual(DDS.RETCODE_OK, fx.dp.delete_topic(topic));
 }
 
+test "c_abi zzdds_set_type_field_access_auto sets what auto means for a registered type until a topic of it exists" {
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const set = c_abi_ts.zzdds_set_type_field_access_auto;
+    try testing.expectEqual(@as(c_int, 0), c_abi_ts.zzdds_register_type_support_checked(fx.dp_boxed, "FilterableType", stubProcessSample, 1, stubGetFieldFromCdr));
+    const auto_as = struct {
+        fn of(f: *Fixture) zzdds.dcps.FieldAccess {
+            return f.impl().type_support_registry.get("FilterableType").?.auto_field_access;
+        }
+    }.of;
+
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, set(null, "FilterableType", c_abi_ts.ZZDDS_FIELD_ACCESS_DYNAMIC));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, set(fx.dp_boxed, null, c_abi_ts.ZZDDS_FIELD_ACCESS_DYNAMIC));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, set(fx.dp_boxed, "Unregistered", c_abi_ts.ZZDDS_FIELD_ACCESS_DYNAMIC));
+    try testing.expectEqual(DDS.RETCODE_BAD_PARAMETER, set(fx.dp_boxed, "FilterableType", 3));
+    try testing.expectEqual(zzdds.dcps.FieldAccess.generated, auto_as(&fx));
+
+    try testing.expectEqual(DDS.RETCODE_OK, set(fx.dp_boxed, "FilterableType", c_abi_ts.ZZDDS_FIELD_ACCESS_DYNAMIC));
+    try testing.expectEqual(zzdds.dcps.FieldAccess.dynamic, auto_as(&fx));
+    // It leaves the type's access auto.
+    try testing.expectEqual(zzdds.dcps.FieldAccess.auto, fx.impl().type_support_registry.get("FilterableType").?.field_access);
+    try testing.expectEqual(DDS.RETCODE_OK, set(fx.dp_boxed, "FilterableType", c_abi_ts.ZZDDS_FIELD_ACCESS_AUTO));
+    try testing.expectEqual(zzdds.dcps.FieldAccess.generated, auto_as(&fx));
+    try testing.expectEqual(DDS.RETCODE_OK, set(fx.dp_boxed, "FilterableType", c_abi_ts.ZZDDS_FIELD_ACCESS_DYNAMIC));
+
+    const topic = fx.dp.create_topic("FilterableTopic", "FilterableType", .{}, null, 0);
+    try testing.expect(topic.ptr != zzdds.dcps.NIL_PTR);
+    try testing.expectEqual(DDS.RETCODE_OK, set(fx.dp_boxed, "FilterableType", c_abi_ts.ZZDDS_FIELD_ACCESS_DYNAMIC));
+    try testing.expectEqual(DDS.RETCODE_PRECONDITION_NOT_MET, set(fx.dp_boxed, "FilterableType", c_abi_ts.ZZDDS_FIELD_ACCESS_GENERATED));
+    try testing.expectEqual(zzdds.dcps.FieldAccess.dynamic, auto_as(&fx));
+    try testing.expectEqual(DDS.RETCODE_OK, fx.dp.delete_topic(topic));
+}
+
 var counted_gets: usize = 0;
 fn countingGetFieldFromCdr(payload: [*]const u8, payload_len: usize, field: [*]const u8, field_len: usize, out: *c_abi_ts.ZzddsFilterValue, scratch: [*]u8, scratch_len: usize) callconv(.c) bool {
     counted_gets += 1;
