@@ -2713,6 +2713,56 @@ pub const DomainParticipantImpl = struct {
         return false;
     }
 
+    /// Sets `type_name`'s `TypeSupport.field_access`, for readers created from
+    /// now on. Like a registration, only while no topic of the type exists.
+    pub fn setFieldAccess(self: *Self, type_name: []const u8, access: dynamic_field.FieldAccess) error{ TypeNotRegistered, TypeInUse }!void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const ts = self.type_support_registry.getPtr(type_name) orelse return error.TypeNotRegistered;
+        if (ts.field_access == access) return;
+        for (self.topics.items) |topic| if (std.mem.eql(u8, topic.type_name, type_name)) return error.TypeInUse;
+        ts.field_access = access;
+    }
+
+    /// `cft`'s filter over serialized samples, through the field getter a
+    /// reader of `cft` created now would get. It counts as a reader of `cft`
+    /// until `deinit`, so `cft` can't be deleted before it.
+    pub const CdrFilter = struct {
+        cft: *topic_mod.ContentFilteredTopicImpl,
+        getter: ?filter_mod.CdrFieldGetter,
+
+        /// Whether a reader would deliver the sample `payload`, with its
+        /// encapsulation header. With no field getter, the filter can't
+        /// be evaluated, and the sample passes, as it does at a reader.
+        pub fn matches(self: *const CdrFilter, payload: []const u8) bool {
+            const g = self.getter orelse return true;
+            return self.cft.matchCdr(payload, g);
+        }
+
+        pub fn deinit(self: *CdrFilter) void {
+            if (self.getter) |g| if (g.release) |f| f(g.ctx);
+            self.cft.endUse();
+            self.cft.release();
+            self.* = undefined;
+        }
+    };
+
+    /// A `CdrFilter` over `cft`, one of this participant's.
+    /// error.NotFound for another participant's.
+    pub fn cdrFilter(self: *Self, cft: *topic_mod.ContentFilteredTopicImpl) error{NotFound}!CdrFilter {
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (self.cft_topics.items) |c| {
+            if (c != cft) continue;
+            const getter = self.readerGetterLocked(cft.related_impl.type_name);
+            defer releaseReaderGetter(getter);
+            if (getter) |g| if (g.retain) |f| f(g.ctx);
+            cft.retain();
+            return .{ .cft = cft, .getter = getter };
+        }
+        return error.NotFound;
+    }
+
     /// `ParticipantCbs.key_projection` for the Publisher and Subscriber: a
     /// reference the new endpoint releases as it is freed.
     fn keyProjectionFor(ctx: *anyopaque, type_name: []const u8) ?key_value.KeyProjection {

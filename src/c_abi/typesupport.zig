@@ -28,6 +28,8 @@ const key_value = @import("../dcps/key_value.zig");
 const nil = @import("../dcps/nil.zig");
 const zidl_bindings = @import("zidl_bindings");
 const extensions = @import("extensions.zig");
+const dynamic_field = @import("../dcps/dynamic_field.zig");
+const ContentFilteredTopicImpl = @import("../dcps/topic.zig").ContentFilteredTopicImpl;
 
 /// Discriminated field value shared with `zzdds_cft_match_sample`'s
 /// `zzdds_filter_value` (see `extensions.zig`) — same C-ABI struct layout,
@@ -330,4 +332,71 @@ pub export fn zzdds_set_key_projection(
         };
     };
     return DDS.RETCODE_OK;
+}
+
+/// Which getter answers a filter first: `ZZDDS_FIELD_ACCESS_*` in zzdds_c.h.
+pub const ZZDDS_FIELD_ACCESS_AUTO: c_int = 0;
+pub const ZZDDS_FIELD_ACCESS_GENERATED: c_int = 1;
+pub const ZZDDS_FIELD_ACCESS_DYNAMIC: c_int = 2;
+
+/// Sets which of the registered type `type_name`'s getters answers a filter
+/// first, for readers created afterwards (`TypeSupport.field_access`).
+/// DDS_RETCODE_OK, also for the access the type already has;
+/// PRECONDITION_NOT_MET once a topic of the type exists; BAD_PARAMETER for a
+/// NULL argument, an unregistered type or an unknown `access`.
+pub export fn zzdds_set_type_field_access(participant: ?*anyopaque, type_name: ?[*:0]const u8, access: c_int) callconv(.c) DDS.ReturnCode_t {
+    const handle = participant orelse return DDS.RETCODE_BAD_PARAMETER;
+    const name = type_name orelse return DDS.RETCODE_BAD_PARAMETER;
+    const a: dynamic_field.FieldAccess = switch (access) {
+        ZZDDS_FIELD_ACCESS_AUTO => .auto,
+        ZZDDS_FIELD_ACCESS_GENERATED => .generated,
+        ZZDDS_FIELD_ACCESS_DYNAMIC => .dynamic,
+        else => return DDS.RETCODE_BAD_PARAMETER,
+    };
+    const p = zidl_bindings.unboxAsView(DDS.DomainParticipant, handle);
+    if (nil.isNil(p)) return DDS.RETCODE_BAD_PARAMETER;
+    const impl: *DomainParticipantImpl = @ptrCast(@alignCast(p.ptr));
+    impl.setFieldAccess(std.mem.span(name), a) catch |e| return switch (e) {
+        error.TypeNotRegistered => DDS.RETCODE_BAD_PARAMETER,
+        error.TypeInUse => DDS.RETCODE_PRECONDITION_NOT_MET,
+    };
+    return DDS.RETCODE_OK;
+}
+
+/// `zzdds_cdr_filter` in zzdds_c.h.
+const CCdrFilter = struct {
+    alloc: std.mem.Allocator,
+    filter: DomainParticipantImpl.CdrFilter,
+};
+
+/// A ContentFilteredTopic's filter over serialized samples, through the
+/// field getter a reader of it created now would get. It counts as a reader
+/// of `cft` until `zzdds_cdr_filter_delete`, which comes before the
+/// participant's deletion. NULL for a NULL or deleted `cft`, or out of memory.
+pub export fn zzdds_cdr_filter_create(cft: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const c = zidl_bindings.unboxAsView(DDS.ContentFilteredTopic, cft orelse return null);
+    if (nil.isNil(c) or c.vtable != &ContentFilteredTopicImpl.cft_vtable) return null;
+    const cft_impl: *ContentFilteredTopicImpl = @ptrCast(@alignCast(c.ptr));
+    const impl: *DomainParticipantImpl = @ptrCast(@alignCast(cft_impl.participant.ptr));
+    const self = impl.alloc.create(CCdrFilter) catch return null;
+    self.* = .{ .alloc = impl.alloc, .filter = impl.cdrFilter(cft_impl) catch {
+        impl.alloc.destroy(self);
+        return null;
+    } };
+    return self;
+}
+
+/// Whether a reader of the filter's ContentFilteredTopic would deliver the
+/// sample payload[0..len], with its encapsulation header. True when the
+/// type has no field getter, as at a reader, and for a NULL filter.
+pub export fn zzdds_cdr_filter_match(filter: ?*const anyopaque, payload: ?[*]const u8, len: usize) callconv(.c) bool {
+    const self: *const CCdrFilter = @ptrCast(@alignCast(filter orelse return true));
+    const bytes: []const u8 = if (payload) |b| b[0..len] else &.{};
+    return self.filter.matches(bytes);
+}
+
+pub export fn zzdds_cdr_filter_delete(filter: ?*anyopaque) callconv(.c) void {
+    const self: *CCdrFilter = @ptrCast(@alignCast(filter orelse return));
+    self.filter.deinit();
+    self.alloc.destroy(self);
 }

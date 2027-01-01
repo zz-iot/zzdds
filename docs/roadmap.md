@@ -617,7 +617,9 @@ Design and phasing: [`design/dynamic-data.md`](design/dynamic-data.md). Phase 1,
 model built from complete TypeObjects and the view over serialized samples, is in
 `src/xtypes/dynamic_type.zig` and `src/xtypes/dynamic_view.zig`. Phase 2a gives readers'
 filters a getter that reads through it (`src/dcps/dynamic_field.zig`), and phase 2b tests
-it from each binding. Left: the phase 3 benchmarks, and `field_access` through the C ABI.
+it from each binding. Phase 3a adds `field_access` and a filter over serialized samples
+to the C ABI, and benchmarks the Zig, C and C++ paths (`zig build bench-filter`). Left:
+phase 3b, the Python, Java and Rust benchmarks and their `auto`.
 
 - Reuse [`CdrFieldGetter`](../src/dcps/filter.zig) and the existing expression
   evaluator. Resolve names to members against the current type support,

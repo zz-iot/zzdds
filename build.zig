@@ -713,6 +713,15 @@ pub fn build(b: *std.Build) void {
     // then the runtime and DCPS tests.
     var dcps_test_domain: u32 = 1;
     const smoke_idl = b.path("test/bindings/smoke/binding_smoke.idl");
+    // Filter benchmarks (docs/design/dynamic-data.md, section 6): the
+    // generated getter against the type's TypeObjects, in each binding built.
+    // Timings want -Doptimize=ReleaseFast; -Dbench-quick runs few iterations,
+    // for the checks each benchmark makes, as CI does.
+    const bench_filter_step = b.step("bench-filter", "Time filters through generated getters and through TypeObjects, per binding");
+    const bench_quick = b.option(bool, "bench-quick", "bench-filter: few iterations, for its checks alone") orelse false;
+    const bench_idl = b.path("bench/filter/bench_filter.idl");
+    // The benchmarks run one at a time, so that none times another's load.
+    var bench_last: ?*std.Build.Step = null;
     const view_smoke_idl = b.path("test/bindings/smoke/view_smoke.idl");
 
     const dds_adapter_mod = b.createModule(.{
@@ -1108,6 +1117,32 @@ pub fn build(b: *std.Build) void {
         const c_smoke = b.addExecutable(.{ .name = "zzdds_c_binding_smoke", .root_module = c_smoke_mod });
         binding_smoke_step.dependOn(&addTestRun(b, c_smoke, &dcps_test_domain).step);
 
+        // The filter benchmark compares the generated getter with the view.
+        if (dynamic_types) {
+            const gen_bench = b.addRunArtifact(zidl_exe);
+            gen_bench.addArgs(&.{ "-b", "c", "--plugin", "zzdds", "--plugin-path" });
+            gen_bench.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+            gen_bench.addArg("-o");
+            const gen_bench_dir = gen_bench.addOutputDirectoryArg("zzdds-bench-filter-c");
+            gen_bench.addFileArg(bench_idl);
+            const bench_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+            bench_mod.addCSourceFiles(.{ .files = &.{"bench/filter/c_bench.c"}, .flags = &.{ "-std=c99", "-Wall" } });
+            bench_mod.addCSourceFile(.{ .file = gen_bench_dir.path(b, "bench_filter_cdr.c"), .flags = &.{ "-std=c99", "-Wall" } });
+            bench_mod.addCSourceFile(.{ .file = gen_bench_dir.path(b, "bench_filter_zzdds.c"), .flags = &.{ "-std=c99", "-Wall" } });
+            bench_mod.addIncludePath(gen_bench_dir);
+            bench_mod.addIncludePath(gen_c_dir);
+            bench_mod.addIncludePath(gen_zzdds_c_dir);
+            bench_mod.addIncludePath(zidl_dep.path("packages/zidl-cdr/include"));
+            bench_mod.addIncludePath(b.path("include"));
+            bench_mod.linkLibrary(zzdds_lib);
+            const bench = b.addExecutable(.{ .name = "zzdds_c_bench_filter", .root_module = bench_mod });
+            const run = addTestRun(b, bench, &dcps_test_domain);
+            if (bench_quick) run.addArg("--quick");
+            if (bench_last) |prev| run.step.dependOn(prev);
+            bench_last = &run.step;
+            bench_filter_step.dependOn(&run.step);
+        }
+
         // The built-in types, as libzzdds ships them.
         if (gen_builtin_c_dir) |dir| {
             const m = b.createModule(.{ .target = target, .optimize = .Debug, .link_libc = true });
@@ -1341,6 +1376,34 @@ pub fn build(b: *std.Build) void {
             cpp_smoke_mod.linkLibrary(zzdds_lib);
             const cpp_smoke = b.addExecutable(.{ .name = "zzdds_cpp_binding_smoke", .root_module = cpp_smoke_mod });
             binding_smoke_step.dependOn(&addTestRun(b, cpp_smoke, &dcps_test_domain).step);
+
+            // The filter benchmark compares the generated getter with the view.
+            if (dynamic_types) {
+                const gen_bench = b.addRunArtifact(zidl_exe);
+                gen_bench.addArgs(&.{ "-b", "cpp", "--plugin", "zzdds", "--plugin-path" });
+                gen_bench.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+                gen_bench.addArg("-o");
+                const gen_bench_dir = gen_bench.addOutputDirectoryArg("zzdds-bench-filter-cpp");
+                gen_bench.addFileArg(bench_idl);
+                const bench_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .link_libcpp = true });
+                const flags: []const []const u8 = &.{ "-std=c++17", "-Wall" };
+                bench_mod.addCSourceFiles(.{ .files = &.{"bench/filter/cpp_bench.cpp"}, .flags = flags });
+                bench_mod.addCSourceFile(.{ .file = gen_bench_dir.path(b, "bench_filter_cdr.cpp"), .flags = flags });
+                bench_mod.addCSourceFile(.{ .file = gen_bench_dir.path(b, "bench_filter_zzdds.cpp"), .flags = flags });
+                bench_mod.addCSourceFile(.{ .file = alloc_smoke_dcps_impl_cpp, .flags = flags });
+                bench_mod.addCSourceFile(.{ .file = alloc_smoke_zzdds_impl_cpp, .flags = flags });
+                bench_mod.addIncludePath(gen_bench_dir);
+                bench_mod.addIncludePath(alloc_smoke_merged.getDirectory());
+                bench_mod.addIncludePath(zidl_dep.path("packages/zidl-cdr/include"));
+                bench_mod.addIncludePath(b.path("include"));
+                bench_mod.linkLibrary(zzdds_lib);
+                const bench = b.addExecutable(.{ .name = "zzdds_cpp_bench_filter", .root_module = bench_mod });
+                const run = addTestRun(b, bench, &dcps_test_domain);
+                if (bench_quick) run.addArg("--quick");
+                if (bench_last) |prev| run.step.dependOn(prev);
+                bench_last = &run.step;
+                bench_filter_step.dependOn(&run.step);
+            }
 
             // Read view types over a live reader, as c_view_smoke does: the
             // generated take_view into a ViewLoan. Built like the binding smoke
@@ -3106,6 +3169,45 @@ pub fn build(b: *std.Build) void {
                 .dest_dir = .{ .override = .{ .custom = "tests" } },
             }).step);
         }
+    }
+    // The Zig filter benchmark; the C and C++ ones are with their bindings.
+    if (dynamic_types) {
+        const gen = b.addRunArtifact(zidl_exe);
+        gen.addArgs(&.{ "-b", "zig", "--plugin", "zzdds", "--plugin-path" });
+        gen.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+        gen.addArg("-o");
+        const dir = gen.addOutputDirectoryArg("bench-filter-zig");
+        gen.addFileArg(bench_idl);
+        const types_mod = b.createModule(.{
+            .root_source_file = dir.path(b, "bench_filter_zzdds.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zidl_cdr", .module = runtime.codec },
+                .{ .name = "zidl_bindings", .module = runtime.bindings },
+                .{ .name = "zzdds", .module = zzdds_mod },
+            },
+        });
+        const bench = b.addExecutable(.{
+            .name = "zzdds_zig_bench_filter",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("bench/filter/zig_bench.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "zzdds", .module = zzdds_mod },
+                    .{ .name = "zzdds_generated", .module = generated_dcps_mod },
+                    .{ .name = "zidl_cdr", .module = runtime.codec },
+                    .{ .name = "bench_filter_types", .module = types_mod },
+                },
+            }),
+        });
+        const run = b.addRunArtifact(bench);
+        if (bench_quick) run.addArg("--quick");
+        if (bench_last) |prev| run.step.dependOn(prev);
+        bench_last = &run.step;
+        bench_filter_step.dependOn(&run.step);
     }
     {
         const step = b.step("test-checked-admission-generated", "Check generated native callbacks at legacy ingress");
