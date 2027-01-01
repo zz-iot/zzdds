@@ -1,0 +1,113 @@
+// Types whose samples test/xtypes/dynamic_view_test.zig reads through the
+// dynamic view and through the generated field getters: every comparable
+// kind, each after something the view has to skip.
+
+module DV {
+  enum Color { RED, @default_literal GREEN, BLUE };
+  @bit_bound(8) enum Small { S0, S1, S2 };
+  @bit_bound(16) bitmask Flags { F0, F1, F2 };
+  typedef long Alias;
+
+  @final struct Inner { long x; string s; };
+  @appendable struct AppInner { long y; double z; };
+  @mutable struct MutInner { @id(4) long w; @id(2) string t; };
+
+  union U switch (long) { case 1: long l; case 2: string s; default: double d; };
+  typedef sequence<long> LongSeq;
+  @appendable union AU switch (short) { case 1: Inner i; case 2: LongSeq q; };
+
+  @final struct FinalAll {
+    sequence<Inner> skip1;
+    boolean b; octet o; int8 i8; uint8 u8;
+    U un;
+    short i16; unsigned short u16;
+    map<string, long> m;
+    long i32; unsigned long u32;
+    long arr[3];
+    long long i64; unsigned long long u64;
+    sequence<sequence<long> > ssl;
+    float f; double d; long double ld;
+    char c; wchar wc;
+    string s; wstring ws;
+    Color col; Small sm; Flags fl;
+    Alias al;
+    Inner inn;
+  };
+
+  @appendable struct AppAll {
+    AU au1;
+    long i32;
+    @optional long opt;
+    @optional long none;
+    AppInner ai;
+    sequence<string> ss;
+    string s;
+    @optional Inner oinner;
+    Color col;
+    double d;
+    MutInner mi;
+  };
+
+  @mutable struct MutAll {
+    @id(30) sequence<Inner> skip1;
+    @id(7) long i32;
+    @id(9) @optional string opt;
+    @id(11) @optional long none;
+    @id(3) U un;
+    @id(20) string s;
+    @id(1) AppInner ai;
+    @id(5) Flags fl;
+    @id(6) unsigned long long u64;
+    @id(8) Inner inn;
+  };
+
+  // Everything the view only skips, each kind before a field it reads.
+  bitset Bits { bitfield<3> lo; bitfield<5> hi; };
+  @final struct Empty {};
+  @mutable union MU switch (Color) { case RED: long r; case GREEN: string g; };
+  union CharU switch (char) { case 'a': long a; default: short d; };
+  union BoolU switch (boolean) { case TRUE: long t; case FALSE: string f; };
+  union OctetU switch (octet) { case 1: long a; };
+  union WideU switch (unsigned long long) { case 1: long a; };
+  union ColorU switch (Color) { case BLUE: double bl; };
+  union I8U switch (int8) { case -1: long a; };
+  union U16U switch (unsigned short) { case 7: long a; };
+  union U32U switch (unsigned long) { case 8: long a; };
+  union I64U switch (long long) { case -9: long a; };
+  @bit_bound(64) bitmask Wide64 { W0, @position(63) W63 };
+  @appendable struct AppOpt { @optional long o; long p; @optional string q; };
+  @final struct Skips {
+    Bits bits1; long a1;
+    sequence<Empty> empties; long a2;
+    map<long, long> plain_map; long a3;
+    MU mu1; long a4;
+    CharU cu1; long a5;
+    BoolU bu1; long a6;
+    OctetU ou1; long a7;
+    WideU wu1; long a8;
+    ColorU cl1; long a9;
+    wstring ws1; long a10;
+    Small sm1; long a11;
+    Flags fl1; long a12;
+    sequence<Color> cols; long a13;
+    Inner inners[2]; long a14;
+    sequence<AppInner> apps; long a15;
+    AU au2; long a16;
+    MutInner mi1; long a17;
+    I8U d8; long a18;
+    U16U d16; long a19;
+    U32U d32; long a20;
+    I64U d64; long a21;
+    Wide64 w64; long a22;
+    AppOpt ao; long a23;
+  };
+
+  @appendable struct Base { long b0; string bs; };
+  @appendable struct Derived : Base { sequence<long> q; long d0; };
+
+  // Writer and reader versions: the reader knows more members.
+  @appendable struct AppV1 { long a; string s; };
+  @appendable struct AppV2 { long a; string s; long b; Color c; @optional long o; AppInner ai; };
+  @mutable struct MutV1 { @id(3) string s; @id(9) long extra; @id(1) long a; };
+  @mutable struct MutV2 { @id(1) long a; @id(2) long b; @id(3) string s; @id(4) Color c; @id(5) @optional long o; };
+};

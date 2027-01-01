@@ -613,6 +613,11 @@ evaluation. Use DynamicType to extract selected fields in zzdds without
 copying the whole payload, materializing the sample, calling into Python or
 Java, or requiring users to compile native code for each IDL type.
 
+Design and phasing: [`design/dynamic-data.md`](design/dynamic-data.md). Phase 1, the type
+model built from complete TypeObjects and the view over serialized samples, is in
+`src/xtypes/dynamic_type.zig` and `src/xtypes/dynamic_view.zig`. Readers don't use it
+yet; phase 2 wires it to filters.
+
 - Reuse [`CdrFieldGetter`](../src/dcps/filter.zig) and the existing expression
   evaluator. Resolve names to members against the current type support,
   invalidate cached mappings on replacement and preserve single-pass batch
