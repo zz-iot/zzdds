@@ -481,6 +481,35 @@ fn isOriginAllowed(headers: []const u8, require_origin: bool) bool {
     return std.ascii.eqlIgnoreCase(origin_host, host);
 }
 
+fn hexVal(ch: u8) ?u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => null,
+    };
+}
+
+fn percentDecode(input: []const u8, out: []u8) ?[]const u8 {
+    var i: usize = 0;
+    var n: usize = 0;
+    while (i < input.len) {
+        if (n >= out.len) return null;
+        if (input[i] == '%' and i + 2 < input.len) {
+            const hi = hexVal(input[i + 1]) orelse return null;
+            const lo = hexVal(input[i + 2]) orelse return null;
+            out[n] = (hi << 4) | lo;
+            n += 1;
+            i += 3;
+        } else {
+            out[n] = input[i];
+            n += 1;
+            i += 1;
+        }
+    }
+    return out[0..n];
+}
+
 fn hasValidAuthToken(headers: []const u8, raw_path: []const u8, expected: []const u8) bool {
     if (expected.len == 0) return true;
     if (findHeaderValue(headers, "Authorization")) |auth| {
@@ -490,10 +519,12 @@ fn hasValidAuthToken(headers: []const u8, raw_path: []const u8, expected: []cons
         }
     }
     if (std.mem.indexOfScalar(u8, raw_path, '?')) |q| {
+        var dec_buf: [512]u8 = undefined;
         var params = std.mem.splitScalar(u8, raw_path[q + 1 ..], '&');
         while (params.next()) |kv| {
-            if (std.mem.startsWith(u8, kv, "token=") and std.mem.eql(u8, kv["token=".len..], expected)) {
-                return true;
+            if (std.mem.startsWith(u8, kv, "token=")) {
+                const decoded = percentDecode(kv["token=".len..], &dec_buf) orelse continue;
+                if (std.mem.eql(u8, decoded, expected)) return true;
             }
         }
     }
