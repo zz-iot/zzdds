@@ -405,6 +405,12 @@ test "a writer's older type reads as the reader's, with defaults for what it lac
     }
 }
 
+/// Every position natively; under Valgrind, which makes each read dear, every
+/// thirteenth, so the memcheck lane stays within its time.
+fn damageStride() usize {
+    return if (std.valgrind.runningOnValgrind() != 0) 13 else 1;
+}
+
 /// Every field of `names` that compiles, read in batches from every
 /// truncation of `bytes` and with each of its bytes flipped. Copies are
 /// exact-sized, so reading past the end is caught.
@@ -419,7 +425,8 @@ fn damage(g: *const dt.Graph, bytes: []const u8, names: []const []const u8) !voi
     var slices: [dv.max_paths][]u8 = undefined;
     for (&slices, &scratch) |*s, *b| s.* = b;
     var out: [dv.max_paths]dv.Outcome = undefined;
-    for (0..bytes.len + 1) |len| {
+    var len: usize = 0;
+    while (len <= bytes.len) : (len += damageStride()) {
         const cut = try alloc.dupe(u8, bytes[0..len]);
         defer alloc.free(cut);
         var i: usize = 0;
@@ -430,7 +437,9 @@ fn damage(g: *const dt.Graph, bytes: []const u8, names: []const []const u8) !voi
     }
     const copy = try alloc.dupe(u8, bytes);
     defer alloc.free(copy);
-    for (copy) |*b| {
+    var at: usize = 0;
+    while (at < copy.len) : (at += damageStride()) {
+        const b = &copy[at];
         const orig = b.*;
         b.* ^= 0xFF;
         var i: usize = 0;
@@ -514,7 +523,8 @@ test "a damaged TypeObject fails to build or builds whole, never more" {
             defer alloc.free(copy);
             var d: Damaged = .{ .table = &table, .key = k, .bytes = undefined };
             const src: xtypes.assignability.Source = .{ .ctx = &d, .objectFn = Damaged.object };
-            for (0..bytes.len) |len| {
+            var len: usize = 0;
+            while (len < bytes.len) : (len += damageStride()) {
                 // Copied, so reading past the cut is caught.
                 const cut = try alloc.dupe(u8, bytes[0..len]);
                 defer alloc.free(cut);
@@ -522,7 +532,9 @@ test "a damaged TypeObject fails to build or builds whole, never more" {
                 if (dt.build(alloc, src, root)) |g| g.deinit() else |_| {}
             }
             d.bytes = copy;
-            for (copy) |*b| {
+            var at: usize = 0;
+            while (at < copy.len) : (at += damageStride()) {
+                const b = &copy[at];
                 const orig = b.*;
                 b.* ^= 0xFF;
                 if (dt.build(alloc, src, root)) |g| g.deinit() else |_| {}

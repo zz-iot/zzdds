@@ -1434,8 +1434,8 @@ jobs:
     # LLVM builds take about 10 minutes on hosted runners. Allow enough time
     # for both the ordinary and provider suites under Memcheck, including
     # slower loopback polling paths and cold-cache rebuilds; the combined job
-    # can exceed 40 minutes on a cold cache.
-    timeout-minutes: 60
+    # takes about 40 minutes, and over 60 on a slow runner.
+    timeout-minutes: 75
 
     steps:
       - uses: actions/checkout@v7
