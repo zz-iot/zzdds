@@ -1,6 +1,6 @@
 # DynamicType and DynamicData, phase 1: reading fields from serialized samples
 
-Status: accepted 2026-12-31 (decisions below). Phases 1 and 2 are implemented; phase 3a is implemented, 3b is next. Targets DDS-XTypes 1.3; section numbers below are 1.3's.
+Status: accepted 2026-12-31 (decisions below). Phases 1 to 3 are implemented. Targets DDS-XTypes 1.3; section numbers below are 1.3's.
 
 Phase 1 meets the requirements in the roadmap's
 [serialized DynamicData for filtering](../roadmap.md#serialized-dynamicdata-for-filtering):
@@ -146,7 +146,8 @@ has one, the type's graph. Dynamic access needs three things:
 - the type has complete metadata.
 
 A type support states a preference (`TypeSupport.field_access: generated | dynamic |
-auto`). `auto` takes the default from section 5. The getter composes the two paths:
+auto`). `auto` is the registering binding's choice (`TypeSupport.auto_field_access`,
+section 5). The getter composes the two paths:
 
 - With dynamic preferred, the view answers first. A name it doesn't compile, or a field it
   reads as `defaulted` or `unavailable`, goes to the generated getter, if there is one.
@@ -214,9 +215,11 @@ over the types in `test/xtypes/dynamic_view_types.idl`.
 - `[xtypes] dynamic_data_filtering` turns dynamic access on or off per participant. Unset,
   it follows `-Ddynamic-types`; `true` in a library without it fails participant creation.
   It is resolved once, like every config setting.
-- Until phase 3, `auto` prefers the generated getter. The view answers only what that
-  getter can't: nested paths, or a type support with no `get_field`. Phase 3's benchmarks
-  then choose `auto` for each binding.
+- `auto` is each binding's choice, from phase 3's benchmarks (section 6): the view for
+  types registered from Python, Java and Rust, whose registrations set it
+  (`zzdds_set_type_field_access_auto`); the generated getter otherwise. With the generated
+  getter first, the view answers only what that getter can't: nested paths, or a type
+  support with no `get_field`.
 
 ### 6. Benchmarks (phase 3)
 
@@ -232,8 +235,7 @@ Each run also checks two things:
 - field extraction calls no binding callback (counters on the generated getter's
   context).
 
-The results set `auto` for each binding. Python and Java, which copy the sample today,
-are where the view should gain most.
+The results set `auto` for each binding.
 
 `zig build bench-filter` runs them, one program per binding built, one at a time
 (`bench/filter/`). Each registers the two types of `bench_filter.idl` twice, once with
@@ -259,11 +261,21 @@ view):
 | Zig | 415 / 585 | 224 / 437 | 344 / 463 | 341 / 511 | generated |
 | C | 558 / 625 | 379 / 537 | 517 / 645 | 387 / 561 | generated |
 | C++ | 428 / 597 | 349 / 524 | 540 / 627 | 434 / 511 | generated |
+| Python | 28,623 / 1,281 | 29,294 / 1,111 | 28,829 / 1,007 | 29,940 / 1,011 | view |
+| Java | 3,994 / 717 | 3,893 / 680 | 4,801 / 678 | 5,297 / 722 | view |
+| Rust | 718 / 538 | 596 / 369 | 869 / 630 | 1,014 / 549 | view |
 
 Where the generated getter is native, it reads two members faster than the view walks
 to them; a profile spreads the view's extra time over name lookups (`Path.compile` on
 every match), the walk and the cursor, with no single cause. Skipping 4 KiB costs either
 path little: the generated getters deserialize only the members asked for.
+
+Python's and Java's generated getters run in their runtimes, with the interpreter's lock
+or a JNI call each time and a copy of the sample, and the view is 5 to 30 times faster.
+Rust's, though compiled, go through a trampoline that decodes a sample value and
+converts each result; the view is about a third faster. Each program also checks that
+its binding's `auto` is what the table says: Python, Java and Rust count their getters'
+calls at `auto`.
 
 ## Phasing
 
@@ -281,7 +293,7 @@ path little: the generated getters deserialize only the members asked for.
    - 3a: `zzdds_set_type_field_access` and `zzdds_cdr_filter_*` in the C ABI, and the
      Zig, C and C++ benchmarks.
    - 3b: the Python, Java and Rust benchmarks, those bindings' access to both calls,
-     and each binding's `auto`.
+     and each binding's `auto` (`zzdds_set_type_field_access_auto`).
 
 Later phases of plan item C:
 

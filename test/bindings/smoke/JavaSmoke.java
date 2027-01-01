@@ -771,6 +771,10 @@ public class JavaSmoke {
         check(BindingSmokeStatusTypeSupport.register(dpWriter, null) == 0, "TypeSupport.register (writer side)");
         check(io.zzdds.runtime.ZzddsRuntime.registerTypeSupport(dpReader, "BindingSmokeStatus", StatusSupport.class) == 0,
               "register instrumented reader support");
+        // The batch checks test the generated getter's contract; Java's auto
+        // reads through the type's TypeObjects instead.
+        check(io.zzdds.runtime.ZzddsRuntime.setTypeFieldAccess(dpReader, "BindingSmokeStatus",
+                io.zzdds.runtime.ZzddsRuntime.FIELD_ACCESS_GENERATED) == 0, "the generated getter first");
         // Registrations are immutable, and every one validates its samples.
         check(io.zzdds.runtime.ZzddsRuntime.registerTypeSupport(dpReader, "BindingSmokeStatus", StatusSupport.class) != 0,
               "a second registration of the type is refused");

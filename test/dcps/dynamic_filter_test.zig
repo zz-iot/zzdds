@@ -366,3 +366,29 @@ test "a CdrFilter reads through the getter a reader would get, and field_access 
         try testing.expectEqual(access == .dynamic, f.matches(payload));
     }
 }
+
+test "auto reads through the view where the registering binding says so, fixed once a topic exists" {
+    const payload = try encode(.xcdr2, sample(3, 5));
+    defer alloc.free(payload);
+    inline for (.{ .generated, .dynamic }) |auto_as| {
+        var fx = try Fixture.init(.{}, .custom, custom(always99, .auto));
+        defer fx.deinit();
+        const name = "DynamicFilterAutoType";
+        try testing.expect(zzdds.registerTypeSupport(fx.dp, name, custom(always99, .auto)));
+        try zzdds.registerTypeMetadata(fx.dp, name, DV.AppAll._xtypes.type_information, DV.AppAll._xtypes.type_objects);
+        const impl: *DomainParticipantImpl = @ptrCast(@alignCast(fx.dp.ptr));
+        try impl.setAutoFieldAccess(name, auto_as);
+        try testing.expectError(error.TypeNotRegistered, impl.setAutoFieldAccess("Unregistered", auto_as));
+
+        const topic = fx.dp.create_topic("DynamicFilterAutoTopic", name, .{}, null, 0);
+        const other: zzdds.dcps.FieldAccess = if (auto_as == .dynamic) .generated else .dynamic;
+        try impl.setAutoFieldAccess(name, auto_as);
+        try testing.expectError(error.TypeInUse, impl.setAutoFieldAccess(name, other));
+
+        const cft = fx.dp.create_contentfilteredtopic("AutoCdrTop", topic, "i32 = 3 AND ai.y = 5", &DDS.StringSeq{});
+        var f = try impl.cdrFilter(@ptrCast(@alignCast(cft.ptr)));
+        defer f.deinit();
+        // The generated getter first answers 99; the view first reads 3 and 5.
+        try testing.expectEqual(auto_as == .dynamic, f.matches(payload));
+    }
+}

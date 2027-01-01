@@ -64,6 +64,31 @@ public final class ZzddsRuntime {
      * them (`zzdds_register_type_metadata`). Returns a DDS ReturnCode_t. */
     public static native int registerTypeMetadata(Object participant, String typeName, byte[] typeInformation, byte[] typeObjects);
 
+    /** Which of a type's getters answers a filter first: the generated one,
+     * or the type's registered TypeObjects. AUTO is the binding's choice:
+     * for types registered from Java, the TypeObjects. */
+    public static final int FIELD_ACCESS_AUTO = 0;
+    public static final int FIELD_ACCESS_GENERATED = 1;
+    public static final int FIELD_ACCESS_DYNAMIC = 2;
+
+    /** Sets the registered type's field access, one of {@code FIELD_ACCESS_*},
+     * for readers created afterwards (`zzdds_set_type_field_access`): a DDS
+     * ReturnCode_t, PRECONDITION_NOT_MET once a topic of the type exists. */
+    public static native int setTypeFieldAccess(Object participant, String typeName, int access);
+
+    /** A ContentFilteredTopic's filter over serialized samples, through the
+     * field getter a reader of it created now would get (`zzdds_cdr_filter`):
+     * a handle, or 0. It counts as a reader of {@code cft} until
+     * {@link #cdrFilterDelete}, which comes before the participant's deletion. */
+    public static native long cdrFilterCreate(Object cft);
+
+    /** Whether the filter's reader would deliver the sample in the direct
+     * buffer {@code payload}'s first {@code length} bytes, with its
+     * encapsulation header, read where it is. */
+    public static native boolean cdrFilterMatch(long filter, java.nio.ByteBuffer payload, int length);
+
+    public static native void cdrFilterDelete(long filter);
+
     /** The raw path to `register_instance`: the handle of `keyHash`'s
      * instance on `writer`, registering it if it is not, or 0 (HANDLE_NIL).
      * `keyCdr`, the instance's key-only CDR with its encapsulation header, is

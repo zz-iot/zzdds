@@ -1034,6 +1034,9 @@ pub const TypeSupport = struct {
     /// (`-Ddynamic-types`, `xtypes.dynamic_data_filtering`). The other
     /// answers what the first can't, such as a nested member.
     field_access: dynamic_field.FieldAccess = .auto,
+    /// What `auto` means for the type: set by the binding that registers it
+    /// (`setAutoFieldAccess`), the generated getter by default.
+    auto_field_access: dynamic_field.FieldAccess = .generated,
     fn fieldGetter(self: TypeSupport) ?filter_mod.CdrFieldGetter {
         const func = self.get_field orelse return null;
         const pin = if (self.sample_processor) |p| (if (p.ctx == self.ctx) p else null) else null;
@@ -2716,12 +2719,24 @@ pub const DomainParticipantImpl = struct {
     /// Sets `type_name`'s `TypeSupport.field_access`, for readers created from
     /// now on. Like a registration, only while no topic of the type exists.
     pub fn setFieldAccess(self: *Self, type_name: []const u8, access: dynamic_field.FieldAccess) error{ TypeNotRegistered, TypeInUse }!void {
+        return self.setTypeAccess(type_name, "field_access", access);
+    }
+
+    /// Sets what `auto` means for `type_name` (`TypeSupport.auto_field_access`;
+    /// `auto` itself means the generated getter), for readers created from now
+    /// on. A binding calls it as it registers a type. Only while no topic of
+    /// the type exists.
+    pub fn setAutoFieldAccess(self: *Self, type_name: []const u8, access: dynamic_field.FieldAccess) error{ TypeNotRegistered, TypeInUse }!void {
+        return self.setTypeAccess(type_name, "auto_field_access", access.resolve(.generated));
+    }
+
+    fn setTypeAccess(self: *Self, type_name: []const u8, comptime field: []const u8, access: dynamic_field.FieldAccess) error{ TypeNotRegistered, TypeInUse }!void {
         self.mu.lock();
         defer self.mu.unlock();
         const ts = self.type_support_registry.getPtr(type_name) orelse return error.TypeNotRegistered;
-        if (ts.field_access == access) return;
+        if (@field(ts, field) == access) return;
         for (self.topics.items) |topic| if (std.mem.eql(u8, topic.type_name, type_name)) return error.TypeInUse;
-        ts.field_access = access;
+        @field(ts, field) = access;
     }
 
     /// `cft`'s filter over serialized samples, through the field getter a
@@ -2869,7 +2884,7 @@ pub const DomainParticipantImpl = struct {
         if (comptime !build_opts.dynamic_types) return generated;
         if (!self.dynamic_data) return generated;
         const graph = self.dynamicGraphLocked(type_name) orelse return generated;
-        const access: dynamic_field.FieldAccess = if (registered) |ts| ts.field_access.resolve() else .dynamic;
+        const access: dynamic_field.FieldAccess = if (registered) |ts| ts.field_access.resolve(ts.auto_field_access) else .dynamic;
         const composed = dynamic_field.Composed.create(self.alloc, graph, generated, access) catch return generated;
         return composed.getter();
     }

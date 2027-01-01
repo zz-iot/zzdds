@@ -416,6 +416,10 @@ def main() -> int:
     with patch.object(support, "get_fields_from_cdr", wraps=support.get_fields_from_cdr) as batch, \
             patch.object(support, "get_field_from_cdr", wraps=support.get_field_from_cdr) as scalar:
         check(support.register(dp_r, "PySmokeCheckedOnly") == DDS.RETCODE_OK, "reader registration")
+    # These check the generated getter's contract; Python's auto reads through
+    # the type's TypeObjects instead.
+    check(runtime.set_type_field_access(dp_r, "PySmokeCheckedOnly", runtime.FIELD_ACCESS_GENERATED) == DDS.RETCODE_OK,
+          "the generated getter first")
     rl_topic_w = dp_w.create_topic("PySmokeReaderLoan", "PySmokeCheckedOnly", None, None, 0)
     rl_topic_r = dp_r.create_topic("PySmokeReaderLoan", "PySmokeCheckedOnly", None, None, 0)
     assert rl_topic_w is not None and rl_topic_r is not None

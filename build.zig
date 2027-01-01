@@ -2095,6 +2095,48 @@ pub fn build(b: *std.Build) void {
                     run_java_builtin.step.dependOn(zzdds_lib_install_step.?);
                     binding_smoke_step.dependOn(&run_java_builtin.step);
                 };
+
+                // The filter benchmark, from zzdds.jar as users get it.
+                if (dynamic_types) if (zzdds_jar_built) |zzdds_jar| {
+                    const gen_bench_java = b.addRunArtifact(zidl_exe);
+                    gen_bench_java.addArgs(&.{ "-b", "java", "--plugin", "zzdds", "--plugin-path" });
+                    gen_bench_java.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+                    gen_bench_java.addArgs(&.{ "--java-import-package", "DDS=io.zzdds.dcps", "-o" });
+                    const gen_bench_java_dir = gen_bench_java.addOutputDirectoryArg("zzdds-bench-filter-java");
+                    gen_bench_java.addFileArg(bench_idl);
+                    // The launcher joins the runtime jar onto -cp.
+                    const compile_bench = b.addRunArtifact(launcher);
+                    compile_bench.addDirectoryArg2(library_dir, .{ .make_absolute = true });
+                    compile_bench.addArgs(&.{ javac, "-d", "build-tmp/java-bench-filter", "-cp" });
+                    compile_bench.addFileArg(zzdds_jar);
+                    if (java_cdr) |runtime_jar| {
+                        compile_bench.addArg("--zidl-cdr-runtime");
+                        compile_bench.addFileArg(runtime_jar.jar);
+                    }
+                    compile_bench.addFileArg(b.path("bench/filter/JavaBench.java"));
+                    for (&[_][]const u8{ "Bench_filter.java", "BenchFilter_SmallTypeSupport.java", "BenchFilter_LargeTypeSupport.java" }) |f| {
+                        compile_bench.addFileArg(gen_bench_java_dir.path(b, f));
+                    }
+                    const run = b.addRunArtifact(launcher);
+                    run.addDirectoryArg2(library_dir, .{ .make_absolute = true });
+                    run.addArgs(&.{ maybe_java_for_jni.?, "--enable-native-access=ALL-UNNAMED", "-Xss8m", "-cp", "build-tmp/java-bench-filter", "--zidl-cdr-runtime" });
+                    run.addFileArg(zzdds_jar);
+                    if (java_cdr) |runtime_jar| {
+                        run.addArg("--zidl-cdr-runtime");
+                        run.addFileArg(runtime_jar.jar);
+                    }
+                    run.addDirectoryArg2(library_dir, .{ .prefix = "-Djava.library.path=", .make_absolute = true });
+                    run.addArg("JavaBench");
+                    if (bench_quick) run.addArg("--quick");
+                    run.setEnvironmentVariable("ZZDDS_TEST_DOMAIN_BASE", b.fmt("{d}", .{dcps_test_domain}));
+                    dcps_test_domain += 1;
+                    run.step.dependOn(&compile_bench.step);
+                    run.step.dependOn(&install_zzdds_jni_lib.step);
+                    run.step.dependOn(zzdds_lib_install_step.?);
+                    if (bench_last) |prev| run.step.dependOn(prev);
+                    bench_last = &run.step;
+                    bench_filter_step.dependOn(&run.step);
+                };
             } else {
                 std.log.warn("javac not found — skipping Java binding smoke test", .{});
             }
@@ -2314,6 +2356,34 @@ pub fn build(b: *std.Build) void {
 
                 const py_smoke_step = b.step("test-python-smoke", "Run end-to-end Python binding smoke test");
                 py_smoke_step.dependOn(&run_py_smoke.step);
+
+                if (dynamic_types) {
+                    const gen_bench_py = b.addRunArtifact(zidl_exe);
+                    gen_bench_py.addArgs(&.{ "-b", "python", "--plugin", "zzdds", "--plugin-path" });
+                    gen_bench_py.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+                    gen_bench_py.addArg("-o");
+                    const gen_bench_py_dir = gen_bench_py.addOutputDirectoryArg("zzdds-bench-filter-python");
+                    gen_bench_py.addFileArg(bench_idl);
+                    const run = b.addRunArtifact(py_launcher);
+                    run.addDirectoryArg2(py_lib_dir, .{ .make_absolute = true });
+                    run.addArgs(&.{
+                        maybe_python.?,
+                        "-B",
+                        "-c",
+                        "import sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); exec(open(sys.argv[3], encoding='utf-8').read(), {'__name__': '__main__'})",
+                    });
+                    run.addDirectoryArg2(py_install_dir, .{ .make_absolute = true });
+                    run.addDirectoryArg(gen_bench_py_dir);
+                    run.addFileArg(b.path("bench/filter/python_bench.py"));
+                    if (bench_quick) run.addArg("--quick");
+                    run.setEnvironmentVariable("ZZDDS_TEST_DOMAIN_BASE", b.fmt("{d}", .{dcps_test_domain}));
+                    dcps_test_domain += 1;
+                    run.step.dependOn(zzdds_lib_install_step.?);
+                    for ([_]*std.Build.Step{ &install_dcps_py.step, &install_ext_py.step, &install_init_py.step, &install_rt_py.step, &install_zidl_cdr_py.step, &install_zzdds_py_ext.step }) |dep| run.step.dependOn(dep);
+                    if (bench_last) |prev| run.step.dependOn(prev);
+                    bench_last = &run.step;
+                    bench_filter_step.dependOn(&run.step);
+                }
             }
         } else {
             std.log.warn("Python.h not found — skipping _zzdds_py abi3 C extension", .{});
@@ -2553,6 +2623,46 @@ pub fn build(b: *std.Build) void {
             run_rs_smoke.step.dependOn(&install_zidl_cdr_rs_toml.step);
             run_rs_smoke.step.dependOn(&install_zidl_cdr_rs_src.step);
             binding_smoke_step.dependOn(&run_rs_smoke.step);
+
+            if (dynamic_types) {
+                const gen_bench_rs = b.addRunArtifact(zidl_exe);
+                gen_bench_rs.addArgs(&.{ "-b", "rust", "--plugin", "zzdds", "--plugin-path" });
+                gen_bench_rs.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+                gen_bench_rs.addArg("-o");
+                const gen_bench_rs_dir = gen_bench_rs.addOutputDirectoryArg("zzdds-bench-filter-rust");
+                gen_bench_rs.addFileArg(bench_idl);
+                const stage = b.addWriteFiles();
+                const staged_main = stage.addCopyFile(b.path("bench/filter/rust_bench.rs"), "rust_bench.rs");
+                _ = stage.addCopyFile(gen_bench_rs_dir.path(b, "bench_filter.rs"), "bench_filter.rs");
+                _ = stage.addCopyFile(gen_bench_rs_dir.path(b, "bench_filter_zzdds.rs"), "bench_filter_zzdds.rs");
+                const build_bench = b.addSystemCommand(&.{ rustc_path, "--edition", "2021" });
+                if (optimize != .debug) build_bench.addArgs(&.{ "-C", "opt-level=3" });
+                build_bench.addFileArg(staged_main);
+                build_bench.addPrefixedFileArg("--extern=zidl_cdr=", zidl_cdr_rlib);
+                build_bench.addPrefixedFileArg("--extern=zzdds=", zzdds_rlib);
+                build_bench.addArg("-L");
+                build_bench.addPrefixedDirectoryArg("native=", rs_link_dir);
+                build_bench.addArgs(&.{ "-l", "zzdds" });
+                if (target.result.os.tag == .windows) {
+                    build_bench.addArgs(&.{ "-C", "link-arg=/STACK:8388608" });
+                } else {
+                    build_bench.addArg("-C");
+                    build_bench.addPrefixedDirectoryArg("link-arg=-Wl,-rpath,", rs_lib_dir);
+                }
+                build_bench.addArg("-o");
+                const bench_bin = build_bench.addOutputFileArg(if (target.result.os.tag == .windows) "zzdds-rust-bench-filter.exe" else "zzdds-rust-bench-filter");
+                build_bench.step.dependOn(zzdds_lib_install_step.?);
+                const run = b.addRunArtifact(rs_launcher);
+                run.addDirectoryArg2(rs_lib_dir, .{ .make_absolute = true });
+                run.addFileArg(bench_bin);
+                if (bench_quick) run.addArg("--quick");
+                run.setEnvironmentVariable("ZZDDS_TEST_DOMAIN_BASE", b.fmt("{d}", .{dcps_test_domain}));
+                dcps_test_domain += 1;
+                run.step.dependOn(zzdds_lib_install_step.?);
+                if (bench_last) |prev| run.step.dependOn(prev);
+                bench_last = &run.step;
+                bench_filter_step.dependOn(&run.step);
+            }
 
             if (builtin_types) {
                 const build_rust_builtin = b.addSystemCommand(&.{ rustc_path, "--edition", "2021" });

@@ -122,6 +122,51 @@ def cft_match_sample(cft: _dcps.DDS.ContentFilteredTopic, accessor: Callable[[st
     return bool(_cmod._rt_cft_match_sample(cft, accessor))
 
 
+# Which of a type's getters answers a filter first: the generated one, or
+# the type's registered TypeObjects. AUTO is the binding's choice: for types
+# registered from Python, the TypeObjects.
+FIELD_ACCESS_AUTO = 0
+FIELD_ACCESS_GENERATED = 1
+FIELD_ACCESS_DYNAMIC = 2
+
+
+def set_type_field_access(participant: _dcps.DDS.DomainParticipant, type_name: str, access: int) -> int:
+    """Sets the registered type's field access, one of FIELD_ACCESS_*, for
+    readers created afterwards: RETCODE_OK, or PRECONDITION_NOT_MET once a
+    topic of the type exists."""
+    return int(_cmod._rt_set_type_field_access(participant, type_name, access))
+
+
+class CdrFilter:
+    """A ContentFilteredTopic's filter over serialized samples, through the
+    field getter a reader of it created now would get. It counts as a reader
+    of the ContentFilteredTopic until `close`, which comes before the
+    participant's deletion."""
+
+    def __init__(self, cft: _dcps.DDS.ContentFilteredTopic) -> None:
+        self._f = _cmod._rt_cdr_filter_create(cft)
+        if self._f is None:
+            raise ValueError("not a live ContentFilteredTopic")
+
+    def match(self, payload: bytes | bytearray | memoryview) -> bool:
+        """Whether the reader would deliver the sample `payload`, with its
+        encapsulation header."""
+        if self._f is None:
+            raise ValueError("CdrFilter is closed")
+        return bool(_cmod._rt_cdr_filter_match(self._f, payload))
+
+    def close(self) -> None:
+        if self._f is not None:
+            _cmod._rt_cdr_filter_delete(self._f)
+            self._f = None
+
+    def __enter__(self) -> "CdrFilter":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
 def configure_from_file(path: str) -> int:
     return int(_cmod._rt_configure_from_file(path))
 
@@ -206,6 +251,10 @@ def _install_waitset_leased_overrides() -> None:
 _install_waitset_leased_overrides()
 
 __all__ = [
+    "FIELD_ACCESS_AUTO",
+    "FIELD_ACCESS_DYNAMIC",
+    "FIELD_ACCESS_GENERATED",
+    "CdrFilter",
     "ReaderLoan",
     "WriterLoan",
     "as_zzdds_content_filtered_topic",
@@ -225,6 +274,7 @@ __all__ = [
     "lookup_instance_writer_raw",
     "register_instance_raw",
     "register_type_support",
+    "set_type_field_access",
     "take_raw_loan",
     "write_raw",
     "write_via_loan",

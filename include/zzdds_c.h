@@ -321,7 +321,8 @@ DDS_ReturnCode_t zzdds_set_key_projection(DDS_DomainParticipant participant, con
 /* Which of a type's field getters answers a filter first, when zzdds can read
  * fields through the type's registered TypeObjects: the generated get_field
  * function, or the TypeObjects. The other answers what the first can't, such
- * as a nested member. AUTO is zzdds's choice, today the generated one. */
+ * as a nested member. AUTO is the registering binding's choice: GENERATED
+ * unless the binding says otherwise (zzdds_set_type_field_access_auto). */
 #define ZZDDS_FIELD_ACCESS_AUTO 0
 #define ZZDDS_FIELD_ACCESS_GENERATED 1
 #define ZZDDS_FIELD_ACCESS_DYNAMIC 2
@@ -331,6 +332,11 @@ DDS_ReturnCode_t zzdds_set_key_projection(DDS_DomainParticipant participant, con
  * has; PRECONDITION_NOT_MET once a topic of the type exists; BAD_PARAMETER for
  * a NULL argument, an unregistered type or an unknown access. */
 DDS_ReturnCode_t zzdds_set_type_field_access(DDS_DomainParticipant participant, const char *type_name, int access);
+/* Sets what AUTO means for the registered type type_name: GENERATED, the
+ * default, or DYNAMIC; AUTO itself means GENERATED. A binding whose generated
+ * getters run in a managed runtime sets DYNAMIC as it registers a type.
+ * Results as zzdds_set_type_field_access's. */
+DDS_ReturnCode_t zzdds_set_type_field_access_auto(DDS_DomainParticipant participant, const char *type_name, int access);
 
 /* A ContentFilteredTopic's filter over serialized samples, through the field
  * getter a reader of it created now would get. It counts as a reader of cft

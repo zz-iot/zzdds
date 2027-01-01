@@ -113,6 +113,16 @@ that entry's scratch buffer and set the value's pointer to the start of
 the buffer. Return false to discard all batch results and retry individual
 fields. Checked registration still validates the complete sample separately.
 
+When a type's XTypes metadata is registered, as generated registrations do, a filter
+can read its fields through the type's TypeObjects instead, without a callback. For
+types registered from Python, Java and Rust that is the default, being faster than
+their generated getters; Zig, C and C++ keep the generated getter first. Set either
+per type before its first topic: `set_type_field_access` in the Python runtime,
+`ZzddsRuntime.setTypeFieldAccess` in Java, `runtime::set_type_field_access` in Rust, and
+`zzdds_set_type_field_access` in C. `CdrFilter` (`cdrFilterCreate` in Java,
+`zzdds_cdr_filter_create` in C) evaluates a ContentFilteredTopic's filter over a
+serialized sample as its reader would ([design](design/dynamic-data.md), section 6).
+
 The runtime reserves at most eight result slots per evaluation, with 2 KiB
 of string storage in total. Expressions with more distinct fields, a single
 field reference, or no batch callback keep the single-field path. A batch

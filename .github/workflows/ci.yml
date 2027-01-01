@@ -455,6 +455,12 @@ jobs:
         shell: bash
         run: zig build test-bindings -Dc-binding=true -Dcpp-binding=true -Djava-binding=true -Dpython-binding=true -Drust-binding=true 2>&1 | tee "$RUNNER_TEMP/binding-smoke.log"
 
+      # Java's filter benchmark checks; the Linux x86_64 job, without a JDK,
+      # runs the others. Timings never gate CI.
+      - name: Java filter benchmark checks
+        shell: bash
+        run: zig build bench-filter -Djava-binding=true -Dbench-quick=true
+
       # build.zig downgrades a missing JDK/JNI headers, javac, Python.h, or rustc to a
       # std.log.warn + skip, not a build failure (see build.zig's
       # "not found ... skipping" warnings) -- without this check, a broken

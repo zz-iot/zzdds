@@ -493,6 +493,9 @@ static PyObject *rt_register_type_support(PyObject *mod, PyObject *args) {
     }
     py_ts_ctx_release(ctx); /* release local guard ref; participant owns remaining ref */
     maybe_install_key_projection(dp, type_name, type_cls);
+    /* Python's generated getters are slower than reading the type's
+     * TypeObjects in every filter benchmark, so auto reads through them. */
+    (void)zzdds_set_type_field_access_auto(dp, type_name, ZZDDS_FIELD_ACCESS_DYNAMIC);
     return PyLong_FromLong(rc);
 }
 
@@ -1323,6 +1326,62 @@ static PyObject *rt_cft_match_sample(PyObject *mod, PyObject *args) {
     return PyBool_FromLong(matched ? 1 : 0);
 }
 
+/* Which of a registered type's getters answers a filter first
+ * (zzdds_set_type_field_access). */
+static PyObject *rt_set_type_field_access(PyObject *mod, PyObject *args) {
+    (void)mod;
+    PyObject *py_dp = NULL;
+    const char *type_name = NULL;
+    int access = 0;
+    if (!PyArg_ParseTuple(args, "Osi", &py_dp, &type_name, &access)) return NULL;
+    int retired = 0;
+    DDS_DomainParticipant dp = (DDS_DomainParticipant)require_handle(py_dp, "participant", &retired);
+    if (retired) return PyLong_FromLong(DDS_RETCODE_ALREADY_DELETED);
+    if (!dp) return NULL;
+    return PyLong_FromLong(zzdds_set_type_field_access(dp, type_name, access));
+}
+
+/* A ContentFilteredTopic's filter over serialized samples (zzdds_cdr_filter):
+ * a capsule, or None. The caller deletes it, before the participant. */
+static const char *const CDR_FILTER_CAPSULE = "zzdds.cdr_filter";
+
+static PyObject *rt_cdr_filter_create(PyObject *mod, PyObject *args) {
+    (void)mod;
+    PyObject *py_cft = NULL;
+    if (!PyArg_ParseTuple(args, "O", &py_cft)) return NULL;
+    DDS_ContentFilteredTopic cft = (DDS_ContentFilteredTopic)zidl_py_rt_handle_ptr(py_cft, NULL);
+    zzdds_cdr_filter *f = cft ? zzdds_cdr_filter_create(cft) : NULL;
+    if (!f) Py_RETURN_NONE;
+    return PyCapsule_New(f, CDR_FILTER_CAPSULE, NULL);
+}
+
+/* Whether the filter's reader would deliver the serialized sample. Without
+ * the GIL, as at a reader: a generated getter takes it for each call. */
+static PyObject *rt_cdr_filter_match(PyObject *mod, PyObject *args) {
+    (void)mod;
+    PyObject *cap = NULL;
+    Py_buffer payload;
+    if (!PyArg_ParseTuple(args, "Oy*", &cap, &payload)) return NULL;
+    zzdds_cdr_filter *f = (zzdds_cdr_filter *)PyCapsule_GetPointer(cap, CDR_FILTER_CAPSULE);
+    if (!f) { PyBuffer_Release(&payload); return NULL; }
+    bool matched;
+    Py_BEGIN_ALLOW_THREADS
+    matched = zzdds_cdr_filter_match(f, (const uint8_t *)payload.buf, (size_t)payload.len);
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&payload);
+    return PyBool_FromLong(matched ? 1 : 0);
+}
+
+static PyObject *rt_cdr_filter_delete(PyObject *mod, PyObject *args) {
+    (void)mod;
+    PyObject *cap = NULL;
+    if (!PyArg_ParseTuple(args, "O", &cap)) return NULL;
+    zzdds_cdr_filter *f = (zzdds_cdr_filter *)PyCapsule_GetPointer(cap, CDR_FILTER_CAPSULE);
+    if (!f) return NULL;
+    zzdds_cdr_filter_delete(f);
+    Py_RETURN_NONE;
+}
+
 /* ── WaitSet leased condition attachment ─────────────────────────────────── */
 
 static void py_waitset_release_cond(void *release_ctx) {
@@ -1517,6 +1576,10 @@ static PyMethodDef g_rt_methods[] = {
     {"_rt_get_key_value_reader", rt_get_key_value_reader, METH_VARARGS, NULL},
     {"_rt_lookup_instance_reader_raw", rt_lookup_instance_reader_raw, METH_VARARGS, NULL},
     {"_rt_cft_match_sample", rt_cft_match_sample, METH_VARARGS, NULL},
+    {"_rt_set_type_field_access", rt_set_type_field_access, METH_VARARGS, NULL},
+    {"_rt_cdr_filter_create", rt_cdr_filter_create, METH_VARARGS, NULL},
+    {"_rt_cdr_filter_match", rt_cdr_filter_match, METH_VARARGS, NULL},
+    {"_rt_cdr_filter_delete", rt_cdr_filter_delete, METH_VARARGS, NULL},
     {"_rt_waitset_attach_condition", rt_waitset_attach_condition, METH_VARARGS, NULL},
     {"_rt_waitset_wait", rt_waitset_wait, METH_VARARGS, NULL},
     {"_rt_waitset_get_conditions", rt_waitset_get_conditions, METH_VARARGS, NULL},
