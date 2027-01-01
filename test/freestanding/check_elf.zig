@@ -52,8 +52,12 @@ fn verifyElf(io: std.Io, alloc: std.mem.Allocator, path: []const u8) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024 * 1024));
     defer alloc.free(bytes);
 
+    if (bytes.len >= 8 and std.mem.eql(u8, bytes[0..4], "\x00asm")) {
+        return verifyWasm(path, bytes);
+    }
+
     if (bytes.len < @sizeOf(std.elf.Elf32_Ehdr) or !std.mem.eql(u8, bytes[0..4], std.elf.MAGIC)) {
-        std.log.err("{s}: not a valid ELF file", .{path});
+        std.log.err("{s}: not a valid ELF or WASM file", .{path});
         return error.InvalidElf;
     }
     if (bytes[std.elf.EI_CLASS] != std.elf.ELFCLASS32) {
@@ -110,6 +114,95 @@ fn verifyElf(io: std.Io, alloc: std.mem.Allocator, path: []const u8) !void {
     }
     if (violations > 0) {
         std.log.err("{s}: {d} freestanding ELF symbol violation(s)", .{ path, violations });
+        return error.FreestandingSymbolViolation;
+    }
+}
+
+fn readUleb128(bytes: []const u8, pos: *usize) !u32 {
+    var result: u32 = 0;
+    var shift: u5 = 0;
+    while (pos.* < bytes.len) {
+        const b = bytes[pos.*];
+        pos.* += 1;
+        result |= @as(u32, b & 0x7F) << shift;
+        if ((b & 0x80) == 0) return result;
+        if (shift >= 28) return error.InvalidWasm;
+        shift += 7;
+    }
+    return error.InvalidWasm;
+}
+
+fn verifyWasm(path: []const u8, bytes: []const u8) !void {
+    if (!std.mem.eql(u8, bytes[4..8], "\x01\x00\x00\x00")) {
+        std.log.err("{s}: unsupported WASM version", .{path});
+        return error.InvalidWasm;
+    }
+    var pos: usize = 8;
+    var violations: usize = 0;
+    var found_start = false;
+    var found_name_section = false;
+
+    while (pos < bytes.len) {
+        const sec_id = bytes[pos];
+        pos += 1;
+        const sec_len = try readUleb128(bytes, &pos);
+        if (pos + sec_len > bytes.len) return error.InvalidWasm;
+        const sec = bytes[pos .. pos + sec_len];
+        pos += sec_len;
+
+        if (sec_id == 2) {
+            // Import section: freestanding smoke binary must have zero unresolved imports.
+            var sp: usize = 0;
+            const count = try readUleb128(sec, &sp);
+            if (count > 0) {
+                std.log.err("{s}: freestanding WASM has {d} unresolved import(s)", .{ path, count });
+                violations += count;
+            }
+        } else if (sec_id == 7) {
+            // Export section: verify `_start` is present and no forbidden names are exported.
+            var sp: usize = 0;
+            const count = try readUleb128(sec, &sp);
+            for (0..count) |_| {
+                const name_len = try readUleb128(sec, &sp);
+                if (sp + name_len + 1 > sec.len) return error.InvalidWasm;
+                const name = sec[sp .. sp + name_len];
+                sp += name_len + 1; // name + kind
+                _ = try readUleb128(sec, &sp); // index
+                if (std.mem.eql(u8, name, "_start")) found_start = true;
+                for (forbidden_substrings) |needle| {
+                    if (std.mem.indexOf(u8, name, needle) != null) {
+                        std.log.err("{s}: forbidden WASM export '{s}' (matched '{s}')", .{ path, name, needle });
+                        violations += 1;
+                    }
+                }
+            }
+        } else if (sec_id == 0) {
+            // Custom section: scan `name` section bytes for forbidden symbol names.
+            var sp: usize = 0;
+            const cname_len = try readUleb128(sec, &sp);
+            if (sp + cname_len <= sec.len and std.mem.eql(u8, sec[sp .. sp + cname_len], "name")) {
+                found_name_section = true;
+                const payload = sec[sp + cname_len ..];
+                for (forbidden_substrings) |needle| {
+                    if (std.mem.indexOf(u8, payload, needle) != null) {
+                        std.log.err("{s}: forbidden symbol matched '{s}' in WASM name section", .{ path, needle });
+                        violations += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!found_name_section) {
+        std.log.err("{s}: no WASM 'name' custom section found (ensure strip=false)", .{path});
+        return error.MissingSymtab;
+    }
+    if (!found_start) {
+        std.log.err("{s}: WASM binary does not export '_start'", .{path});
+        violations += 1;
+    }
+    if (violations > 0) {
+        std.log.err("{s}: {d} freestanding WASM violation(s)", .{ path, violations });
         return error.FreestandingSymbolViolation;
     }
 }

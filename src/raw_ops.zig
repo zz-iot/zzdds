@@ -259,6 +259,7 @@ pub fn createGuardCondition(alloc: std.mem.Allocator) !DDS.GuardCondition {
 /// DATA_REPRESENTATION, else its Topic's, else XCDR (DDS-XTypes 1.3
 /// §7.6.3.1.1).
 pub fn writerUsesXcdr2(writer: DDS.DataWriter) bool {
+    if (comptime !@import("build_options").xtypes) return false;
     const impl: *DataWriterImpl = @ptrCast(@alignCast(writer.ptr));
     if (!impl.acquireQuiesce()) return false;
     defer impl.releaseQuiesce();

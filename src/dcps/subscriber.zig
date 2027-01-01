@@ -1493,10 +1493,12 @@ pub const SubscriberImpl = struct {
         // DATA_REPRESENTATION too (DDS-XTypes 1.3 §7.6.3.1.1): a copy,
         // replacing the list `dr_qos` owned. First, so nothing changes if it
         // cannot be made.
-        const alloc = cast(ctx).alloc;
-        const repr = topic_qos.data_representation.value.clone(alloc) catch return DDS.RETCODE_OUT_OF_RESOURCES;
-        dr_qos.data_representation.value.deinit(alloc);
-        dr_qos.data_representation.value = repr;
+        if (comptime @import("build_options").xtypes) {
+            const alloc = cast(ctx).alloc;
+            const repr = topic_qos.data_representation.value.clone(alloc) catch return DDS.RETCODE_OUT_OF_RESOURCES;
+            dr_qos.data_representation.value.deinit(alloc);
+            dr_qos.data_representation.value = repr;
+        }
         dr_qos.durability = topic_qos.durability;
         dr_qos.deadline = topic_qos.deadline;
         dr_qos.latency_budget = topic_qos.latency_budget;

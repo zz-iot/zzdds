@@ -337,14 +337,16 @@ fn freeNames(alloc: std.mem.Allocator, names: []const []const u8) void {
 /// DATA_REPRESENTATION).
 fn cloneEndpointQos(alloc: std.mem.Allocator, qos: anytype) !@TypeOf(qos) {
     var out = qos;
-    out.data_representation.value = try qos.data_representation.value.clone(alloc);
-    errdefer out.data_representation.value.deinit(alloc);
+    if (comptime @import("build_options").xtypes) {
+        out.data_representation.value = try qos.data_representation.value.clone(alloc);
+    }
+    errdefer if (comptime @import("build_options").xtypes) out.data_representation.value.deinit(alloc);
     out.user_data = try cloneUserData(alloc, qos.user_data);
     return out;
 }
 
 fn deinitEndpointQos(alloc: std.mem.Allocator, qos: anytype) void {
-    qos.data_representation.value.deinit(alloc);
+    if (comptime @import("build_options").xtypes) qos.data_representation.value.deinit(alloc);
     freeUserData(alloc, qos.user_data);
 }
 
