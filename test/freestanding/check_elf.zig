@@ -140,6 +140,7 @@ fn verifyWasm(path: []const u8, bytes: []const u8) !void {
     var pos: usize = 8;
     var violations: usize = 0;
     var found_start = false;
+    var found_name_section = false;
 
     while (pos < bytes.len) {
         const sec_id = bytes[pos];
@@ -180,6 +181,7 @@ fn verifyWasm(path: []const u8, bytes: []const u8) !void {
             var sp: usize = 0;
             const cname_len = try readUleb128(sec, &sp);
             if (sp + cname_len <= sec.len and std.mem.eql(u8, sec[sp .. sp + cname_len], "name")) {
+                found_name_section = true;
                 const payload = sec[sp + cname_len ..];
                 for (forbidden_substrings) |needle| {
                     if (std.mem.indexOf(u8, payload, needle) != null) {
@@ -191,6 +193,10 @@ fn verifyWasm(path: []const u8, bytes: []const u8) !void {
         }
     }
 
+    if (!found_name_section) {
+        std.log.err("{s}: no WASM 'name' custom section found (ensure strip=false)", .{path});
+        return error.MissingSymtab;
+    }
     if (!found_start) {
         std.log.err("{s}: WASM binary does not export '_start'", .{path});
         violations += 1;
