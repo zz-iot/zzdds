@@ -57,6 +57,7 @@ const Options = struct {
     web_dir: []const u8 = "zig-out/wasm-chat",
     lan_ip: [4]u8 = .{ 127, 0, 0, 1 },
     mcast_port: u16 = SPDP_MCAST_PORT,
+    auth_token: []const u8 = "",
     allow_loopback_udp: bool = false,
     verbose: bool = false,
 };
@@ -98,6 +99,8 @@ fn parseArgs(it: *std.process.Args.Iterator) Options {
             }
         } else if (std.mem.eql(u8, arg, "--mcast-port")) {
             if (it.next()) |v| opts.mcast_port = std.fmt.parseInt(u16, v, 10) catch SPDP_MCAST_PORT;
+        } else if (std.mem.eql(u8, arg, "--auth-token")) {
+            if (it.next()) |v| opts.auth_token = v;
         } else if (std.mem.eql(u8, arg, "--allow-loopback-udp")) {
             opts.allow_loopback_udp = true;
         } else if (std.mem.eql(u8, arg, "--verbose") or std.mem.eql(u8, arg, "-v")) {
@@ -111,6 +114,7 @@ fn parseArgs(it: *std.process.Args.Iterator) Options {
                 \\  --web-dir <path>            Directory of static web files (default: zig-out/wasm-chat)
                 \\  --lan-ip <a.b.c.d>          Advertised host IPv4 in lan-udp mode (default: 127.0.0.1)
                 \\  --mcast-port <u16>          SPDP multicast port in lan-udp mode (default: 7400)
+                \\  --auth-token <token>        Require ?token=<token> or Authorization: Bearer on /rtps
                 \\  --allow-loopback-udp        Allow lan-udp sends to 127.0.0.0/8 (disabled by default)
                 \\  --verbose                   Log packet routing
                 \\
@@ -138,15 +142,24 @@ const Client = struct {
     port: u16 = 0,
     rx_buf: std.ArrayListUnmanaged(u8) = .empty,
     tx_buf: std.ArrayListUnmanaged(u8) = .empty,
+    static_body: ?[]u8 = null,
+    static_off: usize = 0,
 
     fn close(self: *Client, alloc: std.mem.Allocator) void {
         if (!self.active) return;
         if (self.fd >= 0) _ = c.close(self.fd);
         if (self.udp_meta_fd >= 0) _ = c.close(self.udp_meta_fd);
         if (self.udp_user_fd >= 0) _ = c.close(self.udp_user_fd);
+        if (self.static_body) |b| alloc.free(b);
         self.rx_buf.deinit(alloc);
         self.tx_buf.deinit(alloc);
         self.* = .{};
+    }
+
+    fn hasPendingTx(self: *const Client) bool {
+        if (self.tx_buf.items.len > 0) return true;
+        if (self.static_body) |b| return self.static_off < b.len;
+        return false;
     }
 
     /// Queue bytes for nonblocking delivery; returns false if the client's TX
@@ -171,8 +184,9 @@ const Client = struct {
         return true;
     }
 
-    /// Flush queued TX bytes without blocking; returns false on fatal send error.
-    fn flushTx(self: *Client) bool {
+    /// Flush queued TX bytes and any streamed static file body without blocking.
+    /// Returns false on fatal send error.
+    fn flushTx(self: *Client, alloc: std.mem.Allocator) bool {
         while (self.tx_buf.items.len > 0) {
             const n = c.send(self.fd, self.tx_buf.items.ptr, self.tx_buf.items.len, MSG_NOSIGNAL);
             if (n > 0) {
@@ -187,6 +201,24 @@ const Client = struct {
             } else {
                 return false;
             }
+        }
+        if (self.static_body) |body| {
+            while (self.static_off < body.len) {
+                const chunk = body[self.static_off..@min(self.static_off + 65536, body.len)];
+                const n = c.send(self.fd, chunk.ptr, chunk.len, MSG_NOSIGNAL);
+                if (n > 0) {
+                    self.static_off += @intCast(n);
+                } else if (n < 0) {
+                    const err = posix.errno(n);
+                    if (err == .AGAIN or err == .INTR) return true;
+                    return false;
+                } else {
+                    return false;
+                }
+            }
+            alloc.free(body);
+            self.static_body = null;
+            self.static_off = 0;
         }
         return true;
     }
@@ -381,18 +413,24 @@ fn serveStaticFile(io: std.Io, alloc: std.mem.Allocator, client: *Client, web_di
         client.state = .http_closing;
         return client.tx_buf.items.len > 0;
     };
-    defer alloc.free(body);
-
     var hdr_buf: [512]u8 = undefined;
     const hdr = std.fmt.bufPrint(
         &hdr_buf,
         "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         .{ contentTypeFor(clean), body.len },
-    ) catch return false;
-    if (!client.queueSend(alloc, hdr)) return false;
-    if (!client.queueSend(alloc, body)) return false;
+    ) catch {
+        alloc.free(body);
+        return false;
+    };
+    if (!client.queueSend(alloc, hdr)) {
+        alloc.free(body);
+        return false;
+    }
+    client.static_body = body;
+    client.static_off = 0;
     client.state = .http_closing;
-    return client.tx_buf.items.len > 0;
+    if (!client.flushTx(alloc)) return false;
+    return client.hasPendingTx();
 }
 
 fn findHeaderValue(headers: []const u8, name: []const u8) ?[]const u8 {
@@ -409,15 +447,35 @@ fn findHeaderValue(headers: []const u8, name: []const u8) ?[]const u8 {
 }
 
 /// Validate `Origin` against `Host` to prevent cross-site WebSocket hijacking.
-/// Non-browser clients (e.g. Node tests) omit `Origin`; browser pages always send it.
-fn isOriginAllowed(headers: []const u8) bool {
-    const origin = findHeaderValue(headers, "Origin") orelse return true;
+/// In `--mode lan-udp` without `--auth-token`, `Origin` is required so local
+/// unauthenticated scripts or cross-origin pages cannot reach host UDP.
+fn isOriginAllowed(headers: []const u8, require_origin: bool) bool {
+    const origin = findHeaderValue(headers, "Origin") orelse return !require_origin;
     const host = findHeaderValue(headers, "Host") orelse return false;
     const scheme_sep = std.mem.indexOf(u8, origin, "://") orelse return false;
     const scheme = origin[0..scheme_sep];
     if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return false;
     const origin_host = origin[scheme_sep + 3 ..];
     return std.ascii.eqlIgnoreCase(origin_host, host);
+}
+
+fn hasValidAuthToken(headers: []const u8, raw_path: []const u8, expected: []const u8) bool {
+    if (expected.len == 0) return true;
+    if (findHeaderValue(headers, "Authorization")) |auth| {
+        const prefix = "Bearer ";
+        if (std.mem.startsWith(u8, auth, prefix) and std.mem.eql(u8, auth[prefix.len..], expected)) {
+            return true;
+        }
+    }
+    if (std.mem.indexOfScalar(u8, raw_path, '?')) |q| {
+        var params = std.mem.splitScalar(u8, raw_path[q + 1 ..], '&');
+        while (params.next()) |kv| {
+            if (std.mem.startsWith(u8, kv, "token=") and std.mem.eql(u8, kv["token=".len..], expected)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 fn handleHttpRequest(
@@ -447,10 +505,11 @@ fn handleHttpRequest(
     }
 
     if (std.mem.eql(u8, req_path, "/rtps")) {
-        if (!isOriginAllowed(header_block)) {
+        const require_origin = opts.mode == .lan_udp and opts.auth_token.len == 0;
+        if (!hasValidAuthToken(header_block, raw_path, opts.auth_token) or !isOriginAllowed(header_block, require_origin)) {
             _ = client.queueSend(alloc, "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden");
             client.state = .http_closing;
-            return client.tx_buf.items.len > 0;
+            return client.hasPendingTx();
         }
         const ws_key = findHeaderValue(header_block, "Sec-WebSocket-Key") orelse {
             _ = client.queueSend(alloc, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -625,6 +684,11 @@ pub fn main(init: std.process.Init) !void {
     defer args.deinit();
     const opts = parseArgs(&args);
 
+    if (opts.mode == .lan_udp and opts.bind_ip[0] != 127 and opts.auth_token.len == 0) {
+        std.debug.print("Error: --mode lan-udp on non-loopback --bind requires --auth-token <token>\n", .{});
+        std.process.exit(2);
+    }
+
     const io = init.io;
     var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -676,7 +740,7 @@ pub fn main(init: std.process.Init) !void {
         for (&clients, 0..) |*cl, i| {
             if (!cl.active) continue;
             var ev: i16 = if (cl.state == .http_closing) 0 else posix.POLL.IN;
-            if (cl.tx_buf.items.len > 0) ev |= posix.POLL.OUT;
+            if (cl.hasPendingTx()) ev |= posix.POLL.OUT;
             pollfds[nfds] = .{ .fd = cl.fd, .events = ev, .revents = 0 };
             poll_map[nfds] = .{ .kind = .ws, .idx = i };
             nfds += 1;
@@ -760,8 +824,8 @@ pub fn main(init: std.process.Init) !void {
                     var alive = true;
 
                     if ((revents & posix.POLL.OUT) != 0) {
-                        if (!cl.flushTx()) alive = false;
-                        if (alive and cl.state == .http_closing and cl.tx_buf.items.len == 0) {
+                        if (!cl.flushTx(alloc)) alive = false;
+                        if (alive and cl.state == .http_closing and !cl.hasPendingTx()) {
                             alive = false;
                         }
                     }
@@ -798,7 +862,7 @@ pub fn main(init: std.process.Init) !void {
                         }
                     }
 
-                    if ((revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0 and cl.tx_buf.items.len == 0) {
+                    if ((revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0 and !cl.hasPendingTx()) {
                         alive = false;
                     }
 
