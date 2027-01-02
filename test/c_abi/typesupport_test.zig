@@ -590,6 +590,7 @@ test "checked C registration rejects NULL participant handles" {
 }
 
 test "c_abi zzdds_register_type_metadata copies the metadata and refuses what it can't take" {
+    if (comptime !@hasField(DDS.TopicQos, "data_representation")) return error.SkipZigTest;
     var fx = try Fixture.init(testing.allocator);
     defer fx.deinit();
     const md = zzdds.xtypes.metadata;

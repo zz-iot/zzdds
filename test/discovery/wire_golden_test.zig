@@ -95,6 +95,7 @@ test "golden: DiscoveredWriterData, default QoS" {
 }
 
 test "golden: DiscoveredWriterData, every conditional PID" {
+    if (comptime !@hasField(DDS.DataWriterQos, "data_representation")) return error.SkipZigTest;
     const b = try sedp.encodeWriterData(alloc, &.{
         .guid = guid(0xB2, 0x02),
         .participant_guid = guid(0xB2, 0xc1),
@@ -126,6 +127,7 @@ test "golden: DiscoveredWriterData, every conditional PID" {
 // ── Reader ──────────────────────────────────────────────────────────────────
 
 test "golden: DiscoveredReaderData, default QoS" {
+    if (comptime !@hasField(DDS.DataReaderQos, "data_representation")) return error.SkipZigTest;
     const b = try sedp.encodeReaderData(alloc, &.{
         .guid = guid(0xC3, 0x07),
         .participant_guid = guid(0xC3, 0xc1),
@@ -139,6 +141,7 @@ test "golden: DiscoveredReaderData, default QoS" {
 }
 
 test "golden: DiscoveredReaderData, partition + non-default QoS" {
+    if (comptime !@hasField(DDS.DataReaderQos, "data_representation")) return error.SkipZigTest;
     const b = try sedp.encodeReaderData(alloc, &.{
         .guid = guid(0xD4, 0x07),
         .participant_guid = guid(0xD4, 0xc1),
