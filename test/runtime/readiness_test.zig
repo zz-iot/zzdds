@@ -40,6 +40,13 @@ const alloc = testing.allocator;
 
 const SEC: i64 = std.time.ns_per_s;
 
+/// Scale wall-clock deadlines under Valgrind Memcheck (~10-20x slowdown on
+/// fragmented inline transfers and RTPS repair loops).
+fn deadlineAfter(b: *Backend, base_ns: i64) i64 {
+    const scale: i64 = if (std.valgrind.runningOnValgrind() != 0) 6 else 1;
+    return b.now() + base_ns * scale;
+}
+
 /// A loopback UDP socket bound to an ephemeral port, and a counting
 /// `Source` over it.
 const Sock = struct {
@@ -1321,7 +1328,7 @@ fn exchangeOn(runtime: *rt.Runtime, b: *Backend, pair: *NetPair) !void {
     for (0..samples_n) |i| try pair.write(i);
     var got: std.ArrayListUnmanaged(u8) = .empty;
     defer got.deinit(alloc);
-    const deadline = b.now() + 10 * SEC;
+    const deadline = deadlineAfter(b, 10 * SEC);
     while (got.items.len < samples_n and b.now() < deadline) {
         _ = try runtime.drive(64, 100 * std.time.ns_per_ms);
         try pair.takeInto(&got);
@@ -2377,7 +2384,7 @@ fn exchangeSizedOn(runtime: *rt.Runtime, b: *Backend, pair: *NetPair, len: usize
     for (0..samples_n) |i| try pair.writeSized(i, len);
     var got: std.ArrayListUnmanaged(u8) = .empty;
     defer got.deinit(alloc);
-    const deadline = b.now() + 10 * SEC;
+    const deadline = deadlineAfter(b, 10 * SEC);
     while (got.items.len < samples_n and b.now() < deadline) {
         _ = try runtime.drive(64, 100 * std.time.ns_per_ms);
         try takeSizedInto(pair, &got, len);
@@ -2448,7 +2455,7 @@ test "a best-effort pair with shared memory sends large samples by reference" {
     var pair: NetPair = undefined;
     try pair.initWith(&runtime, 74, .{ .shmem = .{ true, true }, .reliability = .BEST_EFFORT_RELIABILITY_QOS });
     defer pair.deinit();
-    const deadline = b.now() + 10 * SEC;
+    const deadline = deadlineAfter(&b, 10 * SEC);
     while (pair.dw.matchedReaderCount() == 0 and b.now() < deadline) _ = try runtime.drive(64, 10 * std.time.ns_per_ms);
     // Its claim in the writer's segment comes with the match: until the
     // writer sees it, samples go inline.
@@ -2474,7 +2481,7 @@ test "participants with shared memory close while the reader still holds samples
     defer pair.deinit();
     const r = pair.shmem(1).?.payloads.?;
     for (0..samples_n) |i| try pair.writeSized(i, 64 * 1024);
-    const deadline = b.now() + 10 * SEC;
+    const deadline = deadlineAfter(&b, 10 * SEC);
     while (r.resolved.load(.monotonic) < samples_n and b.now() < deadline) _ = try runtime.drive(64, 100 * std.time.ns_per_ms);
     try testing.expect(r.resolved.load(.monotonic) >= samples_n);
 
