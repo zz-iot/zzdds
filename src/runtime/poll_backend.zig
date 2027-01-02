@@ -403,20 +403,25 @@ pub const PollBackend = struct {
         // Without memory for the descriptors, wait a moment and retry.
         const fds = self.waitFds() orelse return vtSleep(self, std.time.ns_per_ms);
         const rc = sock.poll(fds, timeout);
-        if (rc >= 0 and self.service_mu.tryLock()) {
+        if (rc > 0 and self.service_mu.tryLock()) {
             defer self.service_mu.unlock();
             self.cached_version = std.math.maxInt(u64);
             const io_fds = fds[1..];
-            if (self.cached_revents.ensureTotalCapacity(self.alloc, io_fds.len)) |_| {
-                self.cached_revents.clearRetainingCapacity();
-                var io_ready: usize = 0;
-                for (io_fds) |fd| {
-                    if (fd.revents != 0) io_ready += 1;
-                    self.cached_revents.appendAssumeCapacity(fd.revents);
-                }
-                self.cached_ready = io_ready;
-                self.cached_version = self.wait_version;
-            } else |_| {}
+            var io_ready: usize = 0;
+            for (io_fds) |fd| {
+                if (fd.revents != 0) io_ready += 1;
+            }
+            // Only cache positive readiness (io_ready > 0): negative-caching
+            // an empty poll result would risk skipping a newly ready source on
+            // the next manual `drive()` or after `fireDueTimers()`.
+            if (io_ready > 0) {
+                if (self.cached_revents.ensureTotalCapacity(self.alloc, io_fds.len)) |_| {
+                    self.cached_revents.clearRetainingCapacity();
+                    for (io_fds) |fd| self.cached_revents.appendAssumeCapacity(fd.revents);
+                    self.cached_ready = io_ready;
+                    self.cached_version = self.wait_version;
+                } else |_| {}
+            }
         }
     }
 
@@ -715,14 +720,12 @@ test "PollBackend: vtWait caches revents for vtService and clears after consumpt
     try backend.register(&src);
     defer backend.unregister(&src);
 
-    // 1. Timeout wait with no ready I/O caches ready=0; vtService consumes it.
+    // 1. Timeout wait with no ready I/O does not negative-cache; vtService still polls.
     const tok0 = backend.prepareWait();
     backend.wait(clk.nowNs(), tok0);
-    try std.testing.expectEqual(pb.wait_version, pb.cached_version);
-    try std.testing.expectEqual(@as(usize, 0), pb.cached_ready);
+    try std.testing.expectEqual(std.math.maxInt(u64), pb.cached_version);
     const res0 = backend.service(8);
     try std.testing.expectEqual(@as(u32, 0), res0.serviced);
-    try std.testing.expectEqual(std.math.maxInt(u64), pb.cached_version);
 
     // 2. Ready pipe wait caches ready=1; vtService drains via cached revents.
     const byte = [_]u8{0x5a};
