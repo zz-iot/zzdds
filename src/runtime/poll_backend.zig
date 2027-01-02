@@ -66,6 +66,12 @@ pub const PollBackend = struct {
     service_sources: std.ArrayListUnmanaged(*Source) = .empty,
     service_fds: std.ArrayListUnmanaged(sock.PollFd) = .empty,
     service_version: u64 = std.math.maxInt(u64),
+    /// Cached `revents` handed off from `vtWait`'s `poll()` so the immediately
+    /// following `vtService()` skips a redundant `poll(fds, 0)` syscall (which
+    /// is ~7-8 us on macOS). Valid iff `cached_version == service_version`.
+    cached_version: u64 = std.math.maxInt(u64),
+    cached_ready: usize = 0,
+    cached_revents: std.ArrayListUnmanaged(i16) = .empty,
     next: usize = 0,
     /// Lent to each source's `service`, one at a time under `service_mu`.
     scratch: *[backend_mod.service_scratch_len]u8,
@@ -182,6 +188,7 @@ pub const PollBackend = struct {
         self.wait_fds.deinit(self.alloc);
         self.service_sources.deinit(self.alloc);
         self.service_fds.deinit(self.alloc);
+        self.cached_revents.deinit(self.alloc);
         self.alloc.destroy(self.scratch);
         std.debug.assert(self.watched.count() == 0);
         self.watched.deinit(self.alloc);
@@ -395,7 +402,27 @@ pub const PollBackend = struct {
         const timeout = self.timeoutMs(deadline_ns);
         // Without memory for the descriptors, wait a moment and retry.
         const fds = self.waitFds() orelse return vtSleep(self, std.time.ns_per_ms);
-        _ = sock.poll(fds, timeout);
+        const rc = sock.poll(fds, timeout);
+        if (rc > 0 and self.service_mu.tryLock()) {
+            defer self.service_mu.unlock();
+            self.cached_version = std.math.maxInt(u64);
+            const io_fds = fds[1..];
+            var io_ready: usize = 0;
+            for (io_fds) |fd| {
+                if (fd.revents != 0) io_ready += 1;
+            }
+            // Only cache positive readiness (io_ready > 0): negative-caching
+            // an empty poll result would risk skipping a newly ready source on
+            // the next manual `drive()` or after `fireDueTimers()`.
+            if (io_ready > 0) {
+                if (self.cached_revents.ensureTotalCapacity(self.alloc, io_fds.len)) |_| {
+                    self.cached_revents.clearRetainingCapacity();
+                    for (io_fds) |fd| self.cached_revents.appendAssumeCapacity(fd.revents);
+                    self.cached_ready = io_ready;
+                    self.cached_version = self.wait_version;
+                } else |_| {}
+            }
+        }
     }
 
     /// The poller's descriptors: the wake descriptor, then every source.
@@ -569,7 +596,14 @@ pub const PollBackend = struct {
         if (!self.rebuildServiceList()) return .{};
         const fds = self.service_fds.items;
         if (fds.len == 0) return .{};
-        var ready = sock.poll(fds, 0);
+        var ready: usize = undefined;
+        if (self.cached_version == self.service_version and self.cached_revents.items.len == fds.len) {
+            self.cached_version = std.math.maxInt(u64);
+            for (fds, self.cached_revents.items) |*fd, rev| fd.revents = rev;
+            ready = self.cached_ready;
+        } else {
+            ready = sock.poll(fds, 0);
+        }
         // A resumed source runs as if it had input, until it is serviced.
         // Others are only read.
         for (self.service_sources.items, fds) |s, *fd| {
@@ -651,3 +685,57 @@ pub const PollBackend = struct {
         std.Io.sleep(of(ctx).io, .{ .nanoseconds = duration_ns }, .awake) catch {};
     }
 };
+
+test "PollBackend: vtWait caches revents for vtService and clears after consumption" {
+    if (!supported or builtin.os.tag == .windows) return error.SkipZigTest;
+    var pb = try PollBackend.init(std.testing.allocator, std.testing.io);
+    defer pb.deinit();
+
+    var fds: [2]posix.socket_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    defer {
+        _ = c.close(fds[0]);
+        _ = c.close(fds[1]);
+    }
+    try sock.setNonblocking(fds[0]);
+    try sock.setNonblocking(fds[1]);
+
+    const Ctx = struct {
+        fd: posix.socket_t,
+        calls: usize = 0,
+        fn svc(raw: *anyopaque, _: u32, buf: *[backend_mod.service_scratch_len]u8) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const n = c.read(self.fd, buf, buf.len);
+            if (n > 0) {
+                self.calls += 1;
+                return 1;
+            }
+            return 0;
+        }
+    };
+    var ctx: Ctx = .{ .fd = fds[0] };
+    var src: Source = .{ .handle = fds[0], .ctx = &ctx, .service = Ctx.svc };
+    const backend = pb.backend();
+    const clk = pb.clock();
+    try backend.register(&src);
+    defer backend.unregister(&src);
+
+    // 1. Timeout wait with no ready I/O does not negative-cache; vtService still polls.
+    const tok0 = backend.prepareWait();
+    backend.wait(clk.nowNs(), tok0);
+    try std.testing.expectEqual(std.math.maxInt(u64), pb.cached_version);
+    const res0 = backend.service(8);
+    try std.testing.expectEqual(@as(u32, 0), res0.serviced);
+
+    // 2. Ready pipe wait caches ready=1; vtService drains via cached revents.
+    const byte = [_]u8{0x5a};
+    try std.testing.expectEqual(@as(isize, 1), c.write(fds[1], &byte, 1));
+    const tok1 = backend.prepareWait();
+    backend.wait(clk.nowNs() + 50 * std.time.ns_per_ms, tok1);
+    try std.testing.expectEqual(pb.wait_version, pb.cached_version);
+    try std.testing.expectEqual(@as(usize, 1), pb.cached_ready);
+    const res1 = backend.service(8);
+    try std.testing.expectEqual(@as(u32, 1), res1.serviced);
+    try std.testing.expectEqual(@as(usize, 1), ctx.calls);
+    try std.testing.expectEqual(std.math.maxInt(u64), pb.cached_version);
+}

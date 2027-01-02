@@ -2322,8 +2322,9 @@ pub const min_recv_buffer: u32 = 1024 * 1024;
 
 /// The send buffer a socket left at the OS default is grown to, when its
 /// default is smaller: where a send buffer bounds the datagrams sent from
-/// it (see datagramLimit), the largest one then fits.
-pub const min_send_buffer: u32 = 65536;
+/// it (see datagramLimit), the largest one then fits, with headroom against
+/// EAGAIN bursts on macOS/BSDs.
+pub const min_send_buffer: u32 = 256 * 1024;
 
 /// The largest datagram `fd` sends. On macOS and the BSDs, a datagram past
 /// the socket's send buffer is refused, and the default there is 9216
@@ -2480,12 +2481,44 @@ fn dropMcV4(sockets: []*SocketEntry, port: u32, grp_addr: [4]u8, ifc_ip: [4]u8) 
 
 // ── Interface filter + diff ───────────────────────────────────────────────────
 
+const IFF_POINTOPOINT: u32 = switch (builtin.os.tag) {
+    .windows => 0x00000008,
+    else => 0x10,
+};
+
 fn applyInterfaceFilter(
     alloc: std.mem.Allocator,
     list: *std.ArrayListUnmanaged(IfAddr),
     config: *const schema.UdpConfig,
 ) !void {
-    if (config.interfaces.len == 0) return;
+    if (config.interfaces.len == 0) {
+        // When auto-selecting interfaces, skip point-to-point tunnel/VPN
+        // interfaces (e.g. macOS utun* for corporate VPNs / iCloud Relay)
+        // whenever at least one normal LAN interface from an enabled address
+        // family is present, so peers don't fan out duplicate traffic to
+        // unreachable tunnel IPs. Users who want a specific tunnel interface
+        // can name it in `interfaces`.
+        var has_non_p2p = false;
+        for (list.items) |ia| {
+            const enabled = (ia.kind == LocatorKind.udp_v4 and config.ipv4_enabled) or
+                (ia.kind == LocatorKind.udp_v6 and config.ipv6_enabled);
+            if (enabled and ia.flags & IFF_POINTOPOINT == 0) {
+                has_non_p2p = true;
+                break;
+            }
+        }
+        if (has_non_p2p) {
+            var write_idx: usize = 0;
+            for (list.items) |ia| {
+                if (ia.flags & IFF_POINTOPOINT == 0) {
+                    list.items[write_idx] = ia;
+                    write_idx += 1;
+                }
+            }
+            list.shrinkRetainingCapacity(write_idx);
+        }
+        return;
+    }
     var keep: std.ArrayListUnmanaged(IfAddr) = .empty;
     for (list.items) |ia| {
         const name_s = std.mem.sliceTo(&ia.name, 0);
@@ -3615,6 +3648,76 @@ test "init with interface IPv4 address filter runs applyInterfaceFilter" {
         .interfaces = &filter,
     }, 0, null);
     defer udp.deinit();
+}
+
+test "applyInterfaceFilter: auto-skips IFF_POINTOPOINT when LAN interface exists" {
+    const alloc = std.testing.allocator;
+    var lan_name = std.mem.zeroes([16]u8);
+    @memcpy(lan_name[0..3], "en8");
+    var vpn_name = std.mem.zeroes([16]u8);
+    @memcpy(vpn_name[0..5], "utun5");
+
+    const lan: IfAddr = .{
+        .name = lan_name,
+        .kind = LocatorKind.udp_v4,
+        .ip = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 168, 8, 173 },
+        .flags = 0x1,
+    };
+    const vpn: IfAddr = .{
+        .name = vpn_name,
+        .kind = LocatorKind.udp_v4,
+        .ip = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 172, 16, 97, 123 },
+        .flags = 0x1 | IFF_POINTOPOINT,
+    };
+
+    // 1. Default (empty filter) with LAN + VPN -> keeps only LAN.
+    {
+        var list: std.ArrayListUnmanaged(IfAddr) = .empty;
+        defer list.deinit(alloc);
+        try list.appendSlice(alloc, &.{ lan, vpn });
+        const cfg: schema.UdpConfig = .{};
+        try applyInterfaceFilter(alloc, &list, &cfg);
+        try std.testing.expectEqual(@as(usize, 1), list.items.len);
+        try std.testing.expectEqualSlices(u8, &lan.ip, &list.items[0].ip);
+    }
+
+    // 2. Default (empty filter) on VPN-only host -> falls back to keeping VPN.
+    {
+        var list: std.ArrayListUnmanaged(IfAddr) = .empty;
+        defer list.deinit(alloc);
+        try list.append(alloc, vpn);
+        const cfg: schema.UdpConfig = .{};
+        try applyInterfaceFilter(alloc, &list, &cfg);
+        try std.testing.expectEqual(@as(usize, 1), list.items.len);
+        try std.testing.expectEqualSlices(u8, &vpn.ip, &list.items[0].ip);
+    }
+
+    // 3. Explicit interface filter naming VPN -> keeps VPN.
+    {
+        var list: std.ArrayListUnmanaged(IfAddr) = .empty;
+        defer list.deinit(alloc);
+        try list.appendSlice(alloc, &.{ lan, vpn });
+        const only_vpn = [_][]const u8{"utun5"};
+        const cfg: schema.UdpConfig = .{ .interfaces = &only_vpn };
+        try applyInterfaceFilter(alloc, &list, &cfg);
+        try std.testing.expectEqual(@as(usize, 1), list.items.len);
+        try std.testing.expectEqualSlices(u8, &vpn.ip, &list.items[0].ip);
+    }
+
+    // 4. Disabled-family LAN (IPv6 with ipv6_enabled=false) must not drop the
+    // only usable enabled-family VPN (IPv4).
+    {
+        var lan6 = lan;
+        lan6.kind = LocatorKind.udp_v6;
+        lan6.ip = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        var list: std.ArrayListUnmanaged(IfAddr) = .empty;
+        defer list.deinit(alloc);
+        try list.appendSlice(alloc, &.{ lan6, vpn });
+        const cfg: schema.UdpConfig = .{ .ipv4_enabled = true, .ipv6_enabled = false };
+        try applyInterfaceFilter(alloc, &list, &cfg);
+        try std.testing.expectEqual(@as(usize, 2), list.items.len);
+        try std.testing.expectEqualSlices(u8, &vpn.ip, &list.items[1].ip);
+    }
 }
 
 // ── sendOnChannel: exact-socket replies ───────────────────────────────────────
