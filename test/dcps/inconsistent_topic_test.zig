@@ -381,6 +381,7 @@ test "endpoints whose TypeInformation names other minimal types wait, with no Ty
 }
 
 test "endpoints of differently named types with one identifier match, and aren't inconsistent" {
+    if (comptime !@hasField(DDS.DataWriterQos, "data_representation")) return error.SkipZigTest;
     var fx = try Fixture.init(testing.allocator, .{});
     defer fx.deinit();
     const md = zzdds.xtypes.metadata;
@@ -419,6 +420,7 @@ test "without the TypeLookup service, type names decide what differing identifie
 /// fetches no types, so with the service a pair that needs its types
 /// compared waits.
 fn checkPolicies(type_lookup: bool) !void {
+    if (comptime !@hasField(DDS.DataWriterQos, "data_representation")) return error.SkipZigTest;
     const xt: zzdds.config.XTypesConfig = .{ .type_lookup_enabled = type_lookup };
     _ = xt.typeLookup() catch return error.SkipZigTest; // -Dtype-lookup=false
     var fx = try Fixture.initWith(testing.allocator, .{}, .{ .xtypes = xt });
@@ -824,6 +826,7 @@ test "a type check's answer is kept with the endpoint's record, and not asked fo
 }
 
 test "a pair in XCDR1 is compared in encoding version 1, and one in XCDR2 in version 2" {
+    if (comptime !@hasField(DDS.DataWriterQos, "data_representation")) return error.SkipZigTest;
     if (!typeLookupBuilt()) return error.SkipZigTest;
     var fx = try Fixture.initJudged(testing.allocator);
     defer fx.deinit();
@@ -875,6 +878,7 @@ test "a pair in XCDR1 is compared in encoding version 1, and one in XCDR2 in ver
 }
 
 test "a remote reader keeps its pairs' type answers apart in each encoding version" {
+    if (comptime !@hasField(DDS.DataWriterQos, "data_representation")) return error.SkipZigTest;
     if (!typeLookupBuilt()) return error.SkipZigTest;
     var fx = try Fixture.initJudged(testing.allocator);
     defer fx.deinit();
@@ -914,6 +918,7 @@ test "a remote reader's QoS is checked apart in each encoding version, and its i
 /// B's XCDR2 and XCDR1 writers against A's reader, discovered before B's
 /// writers or after them.
 fn checkQosByVersion(order: enum { remote_first, local_first }) !void {
+    if (comptime !@hasField(DDS.DataWriterQos, "data_representation")) return error.SkipZigTest;
     if (!typeLookupBuilt()) return error.SkipZigTest;
     errdefer std.debug.print("{s}\n", .{@tagName(order)});
     var fx = try Fixture.initJudged(testing.allocator);
@@ -968,7 +973,9 @@ fn checkQosByVersion(order: enum { remote_first, local_first }) !void {
 fn writerOf(fx: Fixture, topic: DDS.Topic, representation: i16, qos: DDS.DataWriterQos) DDS.DataWriter {
     var repr = [_]i16{representation};
     var wq = qos;
-    wq.data_representation.value = .{ ._maximum = 1, ._length = 1, ._buffer = &repr, ._release = false };
+    if (comptime @hasField(DDS.DataWriterQos, "data_representation")) {
+        wq.data_representation.value = .{ ._maximum = 1, ._length = 1, ._buffer = &repr, ._release = false };
+    }
     const dw = fx.dp_b.create_publisher(.{}, null, 0).create_datawriter(topic, wq, null, 0);
     fx.mr.settle();
     return dw;

@@ -1213,6 +1213,7 @@ fn lastOfferedPolicy(w: *DataWriterImpl) DDS.QosPolicyId_t {
 }
 
 test "get_data_representation is a writer's offer, and -1 for the nil writer" {
+    if (comptime !@hasField(DDS.DataWriterQos, "data_representation")) return error.SkipZigTest;
     var h: Harness = undefined;
     try h.init();
     defer h.deinit();
@@ -1225,6 +1226,7 @@ test "get_data_representation is a writer's offer, and -1 for the nil writer" {
 }
 
 test "a writer offers the first entry of its DATA_REPRESENTATION, XCDR without one, to readers whose lists contain it" {
+    if (comptime !@hasField(DDS.DataWriterQos, "data_representation")) return error.SkipZigTest;
     var h: Harness = undefined;
     try h.init();
     defer h.deinit();
@@ -1263,6 +1265,7 @@ test "a writer offers the first entry of its DATA_REPRESENTATION, XCDR without o
 }
 
 test "a reader without DATA_REPRESENTATION accepts XCDR and XCDR2; one with a list, only what it lists" {
+    if (comptime !@hasField(DDS.DataReaderQos, "data_representation")) return error.SkipZigTest;
     var h: Harness = undefined;
     try h.init();
     defer h.deinit();
@@ -1284,6 +1287,7 @@ test "a reader without DATA_REPRESENTATION accepts XCDR and XCDR2; one with a li
 }
 
 test "a writer without DATA_REPRESENTATION offers its Topic's first, and one zzdds cannot encode is not created" {
+    if (comptime !@hasField(DDS.TopicQos, "data_representation")) return error.SkipZigTest;
     var h: Harness = undefined;
     try h.init();
     defer h.deinit();
@@ -1326,6 +1330,7 @@ test "a writer without DATA_REPRESENTATION offers its Topic's first, and one zzd
 }
 
 test "copy_from_topic_qos copies DATA_REPRESENTATION, replacing the list it had" {
+    if (comptime !@hasField(DDS.TopicQos, "data_representation")) return error.SkipZigTest;
     var h: Harness = undefined;
     try h.init();
     defer h.deinit();

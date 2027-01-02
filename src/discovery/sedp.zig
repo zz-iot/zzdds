@@ -2006,6 +2006,7 @@ test "a reader announces its TYPE_CONSISTENCY as PID_TYPE_CONSISTENCY" {
 }
 
 test "a reader announces PID_TYPE_CONSISTENCY at the 1.3 defaults, and a received one is read in its byte order" {
+    if (!build_opts.xtypes) return error.SkipZigTest;
     const a = testing.allocator;
     const r = try encodeReaderData(a, &.{
         .guid = .{ .prefix = .{ .bytes = @splat(0x44) }, .entity_id = .{ .entity_key = .{ 0, 0, 1 }, .entity_kind = 0x07 } },
