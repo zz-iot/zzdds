@@ -2494,23 +2494,28 @@ fn applyInterfaceFilter(
     if (config.interfaces.len == 0) {
         // When auto-selecting interfaces, skip point-to-point tunnel/VPN
         // interfaces (e.g. macOS utun* for corporate VPNs / iCloud Relay)
-        // whenever at least one normal LAN interface is present, so peers
-        // don't fan out duplicate traffic to unreachable tunnel IPs. Users
-        // who want a specific tunnel interface can name it in `interfaces`.
+        // whenever at least one normal LAN interface from an enabled address
+        // family is present, so peers don't fan out duplicate traffic to
+        // unreachable tunnel IPs. Users who want a specific tunnel interface
+        // can name it in `interfaces`.
         var has_non_p2p = false;
         for (list.items) |ia| {
-            if (ia.flags & IFF_POINTOPOINT == 0) {
+            const enabled = (ia.kind == LocatorKind.udp_v4 and config.ipv4_enabled) or
+                (ia.kind == LocatorKind.udp_v6 and config.ipv6_enabled);
+            if (enabled and ia.flags & IFF_POINTOPOINT == 0) {
                 has_non_p2p = true;
                 break;
             }
         }
         if (has_non_p2p) {
-            var keep_lan: std.ArrayListUnmanaged(IfAddr) = .empty;
+            var write_idx: usize = 0;
             for (list.items) |ia| {
-                if (ia.flags & IFF_POINTOPOINT == 0) try keep_lan.append(alloc, ia);
+                if (ia.flags & IFF_POINTOPOINT == 0) {
+                    list.items[write_idx] = ia;
+                    write_idx += 1;
+                }
             }
-            list.deinit(alloc);
-            list.* = keep_lan;
+            list.shrinkRetainingCapacity(write_idx);
         }
         return;
     }
@@ -3697,6 +3702,21 @@ test "applyInterfaceFilter: auto-skips IFF_POINTOPOINT when LAN interface exists
         try applyInterfaceFilter(alloc, &list, &cfg);
         try std.testing.expectEqual(@as(usize, 1), list.items.len);
         try std.testing.expectEqualSlices(u8, &vpn.ip, &list.items[0].ip);
+    }
+
+    // 4. Disabled-family LAN (IPv6 with ipv6_enabled=false) must not drop the
+    // only usable enabled-family VPN (IPv4).
+    {
+        var lan6 = lan;
+        lan6.kind = LocatorKind.udp_v6;
+        lan6.ip = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        var list: std.ArrayListUnmanaged(IfAddr) = .empty;
+        defer list.deinit(alloc);
+        try list.appendSlice(alloc, &.{ lan6, vpn });
+        const cfg: schema.UdpConfig = .{ .ipv4_enabled = true, .ipv6_enabled = false };
+        try applyInterfaceFilter(alloc, &list, &cfg);
+        try std.testing.expectEqual(@as(usize, 2), list.items.len);
+        try std.testing.expectEqualSlices(u8, &vpn.ip, &list.items[1].ip);
     }
 }
 
